@@ -73,11 +73,11 @@
     addEventListener("scroll", () => { if (!asked) { asked = true; requestAnimationFrame(step) } }, { passive: true }); step();
   }
 
-  // On a phone the guide begins with a dozen; the button brings the others.
+  // The guide begins with a few rows, on a phone with a dozen; the button brings the others.
   for (const g of all(".guide")) {
     const more = document.createElement("button"), list = g.querySelector("ul"), n = list.children.length;
     more.type = "button"; more.className = "act more"; more.textContent = `See all ${n}`;
-    more.addEventListener("click", () => { g.classList.remove("few"); const next = list.children[12]; next.tabIndex = -1; next.focus({ preventScroll: true }) });
+    more.addEventListener("click", () => { const next = [...list.children].find(e => !e.offsetParent) || list.lastElementChild; g.classList.remove("few"); next.tabIndex = -1; next.focus({ preventScroll: true }) });
     list.after(more); g.classList.add("few");
   }
 
