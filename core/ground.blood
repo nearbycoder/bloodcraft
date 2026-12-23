@@ -1,10 +1,12 @@
 /// Ground for everyone: which chunks the server keeps loaded, and which each client holds.
 namespace core
 
-/// Chunks the server makes in one step, all players together. Each takes a fifth of a millisecond or more.
+/// Chunks the server makes in one step, all players together, and more for a crowd. Each takes a fifth of a millisecond or more.
 const SPADES: u32 = 4
-/// And once this many nanoseconds have gone on it, the rest waits. One is always made, and ground underfoot.
-const SPADE_TIME: u64 = 800000
+/// And once this many milliseconds have gone on it, the rest waits; longer when steps have time to spare. One is always
+/// made, and ground underfoot.
+const SPADE_TIME: f32 = 0.8
+const MOST_SPADE_TIME: f32 = 4.0
 /// A client may hold this many chunks.
 const HOLD: u64 = 40000
 
@@ -12,24 +14,41 @@ const HOLD: u64 = 40000
 /// spread over the map must still fit in the chunk table.
 fn reach_for(crowd: u64) -> i32 { if crowd <= 8 { 7 } else if crowd <= 16 { 6 } else if crowd <= 24 { 5 } else { 4 } }
 
+/// How far the world runs around each of so many: less when they fill the table or there is no time.
+fn Server.reach(s: Server, crowd: u64) -> i32 { let r = reach_for(crowd) - s.squeeze - (s.thrift.level / 2).to_i32(); if r < 2 { 2 } else { r } }
+
+/// Unloads what nobody is near. A table that fills up makes the circles smaller before it runs out, and larger again later.
+fn Server.tidy_ground(mut s: Server, at: [V3], crowd: u64) {
+    s.g.w.trim_round(at, s.reach(crowd) + 2)
+    let full = s.g.w.loaded() * 100 / TABLE
+    if full > 70 && s.squeeze < 3 { s.squeeze += 1; s.g.w.trim_round(at, s.reach(crowd) + 1) } else if full < 35 && s.squeeze > 0 { s.squeeze -= 1 }
+}
+
 /// Makes missing ground, one chunk per player in turn, so somebody racing across the map takes no
-/// more than their share. Whoever has nothing under their feet goes first.
+/// more than their share. Whoever has nothing under their feet goes first, then whoever is about to have
+/// nothing, and only then the land farther off.
 fn Server.load_ground(mut s: Server, at: Vec<V3>) {
     if at.len() == 0 { return }
-    let left = SPADES
-    let reach = reach_for(at.len())
-    if s.beat % 120 == 0 { s.g.w.trim(at, reach + 3) }
+    let left = SPADES + (at.len() / 2).to_u32()
+    // Behind a rushing flier it piles up quickly, and the table has only so much room.
+    if s.beat % (if s.g.seats.any({ q => q.p.rushes() }) { 30 } else { 120 }) == 0 { let all = [q.0 for q in s.ground_spots()]; s.tidy_ground(all, at.len()) }
+    let reach = s.reach(at.len())
     // A crew elsewhere makes it, but nobody may stand on nothing meanwhile.
-    if s.away { for p in at { let _ = s.g.w.stream(s.g.r, p, 0, 1) }; return }
+    if s.away { for p in at { if p.y < CH.to_f32() { let _ = s.g.w.stream(s.g.r, p, 0, 1) } }; return }
     s.spade += 1
-    let until = std.perf.now_ns() + SPADE_TIME
-    for pass in 0..2u32 {
-        for k in 0..at.len() {
-            let p = at[(k + s.spade.to_u64()) % at.len()]
+    let tried = false
+    let until = std.perf.now_ns() + (clampf((BUDGET * 0.6 - s.pace.recent) * 0.5, SPADE_TIME, MOST_SPADE_TIME) * 1000000.0).to_u64()
+    let spots = s.ground_spots()
+    for pass in 0..3u32 {
+        for k in 0..spots.len() {
+            let (p, ring) = spots[(k + s.spade.to_u64()) % spots.len()]
+            if ring > reach { ring = reach }
             let bare = !s.g.w.has(p.x.floor().to_i32() >> 4, p.z.floor().to_i32() >> 4)
             if bare != (pass == 0) { continue }
-            if pass == 1 && left < SPADES && std.perf.now_ns() > until { return }
-            let made = s.g.w.stream(s.g.r, p, if pass == 0 { 0 } else { reach }, 1)
+            if bare { s.g.w.make_room(p.x.floor().to_i32() >> 4, p.z.floor().to_i32() >> 4, at) }
+            else if tried && std.perf.now_ns() > until { return }
+            let made = s.g.w.stream(s.g.r, p, if pass == 0 { 0 } else if pass == 1 { 1 } else { ring }, 1)
+            if made > 0 { tried = true }
             if made >= left { return }
             left -= made
         }
@@ -76,7 +95,7 @@ fn Server.take_forget(mut s: Server, i: u64, mut r: std.bytes.Reader) -> Option<
 /// Answers requests for chunks, but only while the line has room: what happens now goes first.
 fn Server.serve_chunks(mut s: Server, mut b: Vec<u8>, i: u64, backlog: u64) {
     let n: u64 = 0
-    while n < s.peers[i].wants.len() && b.len() + backlog < 48000 {
+    while n < s.peers[i].wants.len() && b.len() + backlog < s.peers[i].late * 2 {
         let key = s.peers[i].wants[n]
         n += 1
         let (cx, cz) = key_chunk(key)

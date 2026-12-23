@@ -4,6 +4,7 @@
     tools/crew_test.py [here] [abroad] [own]     `here` plays at the host's own keyboard, the others from another client against `--server`"""
 import concurrent.futures, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
 from pathlib import Path
+os.environ['BLOODCRAFT_ONLY_PATH'] = '1'    # never the real agent of whoever runs this: it is signed in and costs money
 ROOT = Path(__file__).resolve().parent.parent
 # With BLOODCRAFT_SERVER=PROGRAM the server is that one, such as .build/bloodcraft-server.
 WHICH = [str(ROOT / os.environ['BLOODCRAFT_SERVER']), '--mode', 'creative', '--agent', 'on'] if 'BLOODCRAFT_SERVER' in os.environ else [str(ROOT / '.build/bloodcraft'), '--server', '--fresh', '--creative']
@@ -34,6 +35,10 @@ def fakes(name):
     """A folder with a `claude` that is the fake, for a game's PATH."""
     d = ROOT / f'.build/play/{name}-bin'; shutil.rmtree(d, ignore_errors=True); d.mkdir(parents=True); (d / 'claude').symlink_to(ROOT / 'tools/agents/fake_cli.py')
     return {'PATH': f'{d}:/usr/bin:/bin', 'FAKE': 'good', 'FAKE_LOG': str(d / 'log')}
+
+
+# Someone who has no agent, not even in a home of theirs.
+NOBODY = {'PATH': '/usr/bin:/bin', 'HOME': str(ROOT / '.build/play/nobody')}
 
 
 def say(g, line): g.do('tap /', 'type ' + line, 'tap enter', 'tap escape') if not line.startswith(('@', 'make ', '/make ')) else g.do('tap /', 'type ' + line, 'tap enter')
@@ -94,7 +99,7 @@ class Abroad:
         """`hers`: ada has an agent. `its`: the server has one."""
         with socket.socket() as q: q.bind(('127.0.0.1', 0)); port = q.getsockname()[1]
         self.pool = concurrent.futures.ThreadPoolExecutor(4); self.name, self.srv, self.at = name, Server(f'crew-{name}', port, fakes(f'{name}-srv') if its else {'PATH': '/usr/bin:/bin'}), {}
-        def join(n): self.at[n] = Game(f'{name}-{n}', '--join', f'127.0.0.1:{port}', '--name', n, '--hidden', '290', size='480,270', env=fakes(f'{name}-{n}') if hers else {'PATH': '/usr/bin:/bin'})
+        def join(n): self.at[n] = Game(f'{name}-{n}', '--join', f'127.0.0.1:{port}', '--name', n, '--hidden', '290', size='480,270', env=fakes(f'{name}-{n}') if hers else NOBODY)
         try:
             # A game dies with the thread that started it (`with_us` in play.py), so these live until `close`.
             list(self.pool.map(join, ('ada', *who)))

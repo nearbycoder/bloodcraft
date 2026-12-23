@@ -19,8 +19,8 @@ const FRAME_FN: str = """
         vec4 fog;         // view reach, above a half under liquid, haze density, how open to the sky the eye is
         vec4 clock;       // seconds, frame for noise, day, lightning
         vec4 key;         // light from the sun or moon; w is how far an eclipse has come
-        vec4 up_l;        // sky light on a face looking up
-        vec4 side_l;      // on a wall
+        vec4 up_l;        // sky light on a face looking up; w is how much finer pictures are read than pixels are drawn, 1 for the same
+        vec4 side_l;      // on a wall; w is the same as a step between picture sizes, 0 or less
         vec4 down_l;      // bounced off the ground
         vec4 glow_l;      // extra on a wall facing the sunset
         vec4 star;        // toward the sun itself; w is the great moon's phase
@@ -110,6 +110,8 @@ const LIGHT_FN: str = """
             float bias = (flat_n ? 0.02 + 0.35 * k.x : 0.16) / k.z;
             float wide = max(0.045, k.x * 1.1);
         #if PENUMBRA
+            // In the wide maps a texel is as large as any softness worth finding.
+            if (i < 2) {
             float found = 0.0, gap = 0.0; vec2 o = vec2(cos(turn * 6.2831853), sin(turn * 6.2831853));
             float search_r = 0.42 / k.y;
             for (int j = 0; j < 6; j++) {
@@ -119,6 +121,7 @@ const LIGHT_FN: str = """
             }
             if (found < 0.5) return 1.0;
             wide = clamp(gap / found * k.z * 0.022, wide, 0.42);
+            }
         #endif
             float a = turn * 6.2831853, t = 0.0; vec2 q = vec2(cos(a), sin(a)); float px = wide / k.y;
             for (int j = 0; j < SHADOW_TAPS; j++) {
@@ -184,9 +187,10 @@ const LIGHT_FN: str = """
         float air_f = (1.0 - exp(-t)) * openness, edge = smoothstep(0.62, 1.0, r / fog.x);
         if (den.w > 0.5) { float f = max(1.0 - exp(-pow(r / (fog.x * 0.66), 1.7)), smoothstep(0.70, 0.97, r / fog.x)); soft_share *= 1.0 - f; return mix(c, sky(v) + den_sea.rgb * 0.5 * exp(-max(world.y - den_sea.w, 0.0) / 11.0) * (1.0 - smoothstep(0.60, 0.92, r / fog.x)), f); }
         vec3 far = sky(normalize(vec3(v.x, max(v.y, 0.0) + 0.03, v.z)));
-        far = mix(far, beyond(v), smoothstep(0.35, 0.9, r / fog.x)); vec3 near = mix(far, up_l.rgb * 0.9 + side_l.rgb * 0.3, 0.45) * tint.rgb; near = mix(near, vec3(lum(near)) * mix(vec3(1.0), tint.rgb, 0.7), tint.w * 0.8);
+        // Only toward the edge of view does the sky right behind matter, and looking it up is dear.
+        vec3 back = r > fog.x * 0.35 ? beyond(v) : far; far = mix(far, back, smoothstep(0.35, 0.9, r / fog.x)); vec3 near = mix(far, up_l.rgb * 0.9 + side_l.rgb * 0.3, 0.45) * tint.rgb; near = mix(near, vec3(lum(near)) * mix(vec3(1.0), tint.rgb, 0.7), tint.w * 0.8);
         c = mix(c, near, air_f);
-        edge *= edge; c = mix(c, beyond(v) * mix(0.02, 1.0, openness), edge);
+        edge *= edge; c = mix(c, back * mix(0.02, 1.0, openness), edge);
         soft_share *= (1.0 - air_f) * (1.0 - edge);
         return c;
     }
@@ -197,6 +201,8 @@ const LIGHT_FN: str = """
     #endif
         return h;
     }
+    // Added to the softness of whatever moves by itself, so pictures of it from earlier frames are not trusted long.
+    const float MOVES = 2.0;
     float soften() { return clamp(soft_share, 0.0, 1.0); }
     // Rain leaves things darker and shinier; level ground gathers puddles.
     vec3 soak(inout vec3 albedo, vec3 n, vec2 lit, vec3 world) {
@@ -211,14 +217,18 @@ const LIGHT_FN: str = """
     """
 
 const TERRAIN_VS: str = """
-    layout(location=0) in uvec2 a; layout(location=1) in vec4 origin;
+    layout(location=0) in uvec2 a; layout(location=1) in vec4 place;
+    uniform HERD herd;    // not creatures here: where every 64 quads of the land belong, for drivers that can't be told with each piece (native/arena.c)
     // `base` is where the matrix measures from: the eye, or a shadow map's anchor. Precise far from zero.
     // Its w is 1 for the wide shadow maps, -1 for the camera.
     uniform mat4 vp; uniform vec4 base; uniform vec4 cut; CUT_OUT
     out vec3 world; out vec3 at_b; out vec2 uv; flat out uint layer; flat out uint face; flat out uint run; out float ao; out vec2 lit;
     const vec2 C[4] = vec2[](vec2(0,1), vec2(1,1), vec2(1,0), vec2(0,0));
     void main() {
-        vec3 l, s = vec3(0.0);
+        vec3 l, s = vec3(0.0); vec4 origin = place;
+    #ifndef ES
+        if (place.w < -8.0) origin = HERD_AT(gl_VertexID >> 8);
+    #endif
         if (fine == 1) shaped(a, origin.xyz, l, at_b, face, layer, run, uv, ao, lit); else {    // see shape_shader.blood
         l = vec3(float(a.x & 31u), float((a.x >> 5) & 255u), float((a.x >> 13) & 31u)); vec3 p = l + origin.xyz;
         at_b = l + mod(origin.xyz, 1024.0);
@@ -302,10 +312,10 @@ const BODY_FS: str = """
     void main() {
         vec3 c = col.rgb * col.rgb, n = normalize(nn); vec2 uv = vec2(0.5); float glow = col.a;
         // Alpha below zero: the color is a place in a picture. See skin.blood.
-        vec4 t = texture(skins, vec3(col.rg, floor(col.b + 0.5)));
+        vec4 t = texture(skins, vec3(col.rg, floor(col.b + 0.5)), side_l.w);
         if (col.a < -0.5) { if (t.a < 0.5) discard; c = t.rgb; uv = col.rg; glow = -1.0 - col.a + (1.0 - t.a) * 2.0 * step(t.a, 0.99); }
         // From 16 up it is a place in the blocks' own pictures: a block in someone's hand.
-        if (col.a > 15.5) { int k = int(col.b + 0.5); t = texture(atlas, vec3(col.rg, float(texelFetch(book, ivec2(k & 255, k >> 8), 0).r & 65535u))); if (t.a < 0.4) discard; c = t.rgb; uv = col.rg; glow = col.a - 16.0 + clamp((t.a - 0.52) * 2.1, 0.0, 1.0); }
+        if (col.a > 15.5) { int k = int(col.b + 0.5); t = texture(atlas, vec3(col.rg, float(texelFetch(book, ivec2(k & 255, k >> 8), 0).r & 65535u)), side_l.w); if (t.a < 0.4) discard; c = t.rgb; uv = col.rg; glow = col.a - 16.0 + clamp((t.a - 0.52) * 2.1, 0.0, 1.0); }
         vec2 lit = lit_here(world, n);
     #ifdef HAS_PAINT
         c = paint(c, n, world, uv);
@@ -318,7 +328,7 @@ const BODY_FS: str = """
     #ifdef HAS_LIGHT
         k = shade(k, c, n, world);
     #endif
-        o = vec4(haze(k, world), 1.0); o.a = soften();
+        o = vec4(haze(k, world), 1.0); o.a = soften() + MOVES;
     }
     """
 

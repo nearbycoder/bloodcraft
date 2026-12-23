@@ -62,6 +62,8 @@ Measured on 2026-12-22 with two games on one busy machine, so the direct figures
 
 That heavy building sends about 35 KB a second. The relay carried about 300. Two machines behind different routers haven't been measured.
 
+**How many fit:** guests who are connected directly are limited by your upload and by the helper's work, about 1% of a fast core for each. All guests on a relay together share 200 KB a second (`far rate`). In a simulation that was enough for about 24 people in one crowd, or 60 spread over the land. With more than that, everyone on the relay hears less often about the others, and the game tells the host. `pace` shows how many are on a relay. docs/SERVER.md says what size of machine to plan for.
+
 ## For whoever works on this
 
 | | |

@@ -176,9 +176,9 @@ static void p_send(B s, size_t n) {
 static void settle(void) { size_t n; if (cur && cur->out_n) p_ask(NULL, 0, &n); }
 static int32_t p_block(int32_t x, int32_t y, int32_t z) {
   settle(); if (y < 0 || y > 127 || !cells) return 0;
-  int32_t cx = x >> 4, cz = z >> 4; size_t h = (cx & 63) + (cz & 63) * 64;
-  for (int k = 0; k < 8; k++) {
-    const int32_t *s = slots + ((h + k * 521) & 4095) * 4; if (s[0] != cx || s[1] != cz || !s[2]) continue;
+  int32_t cx = x >> 4, cz = z >> 4; size_t h = (cx & 127) + (cz & 63) * 128;
+  for (int k = 0; k < 12; k++) { // as World.find_far does
+    const int32_t *s = slots + ((h + k * 521) & 8191) * 4; if (s[0] != cx || s[1] != cz || !s[2]) continue;
     size_t i = (size_t)s[3] * 32768 + (x & 15) + (z & 15) * 16 + y * 256; return i < cells_n ? cells[i] & 0xffff : 0;
   }
   return 0;
@@ -244,6 +244,7 @@ double hp_tempo_hear(double was, int32_t most) {
 }
 
 int hp_confine(const char *home); // confine.c
+size_t ha_path(char *to, size_t room); // agents/native/find.c: a game opened from an icon has a short PATH, so everything looks in one place
 
 // In a new process: keeps nothing of ours (no sockets, no window, no save file) and ends when the
 // game does, however it ends.
@@ -267,8 +268,8 @@ static void shed(const char *dir, const char *log, pid_t game) {
 // Runs `blood build` beside the game, so a slow compile never drops a frame. `quick` skips the optimizer.
 void limit_child(void); void watch_child(pid_t p, const char *log); void check_child(pid_t p); void forget_child(pid_t p, int killed); // limits.c
 int32_t hp_build(B dir, size_t dn, B name, size_t nn, B so, size_t sn, B log, size_t ln, int32_t quick) {
-  char d[4096], a[128], o[4096], l[4096], np[8192]; cstr(d, sizeof d, dir, dn); cstr(a, sizeof a, name, nn); cstr(o, sizeof o, so, sn); cstr(l, sizeof l, log, ln);
-  const char *home = getenv("HOME"), *path = getenv("PATH"); snprintf(np, sizeof np, "%s/.blood/bin:%s", home ? home : "", path ? path : "");
+  char d[4096], a[128], o[4096], l[4096], np[36864], all[32768]; cstr(d, sizeof d, dir, dn); cstr(a, sizeof a, name, nn); cstr(o, sizeof o, so, sn); cstr(l, sizeof l, log, ln);
+  const char *home = getenv("HOME"); ha_path(all, sizeof all); snprintf(np, sizeof np, "%s/.blood/bin:%s", home ? home : "", all);
   pid_t us = getpid(), p = split(); if (p) { watch_child(p, l); return grouped(p); }
   shed(d, l, us); limit_child(); if (!quick) setpriority(PRIO_PROCESS, 0, 10);
   setenv("PATH", np, 1);
@@ -278,7 +279,7 @@ int32_t hp_build(B dir, size_t dn, B name, size_t nn, B so, size_t sn, B log, si
 }
 // Whether hp_build has a compiler to run.
 int32_t hp_compiler(void) {
-  const char *home = getenv("HOME"), *path = getenv("PATH"); char f[8192];
+  const char *home = getenv("HOME"); char f[36864], path[32768]; ha_path(path, sizeof path);
   snprintf(f, sizeof f, "%s/.blood/bin/blood", home ? home : ""); if (!access(f, X_OK)) return 1;
   for (const char *p = path; p && *p;) { size_t n = strcspn(p, ":"); snprintf(f, sizeof f, "%.*s/blood", (int)n, p); if (n && !access(f, X_OK)) return 1; p += n; if (*p) p++; }
   return 0;

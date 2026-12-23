@@ -125,11 +125,14 @@ fn picture_of(j: agents.Job) -> str needs { std.sys.Host } {
 
 fn run_command(a: agents.Agent, c: agents.Conf, mut j: agents.Job, dir: str, until: u64) -> u8 needs { std.sys.Host, std.os.Libc, Local, agents.Procs } {
     let me = (try std.sys.Process.self_path()).ok() ?? "bcraft"
+    let trouble = agents.preset(a.preset).trouble(j.home, dir)
+    if trouble.len() > 0 { emit(.Failed(trouble)); return 1 }
     for attempt in 0..2u32 {
         let l = a.launch(c, j, dir, me, picture_of(j))
         for (n, t) in l.files { if !put_file(dir, n, t) { emit(.Failed("$dir can't be written")); return 1 } }
-        if !put_file(dir, "input", l.input) { emit(.Failed("$dir can't be written")); return 1 }
+        if !put_file(dir, TALLY, "") || !put_file(dir, "input", l.input) { emit(.Failed("$dir can't be written")); return 1 }
         if l.args.len() == 0 || l.args.len() > 120 || l.args.any({ x => x.contains(agents.SEP) || x.contains("\u{0}") }) { emit(.Failed("that command can't be started")); return 1 }
+        if a.preset == "custom" && agents.Procs.have(l.args[0]) == 0 { let _ = agents.Procs.settle(6000) }
         // The words go to the program as they are; no shell ever reads them.
         let pid = agents.Procs.start(dir, std.text.join(l.args.clone(), agents.SEP), std.text.join(l.env.clone(), agents.SEP), "$dir/out.log", "$dir/input", 0)
         if pid <= 0 { emit(.Failed("${l.args[0]} could not be started")); return 1 }
@@ -142,7 +145,8 @@ fn run_command(a: agents.Agent, c: agents.Conf, mut j: agents.Job, dir: str, unt
         while f.next() is .Some(line) {
             for e in r.read(line) {
                 if e is .Failed(w) { last = w.clone(); if w == "session" { lost = true; continue }; if w == "budget" { emit(.Failed("That's all $$${agents.cents(c.budget)} buys, so I stopped thinking. Ask me to go on, or raise it with: agent limit dollars.")); continue } }
-                if e is .Done && h.want { continue }
+                // Whether it is really done is known once its tools were counted.
+                if e is .Done { continue }
                 if e is .Says(_) { said += 1; if said > MOST_SAID { continue } }
                 emit(e)
             }
@@ -156,10 +160,10 @@ fn run_command(a: agents.Agent, c: agents.Conf, mut j: agents.Job, dir: str, unt
             j.resume = false
             continue
         }
-        if r.over { if lost { emit(.Failed("my memory of this talk is gone; ask me again")) }; if last.len() > 0 { return 1 }; if h.want { h.text = r.answer(); return h.finish() }; return 0 }
+        if r.over { if lost { emit(.Failed("my memory of this talk is gone; ask me again")) }; if last.len() > 0 { return 1 }; if h.want { h.text = r.answer(); return h.finish() }; return read_tally("$dir/$TALLY").end(a, j, if a.preset == "custom" { 0 } else { r.tried }) }
         if f.why.len() > 0 { emit(.Failed("${f.why}, so I stopped it")); return 1 }
         if f.code == 0 && h.want { h.text = r.answer(); return h.finish() }
-        if f.code == 0 { emit(.Done); return 0 }
+        if f.code == 0 { return read_tally("$dir/$TALLY").end(a, j, if a.preset == "custom" { 0 } else { r.tried }) }
         let words = r.last_words()
         emit(.Failed(if f.code == 127 { "I can't find `${l.args[0]}` on this computer" } else if words.len() > 0 { words } else { "`${l.args[0]}` stopped with code ${f.code}" }))
         return 1
@@ -257,6 +261,7 @@ fn run_server(a: agents.Agent, c: agents.Conf, j: agents.Job, dir: str, until: u
     let f = trail(pid, "$dir/job.log", c, until)
     let steps: u32 = 0
     let odd: u32 = 0
+    let used = Tally {}
     let said: u32 = 0
     let plain = ""
     let code: u64 = 0
@@ -274,7 +279,8 @@ fn run_server(a: agents.Agent, c: agents.Conf, j: agents.Job, dir: str, until: u
             emit(.Working(name.clone()))
             let (content, failed) = if steps > c.steps { ("[{\"type\":\"text\",\"text\":\"That was the last step of this request. Finish now.\"}]", true) } else { use_tool(name, args, j.who) }
             if failed { odd += 1 } else { odd = 0 }
-            if shut_out(content) { emit(.Failed("the game no longer answers it")); bad = true; over = true; f.end(""); continue }
+            used.count(name, failed, plain_words(content))
+            if shut_out(content) && j.id != "test" { emit(.Failed("the game no longer answers it")); bad = true; over = true; f.end(""); continue }
             if odd >= 10 { emit(.Failed("it kept asking for things that don't exist, so I stopped it")); bad = true; over = true; f.end(""); continue }
             let back = "{\"v\":1,\"type\":\"result\",\"job\":${quote(j.id)},\"id\":${quote(id)},\"ok\":${!failed},\"content\":$content}"
             if post_all(a, c, j.home, dir, "result", a.url, back, now_ms() + 30000, mut why).is_none() { emit(.Failed("it did not take the answer to its question: $why")); bad = true; over = true; f.end("") }
@@ -287,7 +293,8 @@ fn run_server(a: agents.Agent, c: agents.Conf, j: agents.Job, dir: str, until: u
             if e is .Done { over = true; bad = h.finish() != 0; f.end(""); continue }
         }
         if e is .Says(_) { said += 1; if said > MOST_SAID { continue } }
-        if e is .Done | .Failed(_) { over = true; bad = e is .Failed(_) }
+        if e is .Done { over = true; bad = used.end(a, j, 0) != 0; f.end(""); continue }
+        if e is .Failed(_) { over = true; bad = true }
         emit(e)
         if over { f.end("") }
     }
@@ -324,12 +331,13 @@ fn run_model(a: agents.Agent, c: agents.Conf, j: agents.Job, dir: str, until: u6
     let used: u64 = 0
     let steps: u32 = 0
     let odd: u32 = 0
+    let tools_used = Tally {}
     let last = ""
     emit(.Ready(""))
     loop {
         emit(.Thinking)
         let why = ""
-        let .Some(r) = post_all(a, c, j.home, dir, "chat", url, "{\"model\":${quote(a.model)},\"stream\":false,\"messages\":[${std.text.join(talk.clone(), ",")}]${if h.want { "" } else { ",\"tools\":[$tools]" }}}", until, mut why) else { emit(.Failed(why)); return 1 }
+        let .Some(r) = post_all(a, c, j.home, dir, "chat", url, "{\"model\":${quote(a.model)},\"stream\":false,\"messages\":[${std.text.join(talk.clone(), ",")}]${if h.want { "" } else { ",\"tools\":[$tools]" }}}", until, mut why) else { let more = if why.starts_with("nobody answered") { elsewhere(a) } else { "" }; emit(.Failed(if more.len() > 0 { "nobody answered$more" } else { why })); return 1 }
         let m: Option<Reply> = (try read_reply(r)).ok()
         let .Some(p) = m else { emit(.Failed("its answer was not what a chat API says")); return 1 }
         used += if p.tokens > 0 { p.tokens } else { r.len() / 4 }
@@ -343,7 +351,8 @@ fn run_model(a: agents.Agent, c: agents.Conf, j: agents.Job, dir: str, until: u6
             emit(.Working(name.clone()))
             let (content, failed) = use_tool(name, args, j.who)
             if failed { odd += 1 } else { odd = 0 }
-            if shut_out(content) { emit(.Failed("the game no longer answers it")); return 1 }
+            tools_used.count(name, failed, plain_words(content))
+            if shut_out(content) && j.id != "test" { emit(.Failed("the game no longer answers it")); return 1 }
             if odd >= 10 { emit(.Failed("it kept asking for things that don't exist, so I stopped it")); return 1 }
             talk.push("{\"role\":\"tool\",\"tool_call_id\":${quote(id)},\"content\":${quote(plain_words(content))}}")
         }
@@ -354,8 +363,7 @@ fn run_model(a: agents.Agent, c: agents.Conf, j: agents.Job, dir: str, until: u6
     old.push("{\"role\":\"assistant\",\"content\":${quote(if last.len() > 0 { last } else { "Done." })}}")
     while old.len() > 20 { old.drop_front(2) }
     let _ = put_file(dir, "talk.jsonl", "${std.text.join(old, "\n")}\n")
-    emit(.Done)
-    0
+    tools_used.end(a, j, 0)
 }
 
 struct Reply { words: str, calls: Vec<(str, str, str)>, raw: str, tokens: u64 }

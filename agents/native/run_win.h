@@ -47,8 +47,19 @@ int32_t ha_tail(B path, size_t pn, uint64_t at, uint8_t *b, size_t n) {
   ssize_t r = pread(h, b, n, at); close(h); return r < 0 ? 0 : (int32_t)r;
 }
 int32_t ha_secret(B path, size_t pn, B data, size_t n) { char f[4096]; return !text(f, sizeof f, path, pn) && port_hide(f, data, n); }
+int32_t ha_note(B path, size_t pn, B data, size_t n) {
+  char f[4096]; struct stat s; if (text(f, sizeof f, path, pn) || stat(f, &s) || s.st_size >= 200000) return 0; int h = open(f, O_WRONLY | O_APPEND); if (h < 0) return 0;
+  int ok = write(h, data, (unsigned)n) == (int)n; close(h); return ok;
+}
 int32_t ha_folder(B path, size_t pn) { char f[4096]; return !text(f, sizeof f, path, pn) && port_vault(f); }
 int32_t ha_open_to_others(B path, size_t pn) { char f[4096]; return !text(f, sizeof f, path, pn) && !access(f, X_OK) && !port_hidden(f); }
 int32_t ha_have(B name, size_t nn) { char f[4096], prog[4200], script[4200]; return !text(f, sizeof f, name, nn) && find(f, prog, sizeof prog, script, sizeof script); }
+int32_t ha_here(B name, size_t nn) { return ha_have(name, nn); }
+int32_t ha_which(B name, size_t nn, uint8_t *to, size_t room) {
+  char f[4096], prog[4200], script[4200]; struct stat s; if (text(f, sizeof f, name, nn) || !find(f, prog, sizeof prog, script, sizeof script)) return 0;
+  const char *it = *script ? script : prog; if (stat(it, &s)) return 0;
+  int k = snprintf((char *)to, room, "%s %lld %lld 0", it, (long long)s.st_size, (long long)s.st_mtime); return k > 0 && k < (int)room ? k : 0;
+}
+int32_t ha_listens(uint32_t port) { (void)port; return 0; } // a closed port takes seconds to say so there
 int32_t ha_alone(void) { return 0; } // we would have ended with the game
 static void sockets(void) { static int begun; WSADATA d; if (!begun) begun = !WSAStartup(MAKEWORD(2, 2), &d); }

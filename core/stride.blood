@@ -22,6 +22,8 @@ namespace core
     pub sail: bool = false
     /// Out of breath: no sprinting until some comes back.
     pub winded: bool = false
+    /// Seconds a flier has been sprinting, which is what makes them fast. See flight.blood.
+    pub rush: f32 = 0.0
 }
 
 pub const TALL: f32 = 1.75
@@ -39,7 +41,7 @@ const STEP_UP: f32 = 0.56
 const VAULT: f32 = 1.02
 
 /// How a body moves out of a wall's way.
-@derive(Copy) struct Gait { gravity: f32 = FALL, rise: f32 = 0.0, guard: bool = false, tread: bool = false }
+@derive(Copy) struct Gait { gravity: f32 = FALL, rise: f32 = 0.0, guard: bool = false, tread: bool = false, fly: bool = false }
 
 /// `deck` is the ship the body is aboard, whose blocks it can stand on.
 fn Game.stride(mut g: Game, input: Input, dt: f32, deck: Option<u64>) {
@@ -49,6 +51,9 @@ fn Game.stride(mut g: Game, input: Input, dt: f32, deck: Option<u64>) {
     let own = g.gifts()
     if g.p.flying && !creative && own.k[G_FLY] <= 0.0 { g.p.flying = false }
     let fly = g.p.flying
+    // Whoever stops flying at a great speed falls like anyone else, and doesn't coast on at it.
+    let coasts = level_pace(b.v)
+    if creative && !fly && coasts > RUSHING { b.v.x *= RUSHING / coasts; b.v.z *= RUSHING / coasts }
     let tap = input.jump && !s.jump_was
     let duck = input.sink && !s.sink_was
     s.jump_was = input.jump
@@ -78,7 +83,7 @@ fn Game.stride(mut g: Game, input: Input, dt: f32, deck: Option<u64>) {
     }
 
     // Crouching lowers the body at once; standing up waits for headroom.
-    let roof = s.low && (collides(g.w, g.r, b.p, b.half, TALL) || (if deck is .Some(i) { collides(g.fleet.list[i].hull[0], g.r, b.p.sub(hull_offset(g.fleet.list[i].m.body.p)), b.half, TALL) } else { false }))
+    let roof = s.low && (collides(g.w, g.r, b.p, b.half, TALL) || (if deck is .Some(i) { deck_of(g.fleet.list[i].m.body).hits(g.fleet.list[i].hull[0], g.r, b.p, b.crumb, b.half, TALL) } else { false }))
     let want_low = input.sink && !fly && !b.wet && !s.climb && !s.sail
     if want_low != s.low && (want_low || !roof) { s.low = want_low }
     b.tall = if s.low { TALL_LOW } else { TALL }
@@ -94,21 +99,34 @@ fn Game.stride(mut g: Game, input: Input, dt: f32, deck: Option<u64>) {
     if s.slide > 0.0 { s.slide = if s.low && pace > 2.6 && !b.wet { s.slide - dt } else { 0.0 } }
 
     let gait = Gait {}
-    let speed: f32 = if fly { if creative { if sprint { 34.0 } else { 13.0 } } else { own.k[G_FLY] * (if sprint { 15.0 } else { 8.5 }) } } else if s.climb { 2.0 } else if b.wet { if sprint { SWIM * 1.5 } else { SWIM } } else if s.low { CREEP } else if sprint { SPRINT } else { WALK }
+    // Whoever runs into something loses most of their speed, and against a wall all of it.
+    s.rush = if fly && creative && sprint { if b.bumped { s.rush * 0.6 } else { clampf(s.rush + dt, 0.0, 30.0) } } else { 0.0 }
+    let speed: f32 = if fly { if creative { if sprint { rush_at(s.rush, g.rush_top(input.top)) } else { CRUISE } } else { own.k[G_FLY] * (if sprint { 15.0 } else { 8.5 }) } } else if s.climb { 2.0 } else if b.wet { if sprint { SWIM * 1.5 } else { SWIM } } else if s.low { CREEP } else if sprint { SPRINT } else { WALK }
     if !fly { speed *= ease; if own.k[G_FAST] > 0.0 && !s.low { speed *= own.k[G_FAST] } }
     if s.sail { soar(mut b, look_dir(g.p.yaw, g.p.pitch), dt); gait.gravity = 0.0 }
     else {
         // Quick to start and stop on the ground. In the air a jump keeps its momentum unless steered.
         let grip: f32 = if fly { 7.0 } else if s.slide > 0.0 { 0.9 } else if s.climb { 14.0 } else if b.wet { 5.0 } else if b.grounded { if asked { 13.0 } else { 17.0 } } else if asked { 4.2 } else { 0.6 }
+        // A fast flier holds their line, and lets go of a great speed at once.
+        let climb: f32 = if fly { (if input.jump { 0.8 } else { 0.0 }) - (if input.sink { 0.8 } else { 0.0 }) } else { 0.0 }
+        let lift = climb * speed.min(RUSH_CLIMB)
+        if fly && s.rush > RUSH_WAIT && speed > DASH {
+            grip = 11.0
+            let (slope, fit) = whiskers(g.w, g.r, b, dx, dz, speed, lift / speed)
+            if slope != lift / speed { lift = slope * fit }
+            speed = fit
+        }
+        if fly && !asked { grip = 14.0 }
+        if fly && pace > DASH + 2.0 && pace > speed { grip = 24.0 }
         let k = clampf(dt * grip, 0.0, 1.0)
         // Nobody brakes in the air by pressing forward: a slide or a launch carries on.
         let top = if !b.grounded && !fly && !b.wet && asked && pace > speed && dx * b.v.x + dz * b.v.z > 0.0 { pace } else { speed }
         b.v.x += (dx * top - b.v.x) * k
         b.v.z += (dz * top - b.v.z) * k
         if fly {
-            let want: f32 = (if input.jump { speed * 0.8 } else { 0.0 }) - (if input.sink { speed * 0.8 } else { 0.0 })
-            b.v.y += (want - b.v.y) * k
+            b.v.y += (lift - b.v.y) * k
             gait.gravity = 0.0
+            gait.fly = true
         } else if s.climb {
             let want: f32 = if input.jump { 3.8 } else if input.sink { -3.6 } else { clampf(g.p.pitch.sin() * 1.6 + 0.35, -1.0, 1.0) * 3.6 * input.fwd }
             b.v.y += (want - b.v.y) * clampf(dt * 14.0, 0.0, 1.0)
@@ -134,10 +152,11 @@ fn Game.stride(mut g: Game, input: Input, dt: f32, deck: Option<u64>) {
 
     gait.tread = own.k[G_TREAD] > 0.0 && !input.sink && !fly && !b.wet
     let vy = b.v.y
-    if deck is .Some(i) { walk_body(g.w, g.r, g.fleet.list[i].hull[0], hull_offset(g.fleet.list[i].m.body.p), true, mut b, dt, gait) } else { walk_body(g.w, g.r, g.w, V3 {}, false, mut b, dt, gait) }
+    if deck is .Some(i) { walk_body(g.w, g.r, g.fleet.list[i].hull[0], deck_of(g.fleet.list[i].m.body), mut b, dt, gait) } else { walk_body(g.w, g.r, g.w, Deck {}, mut b, dt, gait) }
     // Out of the liquid and onto the bank.
     if b.wet && b.bumped && input.fwd > 0.0 && !collides(g.w, g.r, v3(b.p.x + dx * 0.25, b.p.y + 1.25, b.p.z + dz * 0.25), b.half, b.tall) { b.v.y = 6.8 }
-    if fly && b.grounded && input.sink { g.p.flying = false }
+    // Skimming the ground at speed is not landing.
+    if fly && b.grounded && input.sink && pace < DASH + 2.0 { g.p.flying = false }
     if s.sail && b.bumped { let k: f32 = 0.5; b.v = b.v.mul(k) }
     g.p.foot = s
     g.p.body = b
@@ -172,14 +191,15 @@ pub fn Game.climbs(g: Game, p: V3) -> bool {
 }
 
 /// Like `step_body`, for feet: steps up, stays on ledges when asked, and lands on any shape.
-fn walk_body(w: World, r: Registry, hull: World, off: V3, on: bool, mut b: Body, dt: f32, gait: Gait) {
+fn walk_body(w: World, r: Registry, hull: World, deck: Deck, mut b: Body, dt: f32, gait: Gait) {
     soak(w, r, mut b, 0.7, gait.gravity, dt)
-    push_box(w, r, hull, off, on, mut b, dt, Gait { gravity: 0.0, ..gait })
+    push_box(w, r, hull, deck, mut b, dt, Gait { gravity: 0.0, ..gait })
 }
 
-/// Moves a box through the world and, when `on`, a ship's hull standing `off` from it.
-fn push_box(w: World, r: Registry, hull: World, off: V3, on: bool, mut b: Body, dt: f32, gait: Gait) {
-    b.v.y = clampf(b.v.y - gait.gravity * dt, -48.0, 48.0)
+/// Moves a box through the world and, when there is one, the hull of the ship it is on.
+fn push_box(w: World, r: Registry, hull: World, deck: Deck, mut b: Body, dt: f32, gait: Gait) {
+    let most: f32 = if gait.fly { RUSH_MOST } else { 48.0 }
+    b.v.y = clampf(b.v.y - gait.gravity * dt, -most, most)
     b.bumped = false
     let was = b.grounded
     b.grounded = false
@@ -188,27 +208,27 @@ fn push_box(w: World, r: Registry, hull: World, off: V3, on: bool, mut b: Body, 
     for _i in 0..n {
         let q = b.p
         q.y += b.v.y * h
-        if blocked(w, r, hull, off, on, q, b.half, b.tall) {
-            if b.v.y < 0.0 { b.grounded = true; b.p.y = settle(w, r, hull, off, on, b, q.y) }
+        if blocked(w, r, hull, deck, b.crumb, q, b.half, b.tall) {
+            if b.v.y < 0.0 { b.grounded = true; b.p.y = settle(w, r, hull, deck, b, q.y) }
             b.v.y = 0.0
         } else if gait.tread && b.v.y <= 0.0 && afloat(w, r, b.p, q.y) is .Some(top) {
-            if !blocked(w, r, hull, off, on, v3(b.p.x, top, b.p.z), b.half, b.tall) { b.p.y = top }
+            if !blocked(w, r, hull, deck, b.crumb, v3(b.p.x, top, b.p.z), b.half, b.tall) { b.p.y = top }
             b.v.y = 0.0
             b.grounded = true
         } else { b.p.y = q.y }
         for axis in 0..2u32 {
-            let t = b.p
-            if axis == 0 { t.x += b.v.x * h } else { t.z += b.v.z * h }
-            if gait.guard && !blocked(w, r, hull, off, on, v3(t.x, t.y - 0.6, t.z), b.half, 0.5) { if axis == 0 { b.v.x = 0.0 } else { b.v.z = 0.0 }; continue }
-            if !blocked(w, r, hull, off, on, t, b.half, b.tall) { b.p = t; continue }
+            let (t, crumb) = carry(b.p, b.crumb, if axis == 0 { v3(b.v.x * h, 0.0, 0.0) } else { v3(0.0, 0.0, b.v.z * h) })
+            if gait.guard && !blocked(w, r, hull, deck, crumb, v3(t.x, t.y - 0.6, t.z), b.half, 0.5) { if axis == 0 { b.v.x = 0.0 } else { b.v.z = 0.0 }; continue }
+            if !blocked(w, r, hull, deck, crumb, t, b.half, b.tall) { b.p = t; b.crumb = crumb; continue }
             if gait.rise > 0.0 && (was || b.grounded) && b.v.y <= 0.0 {
                 let done = false
                 for up in [STEP_UP, VAULT, gait.rise] {
                     if up > gait.rise || done { continue }
                     let q = v3(t.x, t.y + up, t.z)
-                    if blocked(w, r, hull, off, on, q, b.half, b.tall) || blocked(w, r, hull, off, on, v3(b.p.x, b.p.y + up, b.p.z), b.half, b.tall) { continue }
+                    if blocked(w, r, hull, deck, crumb, q, b.half, b.tall) || blocked(w, r, hull, deck, b.crumb, v3(b.p.x, b.p.y + up, b.p.z), b.half, b.tall) { continue }
                     b.p = q
-                    b.p.y = settle(w, r, hull, off, on, b, t.y)
+                    b.crumb = crumb
+                    b.p.y = settle(w, r, hull, deck, b, t.y)
                     b.grounded = true
                     done = true
                 }
@@ -221,24 +241,24 @@ fn push_box(w: World, r: Registry, hull: World, off: V3, on: bool, mut b: Body, 
 }
 
 /// The lowest free height between a body and `y`, where it would be inside something.
-fn settle(w: World, r: Registry, hull: World, off: V3, on: bool, b: Body, y: f32) -> f32 {
+fn settle(w: World, r: Registry, hull: World, deck: Deck, b: Body, y: f32) -> f32 {
     // Land exactly on whatever is there, so standing still is perfectly still.
-    if !on {
-        let top = top_in(w, r, v3(b.p.x, y, b.p.z), b.half, b.tall) + 0.001
-        if top >= y && top <= b.p.y + 0.01 && !blocked(w, r, hull, off, on, v3(b.p.x, top, b.p.z), b.half, b.tall) { return top }
+    if !deck.on {
+        let top = top_near(w, r, v3(b.p.x, y, b.p.z), b.crumb, b.half, b.tall) + 0.001
+        if top >= y && top <= b.p.y + 0.01 && !blocked(w, r, hull, deck, b.crumb, v3(b.p.x, top, b.p.z), b.half, b.tall) { return top }
     }
     // Whole and half blocks land exactly, so standing still is perfectly still.
     // On a deck it is the deck's own blocks that are whole.
-    let deck = on && !collides(w, r, v3(b.p.x, y, b.p.z), b.half, b.tall)
-    let base = if deck { off.y } else { 0.0 }
+    let aboard = deck.on && top_near(w, r, v3(b.p.x, y, b.p.z), b.crumb, b.half, b.tall) <= -999.0
+    let base = if aboard { deck.off.y } else { 0.0 }
     for top in [base + (y - base).floor() + 0.501, base + (y - base).floor() + 1.001] {
-        if top >= y && top <= b.p.y + 0.01 && !blocked(w, r, hull, off, on, v3(b.p.x, top, b.p.z), b.half, b.tall) { return top }
+        if top >= y && top <= b.p.y + 0.01 && !blocked(w, r, hull, deck, b.crumb, v3(b.p.x, top, b.p.z), b.half, b.tall) { return top }
     }
     let lo = y
     let hi = b.p.y
     for _i in 0..7u32 {
         let m = (lo + hi) * 0.5
-        if blocked(w, r, hull, off, on, v3(b.p.x, m, b.p.z), b.half, b.tall) { lo = m } else { hi = m }
+        if blocked(w, r, hull, deck, b.crumb, v3(b.p.x, m, b.p.z), b.half, b.tall) { lo = m } else { hi = m }
     }
     hi
 }
@@ -247,6 +267,7 @@ fn put_stride(mut b: Vec<u8>, s: Stride) {
     put_f(mut b, s.coyote)
     put_f(mut b, s.eager)
     put_f(mut b, s.slide)
+    put_f(mut b, s.rush)
     b.push((if s.jump_was { 1u8 } else { 0 }) | (if s.sink_was { 2u8 } else { 0 }) | (if s.hop { 4u8 } else { 0 }) | (if s.low { 8u8 } else { 0 }) | (if s.climb { 16u8 } else { 0 }) | (if s.sail { 32u8 } else { 0 }) | (if s.winded { 64u8 } else { 0 }))
 }
 
@@ -254,8 +275,9 @@ fn get_stride(mut r: std.bytes.Reader) -> Option<Stride> {
     let coyote = get_f(mut r)?
     let eager = get_f(mut r)?
     let slide = get_f(mut r)?
+    let rush = clampf(get_f(mut r)?, 0.0, 30.0)
     let k = r.u8()?
-    .Some(Stride { coyote, eager, slide, jump_was: k & 1 != 0, sink_was: k & 2 != 0, hop: k & 4 != 0, low: k & 8 != 0, climb: k & 16 != 0, sail: k & 32 != 0, winded: k & 64 != 0 })
+    .Some(Stride { coyote, eager, slide, rush, jump_was: k & 1 != 0, sink_was: k & 2 != 0, hop: k & 4 != 0, low: k & 8 != 0, climb: k & 16 != 0, sail: k & 32 != 0, winded: k & 64 != 0 })
 }
 
 /// How a player holds themselves, for whoever is looking.

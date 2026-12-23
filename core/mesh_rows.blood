@@ -1,0 +1,246 @@
+/// The mesher's rows: what light can pass, kept as one bit a cell, 42 cells to a word. Daylight falls
+/// and light spreads by whole rows, so most of a chunk costs nothing: open sky and solid rock are
+/// words of ones and noughts. The result is the brightest way to every cell, as it always was.
+namespace core
+
+/// Rows of a layer, with an empty one on either side, and layers, with an empty one below and above.
+const ACROSS: u64 = 44
+const STRIP_COUNT: u64 = 5720
+const STRIP_FULL: u64 = 0x3ffffffffff
+
+/// The row that holds cells (0..42, y, z) of the copied area.
+@inline fn row_at(y: i32, z: i32) -> u64 { ((y + 1) * 44 + z + 1).to_u64() }
+
+/// Sources of light: some cells of one row.
+@derive(Copy) struct Spring { row: u32, bits: u64 }
+
+struct Strips {
+    /// Cells that aren't air, that one can see past, that let light through, and that only borrow it.
+    some: Vec<u64>
+    past: Vec<u64>
+    open: Vec<u64>
+    dim: Vec<u64>
+    /// Cells some daylight reaches.
+    lit: Vec<u64>
+    /// Open cells no light has reached yet, and rows that light has just reached.
+    dark: Vec<u64>
+    now: Vec<u64>
+    next: Vec<u64>
+    list: Vec<u32>
+    after: Vec<u32>
+    /// Sources by how bright they are.
+    springs: Vec<Vec<Spring>>
+}
+
+fn Strips.new() -> Strips { Strips { some: [], past: [], open: [], dim: [], lit: [], dark: [], now: [], next: [], list: [], after: [], springs: [] } }
+
+/// Ready for an area `top` layers high. Light must find nothing above it from a higher one before.
+fn Strips.begin(mut k: Strips, top: i32) {
+    if k.some.len() == 0 {
+        for _i in 0..16u32 { k.springs.push([]) }
+        k.some = Vec.filled<u64>(STRIP_COUNT, 0)
+        k.past = Vec.filled<u64>(STRIP_COUNT, 0)
+        k.open = Vec.filled<u64>(STRIP_COUNT, 0)
+        k.dim = Vec.filled<u64>(STRIP_COUNT, 0)
+        k.lit = Vec.filled<u64>(STRIP_COUNT, 0)
+        k.dark = Vec.filled<u64>(STRIP_COUNT, 0)
+        k.now = Vec.filled<u64>(STRIP_COUNT, 0)
+        k.next = Vec.filled<u64>(STRIP_COUNT, 0)
+    }
+    for i in 0..16u64 { k.springs[i].clear() }
+    let over = row_at(top, -1)
+    for i in over..over + ACROSS { k.some[i] = 0; k.past[i] = 0; k.open[i] = 0; k.dim[i] = 0; k.lit[i] = 0; k.dark[i] = 0 }
+}
+
+/// Writes one brightness into the cells of a row that `bits` names.
+@inline
+fn shine(mut lit: [u8], at: u64, bits: u64, l: u8) {
+    let m = bits
+    while m != 0 {
+        lit[at + m.trailing_zeros()] = l
+        m = m & (m - 1)
+    }
+}
+
+/// Light that came to row `j` through `bits`: what of it is new goes on from there.
+@inline
+fn Strips.pass(mut k: Strips, j: u64, bits: u64) {
+    let new = bits & k.dark[j]
+    if new == 0 { return }
+    k.dark[j] ^= new
+    if k.next[j] == 0 { k.after.push(j.to_u32()) }
+    k.next[j] |= new
+}
+
+/// Spreads light from `springs`, or from what `next` already holds at brightness `from`, one step dimmer a cell. `dark` says where it
+/// may go. `lit` is the area's cells, all 0 where no light has been.
+fn Strips.spread(mut k: Strips, mut lit: [u8], from: u8, springs: bool) {
+    let l = from
+    while l > 0 {
+        if springs {
+            for n in 0..k.springs[l.to_u64()].len() {
+                let s = k.springs[l.to_u64()][n]
+                let j = s.row.to_u64()
+                let at = row_cell(j)
+                // A source keeps its own light unless more came to it.
+                let new: u64 = 0
+                let m = s.bits
+                while m != 0 {
+                    let i = m.trailing_zeros()
+                    if lit[at + i] == 0 { new |= 1u64 << i.to_u32() }
+                    m = m & (m - 1)
+                }
+                // Light on its way here at the same brightness has not been written yet.
+                k.dark[j] = k.dark[j] & ~new
+                if new != 0 {
+                    if k.next[j] == 0 { k.after.push(j.to_u32()) }
+                    k.next[j] |= new
+                }
+            }
+        }
+        let list = std.mem.replace(mut k.list, [])
+        std.mem.swap(mut list, mut k.after)
+        std.mem.swap(mut k.now, mut k.next)
+        for n in 0..list.len() {
+            let j = list[n].to_u64()
+            let bits = k.now[j]
+            k.now[j] = 0
+            shine(mut lit, row_cell(j), bits, l)
+            if l < 2 { continue }
+            k.pass(j, (bits << 1) | (bits >> 1))
+            k.pass(j - 1, bits)
+            k.pass(j + 1, bits)
+            k.pass(j - ACROSS, bits)
+            k.pass(j + ACROSS, bits)
+        }
+        list.clear()
+        k.list = move list
+        l -= 1
+    }
+    // The lists are empty again, and so are the rows.
+}
+
+/// Where a row's first cell lies in the copied area.
+@inline fn row_cell(j: u64) -> u64 { (j / ACROSS - 1) * 1764 + (j % ACROSS - 1) * 42 }
+
+/// Daylight: straight down each column until something stops it, then on from the edges of that.
+fn Strips.daylight(mut k: Strips, mut sky: [u8], top: i32) {
+    let y = top
+    while y > 0 {
+        y -= 1
+        let j = row_at(y, 0)
+        for z in 0..42u64 {
+            let open = k.open[j + z]
+            let d = if y + 1 == top { open } else { open & k.lit[j + z + ACROSS] }
+            k.lit[j + z] = d
+            k.dark[j + z] = open & ~d
+            if d == 0 { continue }
+            let at = row_cell(j + z)
+            if d == STRIP_FULL {
+                let v = std.simd.u8x16.splat(15)
+                std.simd.u8x16.store_slice(v, mut sky, at)
+                std.simd.u8x16.store_slice(v, mut sky, at + 16)
+                std.simd.u8x16.store_slice(v, mut sky, at + 26)
+            } else { shine(mut sky, at, d, 15) }
+        }
+    }
+    // Below a lit cell is one that is lit or closed, and so is above, so light only leaves sideways.
+    k.after.clear()
+    for y in 0..top {
+        let j = row_at(y, 0)
+        for z in 0..42u64 {
+            if k.dark[j + z] == 0 { continue }
+            let d = k.lit[j + z]
+            let a = if z > 0 { k.lit[j + z - 1] } else { 0 }
+            let b = if z < 41 { k.lit[j + z + 1] } else { 0 }
+            k.pass(j + z, (d << 1) | (d >> 1) | a | b)
+        }
+    }
+    k.spread(mut sky, 14, false)
+    for y in 0..top { let j = row_at(y, 0); for z in 0..42u64 { k.lit[j + z] = k.open[j + z] & ~k.dark[j + z] } }
+}
+
+/// Lamps and whatever else glows.
+fn Strips.lamplight(mut k: Strips, mut lamp: [u8], top: i32) {
+    let any = false
+    for i in 1..16u64 { if k.springs[i].len() > 0 { any = true } }
+    if !any { return }
+    k.dark.items.copy_from_slice(ACROSS, k.open, ACROSS, top.to_u64() * ACROSS)
+    k.after.clear()
+    k.spread(mut lamp, 15, true)
+}
+
+/// The run of ones in `open` around each bit of `n`. Sixteen cells.
+@inline
+fn along(n0: u32, open: u32) -> u32 {
+    let n = n0 & open
+    let up = open
+    let down = open
+    let a = n
+    let b = n
+    a |= up & (a << 1); up = up & (up << 1)
+    a |= up & (a << 2); up = up & (up << 2)
+    a |= up & (a << 4); up = up & (up << 4)
+    a |= up & (a << 8)
+    b |= down & (b >> 1); down = down & (down >> 1)
+    b |= down & (b >> 2); down = down & (down >> 2)
+    b |= down & (b >> 4); down = down & (down >> 4)
+    b |= down & (b >> 8)
+    a | b
+}
+
+/// Which sides of a section can be seen from which, by flooding the open space inside it.
+fn Strips.see_through(mut k: Strips, y0: i32, top: i32) -> u64 {
+    let at: [u32; 256] = [0xffff; 256]
+    let all: u32 = 0xffff
+    let any: u32 = 0
+    for y in 0..16i32 {
+        if y0 + y >= top { any = 0xffff; break }
+        for z in 0..16i32 {
+            let o = ((k.past[row_at(y0 + y, z + PAD)] >> 13) & 0xffff).to_u32()
+            at[(y * 16 + z).to_u64()] = o
+            all = all & o
+            any |= o
+        }
+    }
+    if all == 0xffff { return ALL_LINKS }
+    if any == 0 { return 0 }
+    let out: u64 = 0
+    for start in 0..256u64 {
+        // Only space touching a side can join two of them.
+        let edge: u32 = if (start & 15) % 15 == 0 || (start >> 4) % 15 == 0 { 0xffff } else { 0x8001 }
+        while at[start] & edge != 0 {
+            let first = at[start] & edge
+            let sides: u64 = 0
+            k.after.clear()
+            k.after.push((start << 16).to_u32() | (first & (~first + 1)))
+            while k.after.len() > 0 {
+                let w = k.after.pop() ?? 0
+                let j = (w >> 16).to_u64()
+                let n = along(w & 0xffff, at[j])
+                if n == 0 { continue }
+                at[j] = at[j] & ~n
+                let z = j & 15
+                let y = j >> 4
+                if n & 0x8000 != 0 { sides |= 4 }
+                if n & 1 != 0 { sides |= 8 }
+                if y == 15 { sides |= 1 } else if at[j + 16] & n != 0 { k.after.push(((j + 16) << 16).to_u32() | n) }
+                if y == 0 { sides |= 2 } else if at[j - 16] & n != 0 { k.after.push(((j - 16) << 16).to_u32() | n) }
+                if z == 15 { sides |= 16 } else if at[j + 1] & n != 0 { k.after.push(((j + 1) << 16).to_u32() | n) }
+                if z == 0 { sides |= 32 } else if at[j - 1] & n != 0 { k.after.push(((j - 1) << 16).to_u32() | n) }
+            }
+            for a in 0..6u64 { if (sides >> a) & 1 == 1 { out |= sides << (a * 6) } }
+        }
+    }
+    k.after.clear()
+    out
+}
+
+/// Whether any daylight comes into a section or just beside it.
+fn Strips.sunlit(k: Strips, y0: i32, top: i32) -> bool {
+    for y in (y0 - 1)..(y0 + 17) {
+        if y < 0 || y >= top { continue }
+        for z in -1..17i32 { if (k.lit[row_at(y, z + PAD)] >> 12) & 0x3ffff != 0 { return true } }
+    }
+    false
+}

@@ -20,9 +20,9 @@ void hg_herd_lists(const uint32_t *c, size_t n) {
   if (va) return;
   glGenVertexArrays(1, &va); glGenBuffers(1, &bones); glGenBuffers(1, &lists); glGenBuffers(1, &orders); glGenTextures(1, &view);
   glBindVertexArray(va); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, lists); glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(n * 4), c, GL_STATIC_DRAW);
-  GLint a = 0, b = 0; glGetIntegerv(GL_MAJOR_VERSION, &a); glGetIntegerv(GL_MINOR_VERSION, &b);
-  if (a * 10 + b >= 43) all = (PFNGLMULTIDRAWELEMENTSINDIRECTPROC)SDL_GL_GetProcAddress("glMultiDrawElementsIndirect");
+  if (es_level() >= 43) all = (PFNGLMULTIDRAWELEMENTSINDIRECTPROC)SDL_GL_GetProcAddress("glMultiDrawElementsIndirect");
 }
+static uint32_t calls, last_calls; uint32_t hg_herd_calls(void) { return last_calls; }
 // Makes room for this frame's numbers, then takes them piece by piece.
 void hg_herd_begin(uint32_t n) {
   if (!va) return;
@@ -36,7 +36,12 @@ void hg_herd_begin(uint32_t n) {
 #endif
 }
 static void picture(void) {
-  if (!hg_es) return;
+  if (!hg_es) {
+#if !PHONE
+    glActiveTexture(GL_TEXTURE0 + hg_at_paint); glBindTexture(GL_TEXTURE_BUFFER, view); // the land's table lies on this unit too
+#endif
+    return;
+  }
   glActiveTexture(GL_TEXTURE0 + hg_at_paint); glBindTexture(GL_TEXTURE_2D, view); if (!mine_new) return; // the painter uses this unit too
   size_t wide = 1024, high = (mine_n + 4095) / 4096; mine_new = 0;
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
@@ -46,7 +51,7 @@ void hg_herd_put(uint32_t at, const float *d, size_t n) {
   if (hg_es) { if (at + n <= mine_n) memcpy(mine + at, d, n * 4); return; }
   if (va && n) { glBindBuffer(GL_TEXTURE_BUFFER, bones); glBufferSubData(GL_TEXTURE_BUFFER, (GLintptr)at * 4, (GLsizeiptr)(n * 4), d); } }
 void hg_herd_orders(const uint32_t *o, size_t n) {
-  many = n / ORDER; if (!va || !many) return;
+  many = n / ORDER; last_calls = calls; calls = 0; if (!va || !many) return;
   if (all) { glBindBuffer(GL_DRAW_INDIRECT_BUFFER, orders); glBufferData(GL_DRAW_INDIRECT_BUFFER, (GLsizeiptr)(n * 4), o, GL_STREAM_DRAW); return; }
   if (n > cap) { cap = n * 2; held = realloc(held, cap * 4); }
   memcpy(held, o, n * 4);
@@ -56,7 +61,16 @@ void hg_herd_skins(uint32_t n) {
   if (n > many) n = (uint32_t)many;
   if (!va || !n) return;
   picture(); glBindVertexArray(va); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, lists);
-  if (all) { glBindBuffer(GL_DRAW_INDIRECT_BUFFER, orders); all(GL_TRIANGLES, GL_UNSIGNED_INT, 0, (GLsizei)n, 0); return; }
+  if (all) { glBindBuffer(GL_DRAW_INDIRECT_BUFFER, orders); hg_tally.draws++; hg_tally.pieces += n; all(GL_TRIANGLES, GL_UNSIGNED_INT, 0, (GLsizei)n, 0); calls++; return; }
+#if !PHONE
+  if (!hg_es) {
+    static GLsizei *c; static const void **at; static GLint *base; static uint32_t room;
+    if (n > room) { room = n * 2; c = realloc(c, room * sizeof *c); at = realloc(at, room * sizeof *at); base = realloc(base, room * sizeof *base); }
+    for (uint32_t i = 0; i < n; i++) { const uint32_t *o = held + i * ORDER; c[i] = (GLsizei)o[0]; at[i] = (const void *)((uintptr_t)o[2] * 4); base[i] = (GLint)o[3]; }
+    glMultiDrawElementsBaseVertex(GL_TRIANGLES, c, GL_UNSIGNED_INT, at, (GLsizei)n, base); calls++; hg_tally.draws++; hg_tally.pieces += n; return;
+  }
+#endif
+  calls += n;
   for (const uint32_t *o = held; n; n--, o += ORDER) glDrawElementsBaseVertex(GL_TRIANGLES, (GLsizei)o[0], GL_UNSIGNED_INT, (const void *)((uintptr_t)o[2] * 4), (GLint)o[3]);
 }
 void hg_herd_quads(uint32_t n) { if (va && n) { picture(); glBindVertexArray(va); hg_quads(n); glDrawElements(GL_TRIANGLES, (GLsizei)n * 6, GL_UNSIGNED_INT, 0); } }

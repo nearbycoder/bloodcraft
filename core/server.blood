@@ -57,6 +57,8 @@ pub struct Peer {
     salted: Vec<u8> = []
     steps: Vec<Step> = []
     credit: f32 = 0.0
+    /// How many bytes may wait for this line before what will be said again anyway is left out.
+    late: u64 = LATE
     seq: u32 = 0
     begun: u64 = 0
     quiet: f32 = 0.0
@@ -138,6 +140,8 @@ pub struct Server {
     next: u32 = 1
     beat: u32 = 0
     spade: u32 = 0
+    /// How many rings less of land everyone gets because the table is full.
+    squeeze: i32 = 0
     past: Vec<Past> = []
     work: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
     roster_new: bool = false
@@ -164,13 +168,17 @@ pub struct Server {
     pub shelf: Shelf = Shelf {}
     pub offers: Offers = Offers {}
     looks: Vec<Looked> = []
+    /// How long steps take. See pace.blood.
+    pub pace: Pace = Pace {}
+    /// What it leaves out when there is no time for everything. See thrift.blood.
+    pub thrift: Thrift = Thrift {}
 }
 
 pub fn Server.new(seed: u32) -> Server {
     let g = Game.new(seed)
     g.serving = true
     g.p.spawn = first_camp(g.r, seed, find_spawn(seed))
-    g.p.body.p = g.p.spawn
+    g.p.body.put(g.p.spawn)
     Server { g, peers: [], vault: [], errands: [], closed: [] }
 }
 
@@ -268,7 +276,7 @@ fn Server.newcomer(mut s: Server) -> Player {
     let k = s.g.seats.len().to_f32()
     let at = s.g.p.spawn.add(v3((k * 2.4).sin() * 1.8 * k.sqrt(), 0.0, (k * 2.4).cos() * 1.8 * k.sqrt()))
     let _ = s.g.w.stream(s.g.r, at, 1, 9)
-    p.body.p = s.g.open_ground(at, 14)
+    p.body.put(s.g.open_ground(at, 14))
     p.spawn = p.body.p
     p.suit(s.g.mode)
     p
@@ -282,7 +290,7 @@ pub fn Server.summon(mut s: Server, name: str, near: V3) -> u32 {
     let p = Player.new()
     p.mode = .Creative
     p.flying = true
-    p.body.p = near.add(v3(1.5, 1.0, 1.5))
+    p.body.put(near.add(v3(1.5, 1.0, 1.5)))
     p.spawn = p.body.p
     if s.crew_mortal { p.mode = .Survival; p.flying = false }
     let at = p.body.p
@@ -411,7 +419,7 @@ fn Server.take_frame(mut s: Server, i: u64, kind: u8, mut r: std.bytes.Reader) -
         MOVE => {
             let st = get_step(mut r)?
             // A client that sends faster than time passes only fills its own short queue.
-            if s.peers[i].steps.len() < 90 { s.peers[i].steps.push(st) }
+            if s.peers[i].steps.len() < 90 + s.thrift.slack.to_u64() { s.peers[i].steps.push(st) }
         }
         WANT => return s.take_want(i, mut r)
         FORGET => return s.take_forget(i, mut r)
@@ -482,7 +490,7 @@ pub fn Server.answer(mut s: Server, id: u32, tag: u32, text: str) {
     s.peers[i].out = move b
 }
 
-const OPEN_TO_ALL: str = " sounds help pos bag look blocks items kinds who get unit waypoint name pets dishes sign "
+const OPEN_TO_ALL: str = " goto sounds help pos bag look blocks items kinds who get unit waypoint name pets dishes sign "
 
 /// Runs a line for someone; id 0 is this machine's console and tools.
 pub fn Server.command(mut s: Server, id: u32, raw: str) -> str { s.run_line(s.speaker(id), id, raw) }
@@ -521,6 +529,7 @@ fn Server.carry_out(mut s: Server, by: Speaker, id: u32, raw: str) -> str {
     if s.exec_role(by, a) is .Some(r) { return r }
     if s.exec_access(by, id, a, line) is .Some(r) { return r }
     if c == "companion" || c == "companions" { return s.crew_command(id, a) }
+    if c == "goto" { return s.exec_goto(by, id, a) }
     if c == "zone" { return s.exec_zone(id, a) }
     if c == "region" || c == "flat" { return s.exec_survey(id, a) }
     if c == "who" { return "ok ${std.text.join([q.name.clone() for q in s.g.seats], " ")}" }
@@ -556,8 +565,13 @@ fn Server.exec_as(mut s: Server, by: Speaker, a: Vec<str>) -> str {
 }
 
 /// One sixtieth of a second.
-pub fn Server.step(mut s: Server) {
+pub fn Server.step(mut s: Server) { s.advance(true) }
+
+/// A step for everyone who plays, and for the world unless it has to wait.
+fn Server.advance(mut s: Server, world: bool) {
+    s.pace.begin()
     for i in 0..s.peers.len() { s.receive(i) }
+    s.pace.part(0)
     s.sweep()
     s.g.sit(-1)
     for i in 0..s.peers.len() {
@@ -568,7 +582,7 @@ pub fn Server.step(mut s: Server) {
         if s.peers[i].link >= 0 && s.peers[i].quiet > (if s.peers[i].joined || s.is_looking(i) { 20.0 } else { 6.0 }) { s.drop_peer(i, "Timed out."); continue }
         if !s.peers[i].joined { continue }
         // Steps spend credit that only real time earns, so nobody moves faster than the clock.
-        s.peers[i].credit = clampf(s.peers[i].credit + 1.0, 0.0, 30.0)
+        s.peers[i].credit = clampf(s.peers[i].credit + 1.0, 0.0, s.most_credit())
         let q = std.mem.take(mut s.peers[i].steps)
         let used: u64 = 0
         s.refence(i)
@@ -594,10 +608,12 @@ pub fn Server.step(mut s: Server) {
         s.peers[i].fence = std.mem.take(mut s.g.w.fence)
         s.hurry(i, q, used)
     }
+    s.pace.part(1)
     let at: Vec<V3> = [q.p for q in s.g.people()]
     at.append_copy(s.g.warm_points())
     s.load_ground(at)
-    s.g.tick_world(STEP)
+    s.pace.part(2)
+    if world { s.g.tick_world(STEP) }
     s.tick_guard()
     s.beat += 1
     // Twice a second for each, but not for all of them in the same step.
@@ -614,7 +630,10 @@ pub fn Server.step(mut s: Server) {
     s.wake_crew()
     if s.beat % 30 == 0 { s.tend_jobs(STEP * 30.0) }
     if s.beat % 60 == 0 { s.g.grow_gifts(at) }
+    s.pace.part(3)
     if s.beat % 2 == 0 { s.keep_past(); s.publish() } else if s.g.changes.len() > 0 && s.g.defs_new.len() == 0 { s.publish_edits() }
+    s.pace.part(4)
+    s.pace.end(world)
 }
 
 /// Block changes don't wait for the next full picture of the world, so a broken block is gone at once.
@@ -683,7 +702,7 @@ fn Server.publish(mut s: Server) {
         s.peers[i].words.clear()
         s.peers[i].breath = clampf(s.peers[i].breath + TALK * STEP * 2.0, 0.0, BREATH)
         if !s.peers[i].fence_told { put_fence(mut b, s.peers[i].fence); s.peers[i].fence_told = true }
-        if behind > LATE { s.send(i, b); continue }
+        if behind > s.peers[i].late { s.send(i, b); continue }
         let lean = b.len()
         s.put_fleet(mut b, i, k)
         s.g.put_saddle(mut b, s.g.seats[k].p)
@@ -727,6 +746,7 @@ fn Server.send(mut s: Server, i: u64, b: Vec<u8>) {
     let from = s.peers[i].out.len()
     s.peers[i].out.append_copy(b)
     if s.peers[i].link >= 0 { let o = std.mem.take(mut s.peers[i].out); pack_frames(mut o, from, mut s.work); s.peers[i].out = move o }
+    if s.peers[i].link >= 0 { s.pace.now.bytes += s.peers[i].out.len() - from }
     // A client too slow to read is dropped before it can fill the server's memory.
     if s.peers[i].out.len() > 16000000 { s.peers[i].out.clear(); s.drop_peer(i, "Your connection fell too far behind.") }
 }

@@ -38,6 +38,10 @@ void es_begin(void) {
     fprintf(stderr, "room for %d pictures at once, %d to color with and %d to place with, up to %d wide\n", n[0], n[1], n[2], n[3]); }
 }
 int es_timed(void) { return timed; }
+int es_level(void) {
+  static int is; if (is) return is; GLint a = 0, b = 0; glGetIntegerv(GL_MAJOR_VERSION, &a); glGetIntegerv(GL_MINOR_VERSION, &b); is = a * 10 + b;
+  const char *e = SDL_getenv("BLOODCRAFT_GL"); if (e && SDL_atoi(e) >= 30 && SDL_atoi(e) < is) is = SDL_atoi(e); return is;
+}
 void es_ask(const char *file, int line, const char *call) {
   static struct { const char *f; int l; } seen[60]; static int n; GLenum e = glGetError(); if (!e) return;
   for (int i = 0; i < n; i++) if (seen[i].l == line && seen[i].f == file) return;

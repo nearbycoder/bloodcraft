@@ -1,12 +1,13 @@
 /// Loaded terrain: a table of chunk slots over one flat byte array, so a block read is one index in
 /// the common case and plugins can read the world without copying it. Chunks whose homes collide,
-/// as happens when players are far apart, fall back to one of seven other slots.
+/// as happens when players are far apart, fall back to one of eleven other slots.
 namespace core
 
 pub const CW: i32 = 16
 pub const CH: i32 = 128
-pub const TABLE: u64 = 4096
-const WAYS: u64 = 8
+/// 128 by 64 homes: as many chunks as a hundred people need who all live far from each other. `p_block` in plug.c reads it too.
+pub const TABLE: u64 = 8192
+const WAYS: u64 = 12
 pub const CELLS: u64 = 32768
 pub const SEA: i32 = 42
 /// A cell is a block id in its low sixteen bits and that block's own state in the other sixteen: how full
@@ -78,7 +79,7 @@ pub fn World.new(seed: u32) -> World {
     World { seed, cells: [], free: [], slots: Vec.filled<Slot>(TABLE, Slot {}), edits: Map.new(), log: [] }
 }
 
-@inline fn home(cx: i32, cz: i32) -> u64 { ((cx & 63) + (cz & 63) * 64).to_u64() }
+@inline fn home(cx: i32, cz: i32) -> u64 { ((cx & 127) + (cz & 63) * 128).to_u64() }
 @inline pub fn cell_at(x: i32, y: i32, z: i32) -> u64 { (x + z * 16 + y * 256).to_u64() }
 
 /// The slot holding a chunk, or TABLE when it isn't loaded.
@@ -214,6 +215,27 @@ pub fn World.install(mut w: World, cx: i32, cz: i32, cells: [u32]) -> bool {
     true
 }
 
+/// Whether a chunk that isn't loaded could be.
+fn World.room(w: World, cx: i32, cz: i32) -> bool { for k in 0..WAYS { if !w.slots[(home(cx, cz) + k * 521) % TABLE].ready { return true } }; false }
+
+/// Gives up the slot among those this chunk could use that lies farthest from everyone, if all are taken.
+fn World.make_room(mut w: World, cx: i32, cz: i32, at: [V3]) {
+    if w.room(cx, cz) { return }
+    let best: u64 = TABLE
+    let most: i64 = 8
+    for k in 0..WAYS {
+        let i = (home(cx, cz) + k * 521) % TABLE
+        let q = w.slots[i]
+        let d: i64 = 1 << 60
+        for p in at { let x = (q.cx - (p.x.floor().to_i32() >> 4)).to_i64(); let z = (q.cz - (p.z.floor().to_i32() >> 4)).to_i64(); if x * x + z * z < d { d = x * x + z * z } }
+        if d > most { most = d; best = i }
+    }
+    if best != TABLE { w.slots[best].ready = false; w.free.push(w.slots[best].page) }
+}
+
+/// How many chunks are loaded.
+pub fn World.loaded(w: World) -> u64 { w.cells.len() / CELLS - w.free.len() }
+
 /// Takes a chunk another world has already generated, if nothing was changed in it since.
 pub fn World.adopt(mut w: World, from: World, cx: i32, cz: i32) -> bool {
     let i = from.find(cx, cz)
@@ -237,6 +259,18 @@ pub fn World.trim(mut w: World, at: [V3], radius: i32) {
     }
 }
 
+/// The same in a circle, which is how land is made around people. Corners cost a quarter more for nobody's good.
+fn World.trim_round(mut w: World, at: [V3], radius: i32) {
+    let near_to: Vec<(i32, i32)> = [(p.x.floor().to_i32() >> 4, p.z.floor().to_i32() >> 4) for p in at]
+    let most = radius * radius + 2
+    for i in 0..w.slots.len() {
+        let s = w.slots[i]
+        if !s.ready || near_to.any({ q => (s.cx - q.0).abs() <= radius && (s.cz - q.1).abs() <= radius && (s.cx - q.0) * (s.cx - q.0) + (s.cz - q.1) * (s.cz - q.1) <= most }) { continue }
+        w.slots[i].ready = false
+        w.free.push(s.page)
+    }
+}
+
 /// Unloads everything so it is generated afresh.
 pub fn World.forget(mut w: World) {
     let none: Vec<V3> = []
@@ -250,7 +284,7 @@ pub fn World.stream(mut w: World, r: Registry, at: V3, radius: i32, budget: u32)
     let px = at.x.floor().to_i32() >> 4
     let pz = at.z.floor().to_i32() >> 4
     for q in 0..=radius { for dz in -q..=q { for dx in -q..=q {
-        if (dx.abs() != q && dz.abs() != q) || dx * dx + dz * dz > radius * radius + 2 || w.has(px + dx, pz + dz) { continue }
+        if (dx.abs() != q && dz.abs() != q) || dx * dx + dz * dz > radius * radius + 2 || w.has(px + dx, pz + dz) || !w.room(px + dx, pz + dz) { continue }
         if made >= budget { return made }
         let _ = w.install(px + dx, pz + dz, generate_with(w.seed, px + dx, pz + dz, r))
         made += 1

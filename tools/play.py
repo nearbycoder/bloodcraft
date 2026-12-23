@@ -8,6 +8,7 @@ Pictures land in .build/play/NAME/shots. As a module, `Game` drives a game step 
 at the world to decide what to do next. docs/PLAYTEST.md lists every step.
 """
 import ctypes, math, os, shutil, signal, socket, struct, subprocess, sys, time, zlib
+os.environ['BLOODCRAFT_ONLY_PATH'] = '1'    # never the real agent of whoever runs this: it is signed in and costs money
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GAME = os.environ.get("BLOODCRAFT_GAME") or f"{ROOT}/.build/bloodcraft"    # another build, to compare two at once

@@ -1,0 +1,97 @@
+/// Whether a server keeps up: how long its steps take, where the time goes and what it sends.
+/// `bcraft pace` shows it. Sixty steps a second leave each one 16.7 ms.
+namespace core
+
+pub const BUDGET: f32 = 1000.0 / 60.0
+/// Steps are counted by how long they took, each box an eighth longer than the one before, from 5 microseconds on.
+const BOXES: u64 = 128
+const LEAST: f32 = 0.005
+const BOX_GROWS: f32 = 1.125
+/// Half of what an answer looks back on, in steps: 30 seconds.
+const HALF: u32 = 1800
+/// The parts of a step.
+pub const PACE_PARTS: [str; 5] = ["listening", "players", "land", "world", "telling"]
+
+/// How long things took: how many, how long in all, the longest, and how they were spread.
+struct Tally { boxes: Vec<u32>, sum: f64 = 0.0, worst: f32 = 0.0 }
+fn Tally.new() -> Tally { Tally { boxes: Vec.filled<u32>(BOXES, 0) } }
+fn Tally.add(mut t: Tally, ms: f32) {
+    let k: u64 = 0
+    let top = LEAST
+    while ms > top && k < BOXES - 1 { top *= BOX_GROWS; k += 1 }
+    t.boxes[k] += 1
+    t.sum += ms.to_f64()
+    if ms > t.worst { t.worst = ms }
+}
+
+struct Span { took: Tally, work: Tally, n: u32 = 0, parts: [f32; 5] = [0.0f32; 5], bytes: u64 = 0, lost: f32 = 0.0 }
+fn Span.new() -> Span { Span { took: Tally.new(), work: Tally.new() } }
+
+pub struct Pace {
+    now: Span = Span.new()
+    before: Span = Span.new()
+    begun: u64 = 0
+    last: u64 = 0
+    /// The longest step since the start.
+    pub worst: f32 = 0.0
+    /// Seconds the world stood still because there was no time for it, since the start.
+    pub lost: f32 = 0.0
+    /// Recent whole steps, smoothed over about two seconds, in ms.
+    pub recent: f32 = 0.0
+}
+
+fn Pace.begin(mut p: Pace) { p.begun = std.perf.now_ns(); p.last = p.begun }
+/// The part numbered `k` just ended.
+fn Pace.part(mut p: Pace, k: u64) { let t = std.perf.now_ns(); p.now.parts[k] += (t - p.last).to_f32() / 1000000.0; p.last = t }
+fn Pace.end(mut p: Pace, whole: bool) { p.note((std.perf.now_ns() - p.begun).to_f32() / 1000000.0, whole) }
+
+/// `whole` when the world took part in it.
+pub fn Pace.note(mut p: Pace, ms: f32, whole: bool) {
+    if p.now.n >= HALF { p.before = std.mem.replace(mut p.now, Span.new()) }
+    p.now.n += 1
+    p.now.took.add(ms)
+    if ms > p.worst { p.worst = ms }
+    if !whole { return }
+    // One stall says little about how things go, so it counts for no more than three steps.
+    p.recent += ((if ms > BUDGET * 3.0 { BUDGET * 3.0 } else { ms }) - p.recent) / 120.0
+}
+
+/// How much of the step just taken was work, and not waiting for a core that other programs had.
+pub fn Pace.worked(mut p: Pace, ms: f32) { p.now.work.add(ms) }
+
+/// The world stood still for this many seconds, since there was no time to run it.
+pub fn Pace.skip(mut p: Pace, secs: f32) { p.lost += secs; p.now.lost += secs }
+
+pub fn Pace.count(p: Pace) -> u32 { p.now.n + p.before.n }
+pub fn Pace.mean(p: Pace) -> f32 { let n = p.count(); if n == 0 { 0.0 } else { ((p.now.took.sum + p.before.took.sum) / n.to_f64()).to_f32() } }
+/// What this share of steps stayed under, to about an eighth.
+pub fn Pace.under(p: Pace, share: f32) -> f32 { p.reach(p.now.took, p.before.took, share) }
+fn Pace.reach(p: Pace, a: Tally, b: Tally, share: f32) -> f32 {
+    let want = (p.count().to_f32() * share).to_u32()
+    let seen: u32 = 0
+    let top = LEAST
+    for k in 0..BOXES { seen += a.boxes[k] + b.boxes[k]; if seen > want || k == BOXES - 1 { break }; top *= BOX_GROWS }
+    let most = if a.worst > b.worst { a.worst } else { b.worst }
+    if top > most { most } else { top }
+}
+/// The longest step of the last minute.
+pub fn Pace.lately(p: Pace) -> f32 { p.under(1.0) }
+pub fn Pace.each(p: Pace, k: u64) -> f32 { let n = p.count(); if n == 0 { 0.0 } else { (p.now.parts[k] + p.before.parts[k]) / n.to_f32() } }
+/// Bytes sent in a second, to everyone together.
+pub fn Pace.rate(p: Pace) -> f32 { let n = p.count(); if n == 0 { 0.0 } else { (p.now.bytes + p.before.bytes).to_f32() / (n.to_f32() * STEP + p.now.lost + p.before.lost) } }
+
+fn tenths(x: f32) -> str { let k = (x * 10.0).round().to_i64(); "${k / 10}.${k % 10}" }
+fn hundredths(x: f32) -> str { let k = (x * 100.0).round().to_i64(); "${k / 100}.${if k % 100 < 10 { "0" } else { "" }}${k % 100}" }
+
+/// The same three numbers for the work alone. Zero where the system doesn't tell.
+fn Pace.busy(p: Pace) -> (f32, f32, f32) { let n = p.count(); if n == 0 { (0.0, 0.0, 0.0) } else { (((p.now.work.sum + p.before.work.sum) / n.to_f64()).to_f32(), p.reach(p.now.work, p.before.work, 0.99), p.reach(p.now.work, p.before.work, 1.0)) } }
+
+/// The whole answer, for whoever runs the server.
+pub fn Server.tell_pace(s: Server, memory: str) -> str {
+    let p = s.pace
+    let parts: Vec<str> = []
+    for k in 0..PACE_PARTS.len() { parts.push("${PACE_PARTS[k]} ${hundredths(p.each(k))}") }
+    let (work, w99, most) = p.busy()
+    let how = if p.count() < 60 { "just started" } else if p.now.lost + p.before.lost > 0.5 { "NO, it stood still for ${tenths(p.now.lost + p.before.lost)} s of the last minute" } else if p.under(0.99) > BUDGET { "barely: some steps take too long" } else { "yes" }
+    "ok ${s.crowd()} of ${s.most} players, ${s.g.mobs.len()} creatures, ${s.g.w.loaded()} chunks loaded$memory\nkeeping up: $how${if s.thrift.level > 0 { "; short of time, so ${["", "creatures far away move in turns", "creatures far away move in turns and no new ones come", "creatures far away move in turns, no new ones come and the world may run slow"][s.thrift.level.to_u64()]}" } else { "" }}\nstep: ${hundredths(p.mean())} ms on average, ${hundredths(p.under(0.99))} in 99 of 100, ${hundredths(p.lately())} at most, of ${tenths(BUDGET)} (the last minute)\nwork: ${if most > 0.0 { "${hundredths(work)} ms on average, ${hundredths(w99)} in 99 of 100, ${hundredths(most)} at most; the rest was waiting" } else { "unknown here" }}\nwhere: ${std.text.join(parts, ", ")}\nsending: ${tenths(p.rate() / 1024.0)} KB/s in all\nsince the start: the longest step ${hundredths(p.worst)} ms, stood still for ${tenths(p.lost)} s"
+}

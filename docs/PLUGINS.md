@@ -38,7 +38,7 @@ A plugin that lacks something waits. In this guide an example that starts with `
 
 `on_event` gets everything that happens. `e.is("name")` tests it; `e.arg(n)`, `e.int(n)` and `e.num(n)` read its arguments; `e.rest(n)` is all the text from the nth on.
 
-`load` · `unload` · `tick SECONDS` (20 a second) · `break|place BLOCK X Y Z PLAYER` · `touch BLOCK X Y Z PLAYER ITEM` (any right click on a block) · `use ITEM PLAYER` · `eat ITEM PLAYER` · `make ITEM N PLAYER` (or `N X Y Z` from a forge) · `hurt PLAYER AMOUNT WHY` · `strike PLAYER CREATURE ITEM` · `shoot ITEM PLAYER` · `land SHOT X Y Z PLAYER` · `open BLOCK X Y Z PLAYER` · `press BUTTON X Y Z PLAYER` · `gate_open|gate_close X Y Z` · `gate_join X Y Z PLAYER` (named like another gate) · `kill KIND X Y Z PLAYER` (`-` when nobody did it) · `harvest CROP X Y Z PLAYER` · `grown SAPLING X Y Z` · `unseal X Y Z PLAYER` · `goal KEY PLAYER` · `death PLAYER WHY` · `join|leave PLAYER` (both, when somebody changes their name while playing) · `chat PLAYER TEXT` · `dawn|dusk DAY` · `reply TAG ANSWER` · `timer TAG` · `call FROM METHOD ARGS` · `plugin NAME live|gone` · `command NAME PLAYER ARGS` · `key NAME PLAYER` · `screen NAME PLAYER ACT ID VALUE` · `config NAME VALUE` · `defined` (some definition changed, by whichever plugin) · `signal BLOCK X Y Z LEVEL`
+`load` · `unload` · `tick SECONDS` (20 a second) · `break|place BLOCK X Y Z PLAYER` · `touch BLOCK X Y Z PLAYER ITEM` (any right click on a block) · `use ITEM PLAYER` · `eat ITEM PLAYER` · `make ITEM N PLAYER` (or `N X Y Z` from a forge) · `hurt PLAYER AMOUNT WHY` · `strike PLAYER CREATURE ITEM` · `shoot ITEM PLAYER` · `land SHOT X Y Z PLAYER` · `open BLOCK X Y Z PLAYER` · `press BUTTON X Y Z PLAYER` · `gate_open|gate_close X Y Z` · `gate_join X Y Z PLAYER` (named like another gate) · `kill KIND X Y Z PLAYER` (`-` when nobody did it) · `harvest CROP X Y Z PLAYER` · `grown SAPLING X Y Z` · `unseal X Y Z PLAYER` · `goal KEY PLAYER` · `death PLAYER WHY` · `leap PLAYER FROMX FROMZ X Y Z` (a place chosen on the map) · `join|leave PLAYER` (both, when somebody changes their name while playing) · `chat PLAYER TEXT` · `dawn|dusk DAY` · `reply TAG ANSWER` · `timer TAG` · `call FROM METHOD ARGS` · `plugin NAME live|gone` · `command NAME PLAYER ARGS` · `key NAME PLAYER` · `screen NAME PLAYER ACT ID VALUE` · `config NAME VALUE` · `defined` (some definition changed, by whichever plugin) · `signal BLOCK X Y Z LEVEL`
 
 ## Before it happens
 
@@ -484,7 +484,7 @@ Give your plugin a chapter in everyone's journal (J), and it teaches itself:
 
 Recipes show in the satchel once a player has held one of their ingredients. Add `forge` to a recipe to have it made there, and `secs=` for how long it takes. If your code hands an item out in its own way, `defsource moon_key Ask the tide keeper at low tide` tells players so when they look the item up. `audit` lists items nobody can reach and recipes that make something from nothing; run it when you have added items. `audit moon_key` shows the way to one.
 
-`defrule tides on on|off whether the sea comes in` adds a setting to the world. Read it with `sdk.get("rule tides")`.
+`defrule tides on on|off whether the sea comes in` adds a setting to the world. Read it with `sdk.get("rule tides")`. The world's own are changed the same way: `rule flight_speed 100` slows every flier, `rule map_travel off` lets nobody go to a place by choosing it on the map.
 
 ## Signals
 

@@ -3,6 +3,7 @@
 `bloodcraft-server` keeps a world open whether or not anyone is playing. It needs no screen, sound or graphics, and runs on any 64-bit PC (x86-64) with Linux from about 2019 on, such as Debian 10 or Ubuntu 20.04, and on 64-bit ARM machines from about 2020 on, such as Debian 11. An empty server uses about 20 MB of memory and next to no processor time.
 
 - [Start in a minute](#start-in-a-minute)
+- [What size of machine](#what-size-of-machine)
 - [A rented Linux machine](#a-rented-linux-machine)
 - [A machine at home](#a-machine-at-home)
 - [Docker](#docker)
@@ -30,6 +31,51 @@ It makes a settings file (`server.conf`) and a world, then prints the addresses 
 The download has no compiler. The plugins that come with it run, but new or changed ones can't be built there; [Plugins](#plugins) says how to add that. `tools/package-server` makes the same package from the source.
 
 **Choose the mode first.** A world is survival or creative for good. For a creative one, start it the first time with `./bloodcraft-server --mode creative`.
+
+## What size of machine
+
+One ordinary core and 1 GB of memory is plenty for a group of friends. The game itself runs on one core, so a fast core helps more than many of them.
+
+**To plan for** (estimated, for rented cores about a third as fast as the one measured below, with room to spare):
+
+| Players at once | Cores | Memory | Upload |
+| --- | --- | --- | --- |
+| up to 8 | 1 | 512 MB | 1 Mbit/s |
+| up to 16 | 1 | 1 GB | 2 Mbit/s |
+| up to 32 | 1, or 2 with an invite code | 1 GB | 4 Mbit/s |
+| up to 64 | 2, or 3 with an invite code | 1 GB | 10 Mbit/s |
+| 100 and more | 2, better joined by address than by code | 2 GB | 20 Mbit/s |
+
+`max_players` is 16 unless you change it. Compiling plugins on the server needs up to 2 GB more while it lasts (`compile_memory_mb`).
+
+**Measured** with bots that walk, dig and build, on one core of a fast desktop processor (Ryzen AI Max+ 395) that had plenty else to do. The left column is the highest of three runs of 15 seconds. The rest are single runs of 20 seconds, so take them as rough:
+
+| Players | Close together: core, sending | Far apart or flying into new land: core, memory |
+| --- | --- | --- |
+| 8 | 3%, 30 KB/s | 12%, 283 MB |
+| 16 | 5%, 79 KB/s | 19%, 221 MB |
+| 32 | 7%, 209 KB/s | 16%, 329 MB |
+| 64 | 11%, 576 KB/s | 20%, 390 MB |
+| 100 | not measured | 33%, 326 MB, 816 KB/s |
+| 128 | 27%, 1520 KB/s | not measured |
+
+- **The network adds to what is sent**: about 2 KB/s for each player, by estimate. The upload in the first table has room for it.
+- **Memory follows the land in use**, not the players: about 34 MB, and 128 KB for each piece of land that is loaded. People close together share theirs, so 128 of them took 47 MB in all. It never needs more than about 1 GB (worked out, not reached). Two runs of 25 minutes with 12 and 24 players didn't grow.
+- **Creatures and machines**: 32 players with 200 creatures, 8 yards of machines, trains, crops and running liquid took 12% of a core.
+- **Saving** doesn't stop the game. With 16 players in a world with 3.4 million changed blocks, the longest step was 7 ms, of the 16.7 there are.
+- **A slow machine**: held to a third of that core, a server with 32 players, 182 creatures and 4 such yards kept up, and nobody was pulled back. Held to 8%, one with 64 players and 175 creatures stood still for 8 seconds in all, and at 4% it was plainly too little.
+- **Flying at full sprint** (250 blocks a second) costs most, since all that land has to be made: 21% of a core for 16 people at once and 33% for 32. Each was pulled back about twice in 15 seconds, waiting for land.
+
+**By invite code** the helper that carries the connection works harder than the game does. With everyone connected directly it took 10% of a core and 56 MB for 8 guests, 16% and 75 MB for 16, 41% and 102 MB for 32, and 72% and 111 MB for 64, on the same machine, with nothing going over the internet. It runs beside the server, so give it a core of its own from about 32 guests. Guests who can't be reached directly share a relay, and `far rate` (200 KB/s) is for all of those together: about 24 in one crowd, or 60 spread over the land, by a simulation of such a relay. With more, everyone on the relay hears less often about the others. docs/ONLINE.md has more.
+
+**To see how yours is doing**, type `pace`, or `./bcraft pace`:
+
+    keeping up: yes
+    step: 0.37 ms on average, 1.60 in 99 of 100, 6.84 at most, of 16.7 (the last minute)
+
+A step is a sixtieth of a second of the world, so it must take less than 16.7 ms. `work` is the part the server spent computing; if the step is much longer than that, other programs on the machine are in its way. `pace new` starts counting afresh.
+
+When there isn't time for everything, people come first. Creatures far from everyone move less often and no new ones turn up, then less land is kept around each player, and at last the world runs slower than the clock. It all comes back by itself. `pace` says when this happens.
 
 ## A rented Linux machine
 
@@ -153,6 +199,7 @@ Under systemd:
 | `plugins`, `reload` | plugins and their errors |
 | `far`, `far code`, `far new`, `far who` | the invite code |
 | `health` | whether it is well, and how many are on |
+| `pace` | whether it keeps up: milliseconds for each step, memory and what it sends |
 | `stop` | saves and stops |
 
 **Stopping** with `stop`, Ctrl+C, SIGTERM or `docker stop` saves first. If the machine loses power or the server is killed, you lose at most what happened since the last autosave (`autosave_minutes`, 2 by default): a save replaces the old one only once it is wholly on the disk.
@@ -163,7 +210,7 @@ Under systemd:
 
 **Who did what:** `worlds/NAME.admin.log` lists who used a power over people, plugins, hosting or companions.
 
-**Monitoring:** `./bloodcraft-server --health` exits with 0 when the server is well. It fails when nothing answers, and when the last save did not work.
+**Monitoring:** `./bloodcraft-server --health` exits with 0 when the server is well. It fails when nothing answers, and when the last save did not work. `./bcraft pace` says whether the machine is fast enough; see [What size of machine](#what-size-of-machine).
 
 ## Backups
 
@@ -254,6 +301,7 @@ With systemd, put `sudo -u bloodcraft env BLOODCRAFT_HOME=/var/lib/bloodcraft /o
 | `I can't listen on port 25077` | Another program or server has it. Set another `port`; players then join `address:port`. |
 | `another server is already running in ...` | Stop that one, or give this one its own `--home`. |
 | `... is a creative world, and a world keeps the mode it was made with` | Put that mode in the settings, or name a new `world`. |
+| `a newer version of Bloodcraft saved ...` | Nothing was touched. Update the server. |
 | `... is damaged` | Nothing was touched. `--restore latest`. |
 | `could not save ...: No space left on device` | Free some space. It tries again at the next autosave, and players are told meanwhile. |
 | `No invite code: ...` | The helper, `tailcat`, must be beside the server; `tools/package-server` puts it there. If it couldn't reach the internet, it tries again each minute. |

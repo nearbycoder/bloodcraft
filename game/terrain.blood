@@ -69,7 +69,13 @@ pub struct Terrain {
     hungry: bool = true
     /// Off to draw everything in view, for comparing.
     pub cull: bool = true
+    /// How near the closest chunk is that has come, gone or changed since the shadow maps last asked, in chunks from the camera's.
+    shaken: i32 = NOT_SHAKEN
 }
+const NOT_SHAKEN: i32 = 100000
+
+/// Notes that a chunk looks different now, for the shadows that are kept from frame to frame.
+fn Terrain.shake(mut t: Terrain, cx: i32, cz: i32) { let d = if (cx - t.px).abs() > (cz - t.pz).abs() { (cx - t.px).abs() } else { (cz - t.pz).abs() }; if d < t.shaken { t.shaken = d } }
 
 pub fn Terrain.new() -> Terrain {
     Terrain { patches: [], pics: [], stock: Stock.new(), grid: Vec.filled<u32>((GRID * GRID).to_u64(), 0), around: [], seen: [], pieces: [], asked: Map.new(), sight: core.Sight.new() }
@@ -89,6 +95,7 @@ pub fn Terrain.find(t: Terrain, cx: i32, cz: i32) -> Option<u64> {
 fn Terrain.release(mut t: Terrain, k: u64) needs { Gl } { for l in 0..LAYERS { Gl.drop(t.patches[k].at[l], t.patches[k].n[l]) }; t.stock.leave(t.pics[k]) }
 
 fn Terrain.remove(mut t: Terrain, k: u64) needs { Gl } {
+    t.shake(t.patches[k].cx, t.patches[k].cz)
     t.release(k)
     t.grid[spot(t.patches[k].cx, t.patches[k].cz)] = 0
     let last = t.patches.len() - 1
@@ -99,8 +106,23 @@ fn Terrain.remove(mut t: Terrain, k: u64) needs { Gl } {
     t.hungry = true
 }
 
+fn Patch.keep(mut p: Patch, m: core.Mesh) needs { Gl } {
+    Gl.place(p.cx * 16, p.cz * 16, p.step)
+    p.at = [Gl.keep(m.solid, 0), Gl.keep(m.liquid, 1), Gl.keep(m.shaped, 0), Gl.keep(m.tint, 1)]
+}
+
+/// What drawing the land costs, for `gfx calls`: see native/arena.c.
+pub fn land_calls() -> str needs { Gl } {
+    let t: [i32; 9] = [0; 9]
+    Gl.tally(mut t)
+    let way = if t[3] == 0 { "from lists of orders" } else if t[3] == 1 { "in a few calls, with a table" } else { "piece by piece" }
+    let sent = if t[4] == 0 { "written straight in" } else if t[4] == 1 { "through a buffer of their own" } else { "handed to the driver" }
+    "land drawn $way: ${t[0]} calls in the last picture, creatures ${t[1]}\n${t[2]} buffers, ${Gl.used() / 32768} of ${Gl.room() / 32768} MB in use\nmeshes $sent: ${t[5]} since last asked, ${t[6]} KB in ${t[7]} microseconds, the slowest ${t[8]}"
+}
+
 /// Puts a chunk's new mesh in place of its old one.
 pub fn Terrain.show(mut t: Terrain, cx: i32, cz: i32, step: i32, m: core.Mesh) needs { Gl } {
+    t.shake(cx, cz)
     let p = Patch { cx, cz, step, links: m.links, sunny: m.sunny }
     p.n = [(m.solid.len() / 8).to_u32(), (m.liquid.len() / 8).to_u32(), (m.shaped.len() / 8).to_u32(), (m.tint.len() / 8).to_u32()]
     for k in 0..9u64 { p.cuts[k] = m.cuts[k] / 8 }
@@ -111,7 +133,7 @@ pub fn Terrain.show(mut t: Terrain, cx: i32, cz: i32, step: i32, m: core.Mesh) n
         if q.cx == cx && q.cz == cz {
             let same = q.links == p.links
             t.release(k)
-            p.at = [Gl.keep(m.solid), Gl.keep(m.liquid), Gl.keep(m.shaped), Gl.keep(m.tint)]
+            p.keep(m)
             t.patches[k] = p
             t.pics[k] = m.pics.clone()
             t.stock.take(m.pics)
@@ -121,7 +143,7 @@ pub fn Terrain.show(mut t: Terrain, cx: i32, cz: i32, step: i32, m: core.Mesh) n
         // Its home was still held by a chunk far away.
         t.remove(k)
     }
-    p.at = [Gl.keep(m.solid), Gl.keep(m.liquid), Gl.keep(m.shaped), Gl.keep(m.tint)]
+    p.keep(m)
     t.patches.push(p)
     t.pics.push(m.pics.clone())
     t.stock.take(m.pics)
@@ -223,7 +245,7 @@ fn Terrain.lacks(mut t: Terrain, near: i32, most: u64) -> Vec<Lack> {
         if t.find(x, z) is .Some(k) {
             let p = t.patches[k]
             // What is finer than it needs to be stays until the player is well away.
-            let slack = if p.step == 1 { near + 4 } else { core.FAR_RING + 2 }
+            let slack = if p.step == 1 { core.NEAR_RING + 4 } else { core.FAR_RING + 2 }
             if !p.old && p.step <= step && (p.step == step || q.d <= slack * slack) { continue }
         }
         if t.asked.contains(core.chunk_key(x, z)) { continue }

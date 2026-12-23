@@ -8,7 +8,7 @@ This is the one list of keys. `tools/keys.py` compares it with the code on every
 | --- | --- |
 | `w` `a` `s` `d` | walk |
 | `space` | jump, swim up, climb; twice quickly in a creative world to fly |
-| `shift` | sprint |
+| `shift` | sprint; kept down while flying in a creative world, it gathers speed up to what Settings, Play, Top speed when flying says, 250 blocks a second to begin with. Let go and you stop at once |
 | `ctrl` | crouch, slide, sink, fly down; held while placing, it builds against machines instead of opening them |
 | left mouse | dig, strike |
 | right mouse | place, eat, use, open |
@@ -51,6 +51,7 @@ With fingers it is all different: [TOUCH.md](TOUCH.md).
 | `r` | in the satchel: how to make what is under the pointer |
 | `/` `tab` | in the satchel: search the recipes; `backspace` goes back |
 | `e` `j` `m` `f4` `escape` | close what that key opened |
+| left mouse | on the map: drag to move it; click bare land, or a mark, to go there at once, in a creative world or as an operator |
 | arrows, `=` `-` | on the map: move, and closer or wider; `delete` removes the mark you picked |
 | `enter` | send, or accept; in the satchel: make what is chosen |
 | `pageup` `pagedown` | in the console: older and newer lines; `up` and `down` bring back what you sent |

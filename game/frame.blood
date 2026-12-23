@@ -27,7 +27,9 @@ const NEAR: f32 = 0.06
 const VOLUME: i32 = 512
 
 /// One shadow map: where it was measured from and how the world falls onto it.
-@derive(Copy) struct Cascade { anchor: core.V3 = core.V3 {}, x: core.V3 = core.V3 {}, y: core.V3 = core.V3 {}, z: core.V3 = core.V3 {}, cx: f32 = 0.0, cy: f32 = 0.0, cz: f32 = 0.0, half: f32 = 1.0, live: bool = false }
+@derive(Copy) struct Cascade { anchor: core.V3 = core.V3 {}, x: core.V3 = core.V3 {}, y: core.V3 = core.V3 {}, z: core.V3 = core.V3 {}, cx: f32 = 0.0, cy: f32 = 0.0, cz: f32 = 0.0, half: f32 = 1.0, live: bool = false
+    /// Land in it has changed since it was drawn, and creatures were in it when it last was.
+    late: bool = false, peopled: bool = false }
 /// Blocks a shadow map reaches toward and away from the light.
 const SPAN: f32 = 176.0
 
@@ -221,6 +223,9 @@ fn aim(eye: core.V3, fwd: core.V3, sun: core.V3, half: f32, size: i32) -> Cascad
     Cascade { anchor, x, y, z, cx: (dot(x, c) / texel).floor() * texel, cy: (dot(y, c) / texel).floor() * texel, cz: dot(z, c), half, live: true }
 }
 
+/// The place it looks at, but for how far that is along the light.
+fn Cascade.middle(k: Cascade) -> core.V3 { k.anchor.add(k.x.mul(k.cx)).add(k.y.mul(k.cy)).add(k.z.mul(k.cz)) }
+
 /// Rows of a matrix over positions measured from `from`. `unit` gives 0 to 1 for looking up, otherwise clip space.
 fn Cascade.matrix(k: Cascade, from: core.V3, unit: bool) -> [f32; 16] {
     let d = from.sub(k.anchor)
@@ -322,15 +327,22 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     u.land.look(u.vp, eye)
     let steady = mul(lens, view(core.V3 {}, fwd, core.v3(0.0, 1.0, 0.0)))
     // Drawn at another size, the last picture is of no use, but nothing else has jumped.
-    let resized = u.lab.was_w != iw || u.lab.was_h != ih
+    // The blended picture is as large as the window, however large each frame is drawn, so only the window counts for it.
+    let (tw, th) = if blend { (w, h) } else { (iw, ih) }
+    let resized = u.lab.was_w != tw || u.lab.was_h != th
     if eye.sub(u.lab.was_eye).len() > 24.0 { u.lab.fresh = true }
     let leap = u.lab.leap && !glance
     if leap { u.lab.fresh = true; u.lab.leap = false }
     let fresh = u.lab.fresh
     u.lab.n += 1
     let n = u.lab.n
-    let jx: f32 = if blend { (halton(n % 16 + 1, 2) - 0.5) * 2.0 / iw.to_f32() } else { 0.0 }
-    let jy: f32 = if blend { (halton(n % 16 + 1, 3) - 0.5) * 2.0 / ih.to_f32() } else { 0.0 }
+    // Fewer pixels drawn need more frames, each looking a little beside the last, to fill in all that are shown.
+    let finer: f32 = if blend && iw < w { iw.to_f32() / w.to_f32() } else { 1.0 }
+    // Blending over time brings out finer detail than one frame can hold without flicker, so pictures on blocks are read for it.
+    let keen: f32 = if blend { finer * 0.6 } else { 1.0 }
+    let turns: u32 = if finer > 0.85 { 16 } else if finer > 0.6 { 32 } else { 48 }
+    let jx: f32 = if blend { (halton(n % turns + 1, 2) - 0.5) * 2.0 / iw.to_f32() } else { 0.0 }
+    let jy: f32 = if blend { (halton(n % turns + 1, 3) - 0.5) * 2.0 / ih.to_f32() } else { 0.0 }
     lens[8] = -jx
     lens[9] = -jy
     let cam = mul(lens, view(core.V3 {}, fwd, core.v3(0.0, 1.0, 0.0)))
@@ -375,13 +387,25 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     let draw: [bool; 4] = [false; 4]
     for i in 0..q.shadows.to_u64() {
         let m = u.lab.maps[i]
-        // Far maps change slowly, so they take turns: never more than two in a frame.
-        let due = i == 0 || (i == 1 && n % 2 == 1) || (i == 2 && n % 4 == 0) || (i == 3 && n % 4 == 2)
-        if deep && m.live && !fresh { continue }
-        if !fresh && m.live && !due && dot(m.z, day.sun) > 0.99985 { continue }
-        u.lab.maps[i] = aim(eye, fwd, day.sun, halves[i], q.shadow_size)
+        if deep && m.live && !fresh { u.lab.maps[i].late = true; continue }
+        let next = aim(eye, fwd, day.sun, halves[i], q.shadow_size)
+        // Far maps change slowly, so they are kept until the view has moved on, the sun has crept half a texel or land in them
+        // has changed, and then take turns: never more than two in a frame. What moves is drawn over them below.
+        if i > 0 && m.live && !fresh {
+            let turned = m.z.sub(day.sun).len()
+            if u.land.shaken.to_f32() * 16.0 < halves[i] * 1.6 + 32.0 || (n + i.to_u32() * 20) % 60 == 0 { u.lab.maps[i].late = true }    // and once a second whatever happens
+            let on = core.v3(dot(m.x, next.middle().sub(m.middle())), dot(m.y, next.middle().sub(m.middle())), 0.0).len()
+            if turned < 0.017 {
+                if !u.lab.maps[i].late && turned < 0.0022 && on < halves[i] * 0.06 { continue }
+                // What somebody digs or builds close by shows at once.
+                if u.land.shaken > 2 && !((i == 1 && n % 2 == 1) || (i == 2 && n % 4 == 0) || (i == 3 && n % 4 == 2)) { continue }
+            }
+        }
+        u.lab.maps[i] = next
         draw[i] = true
     }
+
+    u.land.shaken = NOT_SHAKEN
 
     // ---- the block every shader reads ----
     let half_t = (c.fov * 0.5).tan()
@@ -398,8 +422,8 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     u.lab.put(reach, if clear { 0.7 } else if drowned { 1.0 } else { 0.0 }, mist, u.lab.open)
     u.lab.put(c.clock, if blend { (n % 64).to_f32() } else { 0.0 }, g.day.to_f32(), u.feel.glare())
     u.lab.put_rgb(day.key, omen.eclipse)
-    u.lab.put_rgb(day.up, 0.0)
-    u.lab.put_rgb(day.side, 0.0)
+    u.lab.put_rgb(day.up, keen)
+    u.lab.put_rgb(day.side, keen.log2())
     u.lab.put_rgb(day.down, 0.0)
     u.lab.put_rgb(day.glow, 0.0)
     u.lab.put3(day.star, (g.day % 8).to_f32() / 8.0)
@@ -408,11 +432,12 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     u.lab.put_rgb(u.lab.tint.toward(u.lab.dye, core.clampf(u.lab.fog * 1.3, 0.0, 0.8)).toward(omen.dye, omen.thick), core.clampf(u.lab.fog + omen.thick, 0.0, 1.0))
     u.lab.put_rgb(murk, if clear { 0.030 } else { 0.055 })
     u.lab.put(cover, u.lab.wet, rain, c.clock * 2.2)
+    let size_at = u.lab.data.len()
     u.lab.put(iw.to_f32(), ih.to_f32(), 1.0 / iw.to_f32(), 1.0 / ih.to_f32())
     u.lab.put3(fwd, far + NEAR)
     u.lab.put3(sx.mul(half_t * aspect), far - NEAR)
     u.lab.put3(sy.mul(half_t), 2.0 * far * NEAR)
-    u.lab.put(jx, jy, if blend && !fresh && !resized { 1.0 } else { 0.0 }, q.sharp)
+    u.lab.put(jx, jy, if blend && !fresh && !resized { 1.0 } else { 0.0 }, if q.sharp > 0.0 { std.f32.min(q.sharp + (1.0 - finer) * 0.7, 1.0) } else { 0.0 })
     let lamps = find_lamps(g, others, eye, c)
     for i in 0..8u64 { if i < lamps.len() { u.lab.put3(lamps[i].at, lamps[i].reach) } else { u.lab.put(0.0, 0.0, 0.0, 0.0) } }
     for i in 0..8u64 { if i < lamps.len() { u.lab.put_rgb(lamps[i].c, 0.0) } else { u.lab.put(0.0, 0.0, 0.0, 0.0) } }
@@ -440,32 +465,58 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     Gl.tex(3, SKYLUT, 0)
     Gl.mark(1)
 
-    let (shade, cast) = u.gather(g, others, c, eye, fwd)
+    let (shade, cast, moving) = u.gather(g, others, c, eye, fwd)
     Gl.stream(2, u.geo)
     u.fauna.send()
-    if Gl.surface(SHADOW, q.shadow_size, q.shadow_size, q.shadows.to_i32(), 5) != 0 { for i in 0..q.shadows.to_u64() { draw[i] = true } }
+    // Behind the maps lie two more, of what stands still in the second and third.
+    let maps = q.shadows.to_i32()
+    let kept = if maps > 3 { 2 } else { maps - 1 }
+    if Gl.surface(SHADOW, q.shadow_size, q.shadow_size, maps + kept, 5) != 0 { for i in 0..q.shadows.to_u64() { draw[i] = true } }
+    let loose = u.yard.ships.len() > 0 || g.flow.fallers.len() > 0
     for i in 0..q.shadows.to_u64() {
-        if !draw[i] { continue }
         let k = u.lab.maps[i]
-        Gl.into(-1, -1, SHADOW, i.to_i32())
-        Gl.wipe(0, 1)
-        Gl.mode(0, 1, 1, 0, 1, 0.0)
         let m = k.matrix(k.anchor, false)
-        Gl.use_program(u.lab.depth_t)
-        Gl.mat("vp", m)
-        Gl.vec("base", k.anchor.x, k.anchor.y, k.anchor.z, if i >= 2 { 1.0 } else { 0.0 })
-        u.land.cast(k.matrix(core.V3 {}, false), k.half * 1.6 + SPAN)
-        u.yard.sail(g, false)
-        u.falls(g, eye)
-        if i < 3 {
+        let layer = i.to_i32()
+        let split = layer > 0 && layer <= kept
+        let still = if split { maps + layer - 1 } else { layer }
+        if draw[i] {
+            Gl.into(-1, -1, SHADOW, still)
+            Gl.wipe(0, 1)
+            Gl.mode(0, 1, 1, 0, 1, 0.0)
+            Gl.use_program(u.lab.depth_t)
+            Gl.mat("vp", m)
+            Gl.vec("base", k.anchor.x, k.anchor.y, k.anchor.z, if i >= 2 { 1.0 } else { 0.0 })
+            u.land.cast(k.matrix(core.V3 {}, false), k.half * 1.6 + SPAN)
+            if !loose || !split { u.yard.sail(g, false); u.falls(g, eye) }
+            if i < 3 {
+                Gl.use_program(u.lab.depth_b)
+                Gl.mat("vp", m)
+                Gl.vec("base", k.anchor.x, k.anchor.y, k.anchor.z, 0.0)
+                u.yard.track(g.w, u.vp, eye, k.half + 16.0, true)
+                u.shop.draw_still(g.w, u.vp, eye, k.half + 16.0, true)
+            }
+        }
+        if i >= 3 { continue }
+        if split {
+            // What moves goes on top of a copy, as often as the map used to be drawn whole.
+            let peopled = loose || moving > 0 || u.fauna.within(i)
+            if !draw[i] && !((peopled || k.peopled) && (if i == 1 { n % 2 == 1 } else { n % 4 == 0 })) { continue }
+            u.lab.maps[i].peopled = peopled
+            Gl.copy_layer(SHADOW, still, layer)
+            Gl.mode(0, 1, 1, 0, 1, 0.0)
+            if loose {
+                Gl.use_program(u.lab.depth_t)
+                Gl.mat("vp", m)
+                Gl.vec("base", k.anchor.x, k.anchor.y, k.anchor.z, if i >= 2 { 1.0 } else { 0.0 })
+                u.yard.sail(g, false)
+                u.falls(g, eye)
+            }
             Gl.use_program(u.lab.depth_b)
             Gl.mat("vp", m)
             Gl.vec("base", k.anchor.x, k.anchor.y, k.anchor.z, 0.0)
-            u.yard.track(g.w, u.vp, eye, k.half + 16.0, true)
-            u.shop.draw_still(g.w, u.vp, eye, k.half + 16.0, true)
-            if cast > 0 { Gl.again(0, cast.to_u32()) }
-            u.fauna.cast(u.lab, i, m, k.anchor)
         }
+        if cast > 0 { Gl.again(0, cast.to_u32()) }
+        u.fauna.cast(u.lab, i, m, k.anchor)
     }
     Gl.tex(1, SHADOW, 0)
     Gl.tex(11, SHADOW, 1)
@@ -603,7 +654,7 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     let done = WHOLE
     if blend {
         let flip = 1 - u.lab.flip
-        for s in [PAST, PAST + 1] { let _ = Gl.surface(s, iw, ih, 0, 0) }
+        for s in [PAST, PAST + 1] { let _ = Gl.surface(s, w, h, 0, 0) }
         Gl.into(PAST + flip, -1, -1, 0)
         Gl.tex(5, WHOLE, 0)
         Gl.tex(12, PAST + u.lab.flip, 0)
@@ -612,6 +663,12 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
         u.lab.flip = flip
         done = PAST + flip
         Gl.mark(11)
+        // From here on the picture has the window's own size.
+        if iw != w || ih != h {
+            let size: [f32; 4] = [w.to_f32(), h.to_f32(), 1.0 / w.to_f32(), 1.0 / h.to_f32()]
+            for k in 0..4u64 { u.lab.data[size_at + k] = size[k] }
+            Gl.shared(u.lab.data)
+        }
     }
     let levels = q.bloom.to_i32()
     Gl.use_program(u.lab.down)
@@ -665,7 +722,7 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
         Gl.fullscreen()
         Gl.mark(15)
     }
-    u.lab.settle(steady, eye, iw, ih, c.clock)
+    u.lab.settle(steady, eye, tw, th, c.clock)
 }
 
 /// Remembers this frame for the next.

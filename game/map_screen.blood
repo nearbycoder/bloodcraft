@@ -17,6 +17,7 @@ fn MapBook.unroll(mut b: MapBook, c: core.Client) {
     b.layer = if b.under { CAVES } else { SURFACE }
     if b.layer != was { b.k = if b.under { 6.0 } else { 2.0 } }
     b.picked = 0
+    b.spot = .None
     b.naming = .None
     b.scroll = 0
     b.drag = false
@@ -60,7 +61,7 @@ pub fn MapBook.steer(mut b: MapBook, mut c: core.Client, mut f: Face, keys: [u8]
     // The cross leaves at once, and what was written so far is the name.
     if crossed { if b.chosen(c) is .Some(i) { let key = c.marks[i].key.clone(); b.rename(mut c, key) }; b.naming = .None; b.picked = 0; b.want = .Some(.Play); return }
     if b.naming.is_some() { if hits[41] == 1 { b.naming = .None }; return }
-    if hits[41] == 1 && b.picked != 0 { b.picked = 0; return }
+    if hits[41] == 1 && (b.picked != 0 || b.spot.is_some()) { b.picked = 0; b.spot = .None; return }
     if hits[41] == 1 || hits[16] == 1 { b.want = .Some(.Play) }
     if hits[76] == 1 { if b.chosen(c) is .Some(i) { if c.marks[i].mine { let _ = c.ask("waypoint remove ${c.marks[i].key}"); b.picked = 0 } } }
     let step = 60.0 / b.k
@@ -168,7 +169,17 @@ fn MapBook.big(mut b: MapBook, mut u: Ui, mut c: core.Client, mut f: Face, allow
         let (x, y) = l.at(d.p.x, d.p.z)
         if hover(f, x - 7.0 * s, y - 7.0 * s, 14.0 * s, 14.0 * s) { tip = .Some((x, y, c.names.lookup(d.id) ?? "someone")) }
     }
-    if dropped { b.picked = hit; b.naming = .None }
+    if dropped {
+        b.picked = hit
+        b.naming = .None
+        // Bare land: offer to go there. Clicking the same spot again goes.
+        let was = std.mem.replace(mut b.spot, .None)
+        if hit == 0 && c.may_leap() {
+            let (x, z) = l.back(f.mx, f.my)
+            let again = if was is .Some((px, pz)) { let (sx, sy) = l.at(px, pz); (sx - f.mx).abs() + (sy - f.my).abs() < near * 1.5 } else { false }
+            if again { b.leap(mut c, x, z) } else if !core.past_edge(x, z) && core.realm_of(x.floor().to_i32()) == realm { b.spot = .Some((x, z)) }
+        }
+    }
     if b.alt && !over {
         let (x, z) = l.back(f.mx, f.my)
         let gx = x.floor().to_i32()
@@ -188,9 +199,29 @@ fn MapBook.big(mut b: MapBook, mut u: Ui, mut c: core.Client, mut f: Face, allow
         u.text(tx + 11.0 * s, ty + 8.6 * s, t, 9.0, u.look.words, 1.0)
     }
     b.panes.clear()
+    if b.spot is .Some((px, pz)) {
+        let (x, y) = l.at(px, pz)
+        if core.realm_of(px.floor().to_i32()) != realm || !c.may_leap() { b.spot = .None } else {
+            u.ring(x, y, 6.0 * s, 2.0 * s, 1.0, u.look.ring, 1.0)
+            let w = std.f32.max(u.text_width("Go here", 9.5) + 34.0 * s, 96.0 * s)
+            let h = u.line(30.0)
+            let bx = core.clampf(x - w * 0.5, 8.0 * s, u.w - w - 8.0 * s)
+            let by = if y > u.h * 0.5 { y - h - 18.0 * s } else { y + 14.0 * s }
+            b.lay(mut u, bx - 4.0 * s, by - 4.0 * s, w + 8.0 * s, h + 8.0 * s)
+            if u.button(mut b.desk, "leap", bx, by, w, h, "Go here", .Ember) { b.leap(mut c, px, pz) }
+        }
+    }
     b.bar(mut u, c, f, l, realm)
     b.book(mut u, mut c)
     f.click = false
+}
+
+/// Asks to be somewhere at once, and leaves the map. The server says whether that is allowed.
+fn MapBook.leap(mut b: MapBook, mut c: core.Client, x: f32, z: f32) {
+    let _ = c.ask("goto ${x.floor().to_i32()} ${z.floor().to_i32()}")
+    b.spot = .None
+    b.picked = 0
+    b.want = .Some(.Play)
 }
 
 /// A pane that lies on the map.
@@ -271,7 +302,10 @@ fn MapBook.book(mut b: MapBook, mut u: Ui, mut c: core.Client) needs { std.sys.F
     if b.chosen(c) is .Some(i) {
         let m = c.marks[i]
         let mine = m.mine
-        let h = (if mine { 246.0 } else { 74.0 }) * s
+        // One more row for whoever may be there at once.
+        let leaps = c.may_leap()
+        let h = (if mine { 246.0 } else { 74.0 }) * s + (if leaps { u.line(28.0) + 10.0 * s } else { 0.0 })
+        if leaps && u.button(mut b.desk, "there", x + 10.0 * s, y + h - u.line(28.0) - 10.0 * s, w - 20.0 * s, u.line(28.0), "Go there", .Ember) { b.leap(mut c, m.p.x, m.p.z); return }
         b.lay(mut u, x, y, w, h)
         emblem(mut u, m.icon, x + 22.0 * s, y + 23.0 * s, 9.0 * s, m.color, 1.0)
         u.text(x + 44.0 * s, y + 12.0 * s, u.fit(m.title(), 10.0, w - 54.0 * s), 10.0, u.look.words, 1.0)
@@ -315,7 +349,7 @@ fn MapBook.book(mut b: MapBook, mut u: Ui, mut c: core.Client) needs { std.sys.F
             let half = (iw - 6.0 * s) / 2.0
             if u.tick(mut b.desk, "share", ix + 2.0 * s, y + 164.0 * s, "Shared", mut shared) { let _ = c.ask("waypoint ${if shared { "share" } else { "unshare" }} $key") }
             if u.tick(mut b.desk, "lit", ix + half + 6.0 * s, y + 164.0 * s, "Beacon", mut lit) { let _ = c.ask("waypoint ${if lit { "show" } else { "hide" }} $key") }
-            if u.button(mut b.desk, "look", ix, y + 196.0 * s, half, 28.0 * s, "Go to it", .Plain) { b.follow = false; b.x = m.p.x; b.z = m.p.z }
+            if u.button(mut b.desk, "look", ix, y + 196.0 * s, half, 28.0 * s, "Show it", .Plain) { b.follow = false; b.x = m.p.x; b.z = m.p.z }
             if u.button(mut b.desk, "remove", ix + half + 6.0 * s, y + 196.0 * s, half, 28.0 * s, "Remove", .Danger) { let _ = c.ask("waypoint remove $key"); b.picked = 0; b.naming = .None }
         }
         y += h + 10.0 * s

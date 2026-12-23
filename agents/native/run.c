@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <pthread.h>
 #include <signal.h>
@@ -24,6 +25,8 @@ extern char **environ;
 typedef const uint8_t *B;
 static int text(char *to, size_t room, B s, size_t n) { if (n >= room || memchr(s, 0, n)) { *to = 0; return -1; } memcpy(to, s, n); to[n] = 0; return 0; }
 
+size_t ha_path(char *to, size_t room); void ha_look(void); // find.c
+enum { ROOM = 32768 };
 // Where a program is: as given if it has a slash, or else the first of that name in `path`.
 static void find(char *to, size_t room, const char *name, const char *path) {
   snprintf(to, room, "%s", name); if (strchr(name, '/') || !path) return;
@@ -47,11 +50,21 @@ int32_t ha_start(B dir, size_t dn, B args, size_t an, B env, size_t en, B log, s
   // the driver hangs on it, or on a lock another thread held. So everything is made ready first, and the child
   // borrows our memory and does nothing but system calls until it is somebody else.
   size_t have = 0; while (environ[have]) have++;
-  char **with = malloc((have + (size_t)m + 1) * sizeof *with), found[8300]; size_t w = 0; const char *path = getenv("PATH");
-  int from = open(i[0] ? i : "/dev/null", O_RDONLY | O_CLOEXEC); if (!with || from < 0) { free(with); if (from >= 0) close(from); close(out); free(a); free(q); return -1; }
-  for (size_t k = 0; k < have; k++) { int ours = 0; for (int o = 0; o < m; o++) { size_t z = strcspn(e[o], "="); if (z && !strncmp(e[o], environ[k], z) && environ[k][z] == '=') ours = 1; } if (!ours) with[w++] = environ[k]; }
-  for (int o = 0; o < m; o++) if (strchr(e[o], '=') && e[o][0] != '=') { with[w++] = e[o]; if (!strncmp(e[o], "PATH=", 5)) path = e[o] + 5; } with[w] = NULL;
-  find(found, sizeof found, n ? v[0] : "", path);
+  char **with = malloc((have + (size_t)m + 2) * sizeof *with), found[8300], *paths = malloc(ROOM + 4200), *path = NULL; size_t w = 0;
+  int from = open(i[0] ? i : "/dev/null", O_RDONLY | O_CLOEXEC); if (!with || !paths || from < 0) { free(with); free(paths); if (from >= 0) close(from); close(out); free(a); free(q); return -1; }
+  for (int o = 0; o < m; o++) if (!strncmp(e[o], "PATH=", 5)) path = e[o] + 5;
+  if (path) find(found, sizeof found, n ? v[0] : "", path);
+  else {
+    // It is found by the list in find.c and gets that list as its PATH: many are scripts that look for `node` themselves. The
+    // one beside it is the one it was installed with.
+    char *all = paths + 4200, node[8300]; ha_path(all, ROOM); find(found, sizeof found, n ? v[0] : "", all); path = all; char *cut = strrchr(found, '/');
+    if (cut && cut - found < 4096 && *found == '/') { snprintf(node, sizeof node, "%.*s/node", (int)(cut - found), found); size_t z = (size_t)(cut - found) + 1; if (!strchr(v[0], '/') && !access(node, X_OK)) { path = all - z; memcpy(path, found, z - 1); path[z - 1] = ':'; } }
+    path -= 5; memcpy(path, "PATH=", 5);
+  }
+  for (size_t k = 0; k < have; k++) { int ours = !strncmp(environ[k], "PATH=", 5); for (int o = 0; o < m; o++) { size_t z = strcspn(e[o], "="); if (z && !strncmp(e[o], environ[k], z) && environ[k][z] == '=') ours = 1; } if (!ours) with[w++] = environ[k]; }
+  for (int o = 0; o < m; o++) if (strchr(e[o], '=') && e[o][0] != '=') with[w++] = e[o];
+  if (path >= paths && path < paths + ROOM + 4200) with[w++] = path;
+  with[w] = NULL;
   sigset_t all, old, none; sigfillset(&all); sigemptyset(&none); pthread_sigmask(SIG_SETMASK, &all, &old);    // no handler of ours may run in the child
   pid_t me = getpid();
 #ifdef __APPLE__
@@ -71,7 +84,7 @@ int32_t ha_start(B dir, size_t dn, B args, size_t an, B env, size_t en, B log, s
     dup2(from, 0); dup2(out, 1); dup2(out, 2); port_close_from(3);
     if (chdir(d)) _exit(126); execve(found, v, with); _exit(127);
   }
-  pthread_sigmask(SIG_SETMASK, &old, NULL); close(from); close(out); free(with); free(a); free(q); return p;
+  pthread_sigmask(SIG_SETMASK, &old, NULL); close(from); close(out); free(with); free(paths); free(a); free(q); return p;
 }
 // -1 while it runs, otherwise how it ended: its code, 254 if a signal ended it, 255 if it is not ours.
 int32_t ha_done(int32_t pid) { int s; pid_t r = waitpid(pid, &s, WNOHANG); if (r == 0) return -1; return r < 0 ? 255 : WIFEXITED(s) ? WEXITSTATUS(s) : 254; }
@@ -88,15 +101,41 @@ int32_t ha_secret(B path, size_t pn, B data, size_t n) {
   while (n) { ssize_t r = write(h, data, n); if (r <= 0) { close(h); unlink(t); return 0; } data += r; n -= r; }
   return close(h) == 0 && rename(t, f) == 0;
 }
+// Adds to a file that is there already, and never makes one.
+int32_t ha_note(B path, size_t pn, B data, size_t n) {
+  char f[4096]; struct stat s; if (text(f, sizeof f, path, pn)) return 0; int h = open(f, O_WRONLY | O_APPEND | O_CLOEXEC | O_NOFOLLOW); if (h < 0) return 0;
+  int ok = !fstat(h, &s) && S_ISREG(s.st_mode) && s.st_size < 200000 && write(h, data, n) == (ssize_t)n; close(h); return ok;
+}
 int32_t ha_folder(B path, size_t pn) { char f[4096]; if (text(f, sizeof f, path, pn)) return 0; if (mkdir(f, 0700) && errno != EEXIST) return 0; struct stat s; return !lstat(f, &s) && S_ISDIR(s.st_mode) && !chmod(f, 0700); }
 // Whether a file could be read by anybody but its owner.
 int32_t ha_open_to_others(B path, size_t pn) { char f[4096]; struct stat s; if (text(f, sizeof f, path, pn) || stat(f, &s)) return 0; return (s.st_mode & 077) != 0 || s.st_uid != getuid(); }
+// Where a program is and which one it is, as text that changes when it is replaced; 0 when there is none. `?` in front says
+// that this can't be told, since the file only passes the call on, as a version manager's shims do.
+int32_t ha_which(B name, size_t nn, uint8_t *to, size_t room) {
+  char f[4096], t[8300], real[PATH_MAX], *paths = malloc(ROOM); *t = 0; if (!paths) return 0;
+  if (!text(f, sizeof f, name, nn) && *f) { ha_path(paths, ROOM); find(t, sizeof t, f, paths); }
+  free(paths); struct stat s; if (!*t || !realpath(t, real) || stat(real, &s) || !S_ISREG(s.st_mode) || access(real, X_OK)) { if (*t && !strchr(f, '/')) ha_look(); return 0; }
+  const char *b = strrchr(f, '/'); b = b ? b + 1 : f; int far = strstr(t, "/shims/") || !strstr(real, b);
+#ifdef __APPLE__
+  long long c = (long long)s.st_ctimespec.tv_sec * 1000000000 + s.st_ctimespec.tv_nsec, d = (long long)s.st_mtimespec.tv_sec * 1000000000 + s.st_mtimespec.tv_nsec;
+#else
+  long long c = (long long)s.st_ctim.tv_sec * 1000000000 + s.st_ctim.tv_nsec, d = (long long)s.st_mtim.tv_sec * 1000000000 + s.st_mtim.tv_nsec;
+#endif
+  // npm gives every file the same old time, so when it was put there counts too.
+  int k = snprintf((char *)to, room, "%s%s %lld %lld %lld", far ? "?" : "", t, (long long)s.st_size, d, c); return k > 0 && k < (int)room ? k : 0;
+}
 // Whether a program can be found and run.
-int32_t ha_have(B name, size_t nn) {
-  char f[4096], t[8300]; if (text(f, sizeof f, name, nn) || !f[0]) return 0; if (strchr(f, '/')) return access(f, X_OK) == 0;
-  const char *p = getenv("PATH"); if (!p) return 0;
-  while (*p) { size_t k = strcspn(p, ":"); if (k && k < 4096) { snprintf(t, sizeof t, "%.*s/%s", (int)k, p, f); struct stat s; if (!stat(t, &s) && S_ISREG(s.st_mode) && !access(t, X_OK)) return 1; } p += k; if (*p) p++; }
-  return 0;
+int32_t ha_here(B name, size_t nn) {
+  char f[4096], t[8300], *paths; if (text(f, sizeof f, name, nn) || !f[0]) return 0; if (strchr(f, '/')) return access(f, X_OK) == 0;
+  if (!(paths = malloc(ROOM))) return 0;
+  ha_path(paths, ROOM); find(t, sizeof t, f, paths); free(paths); return *t != 0;
+}
+// The same, and one that isn't there may be in a folder only the login shell knows, so that gets asked.
+int32_t ha_have(B name, size_t nn) { int r = ha_here(name, nn); if (!r && !memchr(name, '/', nn)) ha_look(); return r; }
+// Whether something on this computer listens on a port.
+int32_t ha_listens(uint32_t port) {
+  struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)}; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); int s = socket(AF_INET, SOCK_STREAM, 0); if (s < 0) return 0;
+  int r = !connect(s, (struct sockaddr *)&a, sizeof a); close(s); return r;
 }
 int32_t ha_alone(void) { return getppid() == 1; }
 static void sockets(void) {}

@@ -102,6 +102,8 @@ When nothing at all has come down the line for eight seconds, or it breaks, `gam
 
 ## Try it
 
-`--netbench` measures 32 players with 200 creatures; `core/netsim.blood` is the same in tests. `bloodcraft --bot 8 --join 127.0.0.1` sends eight wandering players with no window into a real server and prints how they fare every five seconds.
+`--netbench` measures 32 players with 200 creatures; `core/netsim.blood` is the same in tests. `bloodcraft --bot 8 --join 127.0.0.1` sends eight wandering players with no window into a real server and prints how they fare every five seconds; `tools/crowd.py` starts the server too and says what it cost.
+
+People in a crowd are told of each other in turns (`thin` in `core/scene.blood`; the client works out the same, to know how long a glide takes). A line on a relay gets a share of what the relay carries, and `Server.hold_back` leaves out what will be said again anyway once a fifth of a second's worth waits for it. A server with no time for everything does without far creatures first and slows the world last (`core/thrift.blood`); the steps people took are always carried out, also those from while it stood still (`Server.owe`).
 
 `tools/x net` plays all of this over real sockets on 127.0.0.1 and counts what is left open.

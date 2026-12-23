@@ -1,0 +1,249 @@
+/// The performance test for players: Settings, Display, "Performance test", or `bloodcraft --bench` in a terminal. It opens a
+/// world of its own, which is never kept, looks around, digs and flies for about a minute with the player's own screen and
+/// settings, and then says how it went. Copy puts everything on the clipboard as plain text, with no names or places in it.
+/// The page is in speed_page.blood. The other ruler, for comparing builds, is bench.blood.
+namespace game
+
+pub const TRIAL_SEED: u32 = 2026
+/// Goes up when what is done or how it is counted changes, so that old results aren't compared with new ones.
+const TRIAL_EDITION: u32 = 1
+
+/// What it does, one after the other, and for how many seconds.
+@derive(Copy, Eq) pub enum Stretch { Opening, Looking, Free, Small, Marks, Digging, Flying }
+const LEGS: [(Stretch, str, f32); 7] = [(.Opening, "Opening a world", 20.0), (.Looking, "Looking around", 10.0), (.Free, "As fast as it can", 3.5), (.Small, "The same, drawn half as wide", 2.5), (.Marks, "Asking the graphics chip", 2.0), (.Digging, "Digging", 9.0), (.Flying, "Flying", 20.0)]
+/// Seconds after a change of size or pace that say nothing.
+const SETTLE: f32 = 0.6
+
+pub struct SpeedTest {
+    /// The world open now is the test's own.
+    pub on: bool = false
+    /// It is over and the page is up.
+    pub page: bool = false
+    /// Started from a terminal: closing the page ends the program.
+    pub terminal: bool = false
+    /// 1 is the usual length; a scripted player hurries.
+    pub pace: f32 = 1.0
+    pub desk: Desk
+    at: u64 = 0
+    /// Seconds into this leg, and into the whole.
+    t: f32 = 0.0
+    clicked: u64 = 0
+    walks: u64 = 0
+    whole: u64 = 0
+    turns: Vec<Vec<Turn>> = []
+    /// Seconds the window was not in front.
+    aside: f32 = 0.0
+    /// The coarsest and the finest it was drawn.
+    least: f32 = 9.0
+    finest: f32 = 0.0
+    marks: Vec<(str, Vec<f32>)> = []
+    clocked: bool = true
+    stopped: bool = false
+    lifted: f32 = 0.0
+    pub report: str = ""
+    rows: Vec<SpeedRow> = []
+    facts: Vec<str> = []
+    /// What it asks of the main loop when the page is done with.
+    pub wish: SpeedWish = .None
+}
+
+@derive(Copy, Eq) pub enum SpeedWish { None, Again, Leave }
+/// One line of the page.
+struct SpeedRow { name: str, fps: str, usual: str, slow: str, worst: str }
+
+pub fn SpeedTest.new() -> SpeedTest { SpeedTest { desk: Desk.new() } }
+
+/// A world nobody keeps, without doors or plugins, whatever the player's worlds are.
+pub fn trial_plan() -> Plan { Plan { card: Card { slug: "", title: "Performance test", seed: TRIAL_SEED, creative: true, fresh: true }, solo: true, trial: true } }
+
+/// The player asked for it just now.
+pub fn SpeedTest.begin(mut t: SpeedTest) {
+    t.on = true
+    t.page = false
+    t.at = 0
+    t.t = 0.0
+    t.clicked = std.perf.now_ns()
+    t.walks = 0
+    t.whole = 0
+    t.turns = [[] for _l in 0..LEGS.len()]
+    t.aside = 0.0
+    t.least = 9.0
+    t.finest = 0.0
+    t.marks = []
+    t.stopped = false
+    t.lifted = 0.0
+    t.wish = .None
+}
+
+pub fn SpeedTest.leg(t: SpeedTest) -> Stretch { LEGS[t.at].0 }
+/// Whether a test is being played, and not only its page shown.
+pub fn SpeedTest.playing(t: SpeedTest) -> bool { t.on && !t.page }
+/// Pictures come as fast as they are made: no waiting for the screen, no limit.
+pub fn SpeedTest.free(t: SpeedTest) -> bool { t.playing() && t.leg() is .Free | .Small | .Marks }
+/// How finely to draw, against what is set.
+pub fn SpeedTest.fine(t: SpeedTest) -> f32 { if t.playing() && t.leg() is .Small { 0.5 } else { 1.0 } }
+
+/// Takes the keys and the pointer for itself: a test is the same for everybody, and nothing of it reaches the world.
+pub fn SpeedTest.take(mut t: SpeedTest, keys: [u8], mut hits: Vec<u8>, mut m: [f32], dt: f32) needs { Win } {
+    t.desk.begin(keys, hits, m, "", dt)
+    if t.playing() && hits[KEY_ESC] == 1 { t.stopped = true }
+    if t.page && hits[KEY_ESC] == 1 { t.wish = .Leave }
+    hits = Vec.zeroed_u8(512)
+    for i in 0..7u64 { if i != 3 && i != 4 { m[i] = 0.0 } }
+}
+
+/// Holds the controls for this frame.
+pub fn SpeedTest.drive(mut t: SpeedTest, mut c: core.Client, mut input: core.Input, dt: f32) {
+    if !t.on { return }
+    input = core.Input {}
+    if !c.joined || t.page { return }
+    t.lifted -= dt
+    match t.leg() {
+        .Opening | .Free | .Small | .Marks => c.g.p.pitch = -0.12
+        .Looking => { c.g.p.pitch = -0.12; c.g.p.yaw += dt * 0.7 }
+        .Digging => {
+            // Down and forward through the hill, and never twice at the same block.
+            c.g.p.pitch = -0.62
+            c.g.p.yaw = 0.8 + (t.t * 0.7).sin() * 0.5
+            input.mine = true
+            input.hit = (t.t * 8.0).to_i32() != ((t.t - dt) * 8.0).to_i32()
+            input.fwd = 1.0
+        }
+        .Flying => {
+            c.g.p.yaw = 0.8 + (t.t * 0.35).sin() * 0.35
+            c.g.p.pitch = -0.30
+            if !c.g.p.flying && t.lifted <= 0.0 { input.lift = true; t.lifted = 0.4 }
+            input.fwd = 1.0
+            input.sprint = true
+            input.jump = c.g.p.body.p.y < 122.0
+        }
+    }
+}
+
+/// Counts the turn that just ended and goes on to the next leg when it is time. `ready` says the ground nearby is drawn, `full` that
+/// everything in range is. True on the frame the test is over.
+pub fn SpeedTest.turn(mut t: SpeedTest, last: Turn, dt: f32, ready: bool, full: bool, front: bool, scale: f32) -> bool needs { Gl } {
+    if !t.playing() { return false }
+    let now = std.perf.now_ns()
+    t.t += dt
+    let (leg, _name, secs) = LEGS[t.at]
+    let settling = leg is .Free | .Small | .Marks && t.t < SETTLE * t.pace
+    if last.ns > 0 && !settling { t.turns[t.at].push(last) }
+    if !front { t.aside += dt }
+    if !(leg is .Small) { t.least = std.f32.min(t.least, scale); t.finest = std.f32.max(t.finest, scale) }
+    if t.walks == 0 && ready { t.walks = now - t.clicked }
+    if t.whole == 0 && full && t.walks != 0 { t.whole = now - t.clicked }
+    let over = t.t >= secs * t.pace
+    if leg is .Opening { over = over || t.whole != 0 && t.t > 2.0 * t.pace }
+    if t.stopped { return true }
+    if !over { return false }
+    // What the chip needed for each part of the last three seconds or so.
+    if t.clocked && leg is .Looking | .Flying || leg is .Marks {
+        let v: Vec<f32> = Vec.filled<f32>(48, -1.0)
+        if Gl.times(mut v) > 0 { t.marks.push((if leg is .Flying { "flying" } else { "looking" }, v)) }
+    }
+    t.at += 1
+    t.t = 0.0
+    if t.at >= LEGS.len() { return true }
+    if t.leg() is .Looking { t.clocked = Gl.clocked() != 0; if t.clocked { Gl.timing(1) } }
+    // A chip with a clock of its own has said it all.
+    if t.leg() is .Marks { if t.clocked { t.at += 1 } else { Gl.timing(2) } }
+    if t.leg() is .Digging && !t.clocked { Gl.timing(0) }
+    false
+}
+
+/// Which leg and how far along the whole is, 0 to 1.
+fn SpeedTest.way(t: SpeedTest) -> (str, f32) {
+    let (all, done) = (0.0f32, 0.0f32)
+    for i in 0..LEGS.len() { let (_l, _n, s) = LEGS[i]; all += s; if i < t.at { done += s } else if i == t.at { done += std.f32.min(t.t / t.pace, s) } }
+    (LEGS[t.at].1.clone(), done / all)
+}
+
+// ---- what is said about it ----
+
+fn fps_of(v: Vec<Turn>) -> f32 { let ns: u64 = 0; for t in v { ns += t.ns }; if ns == 0 { 0.0 } else { (v.len().to_f64() * 1000000000.0 / ns.to_f64()).to_f32() } }
+fn rate_words(f: f32) -> str { if f < 9.95 { "${(f * 10.0).round() / 10.0}" } else { "${f.round().to_i32()}" } }
+fn secs_words(ns: u64) -> str { if ns == 0 { "never" } else { "${ns / 1000000000}.${ns / 10000000 % 100 / 10}${ns / 10000000 % 10} s" } }
+
+/// What the legs say about what holds the speed back.
+fn SpeedTest.brake(t: SpeedTest) -> str {
+    let (free, small) = (fps_of(t.turns[2]), fps_of(t.turns[3]))
+    if free <= 0.0 || small <= 0.0 { return "" }
+    let work = [q.work() for q in t.turns[2]]
+    let mine = part_of(mut work, 500).to_f32() / 1000000.0
+    if small > free * 1.35 { return "The graphics chip sets the pace: fewer pixels make it faster." }
+    if mine > 700.0 / free { return "The processor sets the pace, not the number of pixels." }
+    "Neither fewer pixels nor less work for the processor would change much: it waits for something else."
+}
+
+/// Makes the page's table and the text. `about` are lines about the computer and the settings.
+pub fn SpeedTest.sum_up(mut t: SpeedTest, about: Vec<str>, hz: f32) {
+    t.page = true
+    t.rows = []
+    t.facts = about.clone()
+    let out: Vec<str> = ["Bloodcraft performance test, edition $TRIAL_EDITION${if t.stopped { ", stopped early" } else { "" }}"]
+    for l in about { out.push(l.clone()) }
+    if t.aside > 0.5 { out.push("another window was in front for ${t.aside.round().to_i32()} s, which slows it down") }
+    out.push("opening: walking after ${secs_words(t.walks)}, all the land there after ${secs_words(t.whole)}")
+    let every = 1000.0 / std.f32.max(if hz > 1.0 { hz } else { 60.0 }, 1.0)
+    for i in 0..LEGS.len() {
+        let v = t.turns[i]
+        let (leg, name, _s) = LEGS[i]
+        if v.len() < 3 || leg is .Marks { continue }
+        let all = [q.ns for q in v]
+        let late = all.filter { n => n.to_f32() / 1000000.0 > every * 1.5 }.len()
+        let work = [q.work() for q in v]
+        let w = slowest(v)
+        out.push("${small_letters(name)}: ${rate_words(fps_of(v))} pictures a second; a picture usually ${ms1(part_of(mut all, 500))} ms, 1 in 100 over ${ms1(part_of(mut all, 990))}, worst ${ms1(w.ns)}; $late of ${v.len()} late")
+        out.push("  main thread usually ${ms1(part_of(mut work, 500))} ms, 1 in 100 over ${ms1(part_of(mut work, 990))}, worst ${ms1(part_of(mut work, 1000))}")
+        let parts: Vec<(u64, u64)> = []
+        for k in 0..LAPS.len() { if k != ALL_OF_IT && k != CHIP && k != SHOW { let own = [q.cpu[k] for q in v]; parts.push((part_of(mut own, 500), k)) } }
+        parts.sort()
+        parts.reverse()
+        out.push("  of that ${std.text.join(["${LAP_WORDS[k].clone()} ${ms1(n)}" for (n, k) in parts if n >= 50000], ", ")}")
+        out.push("  sent: ${sent_words(v)}")
+        out.push("  the worst one: ${w.cause()}")
+        if !(leg is .Free | .Small) { t.rows.push(SpeedRow { name: name.clone(), fps: rate_words(fps_of(v)), usual: ms1(part_of(mut all, 500)), slow: ms1(part_of(mut all, 990)), worst: ms1(w.ns) }) }
+    }
+    for (when, v) in t.marks {
+        let parts: Vec<str> = []
+        for i in 1..PASSES.len() { if i * 2 < v.len() && v[i * 2] >= 0.03 { parts.push("${PASSES[i]} ${hundredths(v[i * 2])}") } }
+        out.push("graphics chip, $when${if t.clocked { "" } else { ", waiting for it after each part, so more than it needs in play" }}: ${hundredths(v[0])} ms a picture: ${std.text.join(parts, ", ")}")
+    }
+    let b = t.brake()
+    if b.len() > 0 { out.push(b) }
+    out.push("memory ${(std.perf.rss_bytes() ?? 0) / 1048576} MB")
+    t.report = std.text.join(out, "\n")
+}
+
+/// The computer, its screen and the settings, a fact to a line. No names of people, places on the disk or screens.
+fn trial_facts(mut set: Settings, g: Gfx, w: i32, h: i32, scale: (f32, f32), radius: i32) -> Vec<str> needs { Fast, Gl, Win } {
+    let b: Vec<u8> = Vec.zeroed_u8(1200)
+    let n = Fast.machine(mut b)
+    let q = pairs(std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()]))
+    let of = Map<str, str>.new()
+    for (k, v) in q { of.insert(k.clone(), v.clone()) }
+    let get = [of.lookup(k) ?? "" for k in ["system", "model", "chip", "cores", "memory", "power"]]
+    let out: Vec<str> = []
+    if Win.phone() > 0 {
+        let p = Win.facts(mut b)
+        for (k, v) in pairs(std.text.from_utf8_lossy(b.view_of()[0..p.to_u64()])) { if k == "phone" || k == "drawing" || k == "heat" { out.push("$k: $v") } }
+        out.push("cores ${get[3]}, ${get[4]} GB, ${get[5]}")
+    } else {
+        let name: Vec<str> = [s.clone() for s in [get[0].clone(), get[1].clone(), get[2].clone(), "${get[3]} cores", "${get[4]} GB", if get[5] == "battery" { "on battery" } else { get[5].clone() }] if s.len() > 0]
+        out.push("computer: ${std.text.join(name, ", ")}")
+        let r = Fast.renderer(mut b)
+        out.push("graphics: ${std.text.from_utf8_lossy(b.view_of()[0..r.to_u64()])}")
+    }
+    set.screen.look()
+    let own = set.screen.on().modes
+    let r = set.screen.real
+    let seat = if Win.phone() > 0 { "" } else if r[0] == 0 { ", in a window" } else { ", filling the screen" }
+    out.push("screen: ${if own.len() > 0 { "${own[0].w}x${own[0].h}, " } else { "" }}${if r[4] > 0 { hz_text(r[4]) } else { "rate not told" }}; window ${w}x$h at ${r[6]}% density$seat")
+    let (lo, hi) = scale
+    let (dw, dh) = ((w.to_f32() * hi).round().to_i32(), (h.to_f32() * hi).round().to_i32())
+    out.push("drawn: ${dw}x$dh, ${(dw.to_f32() * dh.to_f32() / 100000.0).round() / 10.0} million pixels, ${(hi * 100.0).round().to_i32()}% of the window${if lo < hi - 0.01 { ", down to ${(lo * 100.0).round().to_i32()}% when it got slow" } else { "" }}")
+    out.push("settings: ${g.name}${if g.pure() { "" } else { " with changes" }}, seeing ${radius * 16} blocks, textures ${set.art}, v-sync ${SYNCS[set.screen.sync]}, limit ${if set.screen.limit == 0 { "off" } else { "${set.screen.limit}" }}, ${if set.screen.hold > 0 { "${if set.screen.hold == HOLD_SCREEN { "automatic size, " } else { "" }}holding ${set.screen.aim()} a second" } else { "fixed size" }}, view ${set.fov.round().to_i32()} degrees, interface ${(set.scale * 100.0).round().to_i32()}%")
+    for l in land_calls().lines() { out.push(l.clone()) }
+    out
+}

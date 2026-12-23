@@ -53,3 +53,5 @@ void hs_turn(const uint8_t *s, size_t sn) {
 void hs_sum(const uint8_t *s, size_t sn) { if (on > 0) dprintf(2, "%.*s: %lld turns, %lld slow, the longest %lld ms at %s\n", (int)sn, (const char *)s, (long long)turns, (long long)slow, (long long)worst / 1000000, worst_at); }
 // The longest a player heard nothing at all, and nothing new, and how often they had to get back in.
 void hs_silence(float any, float news, int32_t back) { if (on > 0) dprintf(2, "line: the longest silence %.2f s, the longest without news %.2f s, came back %d times\n", any, news, back); }
+// How long this thread has worked, in nanoseconds.
+int64_t hs_worked(void) { return at(CLOCK_THREAD_CPUTIME_ID); }

@@ -1,0 +1,175 @@
+/// Fast flight. A flier in creative who keeps sprinting gathers speed, up to what they set for
+/// themselves and the world's `flight_speed` allows, and stops within a few steps. Server and client run
+/// this same code on the same `Input`, so nobody is faster than the rule and prediction holds.
+///
+/// Land is asked for along the way: `Heading.cost` says which chunk comes first for somebody moving
+/// this fast, for whoever makes, asks for or draws land.
+namespace core
+
+/// Blocks a second: just flying, and as sprinting begins.
+pub const CRUISE: f32 = 13.0
+pub const DASH: f32 = 34.0
+/// What a flier gathers when they never chose, and the most anyone may choose.
+pub const RUSH_USUAL: f32 = 250.0
+pub const RUSH_MOST: f32 = 600.0
+/// Seconds of sprinting before speed gathers, and how it then grows: about threefold each second.
+const RUSH_WAIT: f32 = 0.6
+const RUSH_GROWS: f32 = 1.1
+/// From here on a flier is rushing: the land ahead steers them, and others hear of them more often.
+pub const RUSHING: f32 = 42.0
+/// Nobody climbs or sinks by hand faster than this.
+const RUSH_CLIMB: f32 = 60.0
+/// Trees and the like stand this much higher than the bare ground.
+const CANOPY: i32 = 26
+
+/// A top speed as it travels with each step, four blocks a second to one. 0 is the usual.
+pub fn rush_code(v: f32) -> u8 { (clampf(v, DASH, RUSH_MOST) / 4.0).round().to_u8() }
+
+/// How fast a sprint of `t` seconds may be.
+pub fn rush_at(t: f32, top: f32) -> f32 { if t <= RUSH_WAIT { return DASH.min(top) }; clampf(DASH * ((t - RUSH_WAIT) * RUSH_GROWS).exp(), DASH.min(top), top) }
+
+/// The most this player may fly: their own wish, within the world's rule.
+fn Game.rush_top(g: Game, code: u8) -> f32 {
+    let rule = clampf(g.rule_num("flight_speed"), CRUISE, RUSH_MOST)
+    let own = if code == 0 { RUSH_USUAL } else { clampf(code.to_f32() * 4.0, DASH, RUSH_MOST) }
+    own.min(rule)
+}
+
+/// Speed on the level, or in full when flying.
+@inline fn level_pace(v: V3) -> f32 { (v.x * v.x + v.z * v.z).sqrt() }
+
+pub fn Player.rushes(p: Player) -> bool { p.flying && level_pace(p.body.v) > RUSHING }
+
+/// How steeply to climb (or sink) to pass over what lies ahead, and how fast one may still go. `want`
+/// is the slope the hands ask for. Low rays keep some air under a flier, high ones some above.
+fn whiskers(w: World, r: Registry, b: Body, dx: f32, dz: f32, speed: f32, want: f32) -> (f32, f32) {
+    let look = 6.0 + speed * 0.45
+    // Above the highest block there is nothing to meet.
+    if b.p.y > CH.to_f32() + 2.0 && (want >= 0.0 || b.p.y + want * look > CH.to_f32() + 2.0) { return (want, speed) }
+    let best: f32 = -1.0
+    let slope = want
+    for k in [want, 0.0f32, 0.14, 0.3, -0.14, 0.55, -0.3, 1.0, -0.6, 1.8] {
+        let far = look
+        let n = 1.0 / (1.0 + k * k).sqrt()
+        let d = v3(dx * n, k * n, dz * n)
+        // One low on each side, as wide as a body and a little more, and one over the head.
+        let low: f32 = if k >= 0.0 { -1.4 } else { -0.3 }
+        for (side, y) in [(0.6f32, low), (-0.6f32, low), (0.0f32, b.tall + (if k >= 0.0 { 0.4 } else { 1.2 }))] {
+            if raycast(w, r, b.p.add(v3(-dz * side, y, dx * side)), d, far) is .Some(h) { if h.d < far { far = h.d } }
+        }
+        if far > best + 0.5 { best = far; slope = k }
+        if far >= look { return (k, speed) }
+    }
+    // Walled in: no faster than leaves time to stop.
+    (slope, clampf((best - 1.5) * 4.0, 3.0, speed))
+}
+
+/// Whether a flier may go on where the land isn't made yet. Both sides answer from the seed alone.
+fn Game.over_all(g: Game, p: V3) -> bool {
+    if p.y >= CH.to_f32() { return true }
+    let x = p.x.floor().to_i32()
+    realm_of(x) == 0 && p.y > (height_at(g.w.seed, x, p.z.floor().to_i32()) + CANOPY).to_f32()
+}
+
+/// Stops a flier at the edge of what is made, unless they are well above it. True when they must wait.
+fn Game.waits_for_land(mut g: Game) -> bool {
+    let p = g.p.body.p
+    let q = if g.p.flying { p.add(g.p.body.v.mul(STEP * 1.5)) } else { p }
+    if g.w.has(fi(p.x) >> 4, fi(p.z) >> 4) && g.w.has(fi(q.x) >> 4, fi(q.z) >> 4) { return false }
+    if g.p.flying && g.over_all(q) { return false }
+    // On foot only what is underfoot matters.
+    if !g.p.flying && g.w.has(fi(p.x) >> 4, fi(p.z) >> 4) { return false }
+    g.p.body.v = V3 {}
+    true
+}
+
+// ---- which land first ----
+
+/// Where somebody is, in chunks, and how they move.
+@derive(Copy) pub struct Heading { pub x: f32 = 0.0, pub z: f32 = 0.0, pub cx: i32 = 0, pub cz: i32 = 0, pub speed: f32 = 0.0, pub dx: f32 = 0.0, pub dz: f32 = 0.0, bend: f32 = 0.0 }
+
+pub fn heading_of(p: V3, v: V3) -> Heading {
+    let s = level_pace(v)
+    let h = Heading { x: p.x / 16.0, z: p.z / 16.0, cx: p.x.floor().to_i32() >> 4, cz: p.z.floor().to_i32() >> 4, speed: s }
+    if s > DASH { h.dx = v.x / s; h.dz = v.z / s; h.bend = clampf((s - DASH) / 120.0, 0.0, 0.75) }
+    h
+}
+
+/// A chunk's place in the queue, in squared chunks: smaller comes first. At speed a chunk ahead counts as nearer
+/// than it is, one behind as farther, and one off to the side as it is.
+@inline
+pub fn Heading.cost(h: Heading, cx: i32, cz: i32) -> f32 {
+    let x = cx.to_f32() + 0.5 - h.x
+    let z = cz.to_f32() + 0.5 - h.z
+    let d = x * x + z * z
+    if h.bend <= 0.0 { return d }
+    let on = x * h.dx + z * h.dz
+    let far = d.sqrt() - on * h.bend
+    if far <= 0.0 { 0.0 } else { far * far }
+}
+
+/// Whether a chunk lies behind somebody so fast that it is gone before it could be shown.
+@inline
+pub fn Heading.left(h: Heading, cx: i32, cz: i32) -> bool {
+    if h.speed < 60.0 { return false }
+    let on = (cx.to_f32() + 0.5 - h.x) * h.dx + (cz.to_f32() + 0.5 - h.z) * h.dz
+    on < -2.5
+}
+
+/// Somebody who stops for a moment, or turns, is still about to be fast.
+fn Client.keep_pace(mut c: Client, dt: f32) { let v = level_pace(c.g.p.body.v); c.pace = if v >= c.pace { v } else { v + (c.pace - v) * (-dt * 3.0).exp() } }
+
+/// How far chunks are whole just now, out of the `near` they are at rest.
+pub fn Client.near_for(c: Client, near: i32) -> i32 { near_at(c.pace, near, realm_of(c.g.p.body.p.x.floor().to_i32())) }
+
+pub fn Client.heading(c: Client) -> Heading { heading_of(c.g.p.body.p, c.g.p.body.v) }
+
+/// How far chunks are whole for somebody this fast, given how far they are at rest. What is gone in half a
+/// second is drawn as far land; where there is no far land, whole chunks reach farther.
+pub fn near_at(speed: f32, near: i32, realm: i32) -> i32 {
+    let most: i32 = if realm == 0 { if speed < 60.0 { return near } else if speed < 130.0 { 9 } else if speed < 200.0 { 7 } else { 5 } } else { if speed < 130.0 { return near } else if speed < 200.0 { 16 } else { 12 } }
+    if near > most { most } else { near }
+}
+
+// ---- ground for the server ----
+
+/// Places the server keeps ground at, and how many chunks around each. Around a rushing flier no creature
+/// could live or crop grow, so theirs is a narrow path, made well ahead of them.
+pub fn Server.ground_spots(s: Server) -> Vec<(V3, i32)> {
+    let out: Vec<(V3, i32)> = []
+    let ring = reach_for(s.g.people().len())
+    for q in s.g.seats {
+        let v = q.p.body.v
+        // High over everything there is nothing to meet, and nobody to see it.
+        if q.p.rushes() && q.p.body.p.y > CH.to_f32() + 2.0 && v.y > -2.0 { continue }
+        if q.p.rushes() { let l = v3(v.x, 0.0, v.z); for t in [0.0f32, 0.12, 0.25, 0.4, 0.6] { out.push((q.p.body.p.add(l.mul(t)), 1)) } }
+        else { out.push((q.p.body.p, ring)) }
+    }
+    for p in s.g.warm_points() { out.push((p, ring)) }
+    out
+}
+
+/// With the server in this same process there is nothing to ask and wait for: what was changed in the
+/// chunks wished for is copied from its world, and it notes that we hold them, as if it had sent them.
+fn Client.fetch(mut c: Client, mut s: Server, here: bool) {
+    let i: Option<u64> = if here && !c.looking { s.peer(c.id) } else { .None }
+    let .Some(k) = i else { c.unlocal(); return }
+    if s.peers[k].link >= 0 || !s.peers[k].joined { c.unlocal(); return }
+    c.local = true
+    for (key, build) in std.mem.take(mut c.wish) {
+        if !c.known.contains(key) || build {
+            if s.peers[k].holds.len() > HOLD { break }
+            if s.g.w.edits.get_view(key) is .Some(m) { c.g.w.edits.insert(key, m.to_owned()) } else { let _ = c.g.w.edits.remove(key) }
+            s.peers[k].holds.insert(key, 1)
+            s.peers[k].fresh.push(key)
+            c.known.insert(key, 1)
+        }
+        if build { let (x, z) = key_chunk(key); c.ripe.push((x, z)) }
+    }
+}
+
+/// Back to asking: what was wished for but not fetched is asked for afresh.
+fn Client.unlocal(mut c: Client) {
+    c.local = false
+    for (key, build) in std.mem.take(mut c.wish) { if build { let _ = c.asked.remove(key) } }
+}

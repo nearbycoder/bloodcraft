@@ -90,6 +90,11 @@ void hg_copy_depth(int32_t from, int32_t to) {
   hg_into(-1, -1, to, 0); GLint dst; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dst); hg_into(-1, -1, from, 0);
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)dst); glDepthMask(1); from = banked(from); to = banked(to); glBlitFramebuffer(0, 0, sf[from].w, sf[from].h, 0, 0, sf[to].w, sf[to].h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
 }
+// Copies one layer of an array of depths onto another.
+void hg_copy_layer(int32_t i, int32_t from, int32_t to) {
+  GLint src; hg_into(-1, -1, i, from); glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &src); hg_into(-1, -1, i, to); i = banked(i);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)src); glDepthMask(1); glDisable(GL_SCISSOR_TEST); glBlitFramebuffer(0, 0, sf[i].w, sf[i].h, 0, 0, sf[i].w, sf[i].h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+}
 void hg_wipe(int32_t color, int32_t depth) { glDepthMask(1); glClearColor(0, 0, 0, 0); glClear((color ? GL_COLOR_BUFFER_BIT : 0) | (depth ? GL_DEPTH_BUFFER_BIT : 0)); }
 // Blending: 0 off, 1 over, 2 add, 3 mix by a constant, 4 times the shader's second color plus its first. Depth test: 0 off, 1 nearer, 2 nearer or equal.
 void hg_mode(int32_t blend, int32_t test, int32_t write, int32_t cull, int32_t bias, float k) {
@@ -167,8 +172,26 @@ void hg_skin(uint32_t layer, const uint8_t *d, size_t n) {
 // ---- timing: a mark is the moment the GPU finished everything before it ----
 enum { RING = 5, MARKS = 24, KEEP = 180 };
 static GLuint tq[RING][MARKS]; static uint8_t used[RING][MARKS]; static int ring, timing; static float past[MARKS][KEEP]; static int np[MARKS];
+// 1 asks the chip's own clock, which costs next to nothing. 2 is for chips that have none to ask, as on a Mac: it waits at every
+// mark for the chip to be done and looks at the computer's clock. That slows the game, so only the performance test does it.
 void hg_timing(int32_t on) { timing = on; memset(np, 0, sizeof np); }
+static float ms_now(void) { static struct timespec t0; struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); if (!t0.tv_sec) t0 = t; return (float)((double)(t.tv_sec - t0.tv_sec) * 1e3 + (double)(t.tv_nsec - t0.tv_nsec) / 1e6); }
+static void mark_waiting(int32_t k) {
+  static float from, last; if (k < 0 || k >= MARKS) return;
+  if (k == 0 && last > from) past[0][np[0]++ % KEEP] = last - from;
+  glFinish(); float t = ms_now(); if (k == 0) from = t; else past[k][np[k]++ % KEEP] = t - last;
+  last = t;
+}
+// Whether the chip's clock can be asked and runs. A driver may have the call and always answer 0.
+int32_t hg_clocked(void) {
+  static int ok = -1; if (ok >= 0) return ok; if (!es_timed()) return ok = 0;
+  GLuint q[2]; GLuint64 a = 0, b = 0; glGenQueries(2, q); glQueryCounter(q[0], GL_TIMESTAMP); glFinish(); glQueryCounter(q[1], GL_TIMESTAMP); glFinish();
+  glGetQueryObjectui64v(q[0], GL_QUERY_RESULT, &a); glGetQueryObjectui64v(q[1], GL_QUERY_RESULT, &b); return ok = a && b > a;
+}
+void hg_arena_turn(void); // in arena.c
 void hg_mark(int32_t k) {
+  if (!k && !bank) hg_arena_turn();
+  if (timing == 2 && !bank) { mark_waiting(k); return; }
   if (bank || !timing || !es_timed() || k < 0 || k >= MARKS) return;
   if (!tq[0][0]) glGenQueries(RING * MARKS, &tq[0][0]);
   if (k == 0) {
@@ -179,11 +202,13 @@ void hg_mark(int32_t k) {
   glQueryCounter(tq[ring][k], GL_TIMESTAMP); used[ring][k] = 1;
 }
 static int by(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
-// Milliseconds for each mark since the one before it: the median, then the fastest quarter's edge. Mark 0 is the whole frame.
+// Milliseconds for each mark since the one before it: the median, then the fastest quarter's edge. Mark 0 is the whole frame. With
+// room for 24 more, those are averages without the slowest fiftieth, for what isn't done in every frame.
 int32_t hg_times(float *o, size_t n) {
   int c = 0; for (int i = 0; i < MARKS && (size_t)(i * 2 + 1) < n; i++) {
     int m = np[i] < KEEP ? np[i] : KEEP; float v[KEEP]; memcpy(v, past[i], sizeof(float) * (size_t)m); qsort(v, (size_t)m, sizeof(float), by);
     o[i * 2] = m ? v[m / 2] : -1; o[i * 2 + 1] = m ? v[m / 4] : -1; if (m) c = i + 1;
+    if ((size_t)(MARKS * 2 + i) < n) { double sum = 0; int k = m - m / 50; for (int j = 0; j < k; j++) sum += v[j]; o[MARKS * 2 + i] = k ? (float)(sum / k) : -1; }
   }
   return c;
 }
@@ -198,6 +223,48 @@ float hg_span(int32_t start) {
     glQueryCounter(q[at][0], GL_TIMESTAMP); live[at] = 0;
   } else { glQueryCounter(q[at][1], GL_TIMESTAMP); live[at] = 1; }
   return last;
+}
+// How long the GPU takes over whole frames, for the automatic scale (game/pace.blood), without ever waiting for an answer.
+// Apple's OpenGL has queries too, but what they say on a chip that draws tile by tile is not to be trusted, and asking may
+// stall. There a frame is timed by waiting for it, and only when `ask` says so. BLOODCRAFT_CLOCK=0 or 1 decides by hand.
+static float took_ms[9]; static int took_n, took_at, era; static float by_wait; static double t_from; static int hand;
+static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6; }
+int32_t hg_chip_clock(void) {
+  static int is = -1; if (is >= 0) return is;
+  const char *e = getenv("BLOODCRAFT_CLOCK"); is = hg_clocked();
+#if defined(__APPLE__) && !PHONE
+  is = 0;
+#endif
+  if (e) is = atoi(e) && es_timed(); return is;
+}
+enum { CHIPS = 6 };
+static GLuint cq[CHIPS][2]; static int c_era[CHIPS], c_at; static uint8_t c_live[CHIPS];
+void hg_chip_start(int32_t ask) {
+  hand = 0;
+  if (!hg_chip_clock()) { if (ask) { glFinish(); hand = 1; t_from = now_ms(); } return; }
+  if (!cq[0][0]) glGenQueries(CHIPS * 2, &cq[0][0]);
+  for (int i = 0; i < CHIPS; i++) if (c_live[i]) {
+    GLuint done = 0; glGetQueryObjectuiv(cq[i][1], GL_QUERY_RESULT_AVAILABLE, &done); if (!done) continue;
+    GLuint64 a = 0, b = 0; glGetQueryObjectui64v(cq[i][0], GL_QUERY_RESULT, &a); glGetQueryObjectui64v(cq[i][1], GL_QUERY_RESULT, &b); c_live[i] = 0;
+    if (c_era[i] == era && b > a) { took_ms[took_at++ % 9] = (float)(b - a) / 1e6f; if (took_n < 9) took_n++; }
+  }
+  c_at = (c_at + 1) % CHIPS; if (c_live[c_at]) { hand = -1; return; } // all still under way: this frame goes untimed
+  c_era[c_at] = era; glQueryCounter(cq[c_at][0], GL_TIMESTAMP);
+}
+void hg_chip_end(void) {
+  if (hg_chip_clock()) { if (!hand && cq[0][0]) { glQueryCounter(cq[c_at][1], GL_TIMESTAMP); c_live[c_at] = 1; } return; }
+  if (hand != 1) return;
+  // The chip may have begun while the calls were still being made, so a third of that time counts as its own. Who waits for it
+  // only briefly was the slower one, however long that took.
+  double mid = now_ms(), mine = mid - t_from; glFinish(); double wait = now_ms() - mid; by_wait = (float)(wait + (mine * 0.33 < wait * 0.5 ? mine * 0.33 : wait * 0.5)); hand = 0;
+}
+// Forgets what was measured: the picture has another size now.
+void hg_chip_anew(void) { took_n = took_at = 0; era++; by_wait = 0; }
+// Milliseconds: the middle one of the last nine frames, or the one frame timed by waiting, which is told once. 0 for not known.
+float hg_chip(void) {
+  if (!hg_chip_clock()) { float v = by_wait; by_wait = 0; return v; }
+  if (took_n < 5) return 0;
+  float v[9]; memcpy(v, took_ms, sizeof(float) * (size_t)took_n); qsort(v, (size_t)took_n, sizeof *v, by); return v[took_n / 2];
 }
 // Milliseconds of work this thread has done, however busy the machine is with others.
 double hg_worked(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6; }

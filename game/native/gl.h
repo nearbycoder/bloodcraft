@@ -58,6 +58,7 @@ extern int es_two;  // whether a shader may answer two colors for one place, as 
 extern int es_firsts; // whether a draw may count its corners from another than the first
 GLint es_float(GLint in); // the format to ask for when a picture of whole floats is drawn into
 void es_begin(void); // once the context is there
+int es_level(void); // the version times ten, 33 for 3.3; never more than BLOODCRAFT_GL says, to try what a Mac (41) draws with
 // The text a shader starts with, in place of its first line.
 const char *es_head(int fragment);
 
@@ -92,6 +93,33 @@ int es_timed(void); // whether the card can say how long it took
 #define glQueryCounter(q, what) es_stamp(q)
 #define glGetQueryObjectui64v(q, what, o) es_answer(q, (uint64_t *)(o))
 #define glDrawBuffer(b) do { GLenum one_ = (b); glDrawBuffers(1, &one_); } while (0)
+#endif
+// What goes to the graphics chip, counted for `--bench` and the performance test: calls that draw, the pieces in them, bytes for
+// its buffers and for its pictures. Each step costs an addition. A call through a pointer of its own adds itself: see arena.c.
+typedef struct { uint64_t draws, pieces, bytes, dots; } Tally;
+extern Tally hg_tally;
+#if !defined(ES_ITSELF) && !defined(GL_ASK)
+static inline void tally_elements(GLenum m, GLsizei n, GLenum t, const void *p) { hg_tally.draws++; hg_tally.pieces++; glDrawElements(m, n, t, p); }
+static inline void tally_from(GLenum m, GLsizei n, GLenum t, const void *p, GLint b) { hg_tally.draws++; hg_tally.pieces++; glDrawElementsBaseVertex(m, n, t, p, b); }
+static inline void tally_arrays(GLenum m, GLint a, GLsizei n) { hg_tally.draws++; hg_tally.pieces++; glDrawArrays(m, a, n); }
+static inline void tally_many(GLenum m, GLint a, GLsizei n, GLsizei k) { hg_tally.draws++; hg_tally.pieces++; glDrawArraysInstanced(m, a, n, k); }
+static inline void tally_data(GLenum t, GLsizeiptr n, const void *d, GLenum u) { if (d) hg_tally.bytes += (uint64_t)n; glBufferData(t, n, d, u); }
+static inline void tally_part(GLenum t, GLintptr at, GLsizeiptr n, const void *d) { hg_tally.bytes += (uint64_t)n; glBufferSubData(t, at, n, d); }
+static inline void tally_dots(GLenum t, GLint l, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d, GLenum f, GLenum k, const void *p) { hg_tally.dots += (uint64_t)w * (uint64_t)h * (uint64_t)d; glTexSubImage3D(t, l, x, y, z, w, h, d, f, k, p); }
+#undef glDrawElements
+#undef glDrawElementsBaseVertex
+#undef glDrawArrays
+#undef glDrawArraysInstanced
+#undef glBufferData
+#undef glBufferSubData
+#undef glTexSubImage3D
+#define glDrawElements tally_elements
+#define glDrawElementsBaseVertex tally_from
+#define glDrawArrays tally_arrays
+#define glDrawArraysInstanced tally_many
+#define glBufferData tally_data
+#define glBufferSubData tally_part
+#define glTexSubImage3D tally_dots
 #endif
 // A build for looking into trouble (ASK=1 tools/phone/apk) asks after every single call whether it went well, and names the line.
 void es_ask(const char *file, int line, const char *call);

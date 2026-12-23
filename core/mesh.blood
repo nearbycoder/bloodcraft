@@ -74,14 +74,42 @@ pub fn World.nine(w: World, cx: i32, cz: i32, mut n: Nine) {
     }
 }
 
-/// What a cell does to light: bit 0 lets it through, bit 1 is the edge of the copied area, the glow
-/// is above those, and bit 6 is for cells that can be seen past. Slabs and stairs only have the last.
+/// What a cell does to light: whether it lets it through, whether it has been looked up for this mesh, the
+/// glow above those, whether it can be seen past, and whether it only borrows light. Slabs and stairs are
+/// the last two.
 const OPEN: u8 = 1
-const RIM: u8 = 2
+const KNOWN: u8 = 2
 const PAST: u8 = 64
+const DIM: u8 = 128
+
+/// What faces ask about a block, worked out once a mesh for each kind of block in it.
+@derive(Copy) struct Wear {
+    shape: Shape = .Air
+    crop: bool = false
+    turns: bool = false
+    /// Leaves stir in the wind. A corner moves by where it is, so joined leaves stay joined.
+    leafy: bool = false
+    ore: bool = false
+    clear: bool = false
+    rock: u32 = 0
+    pics: [u32; 6] = [0; 6]
+    /// Quarter turns of each picture. See `turn_of`.
+    spin: [u32; 6] = [0; 6]
+    /// Faces that are glass, and those whose picture asks its neighbours. A bit each.
+    glass: u32 = 0
+    seams: u32 = 0
+}
 
 pub struct Scratch {
-    b: Vec<u32>, f: Vec<u8>, sky: Vec<u8>, lamp: Vec<u8>, q: Vec<u32>, open: Vec<bool>, rock: Vec<bool>, glow: Vec<u8>, dim: Vec<bool>, kind: Vec<u8>, worn: Vec<bool>
+    b: Vec<u32>, sky: Vec<u8>, lamp: Vec<u8>, open: Vec<bool>, glow: Vec<u8>, dim: Vec<bool>, kind: Vec<u8>, worn: Vec<bool>
+    rows: Strips
+    /// Kinds of block in this mesh, and for each id its place in `wear`.
+    known: Vec<u32>
+    slot: Vec<u32>
+    wear: Vec<Wear>
+    /// Light for faces: 18 by 18 cells a layer, the chunk and one around it, with a layer more below and above.
+    /// 1 if the cell can be seen past, sky from bit 8, lamp from bit 16; all nought if it can't.
+    glim: Vec<u32>
     nine: Nine
     /// Where the chunk being meshed starts, for pictures that repeat over several blocks.
     spot: [i32; 2] = [0, 0]
@@ -90,7 +118,63 @@ pub struct Scratch {
     /// Looks at every block instead of skipping buried ones, for tests.
     pub plain: bool = false
 }
-pub fn Scratch.new() -> Scratch { Scratch { b: [], f: [], sky: [], lamp: [], q: [], open: [], rock: [], glow: [], dim: [], kind: [], worn: [], nine: Nine { cells: [] }, cold: Cold.new() } }
+pub fn Scratch.new() -> Scratch { Scratch { b: [], sky: [], lamp: [], open: [], glow: [], dim: [], kind: [], worn: [], rows: Strips.new(), known: [], slot: [], wear: [], glim: [], nine: Nine { cells: [] }, cold: Cold.new() } }
+
+fn Registry.paint_of(r: Registry, t: u32) -> Paint { if t.to_u64() < r.texs.len() { r.texs[t.to_u64()].paint } else { .Stone } }
+
+/// Looks up a kind of block the first time this mesh meets it.
+fn Scratch.learn(mut s: Scratch, r: Registry, id: u32) -> u8 {
+    let i = id.to_u64()
+    let q = KNOWN
+    let w = Wear {}
+    let (open, dim, glow): (bool, bool, u8) = (false, false, 0)
+    if i < r.blocks.len() {
+        let bl = r.blocks[i]
+        open = !bl.opaque
+        dim = bl.dim
+        glow = if bl.glow < 16 { bl.glow } else { 15 }
+        q = q | (if open && !dim { OPEN } else { 0 }) | (if open { PAST } else { 0 }) | (if dim { DIM } else { 0 }) | (glow << 2)
+        w.shape = bl.shape
+        w.crop = bl.crop != 0
+        w.turns = bl.turns
+        w.clear = open
+        w.pics = [bl.top, bl.bottom, bl.side, bl.side, bl.side, bl.side]
+        w.leafy = bl.shape is .Cube && r.paint_of(bl.side) is .Leaf
+        w.ore = r.paint_of(bl.side) is .Ore
+        w.rock = if r.rock(id) { ROCK } else { 0 }
+        w.ask(r)
+    }
+    s.open[i] = open
+    s.dim[i] = dim
+    s.glow[i] = glow
+    s.kind[i] = q
+    s.slot[i] = s.wear.len().to_u32()
+    s.known.push(id)
+    s.wear.push(w)
+    q
+}
+
+fn Wear.ask(mut w: Wear, r: Registry) {
+    w.glass = 0
+    w.seams = 0
+    for f in 0..6u64 {
+        let t = w.pics[f]
+        if t.to_u64() >= r.texs.len() { continue }
+        if w.clear && r.texs[t.to_u64()].paint is .Glass { w.glass |= 1u32 << f.to_u32() }
+        if r.joints.len() > 0 && r.texs[t.to_u64()].joint > 0 { w.seams |= 1u32 << f.to_u32() }
+    }
+}
+
+/// The same for a block with its front on side `nose`.
+fn Wear.facing(w0: Wear, r: Registry, id: u32, nose: u64) -> Wear {
+    let w = w0
+    let bl = r.blocks[id.to_u64()]
+    w.pics[nose] = bl.front
+    w.pics[nose ^ 1] = bl.back
+    for f in 0..6u64 { w.spin[f] = turn_of(f, nose).to_u32() }
+    w.ask(r)
+    w
+}
 
 const FACE_N: [[i32; 3]; 6] = [[0, 1, 0], [0, -1, 0], [1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1]]
 const FACE_V: [[[i32; 3]; 4]; 6] = [
@@ -104,32 +188,6 @@ const FACE_V: [[[i32; 3]; 4]; 6] = [
 
 @inline fn at3(x: i32, y: i32, z: i32) -> u64 { (x + z * SPAN + y * (SPAN * SPAN)).to_u64() }
 
-fn flood(f: [u8], mut lit: [u8], mut q: Vec<u32>, top: i32) {
-    let layer = (SPAN * SPAN).to_u64()
-    let span = SPAN.to_u64()
-    let n = layer * top.to_u64()
-    let head: u64 = 0
-    while head < q.len() {
-        let i = q[head].to_u64()
-        head += 1
-        let l = lit[i]
-        if l < 2 { continue }
-        let rim = f[i] & RIM != 0
-        let x = if rim { i % span } else { 1 }
-        let z = if rim { (i / span) % span } else { 1 }
-        if x > 0 { spill(f, mut lit, mut q, i - 1, l) }
-        if x + 1 < span { spill(f, mut lit, mut q, i + 1, l) }
-        if z > 0 { spill(f, mut lit, mut q, i - span, l) }
-        if z + 1 < span { spill(f, mut lit, mut q, i + span, l) }
-        if i >= layer { spill(f, mut lit, mut q, i - layer, l) }
-        if i + layer < n { spill(f, mut lit, mut q, i + layer, l) }
-    }
-}
-
-@inline fn spill(f: [u8], mut lit: [u8], mut q: Vec<u32>, j: u64, l: u8) {
-    if f[j] & OPEN != 0 && lit[j] + 1 < l { lit[j] = l - 1; q.push(j.to_u32()) }
-}
-
 pub fn build_mesh(w: World, r: Registry, cx: i32, cz: i32, mut s: Scratch) -> Mesh {
     let n = std.mem.replace(mut s.nine, Nine { cells: [] })
     w.nine(cx, cz, mut n)
@@ -141,220 +199,218 @@ pub fn build_mesh(w: World, r: Registry, cx: i32, cz: i32, mut s: Scratch) -> Me
 /// The same, from a copy. It reads nothing else, so it can run anywhere.
 pub fn mesh_nine(n: Nine, r: Registry, mut s: Scratch) -> Mesh {
     let m = Mesh { solid: Vec.with_capacity<u32>(24000), liquid: [] }
-    if s.kind.len() == 0 { s.kind = Vec.zeroed_u8(IDS); s.glow = Vec.zeroed_u8(IDS); s.open = Vec.filled<bool>(IDS, false); s.rock = Vec.filled<bool>(IDS, false); s.dim = Vec.filled<bool>(IDS, false) }
-    for i in 0..r.blocks.len() {
-        let open = !r.blocks[i].opaque
-        let glow: u8 = if r.blocks[i].glow < 16 { r.blocks[i].glow } else { 15 }
-        let dim = r.blocks[i].dim
-        s.open[i] = open
-        s.rock[i] = r.rock(i.to_u32())
-        s.glow[i] = glow
-        s.dim[i] = dim
-        s.kind[i] = (if open && !dim { OPEN } else { 0 }) | (if open { PAST } else { 0 }) | (glow << 2)
-    }
+    if s.kind.len() == 0 { s.kind = Vec.zeroed_u8(IDS); s.glow = Vec.zeroed_u8(IDS); s.open = Vec.filled<bool>(IDS, false); s.dim = Vec.filled<bool>(IDS, false); s.slot = Vec.filled<u32>(IDS, 0) }
+    // Another mesh may be of another world, so nothing about a block is kept from the last one.
+    for id in s.known { s.kind[id.to_u64()] = 0; s.open[id.to_u64()] = false; s.dim[id.to_u64()] = false; s.glow[id.to_u64()] = 0 }
+    s.known.clear()
+    s.wear.clear()
+    let _ = s.learn(r, AIR)
     s.spot = [n.cx * 16, n.cz * 16]
     let top = n.tall
-    let layer = (SPAN * SPAN).to_u64()
-    let used = layer * top.to_u64()
+    let used = (SPAN * SPAN * top).to_u64()
     if s.b.len() < used {
-        let full = layer * CH.to_u64()
+        let full = (SPAN * SPAN * CH).to_u64()
         s.b = Vec.filled<u32>(full, AIR)
-        s.f = Vec.zeroed_u8(full)
-        s.sky = Vec.zeroed_u8(full)
-        s.lamp = Vec.zeroed_u8(full)
+        s.sky = Vec.with_capacity<u8>(full)
+        s.lamp = Vec.with_capacity<u8>(full)
+        s.glim = Vec.filled<u32>((18 * 18 * (CH + 2)).to_u64(), 0)
     }
-    s.q.clear()
-    let part = (top * 256).to_u64()
-    for y in 0..top.to_u64() {
-        for z in 0..SPAN.to_u64() {
-            // Rows run through three chunks: 13 cells of one, 16 of the next, 13 of the last.
-            let gz = z + 16 - PAD.to_u64()
-            let row = y * layer + z * SPAN.to_u64()
-            let from = y * 256 + (gz & 15) * 16
-            let k = (gz >> 4) * 3
-            for g in 0..3u64 {
-                let (at, a, len): (u64, u64, u64) = if g == 0 { (row, from + 3, 13) } else if g == 1 { (row + 13, from, 16) } else { (row + 29, from, 13) }
-                if !n.have[k + g] {
-                    for i in 0..len { s.b[at + i] = AIR; s.f[at + i] = OPEN | PAST; s.lamp[at + i] = 0 }
-                    continue
-                }
-                let src = n.cells.view_of()[(k + g) * part + a..(k + g) * part + a + len]
-                for i in 0..len {
-                    let v = src[i] & ID
-                    let q = s.kind[v.to_u64()]
-                    s.b[at + i] = v
-                    s.f[at + i] = q
-                    s.lamp[at + i] = (q >> 2) & 15
-                    if q & 60 != 0 { s.q.push((at + i).to_u32()) }
-                }
-            }
-            s.f[row] |= RIM
-            s.f[row + SPAN.to_u64() - 1] |= RIM
-            if z == 0 || z + 1 == SPAN.to_u64() { for x in 0..SPAN.to_u64() { s.f[row + x] |= RIM } }
-        }
-    }
-    flood(s.f, mut s.lamp, mut s.q, top)
-    s.q.clear()
-    // Daylight falls straight down each column until something stops it.
-    let y = top.to_u64()
-    while y > 0 {
-        y -= 1
-        let a = y * layer
-        for i in 0..layer { s.sky[a + i] = if s.f[a + i] & OPEN != 0 && (y + 1 == top.to_u64() || s.sky[a + i + layer] == 15) { 15 } else { 0 } }
-    }
-    let sp = SPAN.to_u64()
-    for i in 0..used {
-        if s.sky[i] != 15 { continue }
-        if s.f[i] & RIM != 0 {
-            let x = i % sp
-            let z = (i / sp) % sp
-            if (x > 0 && s.sky[i - 1] != 15) || (x + 1 < sp && s.sky[i + 1] != 15) || (z > 0 && s.sky[i - sp] != 15) || (z + 1 < sp && s.sky[i + sp] != 15) { s.q.push(i.to_u32()) }
-            continue
-        }
-        if s.sky[i - 1] != 15 || s.sky[i + 1] != 15 || s.sky[i - sp] != 15 || s.sky[i + sp] != 15 { s.q.push(i.to_u32()) }
-    }
-    flood(s.f, mut s.sky, mut s.q, top)
+    s.sky.clear()
+    s.sky.resize_u8(used, 0)
+    s.lamp.clear()
+    s.lamp.resize_u8(used, 0)
+    s.rows.begin(top)
+    s.unpack(n, r)
+    s.rows.daylight(mut s.sky, top)
+    s.rows.lamplight(mut s.lamp, top)
     lend_light(mut s, top)
+    s.glimmer(top)
 
     for y in 0..(top - 1) {
         if y & 15 == 0 { m.cuts[(y >> 4).to_u64()] = m.solid.len().to_u32() }
         for z in 0..16i32 {
-            for x in 0..16i32 {
-                let i = at3(x + PAD, y, z + PAD)
-                let id = s.b[i]
-                if id == AIR || id == GATE_VEIL || id.to_u64() >= r.blocks.len() { continue }
-                let shape = r.blocks[id.to_u64()].shape
-                if shape is .Rig { continue }
-                // Buried on every side: nothing of it can show. Cubes would find that out face by face.
-                if (!s.plain || !(shape is .Cube | .Liquid)) && (s.f[i - 1] | s.f[i + 1] | s.f[i - sp] | s.f[i + sp] | s.f[i + layer] | (if y > 0 { s.f[i - layer] } else { 0 })) & PAST == 0 { continue }
-                if shape is .Air { continue }
-                let nose: u64 = if r.blocks[id.to_u64()].turns { (n.cell(x, y, z) >> STATE).to_u64() & 7 } else { 7 }
-                if shape is .Model { model_mesh(mut m, n, r, s, x, y, z) } else if shape is .Plant { if r.blocks[id.to_u64()].crop != 0 { crop_mesh(mut m.solid, n, r, s, id, x, y, z) } else { plant(mut m.solid, r, s, id, x, y, z) } } else if shape is .Liquid { pour(mut m.liquid, n, r, s, id, x, y, z) } else { cube(mut m, n, r, s, id, shape, nose, x, y, z) }
+            let j = row_at(y, z + PAD)
+            let some = ((s.rows.some[j] >> 13) & 0xffff).to_u32()
+            if some == 0 { continue }
+            // Which cells have something to see past on each side, in the order of FACE_N.
+            let up = (s.rows.past[j + ACROSS] >> 13).to_u32() & 0xffff
+            let down = (s.rows.past[j - ACROSS] >> 13).to_u32() & 0xffff
+            let east = (s.rows.past[j] >> 14).to_u32() & 0xffff
+            let west = (s.rows.past[j] >> 12).to_u32() & 0xffff
+            let south = (s.rows.past[j + 1] >> 13).to_u32() & 0xffff
+            let north = (s.rows.past[j - 1] >> 13).to_u32() & 0xffff
+            // Buried on every side: nothing of it can show.
+            let bare = up | down | east | west | south | north
+            let todo = if s.plain { some } else { some & bare }
+            while todo != 0 {
+                let k = todo.trailing_zeros()
+                todo = todo & (todo - 1)
+                let x = k.to_i32()
+                let id = s.b[at3(x + PAD, y, z + PAD)]
+                if id == GATE_VEIL { continue }
+                let shape = s.wear[s.slot[id.to_u64()].to_u64()].shape
+                if shape is .Cube {
+                    let faces = ((up >> k) & 1) | (((down >> k) & 1) << 1) | (((east >> k) & 1) << 2) | (((west >> k) & 1) << 3) | (((south >> k) & 1) << 4) | (((north >> k) & 1) << 5)
+                    cube(mut m, n, r, s, id, faces, x, y, z)
+                    continue
+                }
+                if shape is .Air | .Rig || ((bare >> k) & 1 == 0 && !(shape is .Liquid)) { continue }
+                if shape is .Model { model_mesh(mut m, n, r, s, x, y, z) } else if shape is .Plant { if s.wear[s.slot[id.to_u64()].to_u64()].crop { crop_mesh(mut m.solid, n, r, s, id, x, y, z) } else { plant(mut m.solid, r, s, id, x, y, z) } } else { pour(mut m.liquid, n, r, s, id, x, y, z) }
             }
         }
     }
     for k in ((top + 14) >> 4)..9 { m.cuts[k.to_u64()] = m.solid.len().to_u32() }
     for k in 0..8i32 {
-        m.links[k.to_u64()] = if k * 16 >= top { ALL_LINKS } else { s.see_through(k * 16, top) }
-        if k * 16 >= top || s.sunlit(k * 16, top) { m.sunny |= 1u32 << k.to_u32() }
+        m.links[k.to_u64()] = if k * 16 >= top { ALL_LINKS } else { s.rows.see_through(k * 16, top) }
+        if k * 16 >= top || s.rows.sunlit(k * 16, top) { m.sunny |= 1u32 << k.to_u32() }
     }
     m.list_pics(r, mut s.worn)
     m
 }
 
-pub const ALL_LINKS: u64 = 0xfffffffff
-
-fn Scratch.sunlit(s: Scratch, y0: i32, top: i32) -> bool {
-    for y in (y0 - 1)..(y0 + 17) {
-        if y < 0 || y >= top { continue }
-        for z in -1..17i32 {
-            let a = at3(PAD - 1, y, z + PAD)
-            for x in 0..18u64 { if s.sky[a + x] > 0 { return true } }
+/// Lays the nine chunks out as one area of bare ids, and as rows.
+fn Scratch.unpack(mut s: Scratch, n: Nine, r: Registry) {
+    let part = (n.tall * 256).to_u64()
+    let bare = std.simd.u32x8.splat(ID)
+    for y in 0..n.tall.to_u64() {
+        for z in 0..42u64 {
+            // Rows run through three chunks: 13 cells of one, 16 of the next, 13 of the last.
+            let gz = z + 3
+            let row = y * 1764 + z * 42
+            let from = y * 256 + (gz & 15) * 16
+            let k = (gz >> 4) * 3
+            let j = (y + 1) * ACROSS + z + 1
+            let (some, past, open, dim): (u64, u64, u64, u64) = (0, 0, 0, 0)
+            for g in 0..3u64 {
+                let (at, a, len): (u64, u64, u64) = if g == 0 { (0, from + 3, 13) } else if g == 1 { (13, from, 16) } else { (29, from, 13) }
+                let run = ((1u64 << len.to_u32()) - 1) << at.to_u32()
+                if !n.have[k + g] {
+                    for i in 0..len { s.b[row + at + i] = AIR }
+                    past |= run
+                    open |= run
+                    continue
+                }
+                let c = (k + g) * part + a
+                let p = std.simd.u32x8.load_slice(n.cells, c) & bare
+                let q = std.simd.u32x8.load_slice(n.cells, c + len - 8) & bare
+                std.simd.u32x8.store_slice(p, mut s.b, row + at)
+                std.simd.u32x8.store_slice(q, mut s.b, row + at + len - 8)
+                let was = s.b[row + at]
+                let w = std.simd.u32x8.splat(was)
+                let v = s.kind[was.to_u64()]
+                if v == 0 { v = s.learn(r, was) }
+                if ((p ^ w) | (q ^ w)).reduce_max() == 0 {
+                    // Most rows are all one thing.
+                    if was != AIR { some |= run }
+                    if v & PAST != 0 { past |= run }
+                    if v & OPEN != 0 { open |= run }
+                    if v & DIM != 0 { dim |= run }
+                    if v & 60 != 0 { s.rows.springs[((v >> 2) & 15).to_u64()].push(Spring { row: j.to_u32(), bits: run }) }
+                    continue
+                }
+                for i in at..at + len {
+                    let id = s.b[row + i]
+                    if id != was { was = id; v = s.kind[id.to_u64()]; if v == 0 { v = s.learn(r, id) } }
+                    let e = i.to_u32()
+                    some |= (if id != AIR { 1u64 } else { 0 }) << e
+                    past |= ((v >> 6) & 1).to_u64() << e
+                    open |= (v & 1).to_u64() << e
+                    dim |= (v >> 7).to_u64() << e
+                    if v & 60 != 0 { s.rows.springs[((v >> 2) & 15).to_u64()].push(Spring { row: j.to_u32(), bits: 1u64 << e }) }
+                }
+            }
+            s.rows.some[j] = some
+            s.rows.past[j] = past
+            s.rows.open[j] = open
+            s.rows.dim[j] = dim
         }
     }
-    false
 }
 
-/// Which sides of a section can be seen from which, by flooding the open space inside it.
-fn Scratch.see_through(mut s: Scratch, y0: i32, top: i32) -> u64 {
-    let at: Vec<bool> = Vec.with_capacity<bool>(4096)
-    let clear: u32 = 0
-    for y in y0..(y0 + 16) { for z in 0..16i32 {
-        if y >= top { for _x in 0..16u64 { at.push(true) }; clear += 16; continue }
-        let a = at3(PAD, y, z + PAD)
-        for x in 0..16u64 { let o = s.f[a + x] & PAST != 0; at.push(o); if o { clear += 1 } }
+/// Gathers what the corners of faces ask of a cell into one word, so that a sum of four is one of light too.
+fn Scratch.glimmer(mut s: Scratch, top: i32) {
+    for y in 0..top { for z in 0..18i32 {
+        let m = ((s.rows.past[row_at(y, z + PAD - 1)] >> 12) & 0x3ffff).to_u32()
+        let to = ((y + 1) * 324 + z * 18).to_u64()
+        let from = at3(PAD - 1, y, z + PAD - 1)
+        if m == 0 { for x in 0..18u64 { s.glim[to + x] = 0 }; continue }
+        for x in 0..18u64 { s.glim[to + x] = if (m >> x.to_u32()) & 1 != 0 { 1 | (s.sky[from + x].to_u32() << 8) | (s.lamp[from + x].to_u32() << 16) } else { 0 } }
     } }
-    if clear == 4096 { return ALL_LINKS }
-    if clear == 0 { return 0 }
-    let out: u64 = 0
-    for start in 0..4096u64 {
-        if !at[start] { continue }
-        // Only space touching a side can join two of them.
-        if (start & 15) % 15 != 0 && ((start >> 4) & 15) % 15 != 0 && (start >> 8) % 15 != 0 { continue }
-        let sides: u64 = 0
-        s.q.clear()
-        s.q.push(start.to_u32())
-        at[start] = false
-        let head: u64 = 0
-        while head < s.q.len() {
-            let i = s.q[head].to_u64()
-            head += 1
-            let x = i & 15
-            let z = (i >> 4) & 15
-            let y = i >> 8
-            if y == 15 { sides |= 1 } else if at[i + 256] { at[i + 256] = false; s.q.push((i + 256).to_u32()) }
-            if y == 0 { sides |= 2 } else if at[i - 256] { at[i - 256] = false; s.q.push((i - 256).to_u32()) }
-            if x == 15 { sides |= 4 } else if at[i + 1] { at[i + 1] = false; s.q.push((i + 1).to_u32()) }
-            if x == 0 { sides |= 8 } else if at[i - 1] { at[i - 1] = false; s.q.push((i - 1).to_u32()) }
-            if z == 15 { sides |= 16 } else if at[i + 16] { at[i + 16] = false; s.q.push((i + 16).to_u32()) }
-            if z == 0 { sides |= 32 } else if at[i - 16] { at[i - 16] = false; s.q.push((i - 16).to_u32()) }
-        }
-        for a in 0..6u64 { if (sides >> a) & 1 == 1 { out |= sides << (a * 6) } }
-    }
-    out
+    // Corners below the lowest layer and above the highest look at those instead.
+    s.glim.items.copy_within(0, 324, 324)
+    let last = top.to_u64() * 324
+    s.glim.items.copy_within(last + 324, last, 324)
 }
+
+pub const ALL_LINKS: u64 = 0xfffffffff
 
 /// In the four bits that say which way a liquid runs, or what rock an ore lies in: this face is glass.
 pub const PANE: u32 = 15
 
-fn cube(mut m: Mesh, n9: Nine, r: Registry, s: Scratch, id: u32, shape: Shape, nose: u64, x: i32, y: i32, z: i32) {
-    for f in 0..6u64 {
-        let n = FACE_N[f]
-        let ny = y + n[1]
-        if ny < 0 { continue }
-        let o = s.b[at3(x + PAD + n[0], ny, z + PAD + n[2])]
-        if o == id && !s.open[id.to_u64()] || (o == id && !(shape is .Cube)) || !s.open[o.to_u64()] { continue }
-        if o == id { continue }
-        if shape is .Liquid && f != 0 && o != AIR && !(r.blocks[o.to_u64()].shape is .Plant) { continue }
-        let bl = r.blocks[id.to_u64()]
-        let spin = if nose < 6 { turn_of(f, nose) } else { 0 }
-        let layer = if nose == f { bl.front } else if nose < 6 && nose ^ 1 == f { bl.back } else if f == 0 { bl.top } else if f == 1 { bl.bottom } else { bl.side }
-        let glass = !bl.opaque && r.texs[layer.to_u64()].paint is .Glass
-        if r.joints.len() > 0 && r.texs[layer.to_u64()].joint > 0 { layer = s.joined(r, layer, id, f, nose < 6, x, y, z) }
-        // Leaves stir in the wind. A corner moves by where it is, so joined leaves stay joined.
-        let leafy = shape is .Cube && r.texs[bl.side.to_u64()].paint is .Leaf
-        // The rock an ore lies in: see HOSTS.
-        let host: u32 = if nose == 7 && r.texs[bl.side.to_u64()].paint is .Ore { (n9.cell(x, y, z) >> STATE) } else { 0 }
-        if host > 0 && host < 15 { m.rocks |= 1u32 << host }
-        let rock: u32 = if s.rock[id.to_u64()] { ROCK } else { 0 }
-        let lo: [u32; 4] = [0, 0, 0, 0]
-        let hi: [u32; 4] = [0, 0, 0, 0]
-        let aos: [u32; 4] = [0, 0, 0, 0]
+/// Each corner of each face as the low bits of its vertex: where it is, and the face.
+const CORNER: [[u32; 4]; 6] = [[8224, 8225, 33, 32], [262144, 262145, 270337, 270336], [532481, 524289, 524321, 532513], [786432, 794624, 794656, 786464], [1056768, 1056769, 1056801, 1056800], [1310721, 1310720, 1310752, 1310753]]
+/// Steps in `Scratch.glim`: to the cell a face looks into, and from there to the two beside each corner. Those back are wrapped round.
+const OUTWARD: [u64; 6] = [324, 18446744073709551292, 1, 18446744073709551615, 18, 18446744073709551598]
+const BESIDE_A: [[u64; 4]; 6] = [[18446744073709551615, 1, 1, 18446744073709551615], [18446744073709551615, 1, 1, 18446744073709551615], [18446744073709551292, 18446744073709551292, 324, 324], [18446744073709551292, 18446744073709551292, 324, 324], [18446744073709551615, 1, 1, 18446744073709551615], [1, 18446744073709551615, 18446744073709551615, 1]]
+const BESIDE_B: [[u64; 4]; 6] = [[18, 18, 18446744073709551598, 18446744073709551598], [18446744073709551598, 18446744073709551598, 18, 18], [18, 18446744073709551598, 18446744073709551598, 18], [18446744073709551598, 18, 18, 18446744073709551598], [18446744073709551292, 18446744073709551292, 324, 324], [18446744073709551292, 18446744073709551292, 324, 324]]
+/// Shade by which of the three cells at a corner are open: the two beside it, then the one across.
+const SHADE: [u32; 8] = [0, 1, 1, 2, 0, 2, 2, 3]
+/// Twelve over how many cells were summed.
+const TWELFTH: [u32; 5] = [0, 12, 6, 4, 3]
+
+/// The faces of a cube that `faces` names. What it looks into is open, or it wouldn't be named.
+@overflow(wrap)
+fn cube(mut m: Mesh, n9: Nine, r: Registry, s: Scratch, id: u32, faces: u32, x: i32, y: i32, z: i32) {
+    let w = s.wear[s.slot[id.to_u64()].to_u64()]
+    let host: u32 = 0
+    let turned = false
+    if w.turns {
+        let nose = (n9.cell(x, y, z) >> STATE).to_u64() & 7
+        if nose < 6 { w = w.facing(r, id, nose); turned = true }
+        if nose == 7 && w.ore { host = n9.cell(x, y, z) >> STATE }
+    } else if w.ore { host = n9.cell(x, y, z) >> STATE }
+    // The rock an ore lies in: see HOSTS.
+    if host > 0 && host < 15 { m.rocks |= 1u32 << host }
+    let place = x.to_u32() | (y.to_u32() << 5) | (z.to_u32() << 13)
+    let marks = w.rock | (host << RUN_BITS)
+    let here = ((x + 1) + (z + 1) * 18 + (y + 1) * 324).to_u64()
+    let left = faces
+    while left != 0 {
+        let f = left.trailing_zeros().to_u64()
+        left = left & (left - 1)
+        // Glass and leaves hide their own kind.
+        if w.clear && s.b[at3(x + PAD + FACE_N[f][0], y + FACE_N[f][1], z + PAD + FACE_N[f][2])] == id { continue }
+        let layer = w.pics[f]
+        if (w.seams >> f.to_u32()) & 1 != 0 { layer = s.joined(r, layer, id, f, turned, x, y, z) }
+        let low = place | (if w.leafy { 1u32 << 25 } else { 0 }) | pic_lo(layer)
+        let high = marks | pic_hi(layer)
+        let e = here + OUTWARD[f]
+        let seen = s.glim[e]
+        let q: [u32; 8] = [0; 8]
+        let ao: [u32; 4] = [0; 4]
         for c in 0..4u64 {
-            let v = FACE_V[f][c]
             // The three cells that touch this corner, in the layer the face looks into.
-            let sx = v[0] * 2 - 1
-            let sy = v[1] * 2 - 1
-            let sz = v[2] * 2 - 1
-            let bx = x + PAD + n[0]
-            let bz = z + PAD + n[2]
-            let a = if n[0] != 0 { at3(bx, clampi(ny + sy), bz) } else { at3(bx + sx, ny, bz) }
-            let b = if n[2] != 0 { at3(bx, clampi(ny + sy), bz) } else { at3(bx, ny, bz + sz) }
-            let d = if n[1] != 0 { at3(bx + sx, ny, bz + sz) } else if n[0] != 0 { at3(bx, clampi(ny + sy), bz + sz) } else { at3(bx + sx, clampi(ny + sy), bz) }
-            let e = at3(bx, ny, bz)
-            let oa = s.open[s.b[a].to_u64()]
-            let ob = s.open[s.b[b].to_u64()]
-            let od = s.open[s.b[d].to_u64()]
-            let ao: u32 = if !oa && !ob { 0 } else { 3 - (if oa { 0 } else { 1u32 }) - (if ob { 0 } else { 1u32 }) - (if od { 0 } else { 1u32 }) }
-            let open: u32 = 1 + (if oa { 1u32 } else { 0 }) + (if ob { 1u32 } else { 0 }) + (if od && (oa || ob) { 1u32 } else { 0 })
-            let sky = s.sky[e].to_u32() + (if oa { s.sky[a].to_u32() } else { 0 }) + (if ob { s.sky[b].to_u32() } else { 0 }) + (if od && (oa || ob) { s.sky[d].to_u32() } else { 0 })
-            let lamp = s.lamp[e].to_u32() + (if oa { s.lamp[a].to_u32() } else { 0 }) + (if ob { s.lamp[b].to_u32() } else { 0 }) + (if od && (oa || ob) { s.lamp[d].to_u32() } else { 0 })
-            aos[c] = ao
-            let sway: u32 = if (shape is .Liquid && v[1] == 1) || leafy { 1 } else { 0 }
-            lo[c] = (x + v[0]).to_u32() | ((y + v[1]).to_u32() << 5) | ((z + v[2]).to_u32() << 13) | (f.to_u32() << 18) | (ao << 21) | (((c + spin) & 3).to_u32() << 23) | (sway << 25) | pic_lo(layer)
-            hi[c] = pic_hi(layer) | ((sky * 4 / open) << 10) | ((lamp * 4 / open) << 16) | rock | (host << RUN_BITS)
+            let a = s.glim[e + BESIDE_A[f][c]]
+            let b = s.glim[e + BESIDE_B[f][c]]
+            let d = s.glim[e + BESIDE_A[f][c] + BESIDE_B[f][c]]
+            let sum = seen + a + b + (if (a | b) & 1 != 0 { d } else { 0 })
+            let share = TWELFTH[(sum & 7).to_u64()]
+            ao[c] = SHADE[((a & 1) | ((b & 1) << 1) | ((d & 1) << 2)).to_u64()]
+            q[c * 2] = low + CORNER[f][c] + (ao[c] << 21) + (((c.to_u32() + w.spin[f]) & 3) << 23)
+            q[c * 2 + 1] = high | ((((sum >> 8) & 255) * share / 3) << 10) | (((sum >> 16) * share / 3) << 16)
         }
         // Split the quad along the darker diagonal so corner shading stays round.
-        let k: u64 = if aos[0] + aos[2] < aos[1] + aos[3] { 1 } else { 0 }
-        if shape is .Liquid { quad(mut m.liquid, lo, hi, k); continue }
-        quad(mut m.solid, lo, hi, k)
+        if ao[0] + ao[2] < ao[1] + ao[3] { q = [q[2], q[3], q[4], q[5], q[6], q[7], q[0], q[1]] }
+        four(mut m.solid, q)
         // Glass goes in twice: its thick parts are solid, and the rest is laid over the finished picture.
-        if glass {
-            for c in 0..4u64 { hi[c] |= PANE << 28 }
-            quad(mut m.liquid, lo, hi, k)
+        if (w.glass >> f.to_u32()) & 1 != 0 {
+            for c in 0..4u64 { q[c * 2 + 1] |= PANE << 28 }
+            four(mut m.liquid, q)
         }
     }
 }
+
+@inline fn four(mut out: Vec<u32>, q: [u32; 8]) { for i in 0..8u64 { out.push(q[i]) } }
 
 /// Quarter turns that make the top of face `f`'s picture point toward face `to`.
 fn turn_of(f: u64, to: u64) -> u64 {

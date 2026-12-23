@@ -1,0 +1,166 @@
+namespace game
+
+/// A made-up computer: what a frame costs its graphics chip at full size (a part fixed, the rest by the pixel), what it costs the
+/// main thread, what its screen shows, and whether the chip's clock or waiting for it can be believed.
+struct Rig { fixed: f32, each: f32, main: f32 = 0.004, hz: f32 = 60.0, clock: bool = false, honest: bool = true, d: Display, w: i32, h: i32, t: f32 = 0.0, took: f32 = 0.016, gpu: f32 = 0.0, moves: u32 = 0, late: f32 = 0.0, waits: u32 = 0 }
+
+fn rig(name: str, fixed: f32, each: f32, hz: f32, w: i32, h: i32, clock: bool) -> Rig {
+    let d = Display { hold: HOLD_SCREEN }
+    d.real = [0, 0, w, h, (hz * 100.0).to_i32(), 1, 200, 0]
+    d.pace.by_hand = !clock
+    d.even = !clock
+    d.set_out(chip_power(name), "high", "")
+    Rig { fixed, each, hz, clock, d, w, h }
+}
+
+fn Rig.cost(r: Rig) -> f32 { r.fixed + r.each * r.d.pace.scale * r.d.pace.scale }
+
+fn Rig.play(mut r: Rig, secs: f32) {
+    let end = r.t + secs
+    while r.t < end {
+        let was = (r.d.pace.scale, r.d.beats.part)
+        let _ = r.d.fine(r.took, r.gpu, r.main, r.w, r.h, 1.0)
+        if was != (r.d.pace.scale, r.d.beats.part) { r.moves += 1 }
+        let chip = r.cost()
+        r.gpu = if r.clock { chip } else { 0.0 }
+        let work = std.f32.max(chip, r.main)
+        if !r.clock && r.d.pace.ask != 0 { r.waits += 1; r.gpu = if r.honest { chip + std.f32.min(r.main * 0.33, chip * 0.5) } else { 0.001 }; work = chip + r.main }
+        // The screen shows a picture only at its own beat, or at every other one when so asked.
+        let beat = 1.0 / r.hz
+        let n = std.f32.max((work / beat - 0.01).ceil(), if r.d.even { r.d.beats.part.to_f32() } else { 1.0 })
+        r.took = n * beat
+        r.t += r.took
+        if r.took > 1.12 / r.d.aim().to_f32() { r.late += r.took }
+    }
+}
+
+test "a small Apple chip with a sharp screen of 120 settles at a steady 60 and stays there" {
+    // An M1 drawing 3024 by 1890: far too much for it at full size.
+    let r = rig("Apple M1, GL 4.1 Metal", 0.0055, 0.060, 120.0, 3024, 1890, false)
+    assert r.d.aim() == 60 && r.d.pace.scale <= 0.5
+    r.play(5.0)
+    assert r.cost() < 1.0 / 60.0
+    let (late, moves, waits) = (r.late, r.moves, r.waits)
+    r.play(300.0)
+    assert r.d.aim() == 60 && r.cost() < 1.0 / 60.0
+    // In five minutes nothing to see, and hardly a frame held up to be timed.
+    assert r.moves - moves <= 4
+    assert r.late - late < 0.5
+    assert r.waits - waits <= 20
+}
+
+test "a strong Apple chip gets the whole 120, and a first guess that was too low is made good" {
+    let r = rig("Apple M3 Max, GL 4.1 Metal", 0.0012, 0.009, 120.0, 3024, 1890, false)
+    r.play(60.0)
+    assert r.d.aim() == 120 && r.d.pace.scale >= 0.6 && r.cost() < 1.0 / 120.0
+    let q = rig("Apple M1, GL 4.1 Metal", 0.0008, 0.004, 120.0, 2560, 1440, false)
+    q.play(90.0)
+    assert q.d.aim() == 120 && q.d.pace.scale == 1.0
+}
+
+test "a guess that was too high comes down within a second and a half" {
+    for clock in [true, false] {
+        let r = rig("Apple M4 Max, GL 4.1 Metal", 0.004, 0.050, 60.0, 3024, 1890, clock)
+        r.d.pace.scale = 1.0
+        r.play(1.6)
+        assert r.cost() < 1.0 / 60.0
+        // Not blurrier than it must be.
+        assert r.cost() > 0.55 / 60.0
+    }
+}
+
+test "late frames that aren't the chip's fault leave the picture as fine as it was" {
+    let r = rig("Apple M2 Pro, GL 4.1 Metal", 0.001, 0.005, 60.0, 2560, 1440, false)
+    r.play(20.0)
+    let fine = r.d.pace.scale
+    r.main = 0.030
+    r.play(30.0)
+    assert r.d.pace.scale >= fine
+}
+
+test "an answer that cannot be true is not believed: then the frames themselves decide" {
+    let r = rig("Apple M1, GL 4.1 Metal", 0.004, 0.050, 60.0, 3024, 1890, false)
+    r.honest = false
+    r.d.pace.scale = 1.0
+    r.play(20.0)
+    assert !r.d.pace.by_hand && r.cost() < 1.0 / 60.0
+}
+
+test "a screen of 144 is served whole only where that still looks sharp" {
+    let r = rig("AMD Radeon 780M", 0.002, 0.012, 144.0, 1920, 1080, true)
+    r.play(60.0)
+    assert r.d.aim() == 72 && r.d.pace.scale >= 0.8
+    let q = rig("NVIDIA GeForce RTX 4070", 0.001, 0.004, 144.0, 1920, 1080, true)
+    q.play(20.0)
+    assert q.d.aim() == 144 && q.d.pace.scale == 1.0
+    // A main thread that can't keep up with the whole rate gets the half, and the picture stays.
+    q.main = 0.009
+    q.play(20.0)
+    assert q.d.aim() == 72 && q.d.pace.scale == 1.0
+}
+
+test "a view that is heavy, then light, then heavy again doesn't make the picture pump" {
+    let r = rig("Apple M2, GL 4.1 Metal", 0.004, 0.030, 60.0, 3024, 1890, true)
+    r.play(10.0)
+    let moves = r.moves
+    for _i in 0..20u32 { r.each = 0.012; r.play(4.0); r.each = 0.030; r.play(4.0) }
+    assert r.moves - moves <= 16
+}
+
+test "a larger window keeps the number of pixels, and one behind another changes nothing" {
+    let r = rig("Apple M1, GL 4.1 Metal", 0.004, 0.012, 60.0, 1280, 720, true)
+    r.play(20.0)
+    let was = r.d.pace.scale
+    r.d.real[5] = 0
+    r.play(5.0)
+    assert r.d.pace.scale == was
+    r.d.real[5] = 1
+    let _ = r.d.fine(0.016, 0.0, 0.004, 2560, 1440, 1.0)
+    assert r.d.pace.scale <= was * 0.5 + 0.001 && r.d.pace.scale >= least_at(2560.0 * 1440.0)
+}
+
+test "even parts of a screen's rate stay above 55 pictures" {
+    assert parts_of(60) == 1 && parts_of(75) == 1 && parts_of(120) == 2 && parts_of(144) == 2 && parts_of(165) == 3 && parts_of(240) == 4 && parts_of(30) == 1
+}
+
+test "chips are known by name, and a slow one with a large screen begins with a plainer picture" {
+    assert chip_power("Apple M1, GL 4.1 Metal - 88.1") == 0.35
+    assert chip_power("Apple M3 Max, GL 4.1") > chip_power("Apple M3 Pro, GL 4.1") && chip_power("Apple M3 Pro, GL 4.1") > chip_power("Apple M3, GL 4.1")
+    assert chip_power("AMD Radeon 8060S Graphics (radeonsi, strix_halo)") == 1.0
+    assert chip_power("llvmpipe (LLVM 21)") < 0.05
+    assert chip_power("Something new") == 0.5
+    assert first_preset(0.35, 3024.0 * 1964.0) == "medium" && first_preset(0.35, 1920.0 * 1080.0) == "high"
+    assert first_preset(1.0, 3840.0 * 2160.0) == "high" && first_preset(0.02, 1280.0 * 720.0) == "low"
+}
+
+test "what was learned last time is where the next start begins, whatever size the window has" {
+    let d = Display { hold: HOLD_SCREEN }
+    d.real = [0, 0, 2560, 1440, 12000, 1, 200, 0]
+    d.set_out(0.35, "high", "3686400 0.7 1 high")
+    assert d.pace.scale == 0.7 && d.aim() == 120
+    d.real[2] = 1280
+    d.real[3] = 720
+    d.set_out(0.35, "high", "3686400 0.45 2 high")
+    assert d.pace.scale == 0.9 && d.aim() == 60
+    // Nonsense, or another picture than then: the guess holds.
+    d.set_out(0.35, "high", "")
+    let guess = (d.pace.scale, d.aim())
+    for t in ["3686400 0.7 1 low", "x y z high", "0 9 9 high", "high"] { d.set_out(0.35, "high", t); assert (d.pace.scale, d.aim()) == guess }
+}
+
+test "only a choice counts as one: an old file that says nothing leaves the size to the game" {
+    for (text, hold, told) in [("hold 0", 0u32, false), ("hold off", 0u32, true), ("hold screen", HOLD_SCREEN, true), ("hold 90", 90u32, true), ("sync on", 0u32, false)] {
+        let d = Display {}
+        for (k, v) in pairs(text) { d.take(k, v) }
+        assert d.hold == hold && d.told == told
+        // And written down again it means the same.
+        let q = Display {}
+        for (k, v) in pairs(d.lines()) { q.take(k, v) }
+        assert q.hold == hold && q.told == told
+    }
+    let g = Gfx {}
+    assert !g.chosen()
+    g.scale = 0.75
+    assert g.chosen()
+    assert !(Gfx.preset("low") ?? Gfx {}).chosen() && (Gfx.preset("ultra") ?? Gfx {}).chosen()
+}

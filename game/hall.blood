@@ -20,6 +20,8 @@ pub struct Hall {
     key: [u8; 32] = [0u8; 32]
     callers: Vec<Caller> = []
     pub lag: f32 = 0.0
+    /// Most steps in one go, before anyone's line is read and written again.
+    pub burst: u32 = 60
     pub save_t: f32 = 60.0
     /// The last try at saving failed.
     pub unsaved: bool = false
@@ -40,6 +42,9 @@ pub struct Hall {
     reopen_door: bool = false
     buf: Vec<u8>
 }
+
+/// Whether the world in this file was saved by a newer version than this one.
+pub fn is_from_later(path: str) -> bool needs { std.sys.Fs } { core.is_later((try std.sys.Fs.read(path)).ok() ?? []) }
 
 pub fn Hall.new(root: str, save_path: str, sock: str, seed: u32, fresh: bool, mode: core.Mode) -> Hall needs { std.sys.Fs, std.sys.Stdio } {
     let old: Vec<u8> = if fresh { [] } else { (try std.sys.Fs.read(save_path)).ok() ?? [] }
@@ -134,10 +139,17 @@ pub fn Hall.run(mut h: Hall, dt: f32, paused: bool) needs { Net, Plug, std.sys.F
     // A quarter of a second's worth may wait, so bursts fit and the average holds.
     let rate = h.out.relay_rate.to_f32()
     h.out.relay_left = core.clampf(h.out.relay_left + rate * dt, 0.0, rate * 0.25)
-    h.lag = core.clampf(h.lag + dt, 0.0, if h.s.peers.len() > 1 { CATCH_UP } else { 0.1 })
+    let most = if h.s.peers.len() > 1 { CATCH_UP } else { 0.1 }
+    let late = h.lag + dt - most
+    h.lag = core.clampf(h.lag + dt, 0.0, most)
+    h.share_relay()
+    // What isn't made up for was still time in which the guests walked on.
+    if h.s.peers.len() > 1 && late > 0.0 && !paused { h.s.owe(late) }
+    h.s.thrift.on = h.s.peers.len() > 1
+    let burst: u32 = 0
     let frozen = paused && h.s.peers.len() <= 1
     if frozen { h.lag = 0.0; for i in 0..h.s.peers.len() { h.s.receive(i) } }
-    while h.lag >= core.STEP { h.s.step(); Plug.lap("step"); h.host.judge(mut h.s); Plug.lap("judge"); h.lag -= core.STEP }
+    while h.lag >= core.STEP && burst < h.burst { burst += 1; let from = Plug.worked(); let _ = h.s.step_behind(h.lag); h.s.pace.worked((Plug.worked() - from).to_f32() / 1000000.0); Plug.lap("step"); h.host.judge(mut h.s); Plug.lap("judge"); h.lag -= core.STEP }
     if h.quiet { return }
     h.host.watch(mut h.s, dt)
     h.office_ticks()

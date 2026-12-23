@@ -60,6 +60,23 @@ fn Hall.allowance(h: Hall, i: u64, n: u64) -> u64 {
     if k < n { k } else { n }
 }
 
+/// Tells the server how much may wait for each line. On a relay everyone gets a share of what it carries, and what
+/// waits longer than a fifth of a second is old news by the time it is there: then they rather hear less often.
+fn Hall.share_relay(mut h: Hall) {
+    let on: Vec<u64> = [i for i in 0..h.s.peers.len() if h.s.peers[i].link >= 0 && h.in_relay(i)]
+    for i in 0..h.s.peers.len() { h.s.hold_back(i, if h.out.relay_rate > 0 && on.contains(i) { h.out.relay_rate / on.len().to_u32() / 5 } else { 0xffffffff }) }
+}
+
+/// Bytes a second a guest needs with a crowd around them: 28 fit on a relay (`--relaybench`). With less they hear of each other less often.
+const RELAY_NEED: u32 = 7000
+
+/// How many guests are on a relay, and whether they are too many for what it may carry.
+pub fn Hall.on_relay(h: Hall) -> (u32, bool) {
+    let n: u32 = 0
+    for v in h.far.visits { if !v.direct && h.s.guests().any({ g => g.id == v.peer }) { n += 1 } }
+    (n, h.out.relay_rate > 0 && n * RELAY_NEED > h.out.relay_rate)
+}
+
 /// Closes the world: no more visitors, and those here are told why before they go.
 pub fn Hall.unhost(mut h: Hall) needs { Net } {
     if h.out.door < 0 { return }
@@ -97,6 +114,7 @@ fn Hall.exec_host(mut h: Hall, a: Vec<str>) -> Option<str> needs { Net, std.sys.
         if h.out.door < 0 { h.out.port = p; return .Some("ok") }
         return .Some(match h.host(p) { .Ok(q) => "ok joining at port $q", .Err(why) => "error: $why" })
     }
+    if a[0] == "pace" { return .Some(h.pace(a)) }
     if a[0] != "host" { return .None }
     if a.len() < 2 { return .Some(if h.hosting() is .Some(_) { "ok others can join: ${h.invitation()}${if h.s.locked() { ", with the password" } else { "" }}" } else { "ok only you are here" }) }
     if a[1] == "off" { h.unhost(); return .Some("ok") }
@@ -133,4 +151,14 @@ pub fn Ear.poll(mut e: Ear, dt: f32) needs { Net } {
         e.lan.hear(b.view_of()[0..n.to_u64()], std.text.from_utf8_lossy(who.view_of()[0..k.to_u64()]))
     }
     e.lan.tick(dt)
+}
+
+/// How the server is keeping up (`pace new` counts from now on), with what this program holds in memory where the system tells it.
+fn Hall.pace(mut h: Hall, a: Vec<str>) -> str needs { std.sys.Fs } {
+    if a.len() > 1 && a[1] == "new" { h.s.pace = core.Pace {}; return "ok" }
+    let b = ((try std.sys.Fs.read_text("/proc/self/statm")).ok() ?? "").split(" ")
+    let pages = if b.len() > 1 { std.num.parse_u64(b[1]) ?? 0 } else { 0 }
+    let (n, tight) = h.on_relay()
+    let way = if n == 0 { "" } else { "\nrelay: $n here through a relay, ${h.out.relay_rate / 1000} KB/s for all of them${if tight { ": too many, so they hear of each other less often. A relay of your own helps, or an address to join directly." } else { "" }}" }
+    "${h.s.tell_pace(if pages > 0 { ", ${pages / 256} MB of memory" } else { "" })}$way"
 }

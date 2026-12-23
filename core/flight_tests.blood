@@ -1,0 +1,240 @@
+namespace core
+
+fn sky_party(road: Road) -> Sim {
+    let s = Server.new(7)
+    s.g.time = 0.25
+    s.g.spawn_t = 1000000.0
+    let n = Sim { s: move s }
+    let _ = n.add(road, 1, "Ada")
+    n.run(90)
+    assert n.all[0].c.joined
+    n.s.g.seats[0].p.mode = .Creative
+    n
+}
+
+fn Sim.lift_off(mut n: Sim, i: u64, x: f32, y: f32, z: f32) {
+    let k = n.s.seat(n.all[i].c.id).to_u64()
+    n.s.g.seats[k].p.mode = .Creative
+    n.s.g.seats[k].p.flying = true
+    n.s.g.seats[k].p.body.p = v3(x, y, z)
+    n.s.g.seats[k].p.body.v = V3 {}
+    n.run(120)
+    n.all[i].c.jolt = 0.0
+}
+
+/// Flies seat `i` for `steps` and gives the fastest it went, and how many steps it stood still for want of land.
+fn Sim.fly(mut n: Sim, i: u64, steps: u32, input: Input) -> (f32, u32) {
+    let k = n.s.seat(n.all[i].c.id).to_u64()
+    let best: f32 = 0.0
+    let held: u32 = 0
+    n.all[i].input = input
+    for _s in 0..steps {
+        n.step()
+        let v = level_pace(n.s.g.seats[k].p.body.v)
+        if v > best { best = v }
+        if v == 0.0 { held += 1 }
+    }
+    (best, held)
+}
+
+test "a held sprint gathers speed up to what was chosen, and letting go stops within a few blocks" {
+    for top in [100.0f32, 250.0, 500.0] {
+        let g = Game.new(7)
+        g.p.mode = .Creative
+        g.p.flying = true
+        g.p.body.p = v3(0.5, 200.0, 0.5)
+        let go = Input { fwd: 1.0, sprint: true, top: rush_code(top) }
+        for _i in 0..30u32 { g.move_player(go, STEP) }
+        assert level_pace(g.p.body.v) < DASH + 1.0
+        for _i in 0..210u32 { g.move_player(go, STEP) }
+        assert (level_pace(g.p.body.v) - top).abs() < top * 0.02
+        let from = g.p.body.p
+        let n: u32 = 0
+        while level_pace(g.p.body.v) > 0.5 { g.move_player(Input { top: rush_code(top) }, STEP); n += 1 }
+        assert n < 28 && g.p.body.p.sub(from).len() < 2.0 + top * 0.03
+        // No creeping on afterwards.
+        let at = g.p.body.p
+        for _i in 0..60u32 { g.move_player(Input {}, STEP) }
+        assert g.p.body.p.sub(at).len() < 0.05
+    }
+}
+
+test "stopping to fly at a great speed is not a way to coast on at it" {
+    let g = Game.new(7)
+    g.p.mode = .Creative
+    g.p.flying = true
+    g.p.body.p = v3(0.5, 200.0, 0.5)
+    g.p.body.v = v3(0.0, 0.0, -400.0)
+    g.p.flying = false
+    g.move_player(Input { fwd: 1.0, sprint: true }, STEP)
+    assert !g.p.flying && level_pace(g.p.body.v) <= RUSHING
+}
+
+test "the world's rule bounds every flier, whatever their game says" {
+    let n = sky_party(Road {})
+    assert n.s.g.set_rule("flight_speed", "60")
+    n.lift_off(0, 0.5, 180.0, 0.5)
+    let (best, _h) = n.fly(0, 300, Input { fwd: 1.0, sprint: true, top: 255 })
+    assert best < 61.0 && best > 58.0
+}
+
+test "nobody rushes in survival, even with wings" {
+    let n = sky_party(Road {})
+    n.lift_off(0, 0.5, 180.0, 0.5)
+    n.s.g.seats[0].p.mode = .Survival
+    n.s.g.seats[0].p.lent.k[G_FLY] = 1.0
+    n.s.g.seats[0].p.lent.t[G_FLY] = 100.0
+    let (best, _h) = n.fly(0, 240, Input { fwd: 1.0, sprint: true, top: 255 })
+    assert best < 16.0
+    n.s.g.seats[0].p.lent = Lent {}
+    let (after, _k) = n.fly(0, 60, Input { fwd: 1.0, sprint: true, top: 255 })
+    assert after < 16.0 && !n.s.g.seats[0].p.flying
+}
+
+test "a fast flight close over real land is predicted through 100 ms each way" {
+    let n = sky_party(Road { delay: 0.05 })
+    n.lift_off(0, 0.5, 110.0, 0.5)
+    let worst: f32 = 0.0
+    for top in [100.0f32, 250.0] {
+        let from = n.s.g.seats[0].p.body.p
+        let (best, held) = n.fly(0, 420, Input { fwd: 1.0, sprint: true, sink: top < 200.0, top: rush_code(top) })
+        let went = n.s.g.seats[0].p.body.p.sub(from).len()
+        dbg("at $top: $best blocks a second, $went blocks in 7 s, waited $held steps, corrected by ${n.all[0].c.jolt}")
+        assert best > top * 0.9 && went > top * 4.0
+        assert !collides(n.s.g.w, n.s.g.r, n.s.g.seats[0].p.body.p, 0.3, TALL)
+        if n.all[0].c.jolt > worst { worst = n.all[0].c.jolt }
+        let _ = n.fly(0, 90, Input {})
+        n.all[0].c.jolt = 0.0
+    }
+    assert worst < 4.0
+}
+
+test "a flier passes over hills and never ends inside one" {
+    let g = Game.new(2026)
+    g.p.mode = .Creative
+    g.p.flying = true
+    let bumps: u32 = 0
+    let low: f32 = 1000.0
+    for way in 0..4u32 {
+        g.p.yaw = way.to_f32() * 1.5707964 + 0.4
+        g.p.body.p = v3(0.5, 118.0, 0.5)
+        g.p.body.v = V3 {}
+        g.p.foot = Stride {}
+        for i in 0..360u32 {
+            let l = v3(g.p.body.v.x, 0.0, g.p.body.v.z)
+            for t in [0.0f32, 0.15, 0.3, 0.45, 0.6] { let _ = g.w.stream(g.r, g.p.body.p.add(l.mul(t)), 1, 9) }
+            g.w.trim([g.p.body.p], 14)
+            g.move_player(Input { fwd: 1.0, sprint: true, sink: i > 60, top: rush_code(250.0) }, STEP)
+            if g.p.body.bumped { bumps += 1 }
+            assert !collides(g.w, g.r, g.p.body.p, g.p.body.half, g.p.body.tall)
+            let over = g.p.body.p.y - g.w.ground(g.r, fi(g.p.body.p.x), fi(g.p.body.p.z)).to_f32()
+            if i > 200 && over < low { low = over }
+        }
+        assert v3(g.p.body.p.x, 0.0, g.p.body.p.z).len() > 700.0
+    }
+    dbg("$bumps bumps in 24 s at 250 blocks a second, as low as $low over the ground")
+    assert bumps < 8
+}
+
+test "somebody rushing past is seen to move evenly" {
+    let n = sky_party(Road { delay: 0.05, jitter: 0.01 })
+    let b = n.add(Road { delay: 0.05, jitter: 0.01 }, 2, "Bo")
+    n.run(90)
+    n.lift_off(b, 0.5, 150.0, 0.5)
+    n.lift_off(0, -20.5, 160.0, 420.5)
+    n.all[0].input = Input { fwd: 1.0, sprint: true, top: rush_code(250.0) }
+    n.run(170)
+    let who = n.all[0].c.id
+    let last: Option<V3> = .None
+    let near: u32 = 0
+    let least: f32 = 1000.0
+    let most: f32 = 0.0
+    for _i in 0..90u32 {
+        n.step()
+        for o in n.all[b].c.others { if o.id == who {
+            if o.p.sub(n.all[b].c.g.p.body.p).len() < 120.0 {
+                if last is .Some(p) { let d = o.p.sub(p).len(); near += 1; if d < least { least = d }; if d > most { most = d } }
+                last = .Some(o.p)
+            }
+        } }
+    }
+    dbg("seen for $near frames, moving $least to $most blocks a frame")
+    assert near > 25 && least > 2.4 && most < 6.4
+}
+
+test "land ahead of a flier comes before land behind" {
+    let still = heading_of(v3(8.0, 80.0, 8.0), V3 {})
+    assert still.cost(3, 0) == still.cost(-3, 0) && !still.left(-9, 0)
+    let fast = heading_of(v3(8.0, 80.0, 8.0), v3(250.0, 0.0, 0.0))
+    assert fast.cost(10, 0) < fast.cost(-3, 0) && fast.cost(4, 0) < fast.cost(0, 4) && fast.left(-3, 0) && !fast.left(3, 9)
+    assert near_at(20.0, 12, 0) == 12 && near_at(250.0, 12, 0) == 5 && near_at(250.0, 4, 0) == 4
+}
+
+test "going to a place on the map: creative may, guests in survival may not, and everyone lands safely" {
+    let n = sky_party(Road {})
+    let b = n.add(Road {}, 2, "Bo")
+    n.run(60)
+    let bo = n.all[b].c.id
+    let k = n.s.seat(bo).to_u64()
+    n.s.g.seats[k].p.mode = .Survival
+    let was = n.s.g.seats[k].p.body.p
+    assert !n.all[b].c.may_leap() && n.s.command(bo, "goto 900 900").starts_with("error")
+    assert n.s.g.seats[k].p.body.p.sub(was).len() < 1.0
+    let ada = n.all[0].c.id
+    for (x, z) in [(900i32, -700i32), (-2400, 5200), (15000, -15000), (33068, 200)] {
+        assert n.s.command(ada, "goto $x $z") == "ok"
+        let p = n.s.g.seats[0].p.body.p
+        assert (p.x - x.to_f32()).abs() < 14.0 && (p.z - z.to_f32()).abs() < 14.0
+        assert !collides(n.s.g.w, n.s.g.r, p, 0.3, TALL)
+        n.run(30)
+        assert n.all[0].c.g.p.body.p.sub(n.s.g.seats[0].p.body.p).len() < 2.0
+    }
+    for bad in ["goto", "goto 1", "goto nan 4", "goto 16400 0", "goto 99999999 0", "goto -40000 0", "goto a b"] { assert n.s.command(ada, bad).starts_with("error") }
+    assert n.s.g.set_rule("map_travel", "all") && n.s.command(bo, "goto 40 40") == "ok"
+    assert n.s.g.set_rule("map_travel", "off") && n.s.command(ada, "goto 40 40").starts_with("error") && n.s.command(bo, "goto 40 40").starts_with("error")
+}
+
+test "with the server in the same process, land is fetched and not asked for" {
+    let (s, cs, ids) = party(1)
+    assert s.command(0, "set 200 90 200 bonebrick").starts_with("ok")
+    let c = cs.pop() ?? Client.new()
+    let key = chunk_key(12, 12)
+    let i = s.peer(ids[0]) ?? 0
+    c.out.clear()
+    c.fetch(mut s, true)
+    assert c.local && !c.knows(12, 12) && c.out.len() == 0
+    c.fetch(mut s, true)
+    assert c.knows(12, 12) && s.peers[i].holds.contains(key) && c.g.w.edits.contains(key)
+    // Later changes come as they always did.
+    assert s.command(0, "set 201 90 200 bonebrick").starts_with("ok")
+    s.step(); s.step()
+    c.inb.append_copy(std.mem.take(mut s.peers[i].out))
+    assert c.receive()
+    assert (if c.g.w.edits.get_view(key) is .Some(m) { m.len() } else { 0 }) == 2
+    // And once it is elsewhere, it asks again.
+    c.fetch(mut s, false)
+    assert !c.local && !c.knows(40, 40) && c.out.len() > 0
+}
+
+test "at the greatest speeds the edge of a realm still turns everyone back, and nobody ends up in the next" {
+    for top in [250.0f32, 500.0] { for (x, z, yaw) in [(EDGE - 700, 8i32, 1.5707964f32), (900 - EDGE, 700 - EDGE, 0.0), (realm_x(1) + EDGE - 700, 8, 1.5707964), (realm_x(1) - EDGE + 700, 8, -1.5707964)] {
+        let g = Game.new(7)
+        g.p.mode = .Creative
+        g.p.flying = true
+        g.p.body.p = v3(x.to_f32(), 200.0, z.to_f32())
+        g.p.yaw = yaw
+        let least: f32 = 9999.0
+        for i in 0..600u32 {
+            g.move_player(Input { fwd: 1.0, sprint: true, top: rush_code(top) }, STEP)
+            let (a, b) = edge_room(g.p.body.p.x, g.p.body.p.z)
+            let near = if a < b { a } else { b }
+            if near < least { least = near }
+            if near < -9.0 { assert "top $top at $x $z: $near, ${g.p.body.v.x} ${g.p.body.v.z} step $i" == "" }
+            assert realm_of(g.p.body.p.x.floor().to_i32()) == realm_of(x)
+        }
+        if least >= 2.0 { assert "top $top at $x $z: only to $least" == "" }
+        // Letting go, a body is back inside within a second.
+        for _i in 0..60u32 { g.move_player(Input {}, STEP) }
+        assert !past_edge(g.p.body.p.x, g.p.body.p.z)
+    } }
+}

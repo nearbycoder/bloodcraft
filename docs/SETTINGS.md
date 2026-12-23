@@ -20,14 +20,16 @@ Everything is in the main menu and in the pause menu, by mouse, by keyboard, by 
     display mode window|borderless|full
     display screen 2                    or its name
     display size 1920x1080@60           of the window; of the screen itself when full
-    display scale 40..200 | auto [FPS]
+    display scale 40..200 | auto [FPS]  auto alone holds the rate of the screen
     display sync off|on|adaptive
     display limit 30..1000|off          display away 5..1000|off     the same behind another window
     display keep | back
 
 A mode that could leave a black screen, or move the picture to another screen, asks "Keep this?" and goes back by itself after ten seconds. Until then the old one stays in the file, so a crash or a power cut can't leave you with it. If the saved screen or mode is gone at the next start, the nearest thing there is gets used and the wish stays in the file.
 
-`scale` is how finely the world is drawn against the window; the interface is always sharp. Above 100% it stops at 16.6 million pixels, about 900 MB of surfaces by estimate. `auto` goes by the graphics card's own time, down after 0.4 s of being late and up only when the next step should still fit. Where the card can't be timed, as on an iPhone, it tries a step up after five seconds on time, and waits longer after each try that fails. It never aims for more than `limit` or the screen allow; set `auto` and `limit` to the same number and they move together.
+`scale` is how finely the world is drawn against the window; the interface is always sharp. Above 100% it stops at 16.6 million pixels, about 900 MB of surfaces by estimate. `auto` is on until you choose a size yourself: it starts from a guess by the graphics chip's name and the number of pixels, comes down within half a second when the chip can't hold the screen's rate, and goes up only when the next size should still fit. On a screen of 120 or more it takes an even part of the rate, never under 55, if the whole would look blurred. After fifteen quiet seconds it notes the size in `pace`, where the next start begins. `gfx scale`, `display scale 100` and the preset `ultra` count as choosing.
+
+How long the chip took is asked of the chip itself. Apple's OpenGL has no clock worth trusting, so on a Mac one frame is timed by waiting for it, only when frames come late or before a finer size is tried; `BLOODCRAFT_CLOCK=0` does the same anywhere. Where that says nothing either, as on an iPhone, it tries a step up after five seconds on time, and waits longer after each try that fails. It never aims for more than `limit` or the screen allow; set `auto` and `limit` to the same number and they move together.
 
 Sizes are real pixels, also on a screen the desktop enlarges.
 

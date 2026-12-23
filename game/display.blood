@@ -6,7 +6,7 @@
 ///     display mode window|borderless|full      full switches the screen itself to the size below
 ///     display screen 2                         by number, or by name
 ///     display size 1920x1080[@60]              of the window, or of the screen when full
-///     display scale 40..200 | auto [FPS]       how finely the world is drawn, against the window
+///     display scale 40..200 | auto [FPS]       how finely the world is drawn, against the window; auto alone holds the screen's rate
 ///     display sync off|on|adaptive
 ///     display limit 30..1000|off               frames a second, at most
 ///     display away 5..1000|off                 the same while another window is in front
@@ -38,12 +38,18 @@ pub struct Display {
     /// Frames a second at most, and while another window is in front. 0 is as many as it can.
     pub limit: u32 = 0
     pub away: u32 = 30
-    /// Frames a second to hold by drawing less finely. 0 leaves the size alone.
+    /// Frames a second to hold by drawing less finely, or HOLD_SCREEN (pace.blood). 0 leaves the size alone.
     pub hold: u32 = 0
+    /// Whether the player ever said so. Older versions wrote `hold 0` beside every other choice, so that says nothing.
+    pub told: bool = false
     pub screens: Vec<ScreenKind> = []
     /// What the window really does now: seat, screen, width, height, hz, in front, density, unseen.
     pub real: [i32; 8] = [0; 8]
     pub pace: Pacer = Pacer {}
+    pub beats: Beat = Beat {}
+    /// Frames in an even part of the screen's rate are shown evenly: Apple's screens want that.
+    pub even: bool = false
+    synced: i32 = 1
     /// What to go back to, and how long is left to say yes.
     pub trial: Option<(Placing, f32)> = .None
     beat: u64 = 0
@@ -135,60 +141,11 @@ pub fn fair_scale(w: i32, h: i32, scale: f32) -> f32 {
     core.clampf(scale, 0.4, std.f32.max(std.f32.min(most, 2.0), 0.4))
 }
 
-// ---- drawing less finely to keep up ----
-
-/// Watches how long frames take and moves the scale a step at a time: down soon, up late.
-@derive(Copy) pub struct Pacer {
-    pub scale: f32 = 1.0, slow: f32 = 0.0, easy: f32 = 0.0, rest: f32 = 0.0
-    /// Where only a try can tell whether there is room: seconds before the next, and how long this one is still watched.
-    wait: f32 = TRY_FIRST, watch: f32 = 0.0
-}
-
-/// `took` is the whole frame and `gpu` the graphics chip's part of it, both in seconds. With v-sync a frame
-/// always seems to take as long as it may, so only `gpu` can say there is room. 0 means it isn't known, as on
-/// every iPhone: then a finer picture is tried now and then, and less and less often while it doesn't work out.
-pub fn Pacer.step(mut p: Pacer, took: f32, gpu: f32, fps: u32, most: f32) -> f32 {
-    p.scale = core.clampf(p.scale, 0.4, most)
-    if fps == 0 { p = Pacer { scale: most }; return most }
-    let budget = 1.0 / fps.to_f32()
-    // A long pause is a world loading or a window being dragged, not a slow picture.
-    if took > 0.5 { return p.scale }
-    p.rest -= took
-    if p.rest > 0.0 { return p.scale }
-    let cost = if gpu > 0.0 { gpu } else { took }
-    // Up only if the next size should still fit, taking the cost to grow with the pixels: else it would swing.
-    let up = core.clampf(p.scale + PACE_STEP, 0.4, most)
-    let late = cost > budget * (if gpu > 0.0 { 0.92 } else { 1.12 })
-    let room = up > p.scale && (if gpu > 0.0 { cost * (up / p.scale) * (up / p.scale) < budget * 0.82 } else { took < budget * 1.06 })
-    p.slow = if late { p.slow + took } else { std.f32.max(p.slow - took * 2.0, 0.0) }
-    p.easy = if room { p.easy + took } else { 0.0 }
-    if p.slow > 0.4 {
-        if p.watch > 0.0 { p.wait = std.f32.min(p.wait * 2.0, TRY_LAST) }
-        p.watch = 0.0
-        p.go(-PACE_STEP, most)
-    } else if p.easy > (if gpu > 0.0 { 2.5 } else { p.wait }) { p.watch = if gpu > 0.0 { 0.0 } else { 4.0 }; p.go(PACE_STEP, most) }
-    else if p.watch > 0.0 { p.watch -= took; if p.watch <= 0.0 { p.wait = TRY_FIRST } }
-    p.scale
-}
-
-/// Every step makes the surfaces again, so they are few and large.
-const PACE_STEP: f32 = 0.1
-const TRY_FIRST: f32 = 5.0
-const TRY_LAST: f32 = 160.0
-
-fn Pacer.go(mut p: Pacer, by: f32, most: f32) {
-    p.scale = core.clampf(((p.scale + by) * 20.0).round() / 20.0, 0.4, most)
-    p.slow = 0.0
-    p.easy = 0.0
-    // The first frames at a new size are slow by themselves, and the measured times lag behind.
-    p.rest = 1.0
-}
-
 // ---- kept between runs ----
 
 fn Display.lines(d: Display) -> str {
     let p = d.at
-    "mode ${SEATS[p.seat.place()]}\nscreen ${p.screen}\nsize ${p.w}x${p.h}@${p.hz}\nsync ${SYNCS[d.sync]}\nlimit ${d.limit}\naway ${d.away}\nhold ${d.hold}\n"
+    "mode ${SEATS[p.seat.place()]}\nscreen ${p.screen}\nsize ${p.w}x${p.h}@${p.hz}\nsync ${SYNCS[d.sync]}\nlimit ${d.limit}\naway ${d.away}\nhold ${if d.hold == HOLD_SCREEN { "screen" } else if d.hold == 0 && d.told { "off" } else { "${d.hold}" }}\n"
 }
 
 fn Seat.place(s: Seat) -> u64 { match s { .Window => 0, .Borderless => 1, .Full => 2 } }
@@ -220,7 +177,9 @@ fn Display.take(mut d: Display, key: str, v: str) {
     else if key == "sync" { if SYNCS.find_index({ n => n == v }) is .Some(i) { d.sync = i } }
     else if key == "limit" { d.limit = read_rate(v, 30) ?? d.limit }
     else if key == "away" { d.away = read_rate(v, 5) ?? d.away }
-    else if key == "hold" { d.hold = read_rate(v, 20) ?? d.hold }
+    else if key == "hold" {
+        if v == "screen" { d.hold = HOLD_SCREEN; d.told = true } else if read_rate(v, 20) is .Some(n) { d.hold = n; d.told = v != "0" }
+    }
 }
 
 /// `full` is what older settings knew: only whether to fill the screen.
@@ -234,7 +193,7 @@ pub fn Display.load(root: str, full: bool) -> Display needs { std.sys.Fs } {
 
 /// A place still waiting for a yes is not kept.
 fn Display.save(d: Display, root: str) needs { std.sys.Fs } {
-    let k = Display { at: d.at.clone(), sync: d.sync, limit: d.limit, away: d.away, hold: d.hold }
+    let k = Display { at: d.at.clone(), sync: d.sync, limit: d.limit, away: d.away, hold: d.hold, told: d.told }
     if d.trial is .Some((was, _t)) { k.at = was.clone() }
     let _ = try { let raw: [u8] = k.lines(); put_loose("$root/display", raw)?; true } catch { std.sys.IoError { .. } => false }
 }
@@ -295,8 +254,9 @@ pub fn Display.gap(d: Display) -> f32 {
 }
 
 /// What the pacer aims for: never more than may be shown now, or it would draw ever coarser for nothing.
-pub fn Display.aim(d: Display) -> u32 {
-    let n = d.hold
+pub fn Display.aim(d: Display) -> u32 { d.aim_of(d.beats.part) }
+fn Display.aim_of(d: Display, part: u32) -> u32 {
+    let n = if d.hold == HOLD_SCREEN { d.top() / part } else { d.hold }
     let gap = d.gap()
     if gap > 0.0 { let most = (1.0 / gap).round().to_u32(); if most < n { n = most } }
     let hz = (d.real[4] + 50) / 100
@@ -322,13 +282,17 @@ pub fn Display.command(mut d: Display, a: Vec<str>, mut g: Gfx, root: str) -> st
     if a[1] == "keep" || a[1] == "back" { if d.trial is .None { return "error: nothing is waiting for an answer" }; d.answer(a[1] == "keep"); d.save(root); return "ok" }
     if a[1] == "scale" {
         if a.len() > 2 && a[2] == "auto" {
-            let .Some(n) = read_rate(if a.len() > 3 { a[3].clone() } else { "60" }, 20) else { return "error: display scale auto 20..1000" }
-            d.hold = n
-            if d.limit > 0 && d.limit < n { d.limit = n }
+            if a.len() == 3 { d.hold = HOLD_SCREEN } else {
+                let .Some(n) = read_rate(a[3], 20) else { return "error: display scale auto, or auto 20..1000" }
+                d.hold = n
+                if d.limit > 0 && d.limit < n { d.limit = n }
+            }
+            d.told = true
         } else {
             let n = std.num.parse_f64(v.replace("%", "")) ?? 0.0
             if n < 40.0 || n > 200.0 { return "error: display scale 40..200, in percent, or auto [FPS]" }
             d.hold = 0
+            d.told = true
             let r = g.command(["gfx", "scale", "${n / 100.0}"], root)
             if r.starts_with("error") { return r }
         }
@@ -373,7 +337,19 @@ pub fn Display.command(mut d: Display, a: Vec<str>, mut g: Gfx, root: str) -> st
     if d.trial.is_some() { "ok say `display keep` within ${KEEP_SECS.to_i32()} seconds, or it goes back" } else { "ok" }
 }
 
-fn Display.set_sync(mut d: Display, i: u64) needs { Gl } { d.sync = i; let _ = Gl.sync(if i == 2 { -1 } else { i.to_i32() }) }
+fn Display.set_sync(mut d: Display, i: u64) needs { Gl } { d.sync = i; d.synced = -9; d.keep_even() }
+
+/// Waits for every picture of the screen, or for every other when only half of them are aimed for.
+pub fn Display.keep_even(mut d: Display) needs { Gl } {
+    let n = if d.sync == 2 { -1 } else if d.sync == 1 && d.even && d.hold == HOLD_SCREEN && d.front() { d.beats.part.to_i32() } else { d.sync.to_i32() }
+    if n != d.synced { d.synced = n; let _ = Gl.sync(n) }
+}
+
+/// Waits for no screen until `keep_even` is asked again.
+pub fn Display.let_go(mut d: Display) needs { Gl } { d.synced = -9; let _ = Gl.sync(0) }
+
+/// A size chosen by hand somewhere else ends the automatic one.
+pub fn Display.fixed(mut d: Display, root: str) needs { std.sys.Fs } { d.hold = 0; d.told = true; d.save(root) }
 
 /// The screen the window belongs on.
 pub fn Display.on(d: Display) -> ScreenKind {
@@ -383,7 +359,7 @@ pub fn Display.on(d: Display) -> ScreenKind {
 
 fn Display.report(d: Display, g: Gfx) -> str {
     let r = d.real
-    let scale = if d.hold > 0 { "automatic, to hold ${d.hold} frames a second" } else { "${(g.scale * 100.0).round().to_i32()}%" }
+    let scale = if d.hold > 0 { "automatic, to hold ${if d.hold == HOLD_SCREEN { "the screen's rate, now ${d.aim()}" } else { "${d.hold}" }} frames a second, drawn at ${(d.pace.scale * 100.0).round().to_i32()}%" } else { "${(g.scale * 100.0).round().to_i32()}%" }
     let out = "${SEATS[if r[0] >= 0 && r[0] < 3 { r[0].to_u64() } else { 0u64 }]} ${r[2]}x${r[3]} on screen ${r[1] + 1}, ${hz_text(r[4])}\nscale $scale\nsync ${SYNCS[d.sync]}\nlimit ${if d.limit == 0 { "off" } else { "${d.limit}" }}\naway ${if d.away == 0 { "off" } else { "${d.away}" }}"
     for i in 0..d.screens.len() {
         let k = d.screens[i]

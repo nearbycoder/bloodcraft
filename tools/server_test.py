@@ -3,11 +3,12 @@
 
     tools/server_test.py                     everything, in about half a minute
     tools/server_test.py --root DIR          run the server inside an unpacked system image instead
-    tools/server_test.py --only NAME         one part: settings, play, seeds, pair, crash, disk, idle, backups, compile, moves, old, crowd, logs, invite
+    tools/server_test.py --only NAME         one part: settings, play, seeds, pair, crash, disk, idle, busy, backups, compile, moves, old, crowd, logs, invite
 
 A guest is a real game with no window. Every server started here is stopped again.
 """
 import atexit, os, random, re, select, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+os.environ['BLOODCRAFT_ONLY_PATH'] = '1'    # never the real agent of whoever runs this: it is signed in and costs money
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SERVER = os.environ.get("BLOODCRAFT_SERVER", f"{ROOT}/.build/bloodcraft-server")
@@ -342,6 +343,30 @@ def idle():
     s.stop()
 
 
+def busy():
+    """Eight players while the server stands still for two seconds: nobody is pulled back, and it knows what it costs."""
+    hold = f"{TMP}/hold"
+    s = Server(f"{TMP}/busy", "--mode", "creative", "--seed", "7", env={"BLOODCRAFT_SLOW": "1000", "BLOODCRAFT_STALL": hold})
+    p = subprocess.Popen([GAME, "--bot", "8", "--join", f"127.0.0.1:{s.port}"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env={**ENV, "BLOODCRAFT_HOME": f"{TMP}/bots"})
+    live.append(p)
+    ok(s.until(lambda: s.cmd("health").startswith("ok 8 "), 15), "eight players get in", s.cmd("health"))
+    time.sleep(3)
+    s.cmd("pace new")
+    open(hold, "w").write("2")
+    s.until(lambda: not os.path.exists(hold), 10)
+    time.sleep(8)
+    said = s.cmd("pace")
+    p.terminate()
+    pulled = sum(map(int, re.findall(r"(\d+) pulled back", p.communicate(timeout=60)[0])))
+    # A busy machine holds the players' own program up as well, so one or two may be.
+    ok(pulled < 5, f"a server held up for two seconds pulls {pulled} of eight players back", said)
+    lost = float((re.search(r"since the start:.* stood still for ([\d.]+)", said) or [0, 0])[1])
+    ok(lost >= 1.4, f"and says that it stood still for {lost} s", said)
+    work = float((re.search(r"work: ([\d.]+) ms", said) or [0, 99])[1])
+    ok(0 < work < 3, f"a step for eight players takes {work} ms of work", said)
+    s.stop()
+
+
 def backups():
     s = Server(f"{TMP}/back", "--backups-kept", "3")
     s.cmd("defblock first")
@@ -438,6 +463,14 @@ def old():
         s.start()
         ok("kept_from_before" in s.cmd("blocks"), "and what it became opens too")
         s.stop()
+    # One from a version to come is left alone, and called what it is.
+    raw = b"BLOODCRAFT9\n" + read(f"{ROOT}/tests/saves/before3.blood-world")[12:]
+    os.makedirs(f"{TMP}/later/worlds")
+    open(f"{TMP}/later/worlds/home.blood-world", "wb").write(raw)
+    s = Server(f"{TMP}/later", wait=False)
+    code, said = s.p.wait(60), s.out()
+    ok(code != 0 and "newer version" in said and "damaged" not in said, "a save from a newer version is refused, with the reason", f"{code} {said}")
+    ok(read(f"{TMP}/later/worlds/home.blood-world") == raw and os.listdir(f"{TMP}/later/worlds") == ["home.blood-world"], "and nothing is written over it", str(os.listdir(f"{TMP}/later/worlds")))
 
 
 def crowd():
@@ -524,7 +557,7 @@ def end():
 if __name__ == "__main__":
     atexit.register(end)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
-    parts = [settings, play, seeds, pair, crash, disk, idle, backups, compile, moves, old, crowd, logs, invite]
+    parts = [settings, play, seeds, pair, crash, disk, idle, busy, backups, compile, moves, old, crowd, logs, invite]
     if "--only" in sys.argv:
         parts = [p for p in parts if p.__name__ == sys.argv[sys.argv.index("--only") + 1]]
 

@@ -56,7 +56,7 @@ int32_t ha_grow(int32_t s, int32_t layers) {
   if (layers > most_layers()) layers = most_layers(); if (layers <= set[s].layers) return set[s].layers;
   GLuint now[2] = {0, 0}; int kinds = s ? 1 : 2;
   for (int k = 0; k < kinds; k++) if (!(now[k] = array_of(s, k, set[s].size, layers, set[s].levels))) { for (int j = 0; j < k; j++) glDeleteTextures(1, &now[j]); return set[s].layers; }
-  GLint major = 0, minor = 0, was = 0; glGetIntegerv(GL_MAJOR_VERSION, &major); glGetIntegerv(GL_MINOR_VERSION, &minor); PFNGLCOPYIMAGESUBDATAPROC copy = major * 10 + minor >= 43 ? (PFNGLCOPYIMAGESUBDATAPROC)SDL_GL_GetProcAddress("glCopyImageSubData") : NULL;
+  GLint was = 0; PFNGLCOPYIMAGESUBDATAPROC copy = es_level() >= 43 ? (PFNGLCOPYIMAGESUBDATAPROC)SDL_GL_GetProcAddress("glCopyImageSubData") : NULL;
   static GLuint two[2]; if (!copy) { glGetIntegerv(GL_FRAMEBUFFER_BINDING, &was); if (!two[0]) glGenFramebuffers(2, two); glBindFramebuffer(GL_READ_FRAMEBUFFER, two[0]); glBindFramebuffer(GL_DRAW_FRAMEBUFFER, two[1]); glDisable(GL_FRAMEBUFFER_SRGB); }
   for (int k = 0; k < kinds; k++) {
     for (int l = 0; l < set[s].levels; l++) {

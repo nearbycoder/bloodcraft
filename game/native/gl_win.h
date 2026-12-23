@@ -17,7 +17,7 @@
   X(glDisableVertexAttribArray) X(glDrawArraysInstanced) X(glDrawBuffers) X(glDrawElementsBaseVertex) X(glEnableVertexAttribArray) X(glEndQuery) X(glFenceSync) \
   X(glFramebufferTexture2D) X(glFramebufferTextureLayer) X(glGenBuffers) X(glGenFramebuffers) X(glGenQueries) X(glGenSamplers) X(glGenVertexArrays) \
   X(glGenerateMipmap) X(glGetProgramInfoLog) X(glGetProgramiv) X(glGetQueryObjectiv) X(glGetQueryObjectui64v) X(glGetQueryObjectuiv) X(glGetShaderInfoLog) X(glGetShaderiv) \
-  X(glGetUniformBlockIndex) X(glGetUniformLocation) X(glIsProgram) X(glLinkProgram) X(glMapBuffer) X(glMapBufferRange) X(glQueryCounter) X(glSamplerParameteri) \
+  X(glGetUniformBlockIndex) X(glGetUniformLocation) X(glIsProgram) X(glLinkProgram) X(glMapBuffer) X(glMapBufferRange) X(glMultiDrawElementsBaseVertex) X(glQueryCounter) X(glSamplerParameteri) \
   X(glShaderSource) X(glTexBuffer) X(glTexImage3D) X(glTexSubImage3D) X(glUniform1i) X(glUniform3i) X(glUniform4f) X(glUniformBlockBinding) \
   X(glUniformMatrix4fv) X(glUnmapBuffer) X(glUseProgram) X(glValidateProgram) X(glVertexAttrib4f) X(glVertexAttribDivisor) X(glVertexAttribIPointer) X(glVertexAttribPointer)
 #define X(f) extern __typeof__(&f) win_##f;
@@ -78,6 +78,7 @@ const char *gl_ready(void);
 #define glLinkProgram win_glLinkProgram
 #define glMapBuffer win_glMapBuffer
 #define glMapBufferRange win_glMapBufferRange
+#define glMultiDrawElementsBaseVertex win_glMultiDrawElementsBaseVertex
 #define glQueryCounter win_glQueryCounter
 #define glSamplerParameteri win_glSamplerParameteri
 #define glShaderSource win_glShaderSource

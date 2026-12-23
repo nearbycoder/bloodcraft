@@ -1,0 +1,306 @@
+/// How finely the world is drawn when nobody says: as finely as still holds the screen's rate.
+///
+/// `Pacer` moves the scale. It comes down within half a second, by as much as the last frames say it must, and goes up late.
+/// `Display.fine` chooses what to aim for: the screen's own rate, or an even part of it (60 on a screen of 120) where the
+/// graphics chip would have to draw too coarsely for the whole. The interface is always drawn at every pixel.
+///
+/// How long the chip took comes from its own clock. Where there is none to trust, as with Apple's OpenGL, one frame is timed
+/// by waiting for it: only when frames come late, or when all has been well for a while and a finer picture might fit.
+namespace game
+
+/// What `hold` says when the rate is the screen's own.
+pub const HOLD_SCREEN: u32 = 1
+
+@derive(Copy) pub struct Pacer {
+    pub scale: f32 = 1.0
+    /// Never coarser than this.
+    pub least: f32 = 0.4
+    /// Seconds it has been too slow, seconds there has been room, and seconds before either counts again.
+    slow: f32 = 0.0, easy: f32 = 0.0, rest: f32 = 0.0
+    /// How long there must be room before it goes up, and how long the last way up is still watched.
+    wait: f32 = 0.0, watch: f32 = 0.0
+    /// The chip's clock is no use, so frames are timed by waiting for them. `ask` wants the next one timed: 1 because frames
+    /// come late, 2 to see whether there is room.
+    pub by_hand: bool = false, pub ask: u32 = 0
+    /// Even with nothing left to gain by size, knowing that there is room is of use.
+    more: bool = false
+    /// What the chip last took at this size, in seconds; 0 before it is known.
+    cost: f32 = 0.0
+    /// The size before this one, squared, and what it took.
+    was_size: f32 = 0.0, was_cost: f32 = 0.0
+    /// Times in a row that frames were late and yet the timed one was quick.
+    doubt: u32 = 0
+    /// The main thread's own work in a frame, in seconds, smoothed.
+    own: f32 = 0.0
+}
+
+/// Every step makes the surfaces again, so they are few and large.
+const PACE_STEP: f32 = 0.1
+const TRY_FIRST: f32 = 5.0
+const TRY_LAST: f32 = 160.0
+/// How much of a frame the chip may fill once a new size is chosen.
+const FILL: f32 = 0.8
+
+fn twentieths(v: f32) -> f32 { (v * 20.0 + 0.001).floor() / 20.0 }
+
+/// The size at which the chip should take `budget`. Part of a frame, above all shadows, costs the same at any size: how much
+/// shows once two sizes have been tried, and until then it is taken for a tenth.
+fn Pacer.fits(p: Pacer, cost: f32, budget: f32) -> f32 {
+    let now = p.scale * p.scale
+    let still: f32 = 0.1
+    if p.was_cost > 0.0 && (p.was_size - now).abs() > 0.01 {
+        let each = (cost - p.was_cost) / (now - p.was_size)
+        // The view may have changed in between, so not anything goes.
+        if each > 0.0 { still = core.clampf(1.0 - each * now / cost, 0.1, 0.6) }
+    }
+    twentieths(p.scale * (std.f32.max(budget * FILL / cost - still, 0.01) / (1.0 - still)).sqrt())
+}
+
+/// `took` is the whole frame and `gpu` the graphics chip's part of it, both in seconds; 0 where that isn't known. With v-sync
+/// a frame always seems to take as long as it may, so only `gpu` can say there is room. Without it a finer picture is tried now
+/// and then, and less and less often while it doesn't work out.
+pub fn Pacer.step(mut p: Pacer, took: f32, gpu: f32, fps: u32, most: f32) -> f32 {
+    let least = std.f32.min(p.least, most)
+    p.scale = core.clampf(p.scale, least, most)
+    if fps == 0 { p = Pacer { scale: most, least: p.least, by_hand: p.by_hand, own: p.own }; return most }
+    let budget = 1.0 / fps.to_f32()
+    // A long pause is a world loading or a window being dragged, not a slow picture.
+    if took > 0.5 { return p.scale }
+    if gpu > 0.0 { p.cost = gpu }
+    if p.by_hand && gpu > 0.0 { p.heard(gpu, budget, most); return p.scale }
+    p.rest -= took
+    if p.rest > 0.0 { return p.scale }
+    if p.watch > 0.0 { p.watch -= took; if p.watch <= 0.0 { p.wait = 0.0 } }
+    let up = p.above(most)
+    let late = if gpu > 0.0 { gpu > budget * 0.92 } else { took > budget * 1.12 }
+    let room = if gpu > 0.0 { up > p.scale && p.fits(gpu, budget) >= up - 0.001 } else { (up > p.scale || p.more) && took < budget * 1.06 }
+    p.slow = if late { p.slow + took } else { std.f32.max(p.slow - took * 2.0, 0.0) }
+    p.easy = if room { p.easy + took } else { std.f32.max(p.easy - took * 4.0, 0.0) }
+    let patience = std.f32.max(p.wait, if gpu > 0.0 { 2.5 } else { TRY_FIRST })
+    if p.slow > (if gpu > budget * 1.4 { 0.15 } else { 0.4 }) {
+        if p.by_hand { p.ask = 1; p.slow = 0.0; return p.scale }
+        p.down(if gpu > 0.0 { p.fits(gpu, budget) } else { p.scale - PACE_STEP }, most)
+    } else if p.easy > patience {
+        if p.by_hand { p.ask = 2; p.easy = 0.0; return p.scale }
+        p.up(if gpu > 0.0 { p.fits(gpu, budget) } else { up }, most)
+    }
+    p.scale
+}
+
+/// A frame timed by hand: what to make of it hangs on why it was wanted.
+fn Pacer.heard(mut p: Pacer, cost: f32, budget: f32, most: f32) {
+    let why = p.ask
+    p.ask = 0
+    let fits = p.fits(cost, budget)
+    // What was measured is the least it can be. If frames come late and the main thread isn't why, a little less will do.
+    if cost > budget * (if why == 1 && p.own < budget * 0.6 { 0.6 } else { 0.92 }) { p.doubt = 0; p.down(fits, most); return }
+    if why == 1 {
+        // Late, but not for the chip's sake: a coarser picture would help nobody. Said three times over about frames that
+        // should have taken twice as long, it is the answer that is wrong, and the frames themselves have to do.
+        p.doubt = if cost < budget * 0.4 { p.doubt + 1 } else { 0 }
+        if p.doubt >= 3 { p.by_hand = false; p.cost = 0.0 }
+        p.rest = 2.0
+        return
+    }
+    p.doubt = 0
+    if fits >= p.above(most) - 0.001 && p.scale < most { p.up(fits, most) } else { p.wait = std.f32.min(std.f32.max(p.wait, TRY_FIRST) * 1.5, 40.0) }
+}
+
+/// The least that is worth going up by.
+fn Pacer.above(p: Pacer, most: f32) -> f32 { std.f32.min(p.scale + (if p.scale < 0.6 { PACE_STEP * 0.5 } else { PACE_STEP }), most) }
+
+fn Pacer.down(mut p: Pacer, to: f32, most: f32) {
+    // It had only just gone up: that was too soon.
+    if p.watch > 0.0 { p.wait = std.f32.min(std.f32.max(p.wait, TRY_FIRST) * 2.0, TRY_LAST) }
+    p.watch = 0.0
+    // Not all the way at once: while a world loads the chip has other work too, and that passes.
+    p.go(core.clampf(to, twentieths(p.scale * 0.7), p.scale - PACE_STEP * 0.5), most, 0.5)
+}
+
+fn Pacer.up(mut p: Pacer, to: f32, most: f32) {
+    p.watch = 8.0
+    p.go(std.f32.min(to, p.scale + PACE_STEP * 2.0), most, 1.0)
+}
+
+/// The first frames at a new size are slow by themselves, and the measured times lag behind: hence `rest`.
+fn Pacer.go(mut p: Pacer, to: f32, most: f32, rest: f32) {
+    p.was_size = p.scale * p.scale
+    p.was_cost = p.cost
+    p.scale = core.clampf((to * 20.0).round() / 20.0, std.f32.min(p.least, most), most)
+    p.slow = 0.0
+    p.easy = 0.0
+    p.rest = rest
+    p.ask = 0
+}
+
+// ---- what to aim for ----
+
+/// In which part of the screen's rate frames come, and how that has gone.
+@derive(Copy) pub struct Beat {
+    /// 1 for every picture the screen can show, 2 for every other.
+    pub part: u32 = 1
+    /// Seconds there has been room for more, seconds the main thread has been too slow, and how long room must last.
+    fast: f32 = 0.0, busy: f32 = 0.0, wait: f32 = 6.0
+    /// Seconds since it last asked for more.
+    since: f32 = 99.0
+    px: f32 = 0.0
+    /// Seconds nothing has changed, and what was last written down.
+    calm: f32 = 0.0
+}
+
+/// The largest part of a screen's rate that still moves well: never under 55 pictures a second if the screen shows more.
+pub fn parts_of(hz: u32) -> u32 { let k: u32 = 1; while hz / (k + 1) >= 55 { k += 1 }; k }
+
+/// Drawn at this scale a picture still looks sharp. The more pixels the window has, the smaller they are.
+pub fn sharp_at(px: f32) -> f32 { core.clampf((2100000.0 / std.f32.max(px, 1.0)).sqrt(), 0.6, 0.85) }
+
+/// A screen with very many pixels looks no worse at 0.3 than another at 0.5.
+pub fn least_at(px: f32) -> f32 { core.clampf((640000.0 / std.f32.max(px, 1.0)).sqrt(), 0.3, 0.4) }
+
+/// The most pictures a second there is any use in: what the screen shows, or less if the player says so.
+fn Display.top(d: Display) -> u32 {
+    let hz = (d.real[4] + 50) / 100
+    let n: u32 = if hz >= 20 { hz.to_u32() } else { 60 }
+    if d.limit > 0 && d.limit < n { d.limit } else { n }
+}
+
+/// How finely to draw the next frame. `took`, `gpu` and `own`, all in seconds, are the last frame as a whole, the graphics chip's
+/// part and the main thread's own work. `asked` is what the player chose for when nothing is automatic.
+pub fn Display.fine(mut d: Display, took: f32, gpu: f32, own: f32, w: i32, h: i32, asked: f32) -> f32 {
+    if d.hold == 0 { return d.pace.step(took, 0.0, 0, fair_scale(w, h, asked)) }
+    let most = fair_scale(w, h, 1.0)
+    let px = w.to_f32() * h.to_f32()
+    // A window of another size: as many pixels as before is a good start.
+    if d.beats.px > 0.0 && (px / d.beats.px - 1.0).abs() > 0.02 { d.pace.go(twentieths(d.pace.scale * (d.beats.px / px).sqrt()), most, 0.5); d.pace.cost = 0.0 }
+    d.beats.px = px
+    d.pace.least = least_at(px)
+    // Behind another window it is shown less often on purpose, which says nothing about how it will be in front.
+    if !d.front() && d.away > 0 { return core.clampf(d.pace.scale, std.f32.min(d.pace.least, most), most) }
+    let was = d.pace.scale
+    d.pace.own += (own - d.pace.own) * std.f32.min(took * 4.0, 0.5)
+    if d.hold != HOLD_SCREEN { d.beats.part = 1; d.pace.more = false; return d.pace.step(took, gpu, d.aim(), most) }
+    let k = parts_of(d.top())
+    if d.beats.part > k { d.beats.part = k }
+    let part = d.beats.part
+    let sharp = std.f32.min(sharp_at(px), most)
+    d.pace.more = part > 1
+    let scale = d.pace.step(took, gpu, d.aim(), most)
+    if took > 0.5 { return scale }
+    d.beats.since += took
+    d.beats.busy = if d.pace.own > 0.92 / d.aim().to_f32() { d.beats.busy + took } else { std.f32.max(d.beats.busy - took, 0.0) }
+    if part < k && ((scale < was && scale < sharp - 0.001) || d.beats.busy > 2.0) {
+        // Too coarse for the whole rate, or more than the main thread can do: an even part of it, and finer.
+        d.beats.wait = if d.beats.busy > 2.0 { 60.0 } else if d.beats.since < 20.0 { std.f32.min(d.beats.wait * 2.0, 200.0) } else { 6.0 }
+        d.turn_to(part + 1, was, most)
+        return d.pace.scale
+    }
+    if part > 1 && d.pace.cost > 0.0 && (gpu > 0.0 || !d.pace.by_hand) {
+        let next = 1.0 / (d.top() / (part - 1)).to_f32()
+        let small = sharp / scale
+        // Shadows cost the same at any size: about a third of a frame.
+        let cost = d.pace.cost * (if small < 1.0 { 0.35 + 0.65 * small * small } else { small * small })
+        d.beats.fast = if cost < next * 0.72 && d.pace.own < next * 0.6 { d.beats.fast + took } else { 0.0 }
+        // Timed by hand there is one answer in a while, and it came after a long time without trouble.
+        if d.beats.fast > d.beats.wait || (d.pace.by_hand && d.beats.fast > 0.0 && d.beats.since > d.beats.wait) { d.beats.since = 0.0; d.turn_to(part - 1, scale, most) }
+    }
+    d.pace.scale
+}
+
+/// Another part of the screen's rate, and the size that should go with it. `at` is where `cost` was measured.
+fn Display.turn_to(mut d: Display, part: u32, at: f32, most: f32) {
+    let sharp = sharp_at(d.beats.px)
+    d.beats.part = part
+    d.beats.fast = 0.0
+    d.beats.busy = 0.0
+    d.pace.scale = at
+    let fits = if d.pace.cost > 0.0 { d.pace.fits(d.pace.cost, 1.0 / d.aim().to_f32()) } else { sharp }
+    d.pace.go(if part > 1 { std.f32.max(fits, d.pace.least) } else { std.f32.min(std.f32.max(fits, sharp), at) }, most, 1.0)
+    d.pace.cost = 0.0
+}
+
+// ---- the first picture ----
+
+/// How fast a graphics chip is, going by its name; the one all this was measured on (a Radeon 8060S) is 1. Only the first
+/// second hangs on it: from then on the frames themselves decide.
+pub fn chip_power(name: str) -> f32 {
+    let raw: [u8] = name
+    let low: Vec<u8> = [std.text.ascii_lower(b) for b in raw]
+    let n = std.text.from_utf8_lossy(low.view_of())
+    let apple = (try n.find("apple m")).ok()
+    if apple is .Some(i) {
+        let rest = n[i + 7..n.len()].clone()
+        let a = core.words(rest)
+        let age = if a.len() > 0 { whole(a[0].replace(",", "")) } else { 1 }
+        let one: f32 = if age <= 1 { 0.35 } else if age == 2 { 0.45 } else if age == 3 { 0.5 } else if age == 4 { 0.6 } else { 0.8 }
+        return one * (if n.contains("ultra") { 7.0 } else if n.contains("max") { 3.8 } else if n.contains(" pro") { 1.9 } else { 1.0 })
+    }
+    for (word, power) in CHIPS { if n.contains(word) { return power } }
+    0.5
+}
+
+/// The first that fits counts.
+const CHIPS: [(str, f32); 17] = [
+    ("llvmpipe", 0.02), ("softpipe", 0.01), ("swiftshader", 0.02), ("software", 0.02), ("paravirtual", 0.05), ("svga3d", 0.1), ("virgl", 0.1),
+    ("apple", 0.35), ("8060s", 1.0), ("8050s", 0.8), ("geforce", 1.2), ("nvidia", 1.2), ("arc", 0.6), ("intel", 0.12), ("radeon pro", 0.45), ("radeon rx", 1.2), ("radeon", 0.3),
+]
+
+/// Milliseconds of that chip for what every picture costs (above all shadows), and for a million drawn pixels.
+fn bill_of(preset: str) -> (f32, f32) { if preset == "low" { (0.5, 1.6) } else if preset == "medium" { (1.6, 3.3) } else if preset == "ultra" { (6.5, 8.0) } else { (2.6, 4.1) } }
+
+/// The scale at which a chip should hold `fps`.
+fn guess_scale(power: f32, px: f32, fps: f32, preset: str) -> f32 {
+    let (fixed, each) = bill_of(preset)
+    let left = 1000.0 / fps * FILL * power - fixed
+    if left <= 0.0 { least_at(px) } else { core.clampf(twentieths((left / (each * px / 1000000.0)).sqrt()), least_at(px), 1.0) }
+}
+
+/// The picture a chip starts with on a screen of so many pixels when the player hasn't chosen one.
+pub fn first_preset(power: f32, px: f32) -> str { if power < 0.08 { "low" } else if guess_scale(power, px, 60.0, "high") < 0.45 { "medium" } else { "high" } }
+
+/// Sets out with a size that should hold. `kept` is what was written down when all was last well.
+pub fn Display.set_out(mut d: Display, power: f32, preset: str, kept: str) {
+    let px = std.f32.max(d.real[2].to_f32() * d.real[3].to_f32(), 1.0)
+    let k = parts_of(d.top())
+    let part: u32 = 1
+    while d.hold == HOLD_SCREEN && part < k && guess_scale(power, px, (d.top() / part).to_f32(), preset) < sharp_at(px) { part += 1 }
+    d.beats = Beat { px, part }
+    d.pace.scale = guess_scale(power, px, d.aim_of(part).to_f32(), preset)
+    let a = core.words(kept)
+    if a.len() == 4 && a[3] == preset {
+        let was = (std.num.parse_f64(a[0]) ?? 0.0).to_f32()
+        let scale = (std.num.parse_f64(a[1]) ?? 0.0).to_f32()
+        let n = whole(a[2]).to_u32()
+        if was > 1000.0 && scale >= 0.3 && scale <= 1.0 && n >= 1 && n <= k { d.pace.scale = core.clampf(twentieths(scale * (was / px).sqrt()), least_at(px), 1.0); d.beats.part = n }
+    }
+}
+
+/// What to write down for next time, once nothing has changed for a while.
+pub fn Display.learned(mut d: Display, took: f32, was: f32, preset: str) -> Option<str> {
+    if d.hold != HOLD_SCREEN || !d.front() || d.pace.scale != was { d.beats.calm = 0.0; return .None }
+    let before = d.beats.calm
+    d.beats.calm += std.f32.min(took, 0.1)
+    if before < 15.0 && d.beats.calm >= 15.0 { .Some("${d.beats.px.round().to_i32()} ${d.pace.scale} ${d.beats.part} $preset\n") } else { .None }
+}
+
+/// A size that holds the screen's rate for whoever never chose one, and on a slow chip a plainer picture for whoever is new.
+/// What a player has chosen stays: a scale of their own, a rate to hold, or the finest picture of all, which is picked for its
+/// looks. `named` says the picture was named for this run.
+fn Shell.first_picture(mut sh: Shell, named: bool) needs { Gl, Fast, std.sys.Fs } {
+    let b: Vec<u8> = Vec.zeroed_u8(256)
+    let n = Fast.renderer(mut b)
+    let power = chip_power(std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()]))
+    let own = (try std.sys.Fs.exists("${sh.root}/gfx.txt")).ok() ?? false
+    if !sh.set.screen.told && !(own && sh.gfx.chosen()) { sh.set.screen.hold = HOLD_SCREEN }
+    // By the whole screen, not by the window, or the picture would change with every other start.
+    if !own && !named {
+        let m = sh.set.screen.on().modes
+        let name = first_preset(power, if m.len() > 0 { m[0].w.to_f32() * m[0].h.to_f32() } else { 2073600.0 })
+        if name != sh.gfx.name { let _ = sh.gfx.turn("preset", name) }
+    }
+    sh.set.screen.even = Gl.chip_clock() == 0
+    sh.set.screen.pace.by_hand = Gl.chip_clock() == 0
+    if sh.set.screen.hold > 0 { sh.set.screen.set_out(power, sh.gfx.name, (try std.sys.Fs.read_text("${sh.root}/pace")).ok() ?? "") }
+}
+
+/// Whether the size was picked by hand: it isn't the preset's own, or the preset is the one for beauty at any price.
+fn Gfx.chosen(g: Gfx) -> bool { let .Some(p) = Gfx.preset(g.name) else { return true }; g.name == "ultra" || (g.scale - p.scale).abs() > 0.004 }

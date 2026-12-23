@@ -1,0 +1,156 @@
+/// What one turn of the main loop took, part by part, and what it sent to the graphics chip. Shared by the ruler for
+/// builders (bench.blood) and the performance test for players (speed.blood).
+namespace game
+
+pub extern service Fast {
+    fn age() -> u64 = "hf_age"
+    fn cpu() -> u64 = "hf_cpu"
+    fn finish() -> u64 = "hf_finish"
+    /// Instructions this thread has run since the first call, on Linux; elsewhere 0.
+    fn steps() -> u64 = "hf_steps"
+    fn renderer(mut o: [u8]) -> i32 = "hf_renderer"
+    /// Since the start: calls that draw, pieces in them, bytes for buffers, pixels for pictures.
+    fn tally(mut o: [u64]) = "hf_tally"
+    /// Whether a person is likely to be reading what is printed.
+    fn watched() -> i32 = "hf_watched"
+    fn machine(mut o: [u8]) -> i32 = "hf_machine"
+}
+
+/// What a turn's time goes to. `Bench.lap` charges the time since the last lap to one of these.
+pub const LAPS: [str; 11] = ["steer", "server", "client", "mesh", "draw", "hud", "all of it", "gpu", "map", "show", "after"]
+/// The same for people.
+const LAP_WORDS: [str; 11] = ["controls", "the world itself", "taking in land", "handing over land", "drawing the world", "drawing the interface", "all", "waiting for the graphics chip", "the map", "waiting for the screen", "sound and the rest"]
+const ALL_OF_IT: u64 = 6
+const CHIP: u64 = 7
+pub const SHOW: u64 = 9
+
+@derive(Copy) pub struct Turn {
+    pub ns: u64 = 0
+    /// By the clock on the wall, and only while this thread really ran.
+    pub wall: [u64; 11] = [0; 11]
+    pub cpu: [u64; 11] = [0; 11]
+    pub draws: u64 = 0
+    pub pieces: u64 = 0
+    pub bytes: u64 = 0
+    pub dots: u64 = 0
+    pub allocs: u64 = 0
+}
+
+fn ms(ns: u64) -> str { let k = ns / 10000; "${k / 100}.${k % 100 / 10}${k % 10}" }
+/// The same with one digit after the point, and none from 100 on.
+fn ms1(ns: u64) -> str { if ns >= 99950000 { "${(ns + 500000) / 1000000}" } else { let k = (ns + 50000) / 100000; "${k / 10}.${k % 10}" } }
+fn mb(n: u64) -> str { let k = (n * 10 + 524288) / 1048576; "${k / 10}.${k % 10}" }
+/// The value `k` thousandths of the way from the least to the greatest.
+pub fn part_of(mut v: Vec<u64>, k: u64) -> u64 { if v.len() == 0 { return 0 }; v.sort(); v[(v.len() - 1) * k / 1000] }
+
+fn spread(v: Vec<u64>) -> str {
+    if v.len() == 0 { return "none" }
+    let c = v.clone()
+    "p50 ${ms(part_of(mut c, 500))}  p95 ${ms(part_of(mut c, 950))}  p99 ${ms(part_of(mut c, 990))}  worst ${ms(c[c.len() - 1])}"
+}
+
+/// What this thread worked, without waiting for the chip or the screen.
+pub fn Turn.work(t: Turn) -> u64 { t.cpu[0] + t.cpu[1] + t.cpu[2] + t.cpu[3] + t.cpu[4] + t.cpu[5] + t.cpu[8] + t.cpu[10] }
+
+/// Where a slow turn went, largest first: "taking in land 41.0, drawing the world 14.2; 3.1 MB sent, 812 draw calls".
+pub fn Turn.cause(t: Turn) -> str {
+    let all: Vec<(u64, u64)> = [(t.wall[k], k) for k in 0..LAPS.len() if k != ALL_OF_IT && t.wall[k] * 20 > t.ns]
+    all.sort()
+    all.reverse()
+    let told = [ "${LAP_WORDS[k].clone()} ${ms1(n)}" for (n, k) in all]
+    "${std.text.join(told, ", ")}; worked ${ms1(t.work())}, ${mb(t.bytes)} MB sent, ${t.draws} draw calls"
+}
+
+pub fn slowest(v: Vec<Turn>) -> Turn { let w = Turn {}; for t in v { if t.ns > w.ns { w = t } }; w }
+
+/// "draw calls 214 (most 390), in pieces 1801 (most 2300), MB a frame 0.31 (most 6.20)"
+pub fn sent_words(v: Vec<Turn>) -> str {
+    let d = [t.draws for t in v]
+    let p = [t.pieces for t in v]
+    let b = [t.bytes for t in v]
+    let q = [t.dots for t in v]
+    let k = [t.allocs for t in v]
+    "draw calls ${part_of(mut d, 500)} (most ${part_of(mut d, 1000)}), pieces ${part_of(mut p, 500)} (${part_of(mut p, 1000)}), MB ${ms(part_of(mut b, 500) * 10000000 / 1048576)} (${ms(part_of(mut b, 1000) * 10000000 / 1048576)}), picture pixels ${part_of(mut q, 500)} (${part_of(mut q, 1000)}), allocations ${part_of(mut k, 500)} (${part_of(mut k, 1000)})"
+}
+
+/// The stopwatch both rulers read.
+pub struct Watch {
+    pub on: bool = false
+    pub begun: u64 = 0
+    pub now: Turn = Turn {}
+    /// The turn before this one, whole.
+    pub last: Turn = Turn {}
+    wall: u64 = 0
+    cpu: u64 = 0
+    allocs: u64 = 0
+    was: Vec<u64> = [0, 0, 0, 0]
+}
+
+/// A turn begins, and the one before it is over.
+pub fn Watch.start(mut w: Watch) needs { Fast } {
+    if !w.on { return }
+    if w.begun != 0 { w.lap(10); w.shut() }
+    w.now = Turn {}
+    w.begun = std.perf.now_ns()
+    w.wall = w.begun
+    w.cpu = Fast.cpu()
+    w.allocs = std.perf.heap_allocs()
+    Fast.tally(mut w.was)
+}
+
+pub fn Watch.lap(mut w: Watch, k: u64) needs { Fast } {
+    if !w.on { return }
+    let (t, c) = (std.perf.now_ns(), Fast.cpu())
+    w.now.wall[k] += t - w.wall
+    w.now.cpu[k] += c - w.cpu
+    w.wall = t
+    w.cpu = c
+}
+
+/// Ends the turn here.
+pub fn Watch.shut(mut w: Watch) needs { Fast } {
+    let n: Vec<u64> = [0, 0, 0, 0]
+    Fast.tally(mut n)
+    let t = w.now
+    t.ns = std.perf.now_ns() - w.begun
+    t.draws = n[0] - w.was[0]
+    t.pieces = n[1] - w.was[1]
+    t.bytes = n[2] - w.was[2]
+    t.dots = n[3] - w.was[3]
+    t.allocs = std.perf.heap_allocs() - w.allocs
+    w.last = t
+    w.begun = 0
+}
+
+/// Land in view that isn't drawn: how many chunks of it, and how many blocks away the nearest is (0 when none lacks). The last
+/// ones, at the very edge of what can be seen, are meant to come in the haze.
+/// Whoever changes how land is kept keeps this true: it is what "no holes" is measured by.
+pub fn Terrain.gaps(t: Terrain, vp: [f32; 16]) -> (u64, f32) {
+    let v = core.Lens.of(vp)
+    let edge = (t.reach - 2) * (t.reach - 2)
+    let n: u64 = 0
+    let near: f32 = 0.0
+    for q in t.around {
+        if q.d > edge { break }
+        if t.find(t.px + q.x, t.pz + q.z).is_some() || v.sections(t.px + q.x, t.pz + q.z, 255) == 0 { continue }
+        if n == 0 { near = std.f32.max((q.d.to_f32()).sqrt() * 16.0, 1.0) }
+        n += 1
+    }
+    (n, near)
+}
+
+/// The two numbers that matter while playing: pictures a second, and the slowest of the last three seconds.
+@derive(std.Default) pub struct Pulse { pub fps: f32 = 0.0, pub worst: f32 = 0.0, n: [f32; 6] = [0.0; 6], secs: [f32; 6] = [0.0; 6], most: [f32; 6] = [0.0; 6], at: u64 = 0 }
+
+/// `took` is how long the last picture took, in seconds.
+pub fn Pulse.beat(mut p: Pulse, took: f32) {
+    if p.secs[p.at] >= 0.5 { p.at = (p.at + 1) % 6; p.n[p.at] = 0.0; p.secs[p.at] = 0.0; p.most[p.at] = 0.0 }
+    p.n[p.at] += 1.0
+    p.secs[p.at] += took
+    p.most[p.at] = std.f32.max(p.most[p.at], took)
+    let (n, secs, most) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0..6u64 { n += p.n[i]; secs += p.secs[i]; most = std.f32.max(most, p.most[i]) }
+    p.fps = n / std.f32.max(secs, 0.0001)
+    p.worst = most * 1000.0
+}
+pub fn Pulse.words(p: Pulse) -> str { "${p.fps.round().to_i32()} fps, worst ${p.worst.round().to_i32()} ms" }

@@ -64,11 +64,12 @@ const SMOOTH_FS: str = """
     }
     """
 
-/// Puts the half-size veil onto the full-size picture without bleeding over edges.
+/// Puts the half-size veil onto the full-size picture without bleeding over edges. From here on alpha says how much a pixel
+/// moves by itself: bodies and what is held write 2 more than their softness (see `MOVES`).
 const RESOLVE_FS: str = """
     in vec2 q; out vec4 o; uniform sampler2D scene; uniform sampler2D depth; uniform sampler2D near_far; uniform sampler2D shafts;
     void main() {
-        vec4 c = texelFetch(scene, ivec2(gl_FragCoord.xy), 0);
+        vec4 c = texelFetch(scene, ivec2(gl_FragCoord.xy), 0); float own = step(1.5, c.a); c.a -= own * 2.0;
     #if AO_TAPS || SHAFT_STEPS
         float z = deep(texelFetch(depth, ivec2(gl_FragCoord.xy), 0).r); vec2 sz = vec2(textureSize(near_far, 0)), p = q * sz - 0.5, i = floor(p), f = p - i; vec4 s = vec4(0.0); float w = 1e-4;
         for (int k = 0; k < 4; k++) { vec2 g = vec2(k & 1, k >> 1), t = (i + g + 0.5) / sz; float b = (0.02 + abs(1.0 - g.x - f.x)) * (0.02 + abs(1.0 - g.y - f.y)) / (0.02 + abs(textureLod(near_far, t, 0.0).r - z) / (0.05 + z * 0.03)); s += textureLod(shafts, t, 0.0) * b; w += b; }
@@ -78,31 +79,41 @@ const RESOLVE_FS: str = """
     #endif
             ;
     #endif
-        o = vec4(max(c.rgb, 0.0), 1.0);
+        o = vec4(max(c.rgb, 0.0), own);
     }
     """
 
-/// Blends this frame with the ones before, which smooths edges and settles noise.
+/// Rebuilds the full picture from drawn ones that are smaller: each frame looks a little beside the last, and every pixel shown
+/// gathers what fell near it. `past.a` counts how much it has gathered. At one size this smooths edges and settles noise.
 const BLEND_FS: str = """
     in vec2 q; out vec4 o; uniform sampler2D scene; uniform sampler2D past; uniform sampler2D depth;
     vec3 squash(vec3 c) { return c / (1.0 + max(c.r, max(c.g, c.b))); } vec3 undo(vec3 c) { return c / max(1.0 - max(c.r, max(c.g, c.b)), 1e-3); }
     vec3 ycc(vec3 c) { return vec3(dot(c, vec3(0.25, 0.5, 0.25)), dot(c, vec3(0.5, 0.0, -0.5)), dot(c, vec3(-0.25, 0.5, -0.25))); } vec3 rgb(vec3 c) { return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
     void main() {
-        ivec2 i = ivec2(gl_FragCoord.xy), top = textureSize(scene, 0) - 1; vec3 a = vec3(0.0), b = vec3(0.0), mid = vec3(0.0), lo = vec3(9.0), hi = vec3(-9.0); float z = 1.0;
+        vec2 S = vec2(textureSize(scene, 0)), T = vec2(textureSize(past, 0)), at = (q + shift.xy * 0.5) * S; ivec2 i = ivec2(floor(at)), top = ivec2(S) - 1;
+        // How many pixels shown there are to one drawn, squared.
+        float big = max(T.x * T.x / (S.x * S.x), 0.3), z = 1.0, own = 0.0, near = 0.0, ws = 0.0, ww = 0.0; vec3 a = vec3(0.0), b = vec3(0.0), sharp = vec3(0.0), wide = vec3(0.0), lo = vec3(9.0), hi = vec3(-9.0);
         for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
-            ivec2 p = clamp(i + ivec2(x, y), ivec2(0), top); vec3 c = ycc(squash(max(texelFetch(scene, p, 0).rgb, 0.0))); a += c; b += c * c; if (x == 0 && y == 0) mid = c; lo = min(lo, c); hi = max(hi, c); z = min(z, texelFetch(depth, p, 0).r);
+            ivec2 p = clamp(i + ivec2(x, y), ivec2(0), top); vec4 s = texelFetch(scene, p, 0); vec3 c = ycc(squash(max(s.rgb, 0.0))); a += c; b += c * c; lo = min(lo, c); hi = max(hi, c);
+            vec2 d = vec2(i + ivec2(x, y)) + 0.5 - at; float r = dot(d, d), w = exp(-2.3 * r), k = exp(-2.3 * r * big); wide += c * w; ww += w; sharp += c * k; ws += k; near = max(near, k);
+            if (((x + y) & 1) == 0) z = min(z, texelFetch(depth, p, 0).r);
+            own = max(own, s.a * min(w * 2.0, 1.0));
         }
-        a /= 9.0; b = sqrt(max(b / 9.0 - a * a, 0.0)); float d = deep(z);
+        a /= 9.0; b = sqrt(max(b / 9.0 - a * a, 0.0)); wide /= ww; sharp /= ws; float d = deep(z);
         // Where this point was last frame. What you hold moves with the camera.
         vec2 n = q * 2.0 - 1.0; vec4 w = was * vec4((fwd.xyz + side.xyz * n.x + upv.xyz * n.y) * d, 1.0); vec2 p = d < 1.35 ? q : w.xy / w.w * 0.5 + 0.5;
-        if (shift.z < 0.5 || p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0 || w.w <= 0.0) { o = vec4(undo(rgb(mid)), 1.0); return; }
+        if (shift.z < 0.5 || p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0 || w.w <= 0.0) { o = vec4(undo(rgb(wide)), 0.7); return; }
         // Five looks make a sharp cubic filter.
-        vec2 sz = screen.xy, s = p * sz, c1 = floor(s - 0.5) + 0.5, f = s - c1, w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2, t0 = (c1 - 1.0) * screen.zw, t3 = (c1 + 2.0) * screen.zw, t12 = (c1 + w2 / w12) * screen.zw;
-        vec4 h = vec4(texture(past, vec2(t12.x, t0.y)).rgb, 1.0) * w12.x * w0.y + vec4(texture(past, vec2(t0.x, t12.y)).rgb, 1.0) * w0.x * w12.y + vec4(texture(past, t12).rgb, 1.0) * w12.x * w12.y + vec4(texture(past, vec2(t3.x, t12.y)).rgb, 1.0) * w3.x * w12.y + vec4(texture(past, vec2(t12.x, t3.y)).rgb, 1.0) * w12.x * w3.y;
-        vec3 old = ycc(squash(max(h.rgb / h.a, 0.0))); float move = length((p - q) * sz), k = mix(1.35, 0.85, clamp(move * 0.25, 0.0, 1.0));
+        vec2 s = p * T, c1 = floor(s - 0.5) + 0.5, f = s - c1, w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2, t0 = (c1 - 1.0) / T, t3 = (c1 + 2.0) / T, t12 = (c1 + w2 / w12) / T;
+        vec4 mid = texture(past, t12), h = vec4(texture(past, vec2(t12.x, t0.y)).rgb, 1.0) * w12.x * w0.y + vec4(texture(past, vec2(t0.x, t12.y)).rgb, 1.0) * w0.x * w12.y + vec4(mid.rgb, 1.0) * w12.x * w12.y + vec4(texture(past, vec2(t3.x, t12.y)).rgb, 1.0) * w3.x * w12.y + vec4(texture(past, vec2(t12.x, t3.y)).rgb, 1.0) * w12.x * w3.y;
+        vec3 old = ycc(squash(max(h.rgb / h.a, 0.0))); float move = clamp(length((p - q) * T) * 0.12, 0.0, 1.0), k = mix(1.8, 1.0, max(min(move * 2.0, 1.0), own));
         vec3 e = max(b * k, 0.0), l1 = max(a - e, lo), h1 = min(a + e, hi), m = (l1 + h1) * 0.5, r = (h1 - l1) * 0.5 + 1e-4, v = (old - m) / r; float far = max(abs(v.x), max(abs(v.y), abs(v.z))); if (far > 1.0) old = m + (old - m) / far;
-        vec3 c = undo(max(rgb(mix(old, mid, mix(0.07, 0.16, clamp(move * 0.12, 0.0, 1.0)))), 0.0)); if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
-        o = vec4(c, 1.0);
+        // What was far off what is here now was something else, so little of it counts. What moves by itself is never trusted long.
+        float had = min(mid.a, mix(mix(13.0, 3.5, move), 4.5, own)) / max(far * 0.5, 1.0);
+        // With little gathered, a smooth guess from all around is worth the same everywhere. Later only what fell right here counts.
+        float sure = clamp((had - 3.0) * 0.2, 0.0, 1.0), now = mix(0.7, near, sure), sum = had + now;
+        vec3 c = undo(max(rgb(mix(old, mix(wide, sharp, sure), now / sum)), 0.0)); if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
+        o = vec4(c, sum);
     }
     """
 
@@ -156,7 +167,7 @@ const FINAL_FN: str = """
     float far(vec2 p) { return deep(textureLod(depth, p + shift.xy * 0.5, 0.0).r); }
     vec3 place(vec2 p) { vec2 n = p * 2.0 - 1.0; return eye.xyz + (fwd.xyz + side.xyz * n.x + upv.xyz * n.y) * far(p); }
     vec3 facing(vec2 p) {
-        vec3 c = place(p); vec2 e = screen.zw; vec3 l = place(p - vec2(e.x, 0.0)) - c, r = place(p + vec2(e.x, 0.0)) - c, d = place(p - vec2(0.0, e.y)) - c, u = place(p + vec2(0.0, e.y)) - c;
+        vec3 c = place(p); vec2 e = 1.0 / vec2(textureSize(depth, 0)); vec3 l = place(p - vec2(e.x, 0.0)) - c, r = place(p + vec2(e.x, 0.0)) - c, d = place(p - vec2(0.0, e.y)) - c, u = place(p + vec2(0.0, e.y)) - c;
         return normalize(cross(dot(l, l) < dot(r, r) ? -l : r, dot(d, d) < dot(u, u) ? -d : u));
     }
     // Hot air bends light: strongest near the horizon, and not at all on what is close.

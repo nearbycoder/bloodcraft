@@ -8,11 +8,23 @@ fn Mob.face(mut m: Mob, at: V3) { let d = at.sub(m.body.p); if d.x * d.x + d.z *
 fn flat_len(a: V3) -> f32 { (a.x * a.x + a.z * a.z).sqrt() }
 fn heading(yaw: f32) -> V3 { v3(yaw.sin(), 0.0, -(yaw.cos())) }
 
-fn tick_mobs(mut g: Game, all: Vec<Person>, dt: f32) {
+/// Keeps `spots` in the order of the creatures when number `i` is about to go and the last takes its place.
+fn Game.close_gap(g: Game, mut spots: Vec<Place>, i: u64) {
+    let last = g.mobs.len() - 1
+    if spots.len() > last { let last_spot = spots[spots.len() - 1]; let _ = spots.swap_remove(i) ?? last_spot } else if i < spots.len() { let p = g.mobs[last].body.p; spots[i] = Place { x: p.x, z: p.z } }
+}
+
+/// Where a creature was when the step began.
+@derive(Copy) struct Place { x: f32, z: f32 }
+
+fn tick_mobs(mut g: Game, all: Vec<Person>, step: f32) {
+    let dt = step
     g.spawn_t -= dt
-    if g.spawn_t <= 0.0 { g.spawn_t = (if g.red_hour() { 1.0f32 } else { 2.6 }) / g.peril(); natural_spawn(mut g, all) }
+    if g.spawn_t <= 0.0 { g.spawn_t = (if g.red_hour() { 1.0f32 } else { 2.6 }) / g.peril(); if g.thrift < 2 { natural_spawn(mut g, all) } }
     tick_fallen(mut g, dt)
     let searches: u32 = 2
+    // Looking around means going through everyone: only where they were when this step began, close together in memory.
+    let spots: Vec<Place> = [Place { x: m.body.p.x, z: m.body.p.z } for m in g.mobs]
     g.beat = (g.beat + 1) % 0x40000000
     let i: u64 = 0
     while i < g.mobs.len() {
@@ -22,10 +34,14 @@ fn tick_mobs(mut g: Game, all: Vec<Person>, dt: f32) {
         if g.kinds[kind].titan > 0 { i += 1; continue }
         let .Some(who) = nearest(all, m.body.p) else { return }
         let far = who.p.sub(m.body.p).len()
-        if m.hp <= 0.0 { let _ = g.mobs.swap_remove(i) ?? m; die(mut g, m); continue }
-        if far > 110.0 && m.tame { g.herd.away.push(m); let _ = g.mobs.swap_remove(i) ?? m; continue }
-        if far > 110.0 { let _ = g.mobs.swap_remove(i) ?? m; if m.loot.n > 0 { g.toss(m.body.p, m.loot) }; continue }
+        if m.hp <= 0.0 { g.close_gap(mut spots, i); let _ = g.mobs.swap_remove(i) ?? m; die(mut g, m); continue }
+        if far > 110.0 && m.tame { g.close_gap(mut spots, i); g.herd.away.push(m); let _ = g.mobs.swap_remove(i) ?? m; continue }
+        if far > 110.0 { g.close_gap(mut spots, i); let _ = g.mobs.swap_remove(i) ?? m; if m.loot.n > 0 { g.toss(m.body.p, m.loot) }; continue }
         if !g.w.has(m.body.p.x.floor().to_i32() >> 4, m.body.p.z.floor().to_i32() >> 4) { i += 1; continue }
+        // Far from everyone they take turns when time is short, and each turn is that much longer.
+        let turns = turns_of(g.thrift, far)
+        if turns > 1 && (g.beat + m.id) % turns != 0 { i += 1; continue }
+        dt = step * turns.to_f32()
         // Kept creatures have a mind of their own: see herd.blood.
         if m.tame && m.led <= 0.0 && !m.held { g.tend(i, dt); i += 1; continue }
         m.think -= dt
@@ -39,7 +55,7 @@ fn tick_mobs(mut g: Game, all: Vec<Person>, dt: f32) {
         m.pose_t += dt
         m.hurt = clampf(m.hurt - dt * 3.0, 0.0, 1.0)
         if m.held { g.mobs[i] = m; i += 1; continue }
-        if m.look_t <= 0.0 { m.look_t = (if far < 40.0 { 0.22f32 } else { 0.5 }) + (m.id & 7).to_f32() * 0.01; notice(mut g, mut m, i, who, far) }
+        if m.look_t <= 0.0 { m.look_t = (if far < 40.0 { 0.22f32 } else { 0.5 }) + (m.id & 7).to_f32() * 0.01; notice(mut g, mut m, i, who, far, spots) }
         m.keen = false
         if m.led > 0.0 { go_where_told(mut m) } else { decide(mut g, mut m, who, all, far) }
         if m.wind > 0.0 || m.stun > 0.0 { m.pace = 0.0 }
@@ -88,7 +104,7 @@ fn tick_fallen(mut g: Game, dt: f32) {
 }
 
 /// Looks around: who is in sight, who is close, where the herd is.
-fn notice(mut g: Game, mut m: Mob, me: u64, who: Person, far: f32) {
+fn notice(mut g: Game, mut m: Mob, me: u64, who: Person, far: f32, spots: Vec<Place>) {
     let kind = m.kind.to_u64()
     let habit = g.kinds[kind].habit
     let hostile = g.kinds[kind].hostile && !m.tame
@@ -120,6 +136,8 @@ fn notice(mut g: Game, mut m: Mob, me: u64, who: Person, far: f32) {
     let shy = g.kinds[kind].prey
     for j in 0..g.mobs.len() {
         if j == me { continue }
+        // Nobody gets three blocks nearer within a step.
+        if j < spots.len() { let q = spots[j]; let x = q.x - m.body.p.x; let z = q.z - m.body.p.z; if x * x + z * z > 529.0 { continue } }
         let dx = g.mobs[j].body.p.x - m.body.p.x
         let dz = g.mobs[j].body.p.z - m.body.p.z
         let d2 = dx * dx + dz * dz

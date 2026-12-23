@@ -27,6 +27,7 @@ int32_t plugin_event(const uint8_t *e, size_t n) {
 #include "../../game/native/confine.c"
 #include "../../game/native/limits.c"
 #include "../../game/native/plug.c"
+size_t ha_path(char *to, size_t room) { const char *p = getenv("PATH"); int k = snprintf(to, room, "%s", p ? p : ""); return k > 0 ? (size_t)k : 0; }
 int main(int n, char **v) {
   static const struct { char how; int want; const char *what; } all[] = {
     {'o', DONE, "a plain one"}, {'a', DONE, "one that asks"}, {'l', SLOW, "an endless loop"}, {'d', CRASHED, "endless recursion"}, {'n', CRASHED, "a null pointer"},

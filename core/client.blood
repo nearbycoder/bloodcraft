@@ -2,7 +2,7 @@
 /// then lets the server correct it; everything else is drawn as the server reports it.
 namespace core
 
-@derive(Copy) pub struct Other { pub id: u32, pub p: V3, pub goal: V3, pub yaw: f32 = 0.0, pub pitch: f32 = 0.0, pub swing: f32 = 0.0, pub gait: f32 = 0.0, pub held: Stack = Stack {}, pub seen: bool = true, pub agent: bool = false, pub worn: [u32; 4] = [0; 4], pub guard: bool = false, pub draw: f32 = 0.0, pub ails: u8 = 0, pub poise: Poise = Poise {}, look: u64 = 0, pub stance: u8 = 0, pub face: f32 = 0.0, nod: f32 = 0.0, told: u8 = 0, heard: bool = false, tick: u8 = 0, shown: u16 = 0, pub perch: Perch = Perch {}, pub rel: V3 = V3 {}, pub fore: V3 = V3 {}, pub over: V3 = V3 {}, pub ground: bool = true, pub fly: bool = false, pub deed: Gesture = Gesture {}, pub digging: bool = false, pub crown: V3 = V3 { y: 1.85 } }
+@derive(Copy) pub struct Other { pub id: u32, pub p: V3, pub crumb: Crumb = Crumb {}, pub goal: V3, pub yaw: f32 = 0.0, pub pitch: f32 = 0.0, pub swing: f32 = 0.0, pub gait: f32 = 0.0, pub held: Stack = Stack {}, pub seen: bool = true, pub agent: bool = false, pub worn: [u32; 4] = [0; 4], pub guard: bool = false, pub draw: f32 = 0.0, pub ails: u8 = 0, pub poise: Poise = Poise {}, look: u64 = 0, pub stance: u8 = 0, pub face: f32 = 0.0, nod: f32 = 0.0, told: u8 = 0, heard: bool = false, tick: u8 = 0, shown: u16 = 0, pub perch: Perch = Perch {}, pub rel: V3 = V3 {}, pub fore: V3 = V3 {}, pub over: V3 = V3 {}, pub ground: bool = true, pub fly: bool = false, pub rush: bool = false, pub deed: Gesture = Gesture {}, pub digging: bool = false, pub crown: V3 = V3 { y: 1.85 } }
 
 pub struct Panel {
     pub title: str
@@ -79,6 +79,12 @@ pub struct Client {
     /// list and tells us of changes in no others, so a chunk leaves it only by `trim`. See far, ground.
     known: Map<u64, u8>
     asked_far: Map<u64, f32>
+    /// The server runs in this same process, so what it knows of a chunk is taken straight from it. These are
+    /// the chunks to fetch so, for a mesh from afar or to be built here. See `Desk.fetch`.
+    pub local: bool = false
+    pub wish: Vec<(u64, bool)> = []
+    /// How fast we have been going lately: up at once, down over half a second.
+    pub pace: f32 = 0.0
     pub ripe: Vec<(i32, i32)>
     goals: Map<u32, Course>
     /// Everything we have been told of, exactly as told. See scene.blood.
@@ -213,6 +219,9 @@ pub fn Client.stream(mut c: Client, radius: i32, budget: u32) -> u32 {
     made
 }
 
+/// How long ago the newest step was that the server has answered, in seconds.
+pub fn Client.behind(c: Client) -> f32 { c.steps.len().to_f32() * STEP }
+
 /// When a chunk was asked for, once the answer has come and it only has to be made.
 pub const ANSWERED: f32 = 1000000000.0
 
@@ -227,35 +236,42 @@ pub fn Client.seek(mut c: Client, radius: i32, most: u32) {
 }
 
 fn Client.seek_at(mut c: Client, p: V3, radius: i32, most: u32, mut open: u32) {
-    let px = p.x.floor().to_i32() >> 4
-    let pz = p.z.floor().to_i32() >> 4
-    for q in 0..=radius { for dz in -q..=q { for dx in -q..=q {
-        if (dx.abs() != q && dz.abs() != q) || dx * dx + dz * dz > radius * radius + 2 { continue }
-        let x = px + dx
-        let z = pz + dz
-        if c.g.w.has(x, z) { continue }
-        let key = chunk_key(x, z)
-        if c.asked.lookup(key) is .Some(t) { if c.clock - t < 5.0 { continue } }
+    let h = heading_of(p, c.g.p.body.v)
+    let list: Vec<(i32, i32, i32)> = []
+    for dz in -radius..=radius { for dx in -radius..=radius {
+        if dx * dx + dz * dz > radius * radius + 2 { continue }
+        let x = h.cx + dx
+        let z = h.cz + dz
+        if c.g.w.has(x, z) || h.left(x, z) { continue }
+        if c.asked.lookup(chunk_key(x, z)) is .Some(t) { if c.clock - t < 5.0 { continue } }
+        list.push(((h.cost(x, z) * 8.0).to_i32(), x, z))
+    } }
+    if list.len() == 0 { return }
+    list.sort_by_key({ q => q.0 })
+    for (_d, x, z) in list {
+        if c.local { c.asked.insert(chunk_key(x, z), ANSWERED); c.wish.push((chunk_key(x, z), true)); continue }
         if open >= most { return }
-        c.asked.insert(key, c.clock)
+        c.asked.insert(chunk_key(x, z), c.clock)
         open += 1
-        let at = begin(mut c.out, WANT)
-        put_i(mut c.out, x)
-        put_i(mut c.out, z)
-        end(mut c.out, at)
-    } } }
+        c.put_want(x, z)
+    }
+}
+
+fn Client.put_want(mut c: Client, x: i32, z: i32) {
+    let at = begin(mut c.out, WANT)
+    put_i(mut c.out, x)
+    put_i(mut c.out, z)
+    end(mut c.out, at)
 }
 
 /// Whether every change to a chunk is known here, which a far mesh needs. Asks when it isn't.
 pub fn Client.knows(mut c: Client, cx: i32, cz: i32) -> bool {
     let key = chunk_key(cx, cz)
     if c.known.contains(key) { return true }
+    if c.local { c.wish.push((key, false)); return false }
     if c.asked_far.lookup(key) is .Some(t) { if c.clock - t < 5.0 { return false } } else if c.asked_far.len() >= 200 { return false }
     c.asked_far.insert(key, c.clock)
-    let at = begin(mut c.out, WANT)
-    put_i(mut c.out, cx)
-    put_i(mut c.out, cz)
-    end(mut c.out, at)
+    c.put_want(cx, cz)
     false
 }
 
@@ -317,7 +333,7 @@ fn Client.take_frame(mut c: Client, kind: u8, mut r: std.bytes.Reader) -> Option
         c.g.w.seed = r.u32_le()?
         c.role = rank_of(r.u8()?)
         c.op = c.role != .Guest
-        c.g.p.body.p = get_v(mut r)?
+        c.g.p.body.put(get_v(mut r)?)
         c.g.p.yaw = get_f(mut r)?
         c.before = c.g.p.body.p
         c.joined = true
@@ -448,11 +464,12 @@ fn Client.take_me(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
     let rode = c.g.p.perch
     let drove = if c.driven() is .Some(i) { c.g.fleet.list[i].m } else { Motion {} }
     let health = c.g.p.health
-    c.g.p.body.p = get_v(mut r)?
-    // A wild speed would take the replay below a very long time.
+    c.g.p.body.put(get_v(mut r)?)
     let v = get_v(mut r)?
-    c.g.p.body.v = v3(clampf(v.x, -200.0, 200.0), clampf(v.y, -200.0, 200.0), clampf(v.z, -200.0, 200.0))
     let k = r.u8()?
+    // A wild speed would take the replay below a very long time. Only creative fliers are ever faster than 200.
+    let most: f32 = if k & 12 == 12 { RUSH_MOST } else { 200.0 }
+    c.g.p.body.v = v3(clampf(v.x, -most, most), clampf(v.y, -most, most), clampf(v.z, -most, most))
     c.g.p.body.grounded = k & 1 != 0
     c.g.p.body.wet = k & 2 != 0
     c.g.p.flying = k & 4 != 0
