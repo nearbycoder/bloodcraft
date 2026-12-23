@@ -25,8 +25,7 @@ This is the one list of keys. `tools/keys.py` compares it with the code on every
 | `v` | look through your eyes, from behind, or from in front |
 | `/` | command line |
 | `t` | talk |
-| `c` | tapped: a line to your companion; held: the companion screen, with saved prompts, orders and who thinks for you |
-| `g` | free, like the other keys not listed here: a saved prompt of yours can have it (hold `c`) |
+| `c` | talk to your companion |
 | `p` | texture packs |
 | `y` | walking up to a gate to another server: yes, travel there |
 | `g` | the same, and always trust that gate |
@@ -38,6 +37,8 @@ This is the one list of keys. `tools/keys.py` compares it with the code on every
 | `f3` | frame rate, place and world details |
 | `f1` | hide the interface |
 | `tab` | who is here, while held |
+
+With fingers it is all different: [TOUCH.md](TOUCH.md).
 
 ## In boxes and lists
 
@@ -59,6 +60,43 @@ This is the one list of keys. `tools/keys.py` compares it with the code on every
 | `ctrl` with left mouse | in a creative world: keep a thing among your favorites, or let it go |
 | `backspace` `delete` `home` `end` | edit text; `ctrl`+`a` takes all of it and `ctrl`+`v` pastes |
 | `up` `down` `left` `right` `tab` | move between things, places in the satchel too |
+
+## By controller
+
+Any controller SDL knows, plugged in at any time; of several, the one used last counts. What is shown to press changes with what is in your hands. The names here are an Xbox controller's. A press and holding can each do something, and Settings, Controller changes them all.
+
+| Button | What it does |
+| --- | --- |
+| left stick | walk |
+| right stick | look |
+| RT | dig, strike; held, a heavy blow |
+| LT | place, eat, use, guard, draw a bow |
+| LB, RB | the belt |
+| A | jump; twice quickly in a creative world to fly |
+| B | crouch, sink, fly down |
+| X | dodge, or get off |
+| Y | satchel and making |
+| left stick, pressed | sprint, until you stop |
+| right stick, pressed | take what you look at in hand; held, change camera |
+| pad up | journal; held, mark this place. At a gate to another server: yes, travel, and held, always trust it |
+| pad down | drop one of what you hold |
+| pad left | talk; held, your companion |
+| pad right | small map; held, hide the interface |
+| View | map; held, who is here |
+| Menu | menu |
+
+On pages, always:
+
+| Button | What it does |
+| --- | --- |
+| pad, left stick | to the next thing that way; left and right turn a slider |
+| A, B | choose, go back |
+| LB, RB | the tab before, and the next |
+| right stick | scroll |
+
+Among things in a satchel or a chest A takes or puts all, X half or one, and Y sends a stack across; held while you step over places, A shares out and X leaves one in each. A twice gathers all of a kind. The right stick moves a pointer freely, the triggers scroll, View throws one out, the left stick pressed sorts, and the right stick pressed looks a thing up. On the map the left stick moves the pointer, the right stick the land, and the triggers zoom; X marks a place and Y goes back to you. With the mason wand in hand the pad and the buttons do what the wand's own hints say.
+
+Choosing a text field brings up a keyboard on the screen: A types, X erases, Y is a space, the left stick pressed a capital, LT the other signs, and Menu is done.
 
 ## Rails and trains
 

@@ -19,10 +19,11 @@ namespace game
 @derive(Copy, Eq) pub enum Device { Keys, Pad, Touch }
 
 /// Deeds nobody sets a key for. The first row is for playing, the rest for pages.
-pub const DEEDS: [str; 26] = [
+pub const DEEDS: [str; 32] = [
     "walk", "turn", "strike", "use", "next", "prev", "pick", "pause",
     "confirm", "close", "to_up", "to_down", "to_left", "to_right", "tab_next", "tab_prev", "more",
-    "take", "half", "one", "across", "spread", "sort", "tell", "wipe", "option",
+    "across", "sort", "tell", "wipe", "option",
+    "wand_copy", "wand_cut", "wand_paste", "wand_turn", "wand_mirror", "wand_undo", "wand_redo", "unlay", "by_pad", "letters",
 ]
 /// Real keys end well below this.
 const DEED_AT: u64 = 400
@@ -33,12 +34,21 @@ const DEED_MOST: u64 = 96
 /// Pages know these by their keys: an arrow is an arrow, whoever pressed it.
 const AS_KEYS: [(str, u64); 7] = [("confirm", KEY_ENTER), ("close", KEY_ESC), ("to_up", KEY_UP), ("to_down", KEY_DOWN), ("to_left", KEY_LEFT), ("to_right", KEY_RIGHT), ("across", 225)]
 /// These go on by themselves while held: after a moment, then this often.
-const AGAIN: [str; 6] = ["to_up", "to_down", "to_left", "to_right", "tab_next", "tab_prev"]
+const AGAIN: [str; 7] = ["to_up", "to_down", "to_left", "to_right", "tab_next", "tab_prev", "wipe"]
 const AGAIN_FIRST: f32 = 0.38
 const AGAIN_NEXT: f32 = 0.085
 
 pub struct Deeds {
     pub device: Device = .Keys
+    /// Something has been pressed or moved since the game began.
+    pub begun: bool = false
+    /// A line is being written on a phone: the keys heard are the keyboard on its glass, still played by the same fingers.
+    pub glassy: bool = false
+    /// Whose controller it is, as far as SDL can tell.
+    pub brand: Brand = .Xbox
+    /// Whether a controller is connected, and all it says of itself, for the page that shows it. See `Pad.raw`.
+    pub here: bool = false
+    pub raw: [f32; 12] = [0.0; 12]
     /// How far each deed goes this frame, and whether it went on in the last.
     far: [f32; 96] = [0.0; 96]
     was: [bool; 96] = [false; 96]
@@ -75,13 +85,13 @@ pub fn Deeds.point(mut q: Deeds, x: f32, y: f32) { q.px = x; q.py = y }
 /// Turns the wheel by so many notches, up above zero.
 pub fn Deeds.scroll(mut q: Deeds, by: f32) { q.wheel += by }
 pub fn Deeds.write(mut q: Deeds, s: str) { q.typed.push(s) }
-pub fn Deeds.used(mut q: Deeds, d: Device) { q.device = d }
+pub fn Deeds.used(mut q: Deeds, d: Device) { q.device = d; q.begun = true }
 
 /// Hears the keyboard and mouse: what the mouse does are deeds too, and any of it makes them the last used.
 pub fn Deeds.hear(mut q: Deeds, hits: [u8], m: [f32]) {
     let any = m[0].abs() + m[1].abs() > 3.0 || m[2] != 0.0 || m[6] > 0.0
-    if !any { for k in 4..DEED_AT { if hits[k] == 1 { any = true; break } } }
-    if any { q.device = .Keys; q.px = -1.0 }
+    if !any && !(q.glassy && q.device == .Touch) { for k in 4..DEED_AT { if hits[k] == 1 { any = true; break } } }
+    if any { q.used(.Keys); q.px = -1.0 }
     let (down, click) = (m[5].to_u32(), m[6].to_u32())
     for (name, bit) in [("strike", 2u32), ("use", 8), ("pick", 4)] { if down & bit != 0 { q.push(name, 1.0) }; if click & bit != 0 { q.tap(name) } }
 }
@@ -89,6 +99,8 @@ pub fn Deeds.hear(mut q: Deeds, hits: [u8], m: [f32]) {
 /// Puts what every device wanted into this frame's keys and mouse, once all have been heard.
 pub fn Deeds.deal(mut q: Deeds, mut keys: [u8], mut hits: [u8], mut m: [f32], mut text: [u8], typed: i32, dt: f32) -> i32 {
     if q.device == .Keys { q.px = -1.0 }
+    // Pages show where the focus is from the first moment, without waiting for a move.
+    if q.device == .Pad { q.push("by_pad", 1.0) }
     for i in 0..DEED_MOST {
         let on = q.far[i] > 0.0
         keys[DEED_AT + i] = if on || q.tapped[i] { 1 } else { 0 }
@@ -123,6 +135,10 @@ pub fn Deeds.next(mut q: Deeds) { for i in 0..DEED_MOST { q.far[i] = 0.0; q.tapp
 /// For a page that has only its `hits`: whether this deed began. Repeats don't count.
 pub fn fresh_deed(hits: [u8], name: str) -> bool { if deed_at(name) is .Some(k) { k < hits.len() && hits[k] == 1 } else { false } }
 
+/// The same, repeats as well.
+fn begun_deed(hits: [u8], name: str) -> bool { if deed_at(name) is .Some(k) { k < hits.len() && hits[k] != 0 } else { false } }
+fn held_deed(keys: [u8], name: str) -> bool { begun_deed(keys, name) }
+
 /// How far a deed goes now, 0 to 1. A key is all or nothing.
 pub fn Settings.amount(s: Settings, keys: [u8], name: str) -> f32 {
     let .Some(k) = deed_at(name) else { return 0.0 }
@@ -149,7 +165,7 @@ pub fn Settings.spend(s: Settings, mut hits: [u8], name: str) { hits[s.key(name)
 pub fn Settings.cap(s: Settings, name: str) -> str {
     match s.deeds.device {
         .Keys => match name { "strike" => "Left mouse", "use" => "Right mouse", "next" | "prev" => "Wheel", "confirm" => "Enter", "close" | "pause" => "Escape", _ => key_label(s.key(name)) }
-        .Pad => pad_cap(name)
+        .Pad => s.pad_cap(name)
         .Touch => ""
     }
 }

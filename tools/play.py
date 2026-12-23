@@ -66,7 +66,7 @@ class Game:
         if not keep:
             shutil.rmtree(self.home, ignore_errors=True)
         os.makedirs(f"{self.home}/plugins", exist_ok=True)
-        for d in ("sdk", "docs", "shaders", "assets"):
+        for d in ("sdk", "docs", "shaders"):
             if not os.path.exists(f"{self.home}/{d}"):
                 os.symlink(f"{ROOT}/{d}", f"{self.home}/{d}")
         self.sock = f"/tmp/bcqa-{os.getpid()}-{name}.sock"
@@ -98,10 +98,10 @@ class Game:
     def cmd(self, *lines):
         """Commands from the console, for setting up and for looking around."""
         # Opening another world closes the socket and makes it again, so knock until someone answers.
-        end = time.time() + (60 if hasattr(self, "failures") else 0)
+        end = time.time() + (30 if hasattr(self, "failures") else 0)
         while True:
             s, out = socket.socket(socket.AF_UNIX), b""
-            s.settimeout(60)
+            s.settimeout(30)
             try:
                 s.connect(self.sock)
             except OSError:
@@ -162,7 +162,7 @@ class Game:
         self.do(f"shot {name}")
         print(f"   picture {self.home}/shots/{name}.png", flush=True)
 
-    def lively(self, name, x0, y0, x1, y1, secs=30):
+    def lively(self, name, x0, y0, x1, y1, secs=5):
         """Whether there is something to see in a part of the window: neither black nor all of one color."""
         end = time.time() + secs
         while True:

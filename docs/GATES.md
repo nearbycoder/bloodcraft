@@ -44,7 +44,7 @@ Then use the wayheart on the socket. The opening fills, and the gate is open. Br
 - **With a name**, to the gate that has the same name. Use the crown to name a gate. Three or more with one name make a ring, each leading to the next.
 - **To another server**, if the owner of the world or an operator tunes it. Use the crown and give an address such as `play.example.org`, or an invite code ([ONLINE.md](ONLINE.md)).
 
-Walk up to a gate and the far side shows through it once it is ready. You see it as it is over there, by its own daylight and weather. Then you can walk in without stopping. If it isn't ready yet, you wait in the opening for a moment. The passage you then see rushes past; with **Reduced motion** on in Settings it is a plain dark fade instead.
+Walk up to a gate and the far side shows through it once it is ready. Then you can walk in without stopping. If it isn't ready yet, you wait in the opening for a moment.
 
 ## Gates to another server
 

@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include "port.h"
+#include <unistd.h>
 
 enum { PARTS = 48 };
 static int on = -1; static double stall_at, stall_for; static int64_t most, begun, last, cpu0, queue0, first, worst, turns, slow; static char worst_at[24];

@@ -23,15 +23,15 @@
 ///     expect clear                  no two pieces of text may overlap
 ///     until SECS COMMAND = TEXT     like expect, but wait for it
 ///     until SECS beyond = ready     the far side of the gate ahead can be walked into
-///     expect hour beyond = 76      percent of the day in the world on the other side of the gate ahead
-///     expect covered               whether anything has lain over the picture between two places since `time NAME`
-///     expect looks = NAME:LOOK      how someone was drawn in any frame since `time NAME`; `looks = steady` when
-///                                   nobody changed. LOOK is the start of a skin's hash, or `plain` and a number
 ///     expect files = NAME#HASH+     a plugin's picture or sound has arrived; `expect not ...` turns any check about
+///     finger, poke, swipe, pinch ...  what fingers do: see script_touch.blood
 ///     words                         print every piece of text on the screen
+///
+/// Steps for a controller, such as `plug xbox` and `button a`, are in script_pad.blood.
 namespace game
 
-@derive(Copy) pub struct Box { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+@derive(Copy, Eq) pub struct Box { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+pub fn Box.holds(b: Box, x: f32, y: f32) -> bool { x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h }
 pub struct Word { pub s: str, pub at: Box }
 
 pub struct Robot {
@@ -49,17 +49,19 @@ pub struct Robot {
     side: f32 = 1.0
     keys: Vec<u8> = []
     held: u32 = 0
+    /// See script_touch.blood.
+    digits: Digits = Digits {}
+    /// What a finger could hit in the last frame.
+    targets: Vec<Catch> = []
     px: f32 = -1.0
     py: f32 = -1.0
+    pub pad: PadHands = PadHands {}
     /// What the last frame wrote on the screen.
     words: Vec<Word> = []
     last: core.V3 = core.V3 {}
     said: str = ""
     /// Whether the far side of the gate ahead is ready: `ready` or `closed`.
     pub beyond: str = "closed"
-    pub hour: i32 = -1
-    /// Everybody's looks in the timed frames, each once.
-    looks: Vec<str> = []
     film: str = ""
     left: u32 = 0
     each: u32 = 1
@@ -129,7 +131,7 @@ pub fn Robot.hear(mut r: Robot, line: str) -> Option<str> {
 }
 
 /// Notes what a frame showed.
-pub fn Robot.saw(mut r: Robot, mut u: Ui) { if r.on { r.words = std.mem.take(mut u.words) } }
+pub fn Robot.saw(mut r: Robot, mut u: Ui) { if r.on { r.words = std.mem.take(mut u.words); r.targets = u.catches.clone() } }
 
 fn Robot.find(r: Robot, s: str) -> Option<Box> {
     for w in r.words { if w.s == s { return .Some(w.at) } }
@@ -163,7 +165,7 @@ fn Robot.turn(mut r: Robot, c: core.Client, to: core.V3, flat: bool, mut m: [f32
     dy.abs() < 0.012 && dp.abs() < 0.012
 }
 
-fn Robot.next(mut r: Robot) { r.at += 1; r.t = 0.0; r.stuck = 0.0; r.dodge = 0.0 }
+fn Robot.next(mut r: Robot) { r.at += 1; r.t = 0.0; r.stuck = 0.0; r.dodge = 0.0; r.pad.fresh() }
 
 fn Robot.fail(mut r: Robot, why: str) needs { std.sys.Stdio } {
     r.failed += 1
@@ -173,10 +175,12 @@ fn Robot.fail(mut r: Robot, why: str) needs { std.sys.Stdio } {
 }
 
 /// `COMMAND = TEXT`, `see TEXT`, `hidden TEXT` or `clear`. Empty when it holds, else what was found.
-fn Robot.judge(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh: Shell, what: str) -> str needs { agents.Procs, Net, Gl, Plug, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
+fn Robot.judge(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh: Shell, what: str) -> str needs { Win, Net, Gl, Plug, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if what == "big" { return too_small(r.targets, sh.glass.pt) }
     if what == "clear" { return if r.clash() is .Some(s) { "text overlaps: $s" } else { "" } }
     if what.starts_with("see ") { return if r.find(what[4..what.len()].trim()).is_some() { "" } else { "not on the screen" } }
     if what.starts_with("hidden ") { return if r.find(what[7..what.len()].trim()).is_some() { "it is on the screen" } else { "" } }
+    if what == "rumble" { let m: [f32; 2] = [0.0, 0.0]; let n = Win.pad_shaken(mut m); let was = r.pad.shakes; r.pad.shakes = n; return if n > was { "" } else { "it hasn't shaken" } }
     // What only this end knows.
     if what == "fly = yes" { return if c.g.p.flying { "" } else { "not flying" } }
     if what == "fly = no" { return if c.g.p.flying { "flying" } else { "" } }
@@ -186,16 +190,6 @@ fn Robot.judge(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh
         let all = "${c.trunk.list.len()}:"
         for a in c.trunk.list { all.push(" ${a.name}#${a.hash[0..8]}${if c.g.r.prints.contains(a.hash) { "+" } else { "" }}") }
         return if all.contains(what[8..what.len()].trim()) { "" } else { all }
-    }
-    if what == "covered" { return if r.covered > 0 { "" } else { "nothing over the picture" } }
-    if what.starts_with("hour beyond = ") { return if "${r.hour}" == what[14..what.len()].trim() { "" } else { "${r.hour}" } }
-    if what.starts_with("looks = ") {
-        let all = std.text.join(r.looks, " ")
-        let want = what[8..what.len()].trim()
-        if want != "steady" { return if all.contains(want) { "" } else { all } }
-        let who: Vec<str> = []
-        for q in r.looks { let n = q.split(":")[0].clone(); if who.contains(n) { return all }; who.push(n) }
-        return if who.len() > 0 { "" } else { "nobody was drawn" }
     }
     if what.starts_with("beyond = ") { return if r.beyond == what[9..what.len()].trim() { "" } else { "the far side is ${r.beyond}" } }
     let p = what.split(" = ")
@@ -208,10 +202,11 @@ fn Robot.judge(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh
 }
 
 /// Adds the script's hands to this frame's input. Returns how many bytes were typed.
-pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh: Shell, mut keys: [u8], mut hits: [u8], mut m: [f32], mut text: [u8], typed: i32, dt: f32) -> i32 needs { agents.Procs, Net, Plug, Gl, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
+pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh: Shell, mut keys: [u8], mut hits: [u8], mut m: [f32], mut text: [u8], typed: i32, dt: f32, cam: Cam) -> i32 needs { Win, Net, Plug, Gl, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if !r.on || r.over { return typed }
     let n = typed
     r.t += dt
+    r.digits.step(dt)
     let steps: u32 = 0
     while r.at < r.lines.len() && steps < 200 {
         steps += 1
@@ -244,9 +239,59 @@ pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut
             r.next()
             break
         }
+        if v == "plug" { if !r.pad.plug(one) { r.fail("plug xbox, playstation or nintendo"); continue }; r.next(); break }
+        if v == "unplug" { r.pad.unplug(); r.next(); break }
+        if v == "with" { r.pad.on = one == "pad"; if r.pad.on && r.pad.at < 0 { r.fail("plug one in first"); continue }; r.next(); continue }
+        if v == "button" {
+            let .Some(at) = PAD_KEYS.find_index({ k => k == one }) else { r.fail("no such button"); continue }
+            // By what is printed on it: on a Nintendo controller A and B, and X and Y, lie the other way around.
+            let b = if at < 4 && sh.set.pad.crossed(sh.set.deeds.brand) { at ^ 1 } else { at }
+            let how = if a.len() > 2 { a[2].clone() } else { "" }
+            if how == "down" || how == "up" { r.pad.set(b.to_i32(), how == "down"); r.next(); break }
+            if r.pad.phase == 0 && r.t > dt { r.t = dt }
+            // Held for a time, or as short as a press is.
+            if r.pad.phase == 3 && r.t < arg(a, 2) { break }
+            if r.pad.tap(b.to_i32()) { r.next() }
+            break
+        }
+        if v == "stick" {
+            let k: i32 = if one == "right" { 1 } else { 0 }
+            if a.len() < 4 { r.fail("stick left|right X Y [SECS]"); continue }
+            r.pad.lean(k, arg(a, 2), arg(a, 3))
+            if a.len() > 4 { if r.t < arg(a, 4) { break }; r.pad.lean(k, 0.0, 0.0) }
+            r.next()
+            break
+        }
         if v == "move" { m[0] += arg(a, 1); m[1] += arg(a, 2); r.next(); break }
         if v == "wheel" { m[2] += arg(a, 1); r.next(); break }
         if v == "point" { r.px = arg(a, 1); r.py = arg(a, 2); r.next(); break }
+        if v == "on" && r.pad.on {
+            // `on @X,Y` is a point, for when the same words are there twice.
+            let (focus, to) = (r.find("#focus"), if rest.starts_with("@") { spot_at(rest) } else { r.find(rest) })
+            let .Some(there) = r.pad.seek(focus, to) else { r.fail(if focus.is_none() { "nothing has the focus" } else if to.is_none() { "not on the screen" } else { "the pad doesn't lead there" }); continue }
+            if there { r.next() }
+            break
+        }
+        if v == "type" && r.pad.on {
+            // A letter at a time: to its key, and press.
+            let ch = ""
+            let nth: u64 = 0
+            for q in rest.chars() { if nth == r.pad.letter { ch.push_char(q) }; nth += 1 }
+            if r.pad.letter >= nth { r.next(); break }
+            if ch == " " { if r.pad.tap(P_Y.to_i32()) { r.pad.letter += 1 }; break }
+            let big = small(ch) != ch
+            if big && !r.pad.big { if r.pad.tap(P_L3.to_i32()) { r.pad.big = true }; break }
+            if r.pad.phase >= 100 { r.pad.phase -= 100; if r.pad.tap((if sh.set.pad.crossed(sh.set.deeds.brand) { P_B } else { P_A }).to_i32()) { r.pad.letter += 1; r.pad.big = false; r.pad.turned = false; r.pad.tried.clear(); r.pad.steps = 0 } else { r.pad.phase += 100 }; break }
+            // On the other side of the keyboard: turn it over.
+            let shut = r.find("#key q").is_none() && r.find("#key ~").is_none()
+            if r.pad.phase > 0 && r.pad.down == P_LT.to_i32() || r.pad.phase == 0 && !shut && !r.pad.turned && r.find("#key ${small(ch)}").is_none() {
+                if r.pad.tap(P_LT.to_i32()) { r.pad.turned = true; r.pad.down = -1 }
+                break
+            }
+            let .Some(there) = r.pad.seek(r.find("#focus"), r.find("#key ${small(ch)}")) else { r.fail("no key for `$ch`, or no keyboard on the screen"); continue }
+            if there { r.pad.phase = 100 }
+            break
+        }
         if v == "on" {
             if r.find(rest) is .Some(b) { r.px = (b.x + b.w * 0.5) / sh.w.to_f32(); r.py = (b.y + b.h * 0.5) / sh.h.to_f32(); r.next(); break }
             if r.t > 2.0 { r.fail("not on the screen"); continue }
@@ -260,35 +305,43 @@ pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut
         }
         if v == "aim" {
             if a.len() < 4 { r.fail("aim X Y Z"); continue }
-            if r.turn(c, core.v3(arg(a, 1), arg(a, 2), arg(a, 3)), false, mut m) { r.next(); continue }
-            if r.t > 3.0 { r.fail("the view would not turn there"); continue }
+            let to = core.v3(arg(a, 1), arg(a, 2), arg(a, 3))
+            if (if r.pad.on { r.pad.turn(c, sh.set.pad, to, false) } else { r.turn(c, to, false, mut m) }) { r.next(); continue }
+            if r.t > (if r.pad.on { 8.0 } else { 3.0 }) { r.fail("the view would not turn there"); continue }
             break
         }
         if v == "walk" {
             if a.len() < 3 { r.fail("walk X Z"); continue }
             let p = c.g.p.body.p
             let to = core.v3(arg(a, 1), p.y, arg(a, 2))
-            if to.sub(p).len() < 0.9 { r.next(); continue }
+            if to.sub(p).len() < 0.9 { if r.pad.on { r.pad.lean(0, 0.0, 0.0); r.pad.lean(1, 0.0, 0.0); r.pad.set(0, false) }; r.next(); continue }
             if r.t > (if a.len() > 3 { arg(a, 3) } else { 20.0 }) { r.fail("stopped at ${p.x.floor().to_i32()} ${p.y.floor().to_i32()} ${p.z.floor().to_i32()}"); continue }
-            let _ = r.turn(c, to, true, mut m)
-            keys[26] = 1
+            if r.pad.on { let _ = r.pad.turn(c, sh.set.pad, to, true) } else { let _ = r.turn(c, to, true, mut m); keys[26] = 1 }
             let went = core.v3(p.x - r.last.x, 0.0, p.z - r.last.z).len()
             r.last = p
             if went < dt * 1.2 { r.stuck += dt } else { r.stuck = std.f32.max(r.stuck - dt * 2.0, 0.0) }
-            if r.stuck > 0.12 || c.g.p.body.wet { keys[44] = 1 }
+            let jumps = r.stuck > 0.12 || c.g.p.body.wet
+            if jumps && !r.pad.on { keys[44] = 1 }
             if r.stuck > 1.4 { r.stuck = 0.3; r.dodge = 0.9; r.side = -r.side }
+            if r.pad.on {
+                // The stick goes straight ahead, and slantwise around what is in the way.
+                if r.dodge > 0.0 { r.dodge -= dt; r.pad.lean(0, r.side, 0.0) } else { r.pad.lean(0, 0.0, -1.0) }
+                r.pad.set(0, jumps)
+                break
+            }
             if r.dodge > 0.0 { r.dodge -= dt; keys[26] = 0; if r.side > 0.0 { keys[7] = 1 } else { keys[4] = 1 } }
             break
         }
         if v == "dig" {
             if a.len() < 4 { r.fail("dig X Y Z"); continue }
             let (x, y, z) = (arg(a, 1).floor(), arg(a, 2).floor(), arg(a, 3).floor())
-            if c.g.w.get(x.to_i32(), y.to_i32(), z.to_i32()) == 0 { r.next(); break }
+            if c.g.w.get(x.to_i32(), y.to_i32(), z.to_i32()) == 0 { if r.pad.on { r.pad.set(27, false); r.pad.lean(1, 0.0, 0.0) }; r.next(); break }
             if r.t > (if a.len() > 4 { arg(a, 4) } else { 12.0 }) { 
                 let seen = if c.g.look() is .Some(t) { "${c.g.r.blocks[c.g.w.get(t.x, t.y, t.z).to_u64()].name} at ${t.x} ${t.y} ${t.z}" } else { "nothing" }
                 r.fail("${c.g.r.blocks[c.g.w.get(x.to_i32(), y.to_i32(), z.to_i32()).to_u64()].name} is still there; in view: $seen")
                 continue
             }
+            if r.pad.on { if r.pad.turn(c, sh.set.pad, core.v3(x + 0.5, y + 0.5, z + 0.5), false) || r.t > 2.5 { r.pad.set(27, true) }; break }
             if r.turn(c, core.v3(x + 0.5, y + 0.5, z + 0.5), false, mut m) || r.t > 1.0 {
                 m[5] = (m[5].to_u32() | 2).to_f32()
                 // Pressing the button is a click as well, which is what digs in a creative world.
@@ -306,7 +359,7 @@ pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut
         if v == "shot" { let got = sh.perform(mut c.g, l) ?? ""; std.sys.Stdio.eprintln("script: $got"); r.said = got; r.next(); continue }
         if v == "film" { r.film = one; r.left = arg(a, 2).to_u32(); r.each = if a.len() > 3 { arg(a, 3).to_u32() } else { 1 }; r.frame = 0; r.next(); continue }
         if v == "time" {
-            if one.len() > 0 { r.timing = one; r.looks.clear(); r.laps.clear(); r.works.clear(); r.work_was = Gl.worked(); r.covered = 0; r.covered_ms = 0.0; r.passed = .None; r.passes = c.g.p.passes; r.next(); continue }
+            if one.len() > 0 { r.timing = one; r.laps.clear(); r.works.clear(); r.work_was = Gl.worked(); r.covered = 0; r.covered_ms = 0.0; r.passed = .None; r.passes = c.g.p.passes; r.next(); continue }
             r.next()
             std.sys.Stdio.eprintln(r.told())
             r.timing = ""
@@ -326,23 +379,17 @@ pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut
             if r.t > arg(a, 1) { r.fail("got $bad"); continue }
             break
         }
-        r.fail("not a script step")
+        match r.touch_step(v, a, rest, c, sh, cam, dt) { .Next => r.next(), .Wait => break, .Fail(why) => r.fail(why), .Other => r.fail("not a script step") }
     }
     if r.at >= r.lines.len() && !r.open { r.over = true }
     for k in 0..512u64 { if r.keys[k] != 0 { keys[k] = 1 } }
     m[5] = (m[5].to_u32() | r.held).to_f32()
-    if r.px >= 0.0 { m[3] = r.px * sh.w.to_f32(); m[4] = r.py * sh.h.to_f32() }
+    if r.px >= 0.0 && !r.pad.on { m[3] = r.px * sh.w.to_f32(); m[4] = r.py * sh.h.to_f32() }
     n
 }
 
 /// A frame's length to play with: a film runs at a steady 60 a second, however long its pictures take.
 pub fn Robot.pace(r: Robot, dt: f32) -> f32 { if r.left > 0 { 1.0 / 60.0 } else { dt } }
-
-/// Notes how everybody was drawn, if frames are being timed.
-pub fn Robot.watch(mut r: Robot, t: Troupe, c: core.Client) {
-    if r.timing.len() == 0 { return }
-    for q in t.shown_as(c) { if !r.looks.contains(q) { r.looks.push(q.clone()) } }
-}
 
 /// Called when a frame is done: keeps a picture of it, and notes how long it took.
 pub fn Robot.lap(mut r: Robot, mut c: core.Client, mut sh: Shell, covered: bool, took: f32) needs { Gl, std.sys.Fs, std.sys.Random, std.sys.Stdio } {

@@ -1,24 +1,14 @@
-// What Linux has and the others spell otherwise, so the files beside this one read the same on all. On Linux this is
-// nearly empty. Windows has a file of its own. It comes after the C library's headers and brings the system's.
+// What Linux has and macOS spells otherwise, so the files beside this one read the same on both. On Linux this is
+// nearly empty. It comes after the system's own headers.
 #pragma once
-#ifdef _WIN32
-#include "port_win.h"
-#else
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdint.h>
-#include <poll.h>
-#include <pthread.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/time.h>
 #include <sys/types.h>
-#include <sys/un.h>
-#include <time.h>
 #include <unistd.h>
 
 #ifndef __APPLE__
@@ -90,13 +80,11 @@ static inline void port_close_from(int a) { for (int i = a; i < 4096; i++) close
 // How much memory the program holds, in megabytes, asked often and from another thread. 0 when unknown.
 static inline long port_resident_mb(void) {
 #ifdef __APPLE__
-  // Not what is resident: a Mac short of memory squeezes pages together, and then that hardly grows.
-  task_vm_info_data_t i; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
-  return task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&i, &n) ? 0 : (long)(i.phys_footprint >> 20);
+  struct mach_task_basic_info i; mach_msg_type_number_t n = MACH_TASK_BASIC_INFO_COUNT;
+  return task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&i, &n) ? 0 : (long)(i.resident_size >> 20);
 #else
   char b[128]; int f = open("/proc/self/statm", O_RDONLY | O_CLOEXEC); if (f < 0) return 0;
   ssize_t n = read(f, b, sizeof b - 1); close(f); if (n <= 0) return 0;
   b[n] = 0; char *p = strchr(b, ' '); return p ? strtol(p, NULL, 10) * (sysconf(_SC_PAGESIZE) / 1024) / 1024 : 0;
 #endif
 }
-#endif

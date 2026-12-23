@@ -37,8 +37,6 @@ pub struct Client {
     pub panel: Option<Panel> = .None
     /// Waypoints and signs, and whom the map may show. See marks.blood.
     pub marks: Vec<Seen> = []
-    /// Companions: looks, words and plans. See crew_wire.blood.
-    pub crew: Vec<Fellow> = []
     pub dots: Vec<Dot> = []
     /// The rest of an open machine's screen. See tech_wire.blood.
     pub works: Works = Works {}
@@ -128,9 +126,6 @@ pub struct Client {
     pub naming_op: bool = false
     /// Another server a gate leads to, for the person to decide about. See voyage.blood.
     pub offer: Option<Offer> = .None
-    /// What the connection was sealed with, once it is; empty for a server in this process.
-    pub bond: Vec<u8> = []
-    frames: u32 = 0
 }
 
 pub fn Client.new() -> Client {
@@ -156,6 +151,8 @@ pub fn Client.step(mut c: Client, controls: Input) {
     if !c.joined || c.looking { return }
     // Nobody walks blind: controls wait until the land around a new place is here.
     let input = if c.travelling() { Input {} } else { controls }
+    input.fwd = lever(input.fwd)
+    input.side = lever(input.side)
     c.seq += 1
     let s = Step { seq: c.seq, input, yaw: c.g.p.yaw, pitch: c.g.p.pitch, held: c.g.p.held.to_u8(), seen: c.aimed_at(), turns: c.g.p.turns, smooth: c.g.portals.smooth }
     put_step(mut c.out, s)
@@ -322,7 +319,6 @@ fn Client.take_frame(mut c: Client, kind: u8, mut r: std.bytes.Reader) -> Option
         CHUNK => {
             let cx = get_i(mut r)?
             let cz = get_i(mut r)?
-            if cx.abs() > 500000 || cz.abs() > 500000 || !c.has_room() { return .None }
             // This is all of them: what we knew from an earlier visit may have been undone since.
             let _ = c.g.w.edits.remove(chunk_key(cx, cz))
             for _i in 0..r.u32_le()? {
@@ -332,8 +328,6 @@ fn Client.take_frame(mut c: Client, kind: u8, mut r: std.bytes.Reader) -> Option
                 c.g.w.remember(cx, cz, cell, b)
             }
             let key = chunk_key(cx, cz)
-            // Forgetting only means asking again; a server naming chunks without end mustn't cost memory.
-            if c.known.len() >= 200000 { c.known = Map.new() }
             c.known.insert(key, 1)
             if c.asked_far.remove(key) is .Some(_) { if !c.asked.contains(key) { return .Some(()) } }
             if (c.asked.lookup(key) ?? 0.0) != ANSWERED && c.ripe.len() < 2000 { c.asked.insert(key, ANSWERED); c.ripe.push((cx, cz)) }
@@ -375,21 +369,20 @@ fn Client.take_frame(mut c: Client, kind: u8, mut r: std.bytes.Reader) -> Option
         SKIN => return c.take_skin(mut r)
         HUM => return c.take_hum(mut r)
         SHOWS => return c.take_shows(mut r)
-        TEXT => { let t = get_s(mut r)?; c.g.say(clip(tidy(t), 1000)) }
+        TEXT => { let t = get_s(mut r)?; c.g.say(t) }
         REPLY => { let tag = r.u32_le()?; let t = get_s(mut r)?; if c.replies.len() < 100 { c.replies.push((tag, t)) } }
         PING => { let stamp = r.u32_le()?; let at = begin(mut c.out, PONG); c.out.push_u32_le(stamp); end(mut c.out, at); c.pings.clear(); c.roles.clear(); for _i in 0..r.u8()? { let id = r.u32_le()?; c.pings.insert(id, r.u16_le()?.to_u32()); c.roles.insert(id, rank_of(r.u8()?)) } }
-        ROSTER => { c.names.clear(); c.tints.clear(); for _i in 0..r.u8()? { let id = r.u32_le()?; c.tints.insert(id, r.u32_le()? & 0xffffff); let n = get_s(mut r)?; c.names.insert(id, clip(tidy(n), 40)) } }
+        ROSTER => { c.names.clear(); c.tints.clear(); for _i in 0..r.u8()? { let id = r.u32_le()?; c.tints.insert(id, r.u32_le()? & 0xffffff); let n = get_s(mut r)?; c.names.insert(id, n) } }
         FENCE => return c.take_fence(mut r)
         CHAT => return c.take_word(mut r)
         HUDS => {
             c.g.huds.clear()
-            for _i in 0..r.u8()? { let x = get_f(mut r)?; let y = get_f(mut r)?; let color = r.u32_le()?; let text = get_s(mut r)?; c.g.huds.push(Hud { key: "", x: clampf(x, 0.0, 1.0), y: clampf(y, 0.0, 1.0), color, text: clip(tidy(text), 400) }) }
+            for _i in 0..r.u8()? { let x = get_f(mut r)?; let y = get_f(mut r)?; let color = r.u32_le()?; let text = get_s(mut r)?; c.g.huds.push(Hud { key: "", x, y, color, text }) }
         }
         PLUG_KEYS | PLUG_PAGE => return c.take_offers(kind, mut r),
         ASSET_LIST => return c.take_list(mut r)
         ASSET_PIECE => return c.take_piece(mut r)
         MARKS => return c.take_marks(mut r)
-        CREW => return c.take_crew(mut r)
         DOTS => return c.take_dots(mut r)
         JOURNAL => return c.take_journal(mut r)
         GATES => return c.take_gates(mut r)
@@ -439,9 +432,7 @@ fn Client.take_me(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
     let drove = if c.driven() is .Some(i) { c.g.fleet.list[i].m } else { Motion {} }
     let health = c.g.p.health
     c.g.p.body.p = get_v(mut r)?
-    // A wild speed would take the replay below a very long time.
-    let v = get_v(mut r)?
-    c.g.p.body.v = v3(clampf(v.x, -200.0, 200.0), clampf(v.y, -200.0, 200.0), clampf(v.z, -200.0, 200.0))
+    c.g.p.body.v = get_v(mut r)?
     let k = r.u8()?
     c.g.p.body.grounded = k & 1 != 0
     c.g.p.body.wet = k & 2 != 0
