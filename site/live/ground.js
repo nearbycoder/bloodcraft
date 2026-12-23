@@ -74,16 +74,20 @@ async function grow(name) {
       for (let y = foot(u, v, level); y < TALL; y++) c[x + z * 16 + y * 256] = from[x + z * 16 + y * 256];
     }
   }
-  // What hangs in the air because its tree or rock stood outside the cut goes too.
-  const seen = new Uint8Array(WIDE * WIDE * TALL), cell = new Uint16Array(WIDE * WIDE * TALL), q = new Int32Array(WIDE * WIDE * TALL); let head = 0, tail = 0;
-  const at = (u, y, v) => u + HALF + (v + HALF) * WIDE + y * WIDE * WIDE;
-  for (let v = -HALF; v < HALF; v++) for (let u = -HALF; u < HALF; u++) { const c = l.cells[slot(l, x0 + u, z0 + v)]; for (let y = 0; y < TALL; y++) cell[at(u, y, v)] = c[inner(x0 + u, y, z0 + v)] & 65535 }
-  for (let y = level + 4; y > 0 && !tail; y--) for (let v = -2; v < 2 && !tail; v++) for (let u = -2; u < 2; u++) if (cell[at(u, y, v)]) { q[tail++] = at(u, y, v); seen[q[0]] = 1; break }
-  const LAYER = WIDE * WIDE;
-  while (head < tail) {
-    const i = q[head++], x = i % WIDE, z = (i / WIDE | 0) % WIDE;
-    for (const j of [x > 0 ? i - 1 : -1, x < WIDE - 1 ? i + 1 : -1, z > 0 ? i - WIDE : -1, z < WIDE - 1 ? i + WIDE : -1, i - LAYER, i + LAYER]) if (j >= 0 && j < cell.length && cell[j] && !seen[j]) { seen[j] = 1; q[tail++] = j }
+  // What hangs in the air because its tree or rock stood outside the cut goes too: the largest piece that holds together stays.
+  // The search begins under the middle; a crown up there may touch nothing else, so the first piece found need not be the land.
+  const cell = new Uint16Array(WIDE * WIDE * TALL), seen = new Uint8Array(cell.length), q = new Int32Array(cell.length), LAYER = WIDE * WIDE; let head = 0, tail = 0, all = 0, best = [0, 0];
+  const at = (u, y, v) => u + HALF + (v + HALF) * WIDE + y * LAYER;
+  for (let v = -HALF; v < HALF; v++) for (let u = -HALF; u < HALF; u++) { const c = l.cells[slot(l, x0 + u, z0 + v)]; for (let y = 0; y < TALL; y++) if (cell[at(u, y, v)] = c[inner(x0 + u, y, z0 + v)] & 65535) all++ }
+  for (let k = 0, from = at(0, level, 0); k < cell.length && best[1] - best[0] <= all / 2; k++) {
+    const s = (from - k + cell.length) % cell.length; if (!cell[s] || seen[s]) continue; const start = tail; q[tail++] = s; seen[s] = 1;
+    while (head < tail) {
+      const i = q[head++], x = i % WIDE, z = (i / WIDE | 0) % WIDE;
+      for (const j of [x > 0 ? i - 1 : -1, x < WIDE - 1 ? i + 1 : -1, z > 0 ? i - WIDE : -1, z < WIDE - 1 ? i + WIDE : -1, i - LAYER, i + LAYER]) if (j >= 0 && j < cell.length && cell[j] && !seen[j]) { seen[j] = 1; q[tail++] = j }
+    }
+    if (tail - start > best[1] - best[0]) best = [start, tail];
   }
+  seen.fill(0); for (let i = best[0]; i < best[1]; i++) seen[q[i]] = 1;
   let low = TALL, high = 0;
   for (let i = 0; i < cell.length; i++) if (cell[i]) {
     const y = i / LAYER | 0, x = x0 + i % WIDE - HALF, z = z0 + (i / WIDE | 0) % WIDE - HALF, k = slot(l, x, z);
