@@ -1,0 +1,128 @@
+/// Making things in numbers, and the steps in between: what a recipe lacks may itself be made from
+/// what is carried, and that from something else again. `plan_make` works out such a chain and
+/// `make_many` follows it. Both ends run them, so the screen never promises what the server won't do.
+namespace core
+
+/// Something to make on the way to something else: which recipe, and how many times.
+@derive(Copy) pub struct Making { pub i: u32, pub n: u32 }
+
+/// As many times as there is material and room for.
+pub const ALL_OF_IT: u32 = 0xffff
+/// How deep a chain may go, and how many recipes may be looked at for one answer.
+const CHAIN: u32 = 5
+const LOOKS_MOST: u32 = 600
+
+/// Counts of everything carried in the satchel, by item.
+pub fn Game.purse(g: Game) -> Map<u32, u32> {
+    let m: Map<u32, u32> = Map.new()
+    for s in g.p.bag { if s.n > 0 { m.insert(s.item, (m.lookup(s.item) ?? 0) + s.n) } }
+    m
+}
+
+struct Chain { have: Map<u32, u32>, steps: Vec<Making> = [], path: Vec<u32> = [], looks: u32 = 0 }
+
+/// What to make, first things first and the thing itself last, to end up with `n` rounds of a recipe.
+/// `.None` if something is missing that can't be made by hand from what is carried.
+pub fn Game.plan_make(g: Game, i: u64, n: u32) -> Option<Vec<Making>> { g.plan_from(g.purse(), i, n) }
+
+/// The same with counts already taken, for asking about many recipes at once.
+pub fn Game.plan_from(g: Game, have: Map<u32, u32>, i: u64, n: u32) -> Option<Vec<Making>> {
+    if i >= g.r.recipes.len() || g.r.recipes[i].forge || n == 0 { return .None }
+    let q = Chain { have: have.clone() }
+    if g.link(mut q, i, n, 0) { .Some(move q.steps) } else { .None }
+}
+
+/// Spends the parts of one recipe out of `q.have`, making first what is short. False if it can't be.
+fn Game.link(g: Game, mut q: Chain, i: u64, n: u32, deep: u32) -> bool {
+    let c = g.r.recipes[i]
+    for p in [c.a, c.b, c.c] {
+        if p.n == 0 { continue }
+        let want = p.n.to_u64() * n.to_u64()
+        if want > 3168 { return false }
+        let got = (q.have.lookup(p.item) ?? 0).to_u64()
+        if got < want && !g.link_part(mut q, p.item, (want - got).to_u32(), deep) { return false }
+        let now = q.have.lookup(p.item) ?? 0
+        if now.to_u64() < want { return false }
+        q.have.insert(p.item, now - want.to_u32())
+    }
+    q.have.insert(c.out.item, (q.have.lookup(c.out.item) ?? 0) + c.out.n * n)
+    if q.steps.len() > 0 { let k = q.steps.len() - 1; if q.steps[k].i.to_u64() == i { q.steps[k].n += n; return true } }
+    q.steps.push(Making { i: i.to_u32(), n })
+    true
+}
+
+/// Makes `short` more of an item by whichever recipe works out first.
+fn Game.link_part(g: Game, mut q: Chain, item: u32, short: u32, deep: u32) -> bool {
+    if deep >= CHAIN || q.path.contains(item) { return false }
+    q.path.push(item)
+    let ok = false
+    for k in 0..g.r.recipes.len() {
+        let c = g.r.recipes[k]
+        if c.forge || c.out.item != item || c.out.n == 0 { continue }
+        q.looks += 1
+        if q.looks > LOOKS_MOST { break }
+        // A way that turns out not to work leaves no trace.
+        let kept = q.have.clone()
+        let steps = q.steps.clone()
+        if g.link(mut q, k, (short + c.out.n - 1) / c.out.n, deep + 1) { ok = true; break }
+        q.have = move kept
+        q.steps = move steps
+    }
+    let _ = q.path.pop() ?? 0
+    ok
+}
+
+/// How many more of an item the satchel has room for.
+pub fn Game.bag_room(g: Game, item: u32) -> u32 {
+    let most = g.r.most(item)
+    let n: u32 = 0
+    for s in g.p.bag { if s.n == 0 { n += most } else if s.item == item && s.brand == 0 && s.wear == 0 && s.n < most { n += most - s.n } }
+    n
+}
+
+/// How many rounds of a recipe the satchel has parts and room for.
+pub fn Game.rounds_of(g: Game, c: Recipe) -> u32 {
+    if c.out.n == 0 { return 0 }
+    let n = g.bag_room(c.out.item) / c.out.n
+    for p in [c.a, c.b, c.c] { if p.n > 0 { let k = g.count(p.item) / p.n; if k < n { n = k } } }
+    n
+}
+
+/// Makes a recipe up to `times` over. With `steps`, what is short is made first. Returns the rounds made.
+pub fn Game.make_many(mut g: Game, i: u64, times: u32, steps: bool) -> u32 {
+    if i >= g.r.recipes.len() || g.r.recipes[i].forge { return 0 }
+    // A single one is made even if it ends up at one's feet, as it always was.
+    if times <= 1 {
+        if g.craft(i) { return 1 }
+        return if steps { g.follow(i, 1) } else { 0 }
+    }
+    let straight = g.rounds_of(g.r.recipes[i])
+    let n = if times < straight { times } else { straight }
+    if n > 0 { return g.craft_rounds(i, n) }
+    if steps && times != ALL_OF_IT { g.follow(i, times) } else { 0 }
+}
+
+fn Game.follow(mut g: Game, i: u64, times: u32) -> u32 {
+    let .Some(plan) = g.plan_make(i, times) else { return 0 }
+    for q in plan { if g.craft_rounds(q.i.to_u64(), q.n) < q.n { return 0 } }
+    times
+}
+
+/// Several rounds in one go. Where a plugin wants a say, it is asked about each.
+fn Game.craft_rounds(mut g: Game, i: u64, n: u32) -> u32 {
+    if g.minds("before_make") {
+        let made: u32 = 0
+        while made < n && made < 20 && g.craft(i) { made += 1 }
+        return made
+    }
+    let c = g.r.recipes[i]
+    for q in [c.a, c.b, c.c] { if q.n > 0 && g.count(q.item) < q.n * n { return 0 } }
+    for q in [c.a, c.b, c.c] { if q.n > 0 { g.take(q.item, q.n * n) } }
+    let s = Stack { item: c.out.item, n: c.out.n * n }
+    g.stash(mut s)
+    while s.n > 0 { let at = g.eye(); g.toss(at, split(mut s, g.r.most(s.item))) }
+    g.note(5, 0.8)
+    let who = g.actor()
+    g.events.push("make ${g.r.item_name(c.out.item)} ${c.out.n * n} $who")
+    n
+}

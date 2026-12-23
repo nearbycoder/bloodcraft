@@ -10,7 +10,6 @@ An original voxel sandbox written in [Blood](https://github.com/anomalyco/blood)
 | `core/server.blood`, `client.blood`, `wire.blood` | Authority, prediction, protocol. Bytes in, bytes out, so tests run both ends in one process. |
 | `core/command.blood` | The command language. Console, CLI, MCP, plugins and companions all send these lines. |
 | `core/growth.blood`, `farm.blood` | Random ticks for anything that changes slowly (`random_tick`), and crops. |
-| `island/`, `site/live/` | The piece of a world on bloodcraft.app: the generator and mesher as they are, built for the browser, and the page's part in plain JavaScript. `site/live/land.wasm` is built from a *release* (`tools/island build v0.1.0`), because the page promises the land you get in the game you can download; it names that release. So changing the land here needs nothing. After a release: `tools/island build`, `tools/island check`, and `tools/island pictures` if it says a picture is missing. `tools/island try` shows it, `tools/island hands` uses it by mouse, finger and keys in a hidden Chrome. |
 | `core/crops.blood` | Every crop after the first eight: one block each, stage in the state bits, four ways of growing. How to add one is at its top; `crops_a.blood` and `crops_b.blood` list them, `game/crops_*_art.blood` draw them, `tools/crop_sheet.sh` shows them. |
 | `core/orchard.blood`, `crops_b.blood` | Crops that aren't plain rows: fruit trees, plants on liquid and under roofs, and quirks (waits for a storm, opens at night, bites). `tools/orchard_sheet.sh OUT.png` draws every stage. |
 | `core/stride.blood`, `vehicles.blood` | Moving on foot, and driving. Both are predicted: the client replays the same functions. |
@@ -30,12 +29,13 @@ An original voxel sandbox written in [Blood](https://github.com/anomalyco/blood)
 | `core/watch.blood` | How others are seen: what the server says of each is kept a moment and played back at their own pace, so jitter and a lost packet don't show. |
 | `game/person.blood`, `firsthand.blood`, `fingers.blood`, `worn.blood`, `tailor.blood` | Drawing people from their bones: joints that stay closed, your own arms, the fingers around what they hold, armor and held things, and who wears which skin. |
 | `core/skin.blood` | How a character looks: picture, build, extra boxes. One table says where each face of each body part lies in the picture; painters and the body's drawing both read it. |
-| `looks/` | What a player wears, on their own disk: the watched file, undo, import, and asking their agent for a look (docs/CHARACTER.md). `game/skins.blood` and `cli/skin_cmd.blood` both use it. The text format is `core/skin_text.blood`, sharing is `core/wardrobe.blood`. |
+| `looks/` | What a player wears, on their own disk: the watched file, undo and import (docs/CHARACTER.md). `game/skins.blood` and `cli/skin_cmd.blood` both use it. The text format is `core/skin_text.blood`, sharing is `core/wardrobe.blood`. |
 | `core/*_blocks.blood` | Blocks and items by feature, with chained id ranges. |
 | `core/gen.blood`, `realm.blood` | Terrain, a pure function of seed, chunk and registry. Server and client both run it. |
 | `core/caves.blood` | Everything hollow under the ground: worms, caverns, lakes, mouths, the deep stone and what glows. One call from `gen.blood`. A worm is walked again in every chunk it may reach, so nothing is cut at a border; use square roots there and not sines, which differ between machines. |
 | `core/ores.blood`, `ore_blocks.blood`, `ore_tools.blood` | What lies in the ground and where (`LODES`), metals and what they make, the lode fork and `defvein`. Numbers in docs/ORES.md. |
 | `game/` | Window, renderer, HUD, sound, packs, plugin host, network, save files. C lives in `native/`: `host.c` for the window, `net.c` for sockets, `plug.c` for plugins. docs/NETWORK.md covers hosting and joining. |
+| `phone/` | The game as an Android and iOS app; its scripts are in `tools/phone/`. Drawing on phones is OpenGL ES 3.0: C files include `gl.h` for OpenGL, and shaders say floats as `1.0`, never `1`, so both accept them. docs/PHONES.md. |
 | `game/art*.blood` | Block textures, painted by a shader into two arrays (color, relief). To add a kind: `core/paints.blood`, a function in `art_shader*.blood` guarded by its number, and `drift` in `art.blood`. |
 | `game/ore_shader.blood` | Ore, with a fleck shape for each (`FLECK_*`). |
 | `game/stock.blood`, `core/pictures.blood` | A block picture has a number, not a layer: `Mesh.pics` lists those a mesh wears, `Stock` counts them, and each gets a layer when first worn. A shader finds it with `texelFetch(book, ivec2(n & 255, n >> 8), 0).r & 65535u`. To draw a block picture yourself, push its number to `stock.wants` before the frame (`Ui.face` does so for you). In the interface, item icons begin at 100,000, pictures from packs at 200,000 and 300,000, and photographs (`wall.blood`) at 400,000. A play can ask whether a part of the window shows anything: `g.lively(name, x0, y0, x1, y1)`. Pack a vertex with `pic_lo`/`pic_hi`. |
@@ -45,8 +45,6 @@ An original voxel sandbox written in [Blood](https://github.com/anomalyco/blood)
 | `sdk/` | What plugins import. |
 | `tests/play/` | Scripts for the scripted player (docs/PLAYTEST.md). |
 | `cli/` | `bcraft`: commands, scripts, schematics, plugin templates, MCP server. See docs/TOOLS.md. |
-| `core/mates.blood`, `crew_*.blood`, `bestow.blood` | Companions: orders, bodies, paced building, duties, jobs with undo and a log (docs/COMPANIONS.md). A mate is a `Seat` with `helper` set. |
-| `agents/`, `game/minds.blood`, `steward.blood` | Who thinks for them. Only `agents/` knows what a Claude or a chat API is; the rest sees one stream of events (docs/AGENTS.md). |
 | `plugins/` | Live plugins, a `.blood` file or a folder each. `game/plugins.blood` builds them, `plug_talk.blood` runs them. |
 
 There is always a server. Alone, it runs in your process with no network door. Rules live on the server; the client only guesses at movement, digging, placing and the satchel (`replica = true`, `hunch.blood`) and draws. Change `Game.dig` or `Game.would_place` and both sides follow. State a player must see has to be sent: see *Adding to the wire* below. State a world must keep goes in a named part (`parts.blood`, below); state each player must keep goes in one too, through `player_parts` and `Player.read_part` in `save.blood`. Neither needs a new save version.
@@ -87,7 +85,9 @@ Each list of worlds, picture and copy is a file or two: `worlds_page.blood` is t
 
 A key is a row in `BINDS` (`prefs.blood`), asked about with `sh.set.hit(hits, "satchel")`, and can then be changed in Settings. Never test a key number. `tools/x menus` goes through every menu by hand; `tools/x shot OUT.png --title --page servers` draws a page of the main menu, and `--page players` alone one behind Escape.
 
-Controllers and touchscreens fill in the same deeds (`input.blood`, `pad.blood`, [INPUT.md](INPUT.md)), so a page needs to know nothing about them; to show what to press, use `set.cap("satchel")` and never `key_label`. The satchel (`satchel.blood`, with the moves themselves in `core/satchel.blood`) only ever asks: a new way of moving things is one more `ACT_` number there and a case in its conservation test. The console (`console.blood`) reads what may follow a command from `HELP`, so a command written there in the usual form completes itself; a line that holds a secret must be named in `secret`, which keeps it out of the history. News about the player goes to the lower right through `notices.blood`.
+Controllers and touchscreens fill in the same deeds (`input.blood`, `pad.blood`, [INPUT.md](INPUT.md)), so a page needs to know nothing about them but that a fingertip is wide ([TOUCH.md](TOUCH.md)); to show what to press, use `set.cap("satchel")` and never `key_label`. The satchel (`satchel.blood`, with the moves themselves in `core/satchel.blood`) only ever asks: a new way of moving things is one more `ACT_` number there and a case in its conservation test. The client does the same move on its own copy at once, and again on every word from the server until that has caught up (`hunch.blood`), so a move may touch nothing but the satchel and `g.lid()` (`lid.blood`): the chest, cart or machine that is open, as plain slots. `Client.is_plain_click` says which moves are guessed.
+
+Every place that holds something is drawn by `f.spot(...)` in `slots.blood` with a number of its own, and `f.moves(c)` does the clicking, dragging, sharing out, throwing and flying for all of them: a new screen that shows slots needs nothing else. Buttons there are `f.press`, and both can be reached with the arrows because they register themselves. Colors come from `slot_tones()` by what they mean. The making page (`recipes.blood`) is laid out only when its `stamp` changes; the machine page is `works_hud.blood`, its moving picture and the turning copy with the sides `side_model.blood`, and why it stands still `core/tech_why.blood`, in the order the machine itself would find out. `tests/play/panels.py` opens all of them and takes a picture of each. The console (`console.blood`) reads what may follow a command from `HELP`, so a command written there in the usual form completes itself; a line that holds a secret must be named in `secret`, which keeps it out of the history. News about the player goes to the lower right through `notices.blood`.
 
 World settings are rules (`rules.blood`): add a line to `standard_rules`, read it with `g.rule_on("name")` or `g.rule_num("name")`. They are saved, sent to clients and changed with `rule NAME VALUE`. Multiply damage from creatures by `g.peril()` so difficulty applies.
 
@@ -129,10 +129,8 @@ Gates and realm edges: a membrane 16320 blocks from each realm's middle turns ev
 
 ## Daily use
 
-    tools/x check | test | build | live | play | crew | agents | all
-    tools/crew_test.py [here] [abroad] [own]                         /make and companions with a fake agent; nothing is spent
+    tools/x check | test | build | live | play | all
     tools/x shot out.png --creative --run "tp ~ ~30 ~;time 0.2;spawn loper ^ ^ ^" --look YAW,PITCH --size 1280,720 --wait 0.5
-    tools/x guard | net | fuzz 0:20    what must not be possible; read docs/SECURITY.md before you add a message or a command
     tools/x bench [--radius N]    frame times, chunk and server costs, memory; compare two builds back to back
     .build/bloodcraft --netbench  32 players and 200 creatures: server step and KB/s for each
     tools/x bench --blind         the same without waiting for the GPU: only the main thread, and steady on a busy machine

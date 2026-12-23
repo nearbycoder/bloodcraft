@@ -110,8 +110,7 @@ def main():
     for n, times in (("bo", 0), ("ada", 1)):
         m = re.search(r"longest silence ([\d.]+) s, the longest without news ([\d.]+) s, came back (\d+)", log(n))
         slow = max((int(x) for x in re.findall(r"slow frame: (\d+) ms", log(n))), default=0)
-        # A game that waits for a graphics chip many share hears nothing meanwhile. That is no fault of the line.
-        check(m and float(m[1]) < max(6, slow / 1000 + 2) and int(m[3]) == times, f"{n} came back {times} times" + (f"; longest silence {m[1]} s, without news {m[2]} s, longest frame {slow} ms" if m else ""), log(n)[-1500:])
+        check(m and float(m[1]) < 6 and int(m[3]) == times, f"{n} came back {times} times" + (f"; longest silence {m[1]} s, without news {m[2]} s, longest frame {slow} ms" if m else ""), log(n)[-1500:])
 
 try: main()
 finally:

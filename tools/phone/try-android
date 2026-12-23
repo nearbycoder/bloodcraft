@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# try-android APK OUT [SERVE]   Plays the app on the phone adb sees: it starts, makes a world, goes to the back and returns, and
+#   the screen is folded and unfolded under it. With SERVE, the folder
+#   `apk` puts beside the app, it joins a server on the same phone too. OUT gets the pictures and what the game said.
+# Every call gives up in the end, so a phone that hangs still leaves its pictures.
+set -u; apk=$1; out=$2; mkdir -p "$out"; tool=$ANDROID_HOME/platform-tools/adb; id=app.bloodcraft.game; bad=0
+adb() { timeout "${LONG:-60}" "$tool" "$@"; }
+say() { if [ "$1" = 0 ]; then echo "ok   $2 (${SECONDS}s)"; else echo "FAIL $2 (${SECONDS}s)"; bad=1; fi; }
+log() { adb logcat -d -s bloodcraft:V SDL:V AndroidRuntime:E DEBUG:V libc:F "$@" 2> /dev/null; }
+until_said() { local end=$((SECONDS + $2)); while [ $SECONDS -lt $end ]; do log | grep -q -- "$1" && return 0; alive || return 1; sleep 1; done; return 1; }
+alive() { [ -n "$(adb shell pidof $id | tr -d '\r')" ]; }
+same() { [ -n "$pid" ] && [ "$(adb shell pidof $id | tr -d '\r')" = "$pid" ]; } # still the one that was started
+# An emulated phone is photographed from outside, as some can't stand it from inside.
+shot() { case $(adb get-serialno) in emulator-*) adb emu screenrecord screenshot "$(cd "$out" && pwd)/$1.png" > /dev/null;; *) adb exec-out screencap -p > "$out/$1.png";; esac; [ "$(wc -c < "$out/$1.png")" -gt 60000 ]; say $? "the picture '$1' shows something"; } # one color all over makes a small file
+start() { adb logcat -c; adb shell am force-stop $id; adb shell "am start -W -n $id/app.bloodcraft.Play -e options '$1'" | grep -E "Status|TotalTime"; sleep 1; pid=$(adb shell pidof $id | tr -d '\r'); }
+LONG=300 adb install -r --abi arm64-v8a "$apk"; say $? "it installs"; adb shell pm path $id | grep -q package || exit 1
+adb shell settings put global window_animation_scale 0 > /dev/null; adb shell settings put global enable_freeform_support 1 > /dev/null; adb shell settings put secure immersive_mode_confirmations confirmed > /dev/null
+# These phones have no graphics chip, so the picture is drawn as coarsely as the game allows. A phone in the hand (HERE=1)
+# keeps what the game chose for it.
+if [ -z "${HERE:-}" ]; then adb shell "run-as $id sh -c 'mkdir -p files; echo preset low > files/gfx.txt; echo scale 0.4 >> files/gfx.txt; echo hold off > files/display; echo limit 30 >> files/display; cat files/gfx.txt files/display'"; fi
+# Once a minute, what keeps the build machine and the phone busy.
+(while sleep 40; do date -u +%T; top -H -b -n1 | sed -n '3p;8,15p'; adb shell top -H -b -n1 -m 8 | tail -8; log | grep -E "paint:|trial:" | tail -2; done > "$out/busy.txt" 2>&1) & watcher=$!; trap "kill $watcher" EXIT
+# An emulated Android 17 without a graphics chip falls over whenever one app takes the place of another, since it then takes a
+# picture of the old one. With PHONE_LYING it goes straight into the world, stays there, and is started anew before it joins.
+if [ -z "${PHONE_LYING:-}" ]; then
+start "--menu"; until_said "drawing with" 60; say $? "it starts and gets something to draw with"; until_said "trial: in the menu" 240; say $? "the menu shows"; sleep 15; same; say $? "and is still there a while later"; shot menu; log > "$out/menu.log"
+alive || exit 1
+fi
+start "--world attic --seed 7 --creative --art 128 --radius 4"; until_said "trial: own world" 240; say $? "a world opens"; sleep 45; same; say $? "and goes on"; shot world
+# It opened with the page one gets by pressing Back, so that goes back into the world; then a thumb drags on the left, to walk.
+adb shell input keyevent KEYCODE_BACK; sleep 12; same; say $? "Back leads into the world"; shot play
+adb shell input swipe 200 420 200 260 4000; sleep 8; same; say $? "a thumb on the left does no harm"; shot walked
+if [ -n "${PHONE_LYING:-}" ]; then echo "untried: to the back and back again"; else
+adb shell input keyevent KEYCODE_HOME; sleep 4; same; say $? "it lives on in the back"; adb shell "am start -n $id/app.bloodcraft.Play" > /dev/null; sleep 12; same; say $? "and comes back"; shot back
+fi
+adb shell run-as $id find files -maxdepth 3 > "$out/files.txt"; grep -q attic "$out/files.txt"; say $? "the world was kept on the way"
+cover=624x986 inner=924x1224; [ -z "${PHONE_LYING:-}" ] || { cover=986x624 inner=1224x924; } # a screen that lies from the start stays so
+# The cover and the inner screen of a phone that folds, by size and density, both halved.
+adb shell "wm size $cover; wm density 214"; sleep 10; same; say $? "it goes on on a small screen"; shot cover
+adb shell "wm size $inner; wm density 202"; sleep 10; same; say $? "and on the big one inside"; shot inner
+adb shell "wm size $cover; wm density 214"; sleep 8; same; say $? "and folded again"; shot folded
+adb shell "wm size reset; wm density reset"
+# Beside another app, and in a window of its own. Not every emulated phone can, so it is asked what really came of it.
+task() { adb shell am stack list | tr -d '\r' | grep -m1 "$id" | grep -o 'taskId=[0-9]*' | cut -d= -f2; }
+how() { adb shell dumpsys activity activities | tr -d '\r' | grep -A40 "ActivityRecord.*$id" | grep -om1 'mWindowingMode=[a-z-]*' | cut -d= -f2; }
+if [ -n "${PHONE_LYING:-}" ]; then echo "untried: beside another app, and in a window of its own"; else
+adb shell am start -a android.settings.SETTINGS > /dev/null; sleep 3; adb shell "am start -n $id/app.bloodcraft.Play" > /dev/null; sleep 3
+adb shell dumpsys activity service SystemUIService WMShell splitscreen moveToSideStage "$(task)" 0 > /dev/null 2>&1; sleep 10; m=$(how)
+if [ "$m" = multi-window ]; then same; say $? "it goes on beside another app"; shot split; else echo "untried: beside another app (this phone says '$m')"; fi
+adb shell input keyevent KEYCODE_HOME; sleep 3; adb shell "am start -n $id/app.bloodcraft.Play --windowingMode 5" > /dev/null; sleep 10; m=$(how)
+if [ "$m" = freeform ]; then same; say $? "and in a window of its own"; shot window; else echo "untried: in a window of its own (this phone says '$m')"; fi
+adb shell "am start -n $id/app.bloodcraft.Play --windowingMode 1" > /dev/null; sleep 3; same; say $? "and is still there after that"
+fi
+# A server on the same phone, run by the shell, and the app joins it.
+if [ -d "${3:-}" ]; then
+  adb shell am force-stop $id # its own world is open to others and holds a port
+  if [ -n "${PHONE_LYING:-}" ]; then log > "$out/first.log"; adb reboot; sleep 20; LONG=200 adb wait-for-device; for _ in $(seq 60); do [ "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && break; sleep 2; done; sleep 30; fi
+  d=/data/local/tmp/serve; LONG=200 adb push "$3" /data/local/tmp/ > /dev/null; adb shell "cd $d && chmod 755 serve && mkdir -p home && rm -f server.txt"
+  LONG=900 adb shell "cd $d && LD_LIBRARY_PATH=. HOME=$d TMPDIR=$d XDG_RUNTIME_DIR=$d BLOODCRAFT_HOME=home BLOODCRAFT_OPTIONS='--server --port 25099 --world far --radius 4' ./serve > server.txt 2>&1" & sleep 15
+  start "--join 127.0.0.1:25099 --name tester --art 128 --radius 4"; until_said "trial: a server" 240; say $? "it joins a server on the same phone"; sleep 30; same; say $? "and plays there"
+  adb shell "ss -tn" | grep ESTAB | grep -c ":25099" | grep -qv "^0"; say $? "and stays connected to it"; shot joined; adb shell "cat $d/server.txt; pkill serve"
+fi
+adb shell dumpsys meminfo $id > "$out/memory.txt"; grep -E "TOTAL (PSS|RSS)|TOTAL:" "$out/memory.txt"
+log > "$out/world.log"; ! grep -hiE "refused:|shader:|link:|framebuffer|panic|trap|fatal signal|phone:" "$out"/*.log | sort | uniq -c | head -20 | grep .; say $? "no complaints"
+exit $bad

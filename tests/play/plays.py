@@ -48,9 +48,9 @@ def collect(g, name, n, r=18, up=7, down=5, secs=60):
 
 
 def make(g, name, times=1):
-    """Makes something in the satchel by clicking its row."""
+    """Makes something in the satchel: its picture on the wall first, then the button."""
     before = have(g, name.replace(" ", "_"))
-    g.do("tap e", "wait 0.25", f"on {name}", *["click; wait 0.12"] * times, "tap e", "wait 0.25")
+    g.do("tap e", "wait 0.25", f"on #recipe {name}", "click; wait 0.15", "on Make one", *["click; wait 0.12"] * times, "tap e", "wait 0.25")
     got = have(g, name.replace(" ", "_")) > before
     print("   made" if got else "   ! could not make", name, flush=True)
     if not got:
@@ -106,8 +106,8 @@ def survival():
     with Game("survival") as g:
         g.do("wait 1", "expect clear", "shot day1")
         note(g, "start")
-        if not collect(g, "ribwood", 5, r=24, secs=50):
-            g.failures.append(f"only {have(g, 'ribwood')} of 5 ribwood in 50 s")
+        if not collect(g, "ribwood", 5, r=24, secs=25):
+            g.failures.append("no wood near spawn")
         note(g, "wood")
         make(g, "ribplank", 4)
         make(g, "splinter", 2)
@@ -389,7 +389,3 @@ def main(names):
         print("FAIL", f)
     print(f"{names[0]}: {len(g.failures)} problems in {time.time() - t:.0f} s")
     return 1 if g.failures else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:] or [""]))

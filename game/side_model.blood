@@ -1,0 +1,247 @@
+/// A machine's sides, set on a small copy of it that turns under the pointer, and what else rules it:
+/// the signal it heeds. Beside it is a picture of the work a machine does, drawn as it does it.
+namespace game
+
+/// How the copy is turned, and whether it is being turned.
+@derive(Copy) pub struct Model { pub yaw: f32 = 0.0, pub tilt: f32 = 0.5, pub set: bool = false, pub drag: bool = false, pub x: f32 = 0.0, pub y: f32 = 0.0, pub moved: f32 = 0.0, pub tapped: bool = false }
+
+const SIDE_WAYS: [(f32, f32, f32); 6] = [(1.0, 0.0, 0.0), (-1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, -1.0, 0.0), (0.0, 0.0, 1.0), (0.0, 0.0, -1.0)]
+const SIDE_MODES: [str; 4] = ["Takes and gives", "Only takes in", "Only gives out", "Shut"]
+const SIDE_TONES: [u32; 4] = [0x6a5048, 0x2f7f9a, 0xc2611c, 0x3a2024]
+
+/// A point of the copy as (right, up, toward us).
+fn Model.turned(m: Model, x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let (sa, ca) = (m.yaw.sin(), m.yaw.cos())
+    let (st, ct) = (m.tilt.sin(), m.tilt.cos())
+    let rx = x * ca + z * sa
+    let rz = z * ca - x * sa
+    (rx, y * ct - rz * st, y * st + rz * ct)
+}
+
+/// What to call a side, for someone looking with this yaw.
+fn side_word(d: u64, yaw: f32) -> str {
+    if d == 2 { return "Top" }
+    if d == 3 { return "Bottom" }
+    let (x, _y, z) = SIDE_WAYS[d]
+    let ahead = x * yaw.sin() - z * yaw.cos()
+    let right = x * yaw.cos() + z * yaw.sin()
+    if ahead.abs() >= right.abs() { if ahead > 0.0 { "Far side" } else { "Facing you" } } else if right > 0.0 { "Right" } else { "Left" }
+}
+
+fn setup_page(mut u: Ui, c: core.Client, mut f: Face, p: core.Panel, x: f32, y: f32, w: f32, h: f32) -> Vec<(u8, u32, bool)> {
+    let s = u.s
+    let q = u.look
+    let out: Vec<(u8, u32, bool)> = []
+    let at = y
+    if p.slots.len() + c.works.tanks.len() > 0 {
+        u.text(x, at, "What each side does with belts, ducts and pipes", 9.6, q.words, 1.0)
+        at += 20.0 * s
+        let z = 196.0 * s
+        let hit = side_copy(mut u, c, mut f, p, x, at, z)
+        let mine = c.g.p.yaw
+        let order: [u64; 6] = seen_order(mine)
+        for k in 0..6u64 {
+            let d = order[k]
+            let m = ((c.works.sides >> (d * 2).to_u32()) & 3).to_u64()
+            let ry = at + k.to_f32() * 33.0 * s
+            let rx = x + z + 20.0 * s
+            let rw = w - z - 20.0 * s
+            let on = hover(f, rx, ry, rw, 29.0 * s)
+            f.grip.perch(rx, ry, rw, 29.0 * s)
+            u.wash(rx, ry, rw, 29.0 * s, 9.0 * s, 0.45 + 0.75 * f.grip.glint(rx, ry, on || hit == .Some(d)))
+            side_badge(mut u, rx + 16.0 * s, ry + 14.5 * s, 9.0 * s, m)
+            u.text(rx + 34.0 * s, ry + 10.5 * s, side_word(d, mine), 9.4, q.words, 1.0)
+            let t = SIDE_MODES[m]
+            u.text(rx + rw - 10.0 * s - u.text_width(t, 8.8), ry + 11.0 * s, t, 8.8, q.faint, 1.0)
+            if on || hit == .Some(d) { if (on && f.click) || (!on && f.grip.model.tapped) || f.alt { out.push((core.ACT_SIDE, ((d.to_u32() + 2) << 2) | ((m.to_u32() + (if f.alt { 3 } else { 1 })) % 4), false)) } }
+        }
+        at += z + 16.0 * s
+    }
+    u.text(x, at, "When it runs", 9.6, q.words, 1.0)
+    at += 18.0 * s
+    let ways = ["Always", "With a signal", "Without a signal"]
+    let bw = (w - 20.0 * s) / 3.0
+    for i in 0..3u64 { if f.press(mut u, x + i.to_f32() * (bw + 10.0 * s), at, bw, 30.0 * s, ways[i], c.works.gate.to_u64() == i, false) { out.push((core.ACT_GATE, i.to_u32() + 1, false)) } }
+    at += 42.0 * s
+    u.disc(x + 5.0 * s, at + 4.0 * s, 4.5 * s, if c.works.lit { q.ring } else { q.faint }, 1.0)
+    u.text(x + 17.0 * s, at, if c.works.lit { "There is a signal now" } else { "There is no signal now" }, 9.4, q.faint, 1.0)
+    let _ = h
+    out
+}
+
+/// The sides in the order one would name them: facing you, left, right, far, top, bottom.
+fn seen_order(yaw: f32) -> [u64; 6] {
+    let out: [u64; 6] = [0; 6]
+    let names = ["Facing you", "Left", "Right", "Far side", "Top", "Bottom"]
+    for k in 0..6u64 { for d in 0..6u64 { if side_word(d, yaw) == names[k] { out[k] = d } } }
+    out
+}
+
+fn Ui.badge_arrow(mut u: Ui, x: f32, y: f32, z: f32, up: f32) {
+    let k = z * 0.17
+    u.stroke(x, y + z * 0.48 * up, x, y - z * 0.48 * up, k, 0xffffff, 1.0)
+    for d in [-1.0f32, 1.0] { u.stroke(x, y - z * 0.48 * up, x + d * z * 0.3, y - z * 0.14 * up, k, 0xffffff, 1.0) }
+}
+
+/// What a side does, as a sign: in, out, both ways, or a bar.
+fn side_badge(mut u: Ui, x: f32, y: f32, z: f32, mode: u64) {
+    let k = z * 0.17
+    u.disc(x, y, z, 0xfff6e8, 1.0)
+    u.disc(x, y, z * 0.88, SIDE_TONES[mode], 1.0)
+    if mode == 0 { u.badge_arrow(x - z * 0.3, y, z, 1.0); u.badge_arrow(x + z * 0.3, y, z, -1.0) } else if mode == 1 { u.badge_arrow(x, y, z, -1.0) } else if mode == 2 { u.badge_arrow(x, y, z, 1.0) } else { u.stroke(x - z * 0.45, y, x + z * 0.45, y, k * 1.4, 0xffffff, 1.0) }
+}
+
+/// Draws the copy and turns it. Returns the side the pointer is on, unless it is being turned.
+fn side_copy(mut u: Ui, c: core.Client, mut f: Face, p: core.Panel, x: f32, y: f32, z: f32) -> Option<u64> {
+    let s = u.s
+    let m = f.grip.model
+    // It starts as the machine stands before the player, turned a little to show a second side.
+    if !m.set { m.set = true; m.yaw = c.g.p.yaw - 0.55; m.tilt = 0.5 }
+    let on = hover(f, x, y, z, z)
+    f.nook(mut u, x, y, z, true, false)
+    if on && f.click { m.drag = true; m.x = f.mx; m.y = f.my; m.moved = 0.0 }
+    m.tapped = false
+    if m.drag {
+        let (dx, dy) = (f.mx - m.x, f.my - m.y)
+        m.moved += dx.abs() + dy.abs()
+        m.yaw -= dx * 0.012 / s
+        m.tilt = core.clampf(m.tilt + dy * 0.010 / s, -1.2, 1.2)
+        m.x = f.mx
+        m.y = f.my
+        // Let go without having turned it: that was meant for the side under the pointer.
+        if !f.grip.down { m.drag = false; m.tapped = m.moved < 5.0 * s }
+    }
+    let half = z * 0.27
+    let (cx, cy) = (x + z * 0.5, y + z * 0.47)
+    u.glow(cx - half, cy + half * 1.15, half * 2.0, half * 0.35, half * 0.5, 0x000000, 0.6)
+    let hit: Option<u64> = .None
+    if p.block.to_u64() < c.g.r.blocks.len() {
+        let b = c.g.r.blocks[p.block.to_u64()]
+        for d in 0..6u64 {
+            let (nx, ny, nz) = SIDE_WAYS[d]
+            let (_a, _b, toward) = m.turned(nx, ny, nz)
+            if toward < 0.04 { continue }
+            // Two directions along the face: across, and down.
+            let (ax, ay, az) = if d < 2 { (0.0f32, 0.0f32, 0.0 - nx) } else if d < 4 { (1.0f32, 0.0f32, 0.0f32) } else { (nz, 0.0f32, 0.0f32) }
+            let (bx, by, bz) = if d == 2 { (0.0f32, 0.0f32, 1.0f32) } else if d == 3 { (0.0f32, 0.0f32, -1.0f32) } else { (0.0f32, -1.0f32, 0.0f32) }
+            let q: [[f32; 2]; 4] = [[0.0; 2]; 4]
+            let ways = [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)]
+            for k in 0..4u64 {
+                let (i, j) = ways[k]
+                let (px, py, _pz) = m.turned(nx + ax * i + bx * j, ny + ay * i + by * j, nz + az * i + bz * j)
+                q[k] = [cx + px * half, cy - py * half]
+            }
+            let layer = if d == 2 { b.top } else if d == 3 { b.bottom } else { b.side }
+            u.face(q, layer.to_f32(), if d == 2 || d == 3 { 1.0 } else if toward > 0.75 { 3.0 } else { 2.0 })
+            let over = on && inside_quad(q, f.mx, f.my)
+            let mode = ((c.works.sides >> (d * 2).to_u32()) & 3).to_u64()
+            if over { hit = .Some(d); for k in 0..4u64 { let n = (k + 1) % 4; u.stroke(q[k][0], q[k][1], q[n][0], q[n][1], 2.0 * s, DARK.ring, 1.0) } }
+            let (mx, my, _mz) = m.turned(nx, ny, nz)
+            side_badge(mut u, cx + mx * half, cy - my * half, (if over { 14.0 } else { 12.0 }) * s * (0.55 + 0.45 * toward), mode)
+        }
+    }
+    let t = if hit is .Some(d) { side_word(d, c.g.p.yaw) } else { "Drag to turn it" }
+    u.middle(x + z * 0.5, y + z - 17.0 * s, t, 8.8, if hit.is_some() { u.look.on } else { u.look.on_faint }, 1.0)
+    f.grip.model = m
+    // A drag that turned it is no click on a side.
+    if m.drag && m.moved >= 5.0 * s { .None } else { hit }
+}
+
+fn inside_quad(q: [[f32; 2]; 4], x: f32, y: f32) -> bool {
+    let plus = false
+    let minus = false
+    for k in 0..4u64 {
+        let n = (k + 1) % 4
+        let v = (q[n][0] - q[k][0]) * (y - q[k][1]) - (q[n][1] - q[k][1]) * (x - q[k][0])
+        if v > 0.0 { plus = true } else if v < 0.0 { minus = true }
+    }
+    !(plus && minus)
+}
+
+/// The work itself: what the machine has for insides, moving only while it works. `t` is how long it
+/// has been working, so it stops where it is and goes on from there.
+fn engine(mut u: Ui, c: core.Client, p: core.Panel, look: str, x: f32, y: f32, z: f32, t: f32) {
+    let s = u.s
+    let q = c.works
+    let r = c.g.r
+    let busy = p.busy
+    let pace = core.clampf(q.speed, 0.5, 3.0)
+    let a = t * 2.4 * pace
+    let k = core.clampf(p.done, 0.0, 1.0)
+    u.drop_of(x - z * 1.15, y - z * 1.1, z * 2.3, z * 2.2, 12.0 * s, u.look.well)
+    let raw = if q.from != 0 { q.from } else if p.ins > 0 && p.slots.len() > 0 { p.slots[0].item } else { 0 }
+    if look.contains("drum") {
+        // In from above whole, through the rollers, out below as what it becomes.
+        if q.job != 0 {
+            if k < 0.5 { u.icon(r, raw, x, y - z * (0.75 - k * 0.9), z * (0.34 - k * 0.25)) } else { u.icon(r, q.job, x, y + z * (0.25 + (k - 0.5) * 0.9), z * (0.18 + (k - 0.5) * 0.24)) }
+        }
+        for d in [-1.0f32, 1.0] {
+            let cx = x + d * z * 0.52
+            u.disc(cx, y, z * 0.46, 0x3a2a2c, 1.0)
+            for i in 0..8u64 { let w = i.to_f32() * 0.7854 - a * d; u.stroke(cx + w.cos() * z * 0.30, y + w.sin() * z * 0.30, cx + w.cos() * z * 0.50, y + w.sin() * z * 0.50, z * 0.07, 0xb8aaa0, 1.0) }
+            u.disc(cx, y, z * 0.33, 0x8a7c76, 1.0)
+            u.disc(cx, y, z * 0.10, 0x2a1a1c, 1.0)
+        }
+    } else if look.contains("press") {
+        let down = if busy { (a * 1.2).sin().abs() } else { 0.15 }
+        u.leaf(x - z * 0.7, y + z * 0.62, z * 1.4, z * 0.2, 3.0 * s, 3.0 * s, 0x8a7c76, 1.0)
+        if q.job != 0 { u.icon(r, if k < 0.6 { raw } else { q.job }, x, y + z * 0.32, z * 0.3) }
+        let py = y - z * (0.62 - down * 0.52)
+        u.rect(x - z * 0.09, y - z * 1.0, z * 0.18, py - y + z * 1.0, 0x6a5e5a, 1.0)
+        u.leaf(x - z * 0.55, py, z * 1.1, z * 0.18, 3.0 * s, 3.0 * s, 0xb8aaa0, 1.0)
+    } else if look.contains("fire") {
+        if busy { u.glow(x - z * 0.5, y + z * 0.2, z, z * 0.5, z * 0.5, 0xff6a20, 0.55) }
+        if q.job != 0 { u.icon(r, if k < 0.75 { raw } else { q.job }, x, y - z * 0.36 + (if busy { (a * 1.1).sin() * z * 0.03 } else { 0.0 }), z * 0.36) }
+        for i in 0..3u64 { u.flame(x + (i.to_f32() - 1.0) * z * 0.46, y + z * 0.62, z * (if i == 1 { 0.44 } else { 0.32 }), if busy { 0xff8a38 } else { 0x57403c }, if busy { t + i.to_f32() * 1.3 + 0.01 } else { -1.0 }) }
+    } else if look.contains("fan") {
+        u.disc(x, y, z * 0.86, 0x3a2a2c, 1.0)
+        for i in 0..4u64 { let w = i.to_f32() * 1.5708 + a * 1.6; let e = w + 0.35; u.stroke(x + w.cos() * z * 0.18, y + w.sin() * z * 0.18, x + e.cos() * z * 0.72, y + e.sin() * z * 0.72, z * 0.17, 0xb8aaa0, 1.0) }
+        u.disc(x, y, z * 0.17, 0x8a7c76, 1.0)
+        u.ring(x, y, z * 0.86, 3.0 * s, 1.0, 0x8a7c76, 1.0)
+    } else if look.contains("bore") {
+        let dip = if busy { (a * 1.3).sin() * z * 0.05 } else { 0.0 }
+        u.rect(x - z * 1.0, y + z * 0.55, z * 2.0, z * 0.5, 0x4a2c26, 1.0)
+        for i in 0..6u64 {
+            let w = z * (0.36 - i.to_f32() * 0.055)
+            let py = y - z * 0.5 + i.to_f32() * z * 0.23 + dip
+            let e = (a * 2.0 + i.to_f32() * 0.9).cos() * w
+            u.stroke(x - w, py, x + w, py + z * 0.10, z * 0.09, 0x8a7c76, 1.0)
+            u.stroke(x + e - z * 0.05, py + z * 0.03, x + e + z * 0.05, py + z * 0.07, z * 0.07, 0xf0e4d8, 1.0)
+        }
+        u.rect(x - z * 0.12, y - z * 1.05, z * 0.24, z * 0.5 + dip, 0x6a5e5a, 1.0)
+    } else if look.contains("heart") {
+        let b = if busy { 1.0 + 0.09 * (a * 1.4).sin() } else { 0.8 }
+        if busy { u.glow(x - z * 0.3, y - z * 0.3, z * 0.6, z * 0.6, z * 0.6, 0xff5a8a, 0.5) }
+        for d in [-1.0f32, 1.0] { u.disc(x + d * z * 0.21 * b, y - z * 0.12 * b, z * 0.3 * b, if busy { 0xe0304e } else { 0x6a3a42 }, 1.0); u.stroke(x + d * z * 0.22 * b, y, x, y + z * 0.42 * b, z * 0.26 * b, if busy { 0xe0304e } else { 0x6a3a42 }, 1.0) }
+    } else if look.contains("crank") || look.contains("wheel") || look.contains("sail") {
+        let arms: u64 = if look.contains("crank") { 1 } else if look.contains("sail") { 4 } else { 8 }
+        let w0 = if q.spin > 0.0 { a } else { 0.4 }
+        if arms == 8 { u.ring(x, y, z * 0.78, z * 0.1, 1.0, 0xa88a68, 1.0) }
+        for i in 0..arms { let w = w0 + i.to_f32() * 6.28318 / arms.to_f32(); u.stroke(x, y, x + w.cos() * z * 0.76, y + w.sin() * z * 0.76, z * (if arms == 4 { 0.12 } else { 0.07 }), 0xc8a878, 1.0) }
+        u.disc(x, y, z * 0.16, 0x6a5048, 1.0)
+    } else if look.contains("screen") {
+        u.leaf(x - z * 0.8, y - z * 0.6, z * 1.6, z * 1.2, 5.0 * s, 5.0 * s, 0x0c2426, 1.0)
+        for i in 0..5u64 { let w = z * (0.3 + 0.9 * ((if busy { a * 0.4 } else { 0.0 } + i.to_f32() * 1.9).sin() * 0.5 + 0.5)); u.rect(x - z * 0.65, y - z * 0.42 + i.to_f32() * z * 0.2, w, z * 0.07, if busy { 0x7affd0 } else { 0x2f5a54 }, 1.0) }
+    } else if q.tanks.len() > 0 {
+        // Nothing but a vessel: how full it is, with a slow swell.
+        let tank = q.tanks[0]
+        let full = tank.n.to_f32() / tank.cap.to_f32()
+        let hue2 = if tank.fluid > 0 { c.g.f.fluids[tank.fluid.to_u64() - 1].color } else { 0x303030 }
+        u.leaf(x - z * 0.62, y - z * 0.85, z * 1.24, z * 1.7, 8.0 * s, 8.0 * s, 0x0e0507, 1.0)
+        let lh = z * 1.6 * full
+        if lh > 2.0 { u.leaf(x - z * 0.57, y + z * 0.80 - lh, z * 1.14, lh, std.f32.min(6.0 * s, lh * 0.5), 6.0 * s, hue2, 1.0) }
+        u.edge(x - z * 0.62, y - z * 0.85, z * 1.24, z * 1.7, 8.0 * s, 8.0 * s, 2.0 * s, 0xd9cdb8, 0.5)
+    } else { u.icon(r, p.block, x, y, z * 0.62) }
+    if look.len() == 0 || look.contains("lamp") { u.disc(x + z * 0.96, y - z * 0.9, 3.6 * s, if busy { 0x7affa0 } else { 0x5a2a30 }, 1.0) }
+}
+
+test "the copy of a machine is named as it stands before the player" {
+    // Looking north the south side faces us, and east is to the right.
+    assert side_word(4, 0.0) == "Facing you" && side_word(5, 0.0) == "Far side" && side_word(0, 0.0) == "Right" && side_word(1, 0.0) == "Left"
+    // Looking east the west side does, and south is to the right.
+    assert side_word(1, 1.5708) == "Facing you" && side_word(4, 1.5708) == "Right" && side_word(2, 1.5708) == "Top"
+    assert seen_order(0.0) == [4, 1, 0, 5, 2, 3]
+    let m = Model { yaw: 1.5708, tilt: 0.0 }
+    assert m.turned(-1.0, 0.0, 0.0).2 > 0.99 && m.turned(0.0, 0.0, 1.0).0 > 0.99
+    assert inside_quad([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], 5.0, 5.0) && !inside_quad([[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]], 15.0, 5.0)
+}

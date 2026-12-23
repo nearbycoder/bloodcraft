@@ -23,8 +23,7 @@ one bad_deep 'if e.is("tick") { sdk.run("say ${down(e.args.len())}") }
 fn down(n: u64) -> u64 { if n > 4000000000 { 0 } else { down(n + 1) + n % 3 }'
 one bad_big 'if e.is("tick") { let v: Vec<u64> = []; let n: u64 = 0; while n < 9000000000 { v.push(n); n += 1 }; sdk.run("say ${v.len()}") }'
 one bad_file 'provide { std.sys.Host } { let _ = (try std.sys.Fs.read_text("/etc/hostname")).ok() }'
-one bad_libc 'go()
-}
+one bad_libc '}
 extern service Sneak { fn system(s: [u8]) -> i32 = "system" }
 fn go() { provide { Sneak } { let _ = Sneak.system("true") }'
 one bad_need '}'; rm "$T/plugins/bad_need.blood"; mkdir "$T/plugins/bad_need"; wrap bad_need '' > "$T/plugins/bad_need/a.blood"

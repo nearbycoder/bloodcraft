@@ -1,11 +1,9 @@
 // Small pictures for the settings: one of each shader file, and a live copy of the view.
-#define GL_GLEXT_PROTOTYPES
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "gl.h"
 
-extern const int32_t hg_at_shelf, hg_at_live, hg_at_half; // the list of units is in gfx.c
+extern const int32_t hg_at_shelf, hg_at_live, hg_at_work; // the list of units is in gfx.c
 
 enum { W = 480, H = 270, PICS = 24, LW = 960, LH = 540 };
 static GLuint shelf, live, fb[2], half; static int hw, hh;
@@ -35,7 +33,7 @@ void hd_peek(int32_t at) {
   int cw = w, ch = w * LH / LW; if (ch > h) { ch = h; cw = h * LW / LH; }
   int x = (w - cw) / 2, y = (h - ch) / 2; GLuint src = from;
   if (cw > LW * 2) { // one step in between, or a very large view would sparkle
-    glActiveTexture(GL_TEXTURE0 + hg_at_half); if (!half) glGenTextures(1, &half); glBindTexture(GL_TEXTURE_2D, half);
+    glActiveTexture(GL_TEXTURE0 + hg_at_work); if (!half) glGenTextures(1, &half); glBindTexture(GL_TEXTURE_2D, half);
     if (hw != cw / 2 || hh != ch / 2) { hw = cw / 2; hh = ch / 2; glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, hw, hh, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); }
     glBindFramebuffer(GL_FRAMEBUFFER, fb[0]); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, half, 0);
     glBindFramebuffer(GL_READ_FRAMEBUFFER, from); glBlitFramebuffer(x, y, x + cw, y + ch, 0, 0, hw, hh, GL_COLOR_BUFFER_BIT, GL_LINEAR);

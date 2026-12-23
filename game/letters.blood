@@ -1,0 +1,200 @@
+/// A keyboard on the screen, for hands without one: a controller steers over it, and a finger can press its keys.
+/// What it types reaches the page as if real keys had: letters as text, and backspace, the arrows and enter as keys.
+/// So a page needs nothing for it. A field made with `Ui.field` or `Ui.secret` opens it when it is chosen, and a page
+/// with a line of its own says so each frame while someone writes in it:
+///
+///     u.writing = .Some(Writing { text: line.clone(), caret, hint: "Say something", free: true })
+namespace game
+
+/// The line being written in. `free` is one that is always ready, such as the console's: closing the keyboard leaves it.
+pub struct Writing { pub text: str = "", pub caret: u64 = 0, pub hint: str = "", pub top: f32 = 0.0, pub foot: f32 = 0.0, pub free: bool = false }
+
+const LETTER_ROWS: [str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl'", "zxcvbnm,.-"]
+const SIGN_ROWS: [str; 4] = ["!@#$%^&*()", "-_=+[]{}/\\", ";:\"<>?~`|'", "\u{e9}\u{e8}\u{e4}\u{f6}\u{fc}\u{df}\u{f1}\u{e7}\u{e5}\u{f8}"]
+/// (what it is called in plays, how many letters wide) for the row below them.
+const LAST_ROW: [(str, u64); 5] = [("shift", 1), ("signs", 2), ("space", 4), ("wipe", 1), ("done", 2)]
+const KEY_W: f32 = 46.0
+const KEY_H: f32 = 38.0
+
+pub struct Letters {
+    pub open: bool = false
+    row: u64 = 1
+    col: u64 = 0
+    /// Capitals: for one letter, or until turned off.
+    pub big: bool = false
+    lock: bool = false
+    signs: bool = false
+    free: bool = false
+    line: Writing = Writing {}
+    /// How high it stands from the bottom of the window, in pixels. A page can move what is written in out of its way.
+    pub high: f32 = 0.0
+    /// For how long a finger has rested on the key that wipes, and since the frame before.
+    wiping: f32 = 0.0
+    pub dt: f32 = 0.0
+    /// When it came up.
+    seen: f32 = 0.0
+    /// Where its keys begin, and a unit in pixels.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    s: f32 = 1.0
+}
+
+/// What a key says.
+fn Letters.face(q: Letters, row: u64, col: u64) -> str {
+    let all: str = if q.signs { SIGN_ROWS[row] } else { LETTER_ROWS[row] }
+    let i: u64 = 0
+    for c in all.chars() { if i == col { let s = ""; s.push_char(c); return if q.big && !q.signs { std.text.ascii_upper_str(s) } else { s } }; i += 1 }
+    ""
+}
+
+/// Which key of the last row stands under a letter's column, and the column it begins at.
+fn last_at(col: u64) -> (u64, u64) { let at: u64 = 0; let i: u64 = 0; for (_n, w) in LAST_ROW { if col < at + w { return (i, at) }; at += w; i += 1 }; (LAST_ROW.len() - 1, 8) }
+
+/// One step to a side, around the ends.
+fn Letters.go(mut q: Letters, dx: i32, dy: i32) {
+    if dy != 0 { q.row = (q.row.to_i32() + dy + 5).to_u64() % 5; return }
+    if q.row < 4 { q.col = (q.col.to_i32() + dx + 10).to_u64() % 10; return }
+    let (i, _at) = last_at(q.col)
+    let n = LAST_ROW.len()
+    let to = (i.to_i32() + dx + n.to_i32()).to_u64() % n
+    let at: u64 = 0
+    for k in 0..to { let (_name, w) = LAST_ROW[k]; at += w }
+    q.col = at
+}
+
+/// Presses the key it stands on. Answers the text it writes, or a real key to press, or whether to be done.
+fn Letters.press(mut q: Letters) -> (str, u64, bool) {
+    if q.row < 4 { let s = q.face(q.row, q.col); if q.big && !q.lock { q.big = false }; return (s, 0, false) }
+    match last_at(q.col).0 {
+        0 => { q.shift(); ("", 0, false) }
+        1 => { q.signs = !q.signs; ("", 0, false) }
+        2 => (" ", 0, false)
+        3 => ("", KEY_BACK, false)
+        _ => ("", 0, true)
+    }
+}
+
+/// Once for a capital, twice for more of them, and once more for none.
+fn Letters.shift(mut q: Letters) { if q.lock { q.lock = false; q.big = false } else if q.big { q.lock = true } else { q.big = true } }
+
+/// Takes the frame's keys while it is open, before any page sees them, and puts in what was typed instead. Answers how many
+/// bytes of text there are.
+pub fn Letters.take(mut q: Letters, mut keys: [u8], mut hits: [u8], mut m: [f32], mut text: [u8], typed: i32, hand: Device) -> i32 {
+    // Whoever takes to a real keyboard or the mouse doesn't need this one.
+    if !q.open || hand == .Keys { q.open = false; q.high = 0.0; return typed }
+    let had: Vec<u8> = hits.to_vec()
+    let padded = keys[deed_at("by_pad") ?? 0]
+    for i in 0..hits.len() { hits[i] = 0; keys[i] = 0 }
+    let (mx, my, click, down) = (m[3], m[4], m[6].to_u32() & 2 != 0, m[5].to_u32() & 2 != 0)
+    for i in [0u64, 1, 2, 5, 6] { m[i] = 0.0 }
+    keys[deed_at("by_pad") ?? 0] = padded
+    keys[deed_at("letters") ?? 0] = 1
+    let (say, key, done) = ("", 0u64, false)
+    if had[KEY_UP] != 0 { q.go(0, -1) } else if had[KEY_DOWN] != 0 { q.go(0, 1) } else if had[KEY_LEFT] != 0 { q.go(-1, 0) } else if had[KEY_RIGHT] != 0 { q.go(1, 0) }
+    let at = if click { q.under(mx, my) } else { Option<(u64, u64)>.None }
+    if at is .Some((r, c)) { q.row = r; q.col = c }
+    // Resting on the one that wipes goes on wiping.
+    if !down || click { q.wiping = 0.0 } else if q.under(mx, my) is .Some((r, c)) {
+        if r == 4 && last_at(c).0 == 3 { q.wiping += q.dt; if q.wiping > AGAIN_FIRST { q.wiping -= AGAIN_NEXT; key = KEY_BACK } }
+    }
+    if fresh_deed(had, "confirm") || at.is_some() { let (a, b, c) = q.press(); say = a; key = b; done = c }
+    else if begun_deed(had, "wipe") { key = KEY_BACK }
+    else if fresh_deed(had, "more") { say = " " }
+    else if fresh_deed(had, "sort") { q.shift() }
+    else if fresh_deed(had, "option") { q.signs = !q.signs }
+    else if begun_deed(had, "tab_prev") { key = KEY_LEFT }
+    else if begun_deed(had, "tab_next") { key = KEY_RIGHT }
+    else if fresh_deed(had, "pause") { done = true }
+    else if fresh_deed(had, "close") {
+        q.open = false
+        // A line that is always ready closes with it.
+        if q.free { hits[KEY_ESC] = 1 }
+    }
+    // One line of several on a page is only finished by it. Whatever the page is for has a button of its own.
+    if done { if q.free { hits[KEY_ENTER] = 1 }; q.open = false }
+    if key != 0 { hits[key] = 1 }
+    let n = typed
+    let more: [u8] = say
+    if n >= 0 && n.to_u64() + more.len() <= text.len() { for b in more { text[n.to_u64()] = b; n += 1 } }
+    n
+}
+
+/// Looks at what the pages did this frame: opens when a line asks for it, and closes when nobody writes any more.
+pub fn Letters.mind(mut q: Letters, u: Ui) {
+    let .Some(w) = u.writing else { q.open = false; q.high = 0.0; q.free = false; return }
+    // A line that is always ready, such as the console's, brings it up by itself, once.
+    let calls = u.ask_keys || w.free && !q.free && (u.hand == .Pad || u.touched && !u.phone)
+    if calls && !q.open { q.open = true; q.row = 1; q.col = 0; q.signs = false; q.lock = false; q.big = false; q.seen = u.clock }
+    q.free = w.free
+    q.line = w.clone()
+}
+
+/// The key under a point, from where it was last drawn.
+fn Letters.under(q: Letters, x: f32, y: f32) -> Option<(u64, u64)> {
+    let k = q.s
+    if q.high <= 0.0 || x < q.x || y < q.y || x >= q.x + KEY_W * 10.0 * k || y >= q.y + KEY_H * 5.0 * k { return .None }
+    .Some((((y - q.y) / (KEY_H * k)).to_u64(), ((x - q.x) / (KEY_W * k)).to_u64()))
+}
+
+/// Draws it over everything else, with the line being written above the keys: the field itself may lie behind it.
+pub fn Letters.draw(mut q: Letters, mut u: Ui) {
+    if !q.open { return }
+    let s = u.s
+    // It fits a narrow window as well.
+    let k = std.f32.min(s, (u.w - 24.0 * s) / (KEY_W * 10.0 + 28.0))
+    let (w, h) = ((KEY_W * 10.0 + 28.0) * k, (KEY_H * 5.0 + 84.0) * k)
+    let rise = if u.still { 0.0f32 } else { let t = core.clampf((u.clock - q.seen).abs() / 0.14, 0.0, 1.0); (1.0 - t) * (1.0 - t) * 40.0 * s }
+    let x = ((u.w - w) * 0.5).round()
+    let y = (u.h - h - 12.0 * s + rise).round()
+    q.s = k
+    q.x = x + 14.0 * k
+    q.y = y + 50.0 * k
+    q.high = u.h - y
+    u.pane(x, y, w, h)
+    u.catch(x, y, w, h, .Tap)
+    // What is written so far, slid so that the caret stays in sight.
+    let (lx, ly, lw) = (q.x, y + 12.0 * k, w - 28.0 * k)
+    u.well(lx, ly, lw, 30.0 * k, 9.0 * k, false)
+    u.clip(lx + 4.0 * k, ly, lw - 8.0 * k, 30.0 * k)
+    let z = 10.5 * k / s
+    let to = q.line.text.floor_char_boundary(if q.line.caret < q.line.text.len() { q.line.caret } else { q.line.text.len() })
+    let before = u.text_width(q.line.text[0..to].clone(), z)
+    let tx = lx + 12.0 * k - std.f32.max(before - lw + 30.0 * k, 0.0)
+    let ty = ly + 15.0 * k - z * 0.5 * s
+    if q.line.text.len() == 0 { u.text(tx, ty, u.fit(q.line.hint, z, lw - 24.0 * k), z, u.look.faint, 1.0) } else { u.text(tx, ty, q.line.text, z, u.look.words, 1.0) }
+    if (u.clock * 1.6).fract() < 0.6 || u.still { u.rect(tx + before + 1.0 * k, ly + 7.0 * k, 1.6 * k, 16.0 * k, u.look.ring, 1.0) }
+    u.unclip()
+    for r in 0..4u64 { for c in 0..10u64 {
+        let t = q.face(r, c)
+        q.key(mut u, "key ${std.text.ascii_lower_str(t)}", q.x + KEY_W * c.to_f32() * k, q.y + KEY_H * r.to_f32() * k, KEY_W * k, t, "", q.row == r && q.col == c)
+    } }
+    let at: u64 = 0
+    for i in 0..LAST_ROW.len() {
+        let (name, n) = LAST_ROW[i]
+        let on = q.row == 4 && last_at(q.col).0 == i
+        let (t, sign) = match i { 0 => ("", if q.lock { "g_push" } else { "up" }), 1 => (if q.signs { "abc" } else { "#+=" }, ""), 2 => ("Space", ""), 3 => ("", "left"), _ => (if q.free { "Send" } else { "Done" }, "") }
+        if i == 0 && q.big { u.leaf(q.x + 3.0 * k, q.y + (KEY_H * 4.0 + 3.0) * k, KEY_W * k - 6.0 * k, (KEY_H - 6.0) * k, 9.0 * k, 9.0 * k, u.look.act, 0.8) }
+        q.key(mut u, "key $name", q.x + KEY_W * at.to_f32() * k, q.y + KEY_H * 4.0 * k, KEY_W * n.to_f32() * k, t, sign, on)
+        at += n
+    }
+    // What the buttons do that aren't on the keys.
+    if u.hand == .Pad {
+        let y1 = y + h - 17.0 * k
+        let all: [(str, str); 6] = [(u.in_hand("Enter"), "Type"), ("pad/2", "Erase"), ("pad/3", "Space"), ("pad/7", "Capital"), ("pad/26", "Signs"), ("pad/6", if q.free { "Send" } else { "Done" })]
+        let wide: f32 = 0.0
+        for (c, t) in all { wide += u.glyph_width(c, 18.0 * k / s) + u.text_width(t, 8.4 * k / s) + 18.0 * k }
+        let ax = x + (w - wide) * 0.5
+        for (c, t) in all { ax += u.glyph(ax, y1, c, 18.0 * k / s, 1.0) + 5.0 * k; u.text(ax, y1 - 4.2 * k, t, 8.4 * k / s, u.look.faint, 1.0); ax += u.text_width(t, 8.4 * k / s) + 13.0 * k }
+    }
+}
+
+fn Letters.key(q: Letters, mut u: Ui, name: str, x: f32, y: f32, w: f32, t: str, sign: str, on: bool) {
+    let k = q.s
+    let (px, py, pw, ph) = (x + 2.0 * k, y + 2.0 * k, w - 4.0 * k, (KEY_H - 4.0) * k)
+    u.wash(px, py, pw, ph, 9.0 * k, if on { 1.0 } else { 0.45 })
+    if on { u.chosen(px, py, pw, ph, 9.0 * k); u.mark("focus", px, py, pw, ph) }
+    u.mark(name, px, py, pw, ph)
+    // It writes as the finger lands.
+    u.catch(x, y, w, KEY_H * k, .Grip)
+    if sign.len() > 0 { u.sign(sign, px + pw * 0.5, py + ph * 0.5, 15.0 * k / u.s, u.look.words, 1.0) } else { u.middle(px + pw * 0.5, py + ph * 0.5 - (if t.len() > 2 { 4.6 } else { 6.2 }) * k, t, (if t.len() > 2 { 9.2 } else { 12.4 }) * k / u.s, u.look.words, 1.0) }
+}

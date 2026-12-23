@@ -1,0 +1,116 @@
+/// Whatever has its lid up in front of a player: a chest, a machine or a cart, as plain slots. The
+/// moves in satchel.blood work on this and never on the thing itself, so a client can do them too.
+/// It has only the slots it was told of, and guesses the rest; the server does the same to the real
+/// ones and has the last word (hunch.blood).
+namespace core
+
+pub struct Lid {
+    pub slots: Vec<Stack> = []
+    /// Slots before this one take things, the rest only give.
+    pub ins: u64 = 0
+    pub block: u32 = 0
+    /// Holds things and does nothing with them.
+    pub box: bool = false
+}
+
+/// What is open before the player, as it is now.
+fn Game.lid(g: Game) -> Option<Lid> {
+    if g.replica { return g.guessed.clone() }
+    if g.p.open_ride & BAGS_OPEN != 0 {
+        let k = g.open_bags()?
+        return .Some(Lid { slots: g.herd.pets[k].bag.clone(), ins: g.herd.pets[k].bag.len(), box: true })
+    }
+    if g.p.open_ride != 0 {
+        let i = g.fleet.find(g.p.open_ride)?
+        return .Some(Lid { slots: g.fleet.list[i].hold.clone(), ins: g.fleet.list[i].hold.len(), box: true })
+    }
+    let (x, y, z) = g.p.open?
+    let u = g.unit_at(x, y, z)?
+    let m = g.f.units[u].m.to_u64()
+    .Some(Lid { slots: g.f.units[u].slots.clone(), ins: g.f.machines[m].ins.to_u64(), block: g.f.units[u].block, box: g.is_chest(g.f.units[u].block) })
+}
+
+/// Puts back what `lid` gave, after something moved.
+fn Game.set_lid(mut g: Game, move l: Lid) {
+    if g.replica { g.guessed = .Some(move l); return }
+    if g.p.open_ride & BAGS_OPEN != 0 { if g.open_bags() is .Some(k) { g.herd.pets[k].bag = l.slots.clone() }; return }
+    if g.p.open_ride != 0 { if g.fleet.find(g.p.open_ride) is .Some(i) { g.fleet.list[i].hold = l.slots.clone() }; return }
+    if g.p.open is .Some((x, y, z)) { if g.unit_at(x, y, z) is .Some(u) { g.f.units[u].slots = l.slots.clone(); g.rouse(u) } }
+}
+
+/// A click on one of its slots.
+fn Game.lid_click(mut g: Game, q: u64, half: bool) {
+    let .Some(l) = g.lid() else { return }
+    if q >= l.slots.len() { return }
+    let c = g.p.carried
+    let st = l.slots[q]
+    // Where finished things land only gives.
+    if q >= l.ins && !(half && c.n == 0) { g.r.pour(mut c, mut st, 99) } else { g.r.click(mut st, mut c, half) }
+    l.slots[q] = st
+    g.p.carried = c
+    g.set_lid(move l)
+}
+
+/// Pours a stack into the slots that take things, onto its own kind first. In a forge fuel goes under
+/// the fire, and nothing else does.
+fn Game.fill_lid(g: Game, mut l: Lid, mut s: Stack) {
+    let forge = l.block == FORGE && l.ins > FORGE_FUEL
+    // What a machine has no use for would only be in the way.
+    if !l.box { if g.machine_of(l.block) is .Some(m) { if !g.kind_accepts(m, s.item) { return } } }
+    if forge && g.fuel_of(s.item) > 0.0 { let t = l.slots[FORGE_FUEL]; g.r.pour(mut t, mut s, 99); l.slots[FORGE_FUEL] = t; return }
+    for fresh in [false, true] { for q in 0..l.ins {
+        if s.n == 0 { return }
+        let t = l.slots[q]
+        if fresh == (t.n > 0) || (forge && q == FORGE_FUEL) { continue }
+        g.r.pour(mut t, mut s, 99)
+        l.slots[q] = t
+    } }
+}
+
+/// Everything in the pack that the open box has some of already goes in with it. `all` takes the whole
+/// pack. The belt is left alone either way.
+fn Game.put_alike(mut g: Game, all: bool) {
+    if g.desk_put(all) { return }
+    let .Some(l) = g.lid() else { return }
+    let kinds = [s.item for s in l.slots if s.n > 0]
+    for i in 8..g.p.bag.len() {
+        let s = g.p.bag[i]
+        if s.n == 0 || !(all || kinds.contains(s.item)) { continue }
+        g.fill_lid(mut l, mut s)
+        g.p.bag[i] = s
+    }
+    g.set_lid(move l)
+}
+
+/// Everything out of it, as far as there is room. What a machine is working on stays.
+fn Game.take_all(mut g: Game) {
+    let .Some(l) = g.lid() else { return }
+    for q in (if l.box { 0 } else { l.ins })..l.slots.len() { let s = l.slots[q]; g.stash(mut s); l.slots[q] = s }
+    g.set_lid(move l)
+}
+
+/// Joins and orders what is in a box.
+fn Game.sort_lid(mut g: Game) {
+    let .Some(l) = g.lid() else { return }
+    if !l.box { return }
+    g.put_in_order(mut l.slots, 0)
+    g.set_lid(move l)
+}
+
+/// The network behind an open desk, if it is awake.
+fn Game.desk_open(g: Game) -> Option<u64> {
+    if g.replica { return .None }
+    let (x, y, z) = g.p.open?
+    let u = g.unit_at(x, y, z)?
+    if !(g.f.machines[g.f.units[u].m.to_u64()].post is .Desk) { return .None }
+    let n = g.store_of(u)?
+    if g.store_live(n) { .Some(n) } else { .None }
+}
+
+/// The same for a whole store. False when no desk is open.
+fn Game.desk_put(mut g: Game, all: bool) -> bool {
+    let .Some(n) = g.desk_open() else { return false }
+    let kinds = [s.item for s in g.store_list(n)]
+    for i in 8..g.p.bag.len() { let s = g.p.bag[i]; if s.n > 0 && (all || kinds.contains(s.item)) { g.store_put(n, mut s); g.p.bag[i] = s } }
+    true
+}

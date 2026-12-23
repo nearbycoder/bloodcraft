@@ -1,25 +1,21 @@
 /// What the player reads: vitals, belt, satchel, workbench list, console and messages.
 namespace game
 
-@derive(Copy, Eq) pub enum Screen { Play, Satchel, Console, Paused, Machine, Journal, Packs, Map, Gallery, Crew }
+@derive(Copy, Eq) pub enum Screen { Play, Satchel, Console, Paused, Machine, Journal, Packs, Map, Gallery, Sign }
 
 pub struct Face {
     pub screen: Screen = .Paused
     /// An answer to put in the console.
     pub reply: str = ""
     pub guest: bool = false
-    /// A line typed for the minds of companions (minds.blood).
-    pub asked: str = ""
-    /// What came of the last one, for the companion screen.
-    pub told: str = ""
-    /// Companions whose minds are at work.
+    /// Companions at work.
     pub thinking: str = ""
-    /// How long C has been down.
-    pub held_c: f32 = 0.0
     pub scroll: u64 = 0
     /// Seconds left in which a sign just put up asks what it should say.
     pub signing: f32 = 0.0
-    pub clock: f32 = 0.0
+    /// The sign to open the writing page for.
+    pub write_on: Option<(i32, i32, i32)> = .None
+    pub tick: u32 = 0
     pub debug: bool = false
     pub fps: f32 = 0.0
     pub plugins: u64 = 0
@@ -29,6 +25,8 @@ pub struct Face {
     pub alt: bool = false
     /// At a desk: the search, and whether a click takes things or has them made, and how many.
     pub find: str = ""
+    /// When the field for it was last in use, on a phone.
+    pub finding: f32 = -9.0
     pub making: bool = false
     pub amount: u32 = 1
     pub browse: Browse = Browse {}
@@ -48,6 +46,9 @@ pub struct Face {
     /// The interface is put away for a clear view, and seconds left to say how it comes back.
     pub bare: bool = false
     pub bare_t: f32 = 0.0
+    /// Fingers play and aim where they are, so nothing marks the middle of the view.
+    pub at_finger: bool = false
+    pub touched: bool = false
     moments: Moments = Moments {}
     /// Our own name, the world's, and whether addresses and places stay off the screen.
     pub me: str = ""
@@ -67,6 +68,7 @@ pub struct Face {
 fn Face.prefer(mut f: Face, set: Settings, world: str) {
     f.vitals.figures = set.numbers
     f.vitals.still = set.still
+    f.book.key = set.cap("journal")
     f.names = set.names
     f.private = set.private
     if f.me != set.name { f.me = set.name.clone() }
@@ -122,8 +124,8 @@ fn tags(mut u: Ui, c: core.Client, f: Face, vp: [f32; 16]) {
         let y = p.y + 0.16
         let w = vp[3] * p.x + vp[7] * y + vp[11] * p.z + vp[15]
         if w < 0.1 { continue }
-        let sx = ((vp[0] * p.x + vp[4] * y + vp[8] * p.z + vp[12]) / w * 0.5 + 0.5) * u.w
-        let foot = (0.5 - (vp[1] * p.x + vp[5] * y + vp[9] * p.z + vp[13]) / w * 0.5) * u.h
+        let sx = ((vp[0] * p.x + vp[4] * y + vp[8] * p.z + vp[12]) / w * 0.5 + 0.5) * u.fw - u.ox
+        let foot = (0.5 - (vp[1] * p.x + vp[5] * y + vp[9] * p.z + vp[13]) / w * 0.5) * u.fh - u.oy
         let n = c.names.lookup(o.id) ?? ""
         let size = core.clampf(46.0 / (far + 3.0), 6.5, 12.0)
         let sy = foot - (size + 4.0) * u.s
@@ -145,7 +147,6 @@ pub fn draw_hud(mut u: Ui, mut c: core.Client, mut f: Face, vp: [f32; 16], set: 
     if !(f.screen is .Map | .Gallery) { draw_play(mut u, c, mut f, set); trail(mut u, mut c, mut f, vp) }
     if f.screen is .Play | .Console { pinned(mut u, c, f) }
     if f.screen is .Play | .Console { boss_bars(mut u, c.g) }
-    if f.screen is .Play | .Console { draw_crew(mut u, c, vp, f.clock); if !f.debug { let _ = crew_list(mut u, c, 16.0 * u.s, f.clock) } }
     if f.screen is .Satchel | .Machine { satchel(mut u, mut c, mut f); let _ = f.vitals.draw(mut u, c.g, true) }
     if f.screen is .Journal { journal(mut u, c, mut f) }
     if f.roll { draw_roll(mut u, c) }
@@ -174,18 +175,19 @@ fn draw_play(mut u: Ui, c: core.Client, mut f: Face, set: view Settings) {
         let top = f.vitals.draw(mut u, g, false)
         // What is in hand is named when it changes, not for ever.
         if f.aim.held.len() > 0 { u.inked_mid(cx, top - 17.0 * s, capital(f.aim.held), 9.4, 0xffffff, core.clampf(f.aim.held_t * 2.5, 0.0, 1.0)) }
-        let note = ride_note(g)
+        let note = u.told_as(ride_note(g))
         if note.len() > 0 { u.inked_mid(cx, top - 36.0 * s, note, 9.0, 0xffd9a0, 1.0) }
     }
     f.hints.follow(g, f.screen, dt)
     if f.screen is .Play {
         f.hints.draw(mut u, set, f.vitals.top - 42.0 * s)
         f.aim.follow(g, sighted(g), dt)
-        f.aim.draw(mut u, c)
-        if f.names { f.aim.say(mut u) }
+        if !f.at_finger { f.aim.draw(mut u, c) }
+        if f.names && !f.at_finger { f.aim.say(mut u) }
     }
     if g.red_hour() { if f.screen is .Play | .Console { red_hour_bar(mut u, g, f.red_t) }; f.red_t += dt } else { f.red_t = 0.0 }
     if f.screen is .Console { f.con.draw(mut u, f.thinking, f.vitals.top - 24.0 * s) } else if f.screen is .Play { f.con.murmur(mut u, f.vitals.left, f.vitals.top) }
+    if f.thinking.len() > 0 && f.screen is .Play { let dots = ["", ".", "..", "..."]; u.inked(18.0 * s, u.h - 14.0 * s, "${capital(f.thinking)} is working${dots[(u.clock * 3.0).to_u64() % 4]}", 8.4, 0x8ff5e6, 1.0) }
     if f.debug {
         let p = g.p.body.p
         let reg = if core.realm_of(p.x.to_i32()) == 1 { core.organ_name(core.organ_at(g.w.seed, p.x.to_i32(), p.z.to_i32())) } else { core.place_name(g.w.seed, p.x.floor().to_i32(), p.z.floor().to_i32()) }

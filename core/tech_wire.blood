@@ -5,9 +5,9 @@ namespace core
 const LOOKS: u8 = 66
 const GLIDES: u8 = 67
 const WORKS: u8 = 68
-const VIEWS_MOST: u64 = 200000
 
-/// What someone at a machine's screen asks for, after the ones in wire.blood.
+/// What someone at a machine's screen asks for, after the ones in wire.blood. A side or a gate with 0 goes
+/// one on; `ACT_GATE` with 1 to 3 sets it outright.
 pub const ACT_SIDE: u8 = 60
 pub const ACT_GATE: u8 = 61
 pub const ACT_PLUG: u8 = 62
@@ -16,6 +16,8 @@ pub const ACT_PIN: u8 = 64
 pub const ACT_LEARN: u8 = 65
 pub const ACT_SHELF: u8 = 66
 pub const ACT_ORDER: u8 = 67
+/// As `ACT_SHELF`, straight into the satchel.
+pub const ACT_FETCH: u8 = 68
 
 /// A place in a factory as a client draws it. `turn` counts whole turns, `age` seconds since its
 /// stage changed.
@@ -52,6 +54,13 @@ pub struct Works {
     pub live: bool = false
     pub shelf: Vec<Stack> = []
     pub can: Vec<u32> = []
+    /// Why it stands still, and what that is about: an item, or a fluid's number. See tech_why.blood.
+    pub rest: Rest = .None
+    pub about: u32 = 0
+    /// What it is making, out of what, and seconds for one.
+    pub job: u32 = 0
+    pub from: u32 = 0
+    pub secs: f32 = 0.0
 }
 
 // ---- from the server ----
@@ -141,6 +150,13 @@ fn Server.put_screen(s: Server, mut b: Vec<u8>, k: u64) {
     let makes: Vec<u32> = []
     for q in s.g.f.machines[m].does { let it = s.g.f.processes[q.to_u64()].out.item; if it != 0 && !makes.contains(it) { makes.push(it) } }
     put_items(mut b, makes)
+    let (rest, about) = s.g.why_still(i)
+    b.push(rest.code())
+    put_item(mut b, about)
+    let (job, secs, from) = s.g.now_making(i)
+    put_item(mut b, job)
+    put_item(mut b, from)
+    put_f(mut b, secs)
     let n = s.g.store_of(i)
     // A long list of shelves needn't come thirty times a second.
     let full = shelf && s.beat % 12 == 0 && n.is_some()
@@ -184,8 +200,6 @@ fn Client.take_looks(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
         let raw = r.u64_le()?
         let look = Look.unpack(raw)
         if !c.g.r.known(look.item) || look.fluid.to_u64() > c.g.f.fluids.len() { return .None }
-        // Nobody walks past this many parts: a server that sends more only wants the memory.
-        if c.g.f.views.len() >= VIEWS_MOST { c.g.f.views.clear(); c.g.f.view_at = Map.new() }
         let i = c.g.f.view_at.lookup(k) ?? c.g.f.views.len().to_u32()
         if i.to_u64() == c.g.f.views.len() { c.g.f.view_at.insert(k, i); c.g.f.views.push(View { k, look }) }
         let v = c.g.f.views[i.to_u64()]
@@ -236,6 +250,13 @@ fn Client.take_works(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
     w.sieve = get_items(mut r, c.g.r)?
     w.knows = get_items(mut r, c.g.r)?
     w.makes = get_items(mut r, c.g.r)?
+    w.rest = rest_of(r.u8()?)
+    w.about = get_item(mut r)?
+    w.job = get_item(mut r)?
+    w.from = get_item(mut r)?
+    w.secs = get_f(mut r)?
+    if !c.g.r.known(w.job) || !c.g.r.known(w.from) { return .None }
+    if if w.rest == .Fluid { w.about.to_u64() > c.g.f.fluids.len() } else { !c.g.r.known(w.about) } { return .None }
     let k = r.u8()?
     if k > 0 { w.have = r.u32_le()?; w.most = r.u32_le()?; w.live = r.u8()? != 0 }
     if k == 2 {
@@ -289,8 +310,10 @@ fn Client.run_works(mut c: Client, dt: f32) {
 fn Game.unit_act(mut g: Game, i: u64, what: u8, a: u32, half: bool) {
     let m = g.f.units[i].m.to_u64()
     let c = g.p.carried
-    if what == ACT_SIDE && a < 6 { let d = a.to_u64(); g.set_side(i, d, (g.f.units[i].side(d) + (if half { 3 } else { 1 })) % 4) }
-    else if what == ACT_GATE { g.f.units[i].gate = (g.f.units[i].gate + 1) % 3; g.rouse(i) }
+    // From 8 on, a side is told what to be rather than what comes next: the side, then two bits.
+    if what == ACT_SIDE && a >= 8 && a < 32 { g.set_side(i, ((a >> 2) - 2).to_u64(), a & 3) }
+    else if what == ACT_SIDE && a < 6 { let d = a.to_u64(); g.set_side(i, d, (g.f.units[i].side(d) + (if half { 3 } else { 1 })) % 4) }
+    else if what == ACT_GATE { g.f.units[i].gate = if a > 0 { ((a - 1) % 3).to_u8() } else { (g.f.units[i].gate + 1) % 3 }; g.rouse(i) }
     else if what == ACT_PIN { if a == 0 || g.r.known(a) { let _ = g.pin_to(i, a) } }
     else if what == ACT_PLUG && a.to_u64() < g.f.units[i].plugs.len() {
         if c.n > 0 { let _ = g.plug_in(i, mut c); g.p.carried = c; return }
@@ -307,15 +330,20 @@ fn Game.unit_act(mut g: Game, i: u64, what: u8, a: u32, half: bool) {
         if c.n > 0 { if g.f.units[i].knows.len() < 64 && !g.f.units[i].knows.contains(c.item) { g.f.units[i].knows.push(c.item) } }
         else if a.to_u64() < g.f.units[i].knows.len() { let _ = g.f.units[i].knows.remove(a.to_u64()) ?? 0 }
     }
-    else if what == ACT_SHELF && g.f.machines[m].post is .Desk {
+    else if (what == ACT_SHELF || what == ACT_FETCH) && g.f.machines[m].post is .Desk {
         let .Some(n) = g.store_of(i) else { return }
         if !g.store_live(n) { return }
-        if c.n > 0 { g.store_put(n, mut c); g.p.carried = c; return }
+        if what == ACT_SHELF && c.n > 0 { g.store_put(n, mut c); g.p.carried = c; return }
         for s in g.store_list(n) {
             if shelf_code(s) != a { continue }
             let most = g.r.most(s.item)
             let all = if s.n < most { s.n } else { most }
-            g.p.carried = g.store_take(n, Stack { item: s.item, n: if half { (all + 1) / 2 } else { all }, wear: s.wear, brand: s.brand })
+            let got = g.store_take(n, Stack { item: s.item, n: if half { (all + 1) / 2 } else { all }, wear: s.wear, brand: s.brand })
+            if what == ACT_SHELF { g.p.carried = got; return }
+            g.stash(mut got)
+            // No room: back where it came from.
+            if got.n > 0 { g.store_put(n, mut got) }
+            if got.n > 0 { let e = g.eye(); g.toss(e, got) }
             return
         }
     }

@@ -1,0 +1,176 @@
+/// What there is to know about a thing, beside the pointer: what it is and does, how it compares with
+/// what is worn or held, where it comes from and what it becomes. All of it is looked up, none of it
+/// written by hand, so things from plugins explain themselves too.
+namespace game
+
+/// The last thing asked about. Finding out takes a walk through every recipe and source there is, so
+/// it is done once for each thing and kept.
+pub struct Insight {
+    of_item: core.Stack = core.Stack {}
+    stamp: u64 = 0
+    pub kind: str = ""
+    pub facts: Vec<str> = []
+    pub from: str = ""
+    into: Vec<u32> = []
+    into_n: u64 = 0
+    /// Against what is worn or held: (words, better).
+    against: Vec<(str, i32)> = []
+}
+
+/// The word for what sort of thing it is.
+fn kind_word(g: core.Game, item: u32) -> str {
+    if g.r.item(item) is .Some(it) {
+        return match it.kind { .Tool => "Tool", .Blade => "Weapon", .Food => "Food", .Armor => "Worn on the ${core.SLOTS[(it.slot % 4).to_u64()]}", .Bow => "Bow", .Throw => "Thrown", _ => if g.fuel_of(item) > 0.0 { "Fuel" } else { "Material" } }
+    }
+    if item.to_u64() >= g.r.blocks.len() { return "" }
+    let b = g.r.blocks[item.to_u64()]
+    if g.machine_of(item) is .Some(m) { return if g.f.machines[m].box { "Holds things" } else { "Machine" } }
+    if b.shape is .Plant { "Plant" } else if b.role is .Plain { "Block" } else { "Part of a works" }
+}
+
+const TO_YOU: [str; 6] = ["makes you bleed", "chills you", "burns you", "makes you swift", "heals you bit by bit", "makes you glow"]
+const TO_THEM: [str; 6] = ["makes them bleed", "chills them", "sets them alight", "makes them swift", "heals them", "makes them glow"]
+
+/// What a thing does, a line for each.
+fn worth_of(g: core.Game, st: core.Stack) -> Vec<str> {
+    let out: Vec<str> = []
+    if g.r.item(st.item) is .Some(it) {
+        match it.kind {
+            .Food => {
+                let d = g.r.dish_of(st.item) ?? core.Dish { food: it.power, boon: it.boon, color: 0 }
+                if d.food > 0.0 { out.push("fills you by ${plain_num(d.food)}") }
+                if d.warmth > 0.0 { out.push("warms you by ${plain_num(d.warmth)}") }
+                if d.breath > 0.0 { out.push("adds ${plain_num(d.breath)} breath") }
+                if d.heal > 0.0 { out.push("gives back ${plain_num(d.heal)} vigor") }
+                for b in [d.boon, d.also] { if b.secs > 0.0 { out.push("${TO_YOU[(b.kind % 6).to_u64()]} for ${span_words(b.secs)}") } }
+            }
+            .Armor => {
+                if it.power > 0.0 { out.push("protection ${plain_num(it.power)}") }
+                if it.warm > 0.0 { out.push("warmth ${plain_num(it.warm)}") }
+                if it.set.len() > 0 { out.push("part of the ${label(it.set)} set") }
+            }
+            .Bow => out.push("darts fly at ${pct(it.power)}% of their strength"),
+            .Throw => if g.r.find_shot(it.shoots) is .Some(k) { out.push(if g.r.shots[k].grapple { "pulls you to where it holds" } else { "${plain_num(g.r.shots[k].power)} harm when thrown" }) },
+            .Material => if g.r.find_shot(it.shoots) is .Some(k) {
+                out.push("${plain_num(g.r.shots[k].power)} harm from a bow")
+                let b = g.r.shots[k].boon
+                if b.secs > 0.0 { out.push("${TO_THEM[(b.kind % 6).to_u64()]} for ${span_words(b.secs)}") }
+            },
+            _ => {},
+        }
+        if it.boon.secs > 0.0 && !(it.kind is .Food) { out.push("${(if it.kind is .Armor { TO_YOU } else { TO_THEM })[(it.boon.kind % 6).to_u64()]} for ${span_words(it.boon.secs)}") }
+    }
+    let more = use_of(g, st.item)
+    if more.len() > 0 { for t in more.split(", ") { out.push(t.clone()) } }
+    out
+}
+
+/// Looks a thing up, unless it is the same as last time.
+fn Insight.of(mut q: Insight, g: core.Game, st: core.Stack) -> Insight {
+    let stamp = (g.r.recipes.len() * 4096 + g.p.held) * 64 + g.f.processes.len()
+    for w in g.p.worn { stamp = (stamp * 31 + w.item.to_u64() * 7 + w.wear.to_u64()) & 0xffffffffff }
+    if q.stamp == stamp + 1 && q.of_item.item == st.item && q.of_item.brand == st.brand && q.of_item.wear == st.wear { return q.clone() }
+    let n = Insight { of_item: st, stamp: stamp + 1, kind: kind_word(g, st.item) }
+    n.facts = worth_of(g, st)
+    if g.r.recipes.find({ c => c.out.item == st.item }) is .Some(c) {
+        n.from = "Made from ${std.text.join(["${p.n} ${label(g.r.item_name(p.item))}" for p in [c.a, c.b, c.c] if p.n > 0], ", ")}${if c.forge { " at a forge" } else { "" }}"
+    } else { let f = g.found_in(st.item); if f.len() > 0 { n.from = capital(f[0]) } }
+    for c in g.r.recipes { if uses(c, st.item) && g.knows(c) && !n.into.contains(c.out.item) { n.into_n += 1; if n.into.len() < 6 { n.into.push(c.out.item) } } }
+    n.against = compare(g, st)
+    q = n.clone()
+    n
+}
+
+fn tell_apart(d: f32, what: str, mut out: Vec<(str, i32)>) {
+    let n = (d.abs() * 10.0).round() / 10.0
+    if n > 0.0 { out.push(("${plain_num(n)} ${if d > 0.0 { "more" } else { "less" }} $what", if d > 0.0 { 1i32 } else { -1 })) }
+}
+
+/// Beside the same kind of thing one is wearing or holding.
+fn compare(g: core.Game, st: core.Stack) -> Vec<(str, i32)> {
+    let .Some(it) = g.r.item(st.item) else { return [] }
+    let out: Vec<(str, i32)> = []
+    if it.kind is .Armor {
+        let on = g.p.worn[(it.slot % 4).to_u64()]
+        if on.n == 0 || on == st { return [] }
+        let .Some(old) = g.r.item(on.item) else { return [] }
+        tell_apart(it.power - old.power, "protection than your ${label(old.name)}", mut out)
+        tell_apart(it.warm - old.warm, "warmth", mut out)
+        if out.len() == 0 && on.item != st.item { out.push(("As good as your ${label(old.name)}", 0)) }
+        return out
+    }
+    if it.kind is .Tool | .Blade {
+        let held = g.held()
+        if held.n == 0 || held == st { return [] }
+        let .Some(old) = g.r.item(held.item) else { return [] }
+        if held.item == st.item || (it.kind is .Tool) != (old.kind is .Tool) || !(old.kind is .Tool | .Blade) { return [] }
+        tell_apart(it.power - old.power, "${if it.kind is .Tool { "digging speed" } else { "harm" }} than the ${label(old.name)} in your hand", mut out)
+    }
+    out
+}
+
+fn plain_num(x: f32) -> str { let n = (x * 10.0).round().to_i32(); if n % 10 == 0 { "${n / 10}" } else { "${n / 10}.${n % 10}" } }
+
+/// Draws what is known about a thing beside the pointer. It waits a moment, so that sweeping over a
+/// satchel doesn't flicker, but not when going from one thing to the next.
+fn facts(mut u: Ui, g: core.Game, mut notes: Insight, mx: f32, my: f32, st: core.Stack) {
+    let s = u.s
+    let q = u.look
+    let n = notes.of(g, st)
+    let title = capital(g.r.stack_label(st))
+    let life = g.r.life(st.item)
+    let wide = 250.0 * s
+    let lines: Vec<(str, u32)> = []
+    // What a plugin says about it. Not kept with the rest, since it can change at any moment.
+    for t in lore_rows(g.r.lore_of(st)) { for l in u.wrap(t, 8.8, wide) { lines.push((l.clone(), q.accent)) } }
+    for t in n.facts { for l in u.wrap(capital(t), 8.8, wide) { lines.push((l.clone(), q.words)) } }
+    for (t, k) in n.against { for l in u.wrap(t, 8.8, wide) { lines.push((l.clone(), if k > 0 { q.good } else if k < 0 { q.lack } else { q.faint })) } }
+    for l in u.wrap(n.from, 8.8, wide) { lines.push((l.clone(), q.faint)) }
+    let w = std.f32.max(u.width_in(.Display, title, 13.0), u.text_width(n.kind, 8.6))
+    for (l, _c) in lines { w = std.f32.max(w, u.text_width(l, 8.8)) }
+    let left = life - (if st.wear > life { life } else { st.wear })
+    let t = if left == life { "Unused, good for $life uses" } else { "$left of $life uses left" }
+    if life > 0 { w = std.f32.max(w, u.text_width(t, 8.6)) }
+    if n.into.len() > 0 { w = std.f32.max(w, 6.0 * 30.0 * s) }
+    w += 28.0 * s
+    let h = (48.0 + lines.len().to_f32() * 15.5 + (if life > 0 { 24.0 } else { 0.0 }) + (if n.into.len() > 0 { 50.0 } else { 0.0 }) + 4.0) * s
+    let x = mx + 20.0 * s
+    // On the other side of the pointer when there is no room.
+    if x + w > u.w - 6.0 * s { x = mx - w - 14.0 * s }
+    x = std.f32.max(x, 6.0 * s)
+    let y = core.clampf(my + 12.0 * s, 6.0 * s, std.f32.max(u.h - h - 8.0 * s, 6.0 * s))
+    if u.touched { let q = u.clear_of(mx, my, w, h); x = q.0; y = q.1 }
+    // Clicks go through a tip, so the places beneath it can still be found.
+    let below = if u.watch { [p.clone() for p in u.words if p.s.starts_with("#")] } else { [] }
+    u.pane_of(x, y, w, h, 12.0 * s, 0.7)
+    if u.watch { u.words.retain { p => !p.s.starts_with("#") }; for p in below { u.words.push(p.clone()) } }
+    u.heading(x + 14.0 * s, y + 12.0 * s, title, 13.0)
+    if g.r.brand(st.brand) is .Some(m) { u.leaf(x + 14.0 * s, y + 27.0 * s, w - 28.0 * s, 2.0 * s, 1.0 * s, 1.0 * s, m.color, 1.0) }
+    u.text(x + 14.0 * s, y + 32.0 * s, n.kind, 8.6, q.faint, 1.0)
+    let at = y + 50.0 * s
+    for (l, c) in lines { u.text(x + 14.0 * s, at, l, 8.8, c, 1.0); at += 15.5 * s }
+    if life > 0 {
+        u.text(x + 14.0 * s, at, t, 8.6, q.words, 1.0)
+        let k = left.to_f32() / life.to_f32()
+        u.level(x + 14.0 * s, at + 13.0 * s, w - 28.0 * s, 6.0 * s, k, blend(0xe0303c, 0x5fd8a0, k))
+        at += 24.0 * s
+    }
+    if n.into.len() > 0 {
+        u.text(x + 14.0 * s, at + 1.0 * s, if n.into_n > n.into.len() { "Goes into ${n.into_n} things, among them" } else { "Goes into" }, 8.6, q.faint, 1.0)
+        for k in 0..n.into.len() { let px = x + (14.0 + k.to_f32() * 30.0) * s; u.well(px, at + 15.0 * s, 27.0 * s, 27.0 * s, round_of(27.0 * s, s), true); u.icon(g.r, n.into[k], px + 13.5 * s, at + 28.0 * s, 9.5 * s) }
+    }
+}
+
+test "a pick is compared with the one in the hand, and a helm with the one worn" {
+    let g = core.Game.new(3)
+    let rib = g.r.find_item("rib_pick") ?? 0
+    let bone = g.r.find_item("bone_pick") ?? 0
+    g.p.held = 0
+    g.p.bag[0] = core.Stack { item: rib, n: 1 }
+    let q = Insight {}
+    let n = q.of(g, core.Stack { item: bone, n: 1 })
+    assert n.kind == "Tool" && n.against.len() == 1 && n.against[0].1 == 1 && n.from.starts_with("Made from")
+    g.p.bag[0] = core.Stack { item: bone, n: 1 }
+    assert q.of(g, core.Stack { item: rib, n: 1 }).against[0].1 == -1
+    assert q.of(g, core.Stack { item: bone, n: 1 }).against.len() == 0
+}

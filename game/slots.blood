@@ -1,0 +1,546 @@
+/// Places that hold things: how one looks, what the mouse, keys and controller do over it, and how a
+/// stack gets from one to another. The satchel, chests, machines, the store and plugin pages all use
+/// these, so a thing looks and behaves the same wherever it lies.
+///
+/// A screen calls `Face.spot` for each place it shows. At the end of the frame `Face.moves` turns what
+/// the hands did into requests for the server; nothing here waits for an answer (core/hunch.blood).
+namespace game
+
+/// Units: a place, and from one to the next. The belt in play has the same (vitals.blood).
+const WELL_Z: f32 = 52.0
+const WELL_STEP: f32 = 57.0
+
+/// Numbers for places: 0 to 31 the satchel, from 100 what is worn, from 200 whatever is open.
+const WORN_AT: u64 = 100
+const OPEN_AT: u64 = 200
+const NOWHERE: u64 = 9999
+
+@derive(Copy) pub struct Hollow { pub id: u64, pub x: f32, pub y: f32, pub z: f32, pub gives: bool = false }
+/// Where the pointer can be sent with the arrows.
+@derive(Copy) struct Roost { x: f32, y: f32 }
+/// A stack on its way from one place to another.
+@derive(Copy) struct Flight { s: core.Stack, to: u64, x0: f32, y0: f32, x1: f32, y1: f32, z: f32, t: f32 }
+
+/// What the hands are doing while a satchel or machine is open.
+pub struct Clutch {
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub down: bool = false
+    pub alt_down: bool = false
+    /// A place on the belt whose number was pressed this frame.
+    pub number: Option<u64> = .None
+    /// Asked to throw what is under the pointer, or to take back what was thrown.
+    pub toss: bool = false
+    pub undo: bool = false
+    pub sort: bool = false
+    /// A stack is in the hand.
+    full: bool = false
+    /// What fingers switch on instead of holding a key. See touch_page.blood.
+    pub across: bool = false
+    pub half: bool = false
+    /// Less movement.
+    pub still: bool = false
+    /// Where the arrows send the pointer, for whoever can move it.
+    pub goal: Option<(f32, f32)> = .None
+    /// Steering by a controller: the pointer starts on the first place, and the shoulders turn the names in a row.
+    padded: bool = false
+    flip: i32 = 0
+    pub keyed: bool = false
+    pub clock: f32 = 0.0
+    pub dt: f32 = 0.0
+    /// Seconds since something was last thrown out; it can be taken back for a while.
+    pub thrown: f32 = 99.0
+    /// Places being drawn over with a stack, a bit each, and whether with the right button.
+    paint: Vec<u64> = []
+    single: bool = false
+    /// The place a stack was lifted from while the button is still down.
+    lifted: Option<u64> = .None
+    last: u64 = 999
+    last_t: f32 = 0.0
+    places: Vec<Hollow> = []
+    perches: Vec<Roost> = []
+    flights: Vec<Flight> = []
+    landed: Vec<(u64, f32)> = []
+    /// The held stack trails the pointer a little and swings, the more the more there is of it.
+    hx: f32 = -1.0
+    hy: f32 = 0.0
+    sway: f32 = 0.0
+    lift: f32 = 0.0
+    /// What the pointer rests on, and for how long.
+    over: u64 = NOWHERE
+    over_t: f32 = 0.0
+    /// How long something worth a tip has been under the pointer; it runs back while nothing is.
+    dwell: f32 = 0.0
+    tip: Option<core.Stack> = .None
+    pub notes: Insight = Insight {}
+    /// Everything there is: which tab, and whether the making side shows instead.
+    tab: u64 = 0
+    making: bool = false
+    pub model: Model = Model {}
+    /// Which page of an open machine shows, and how long it has been seen working.
+    page: u64 = 0
+    wheel: f32 = 0.0
+    pub attic: Attic = Attic {}
+    /// What the pointer is on or has just left, and how lit it still is.
+    warm: Vec<(u64, f32)> = []
+}
+
+/// For a screen that opens: nothing left over from the last one but what is meant to last.
+pub fn Clutch.renew(mut q: Clutch) { let attic = std.mem.take(mut q.attic); q = Clutch { tab: q.tab, still: q.still, clock: q.clock, attic: move attic } }
+
+/// Takes in the mouse and keys. `busy` while letters and numbers go into a search.
+pub fn Clutch.feel(mut q: Clutch, d: Desk, busy: bool) {
+    q.shift = d.shift
+    q.still = d.calm
+    q.ctrl = d.ctrl
+    q.down = d.down
+    q.alt_down = d.alt_down
+    q.last_t += d.dt
+    q.over_t += d.dt
+    q.thrown += d.dt
+    q.clock += d.dt
+    q.dt = d.dt
+    q.number = .None
+    q.undo = d.ctrl && d.hits[29] == 1
+    if !busy { for i in 0..8u64 { if d.hits[30 + i] == 1 { q.number = .Some(i) } } }
+    q.goal = .None
+    q.flip = d.flip
+    q.sort = fresh_deed(d.hits, "sort")
+    if d.padded && !q.padded && q.perches.len() > 0 { q.padded = true; q.keyed = true; if q.places.len() > 0 { let p = q.places[0]; q.goal = .Some((p.x + p.z * 0.5, p.y + p.z * 0.5)) } else { q.goal = .Some((q.perches[0].x, q.perches[0].y)) } }
+    if !d.padded { q.padded = false }
+    if (d.aim_x != 0 || d.aim_y != 0) && !busy { q.goal = q.nearest(d.mx, d.my, d.aim_x.to_f32(), d.aim_y.to_f32()); q.keyed = true } else if (d.click || d.alt) && !d.padded { q.keyed = false }
+}
+
+/// The next thing to point at in a direction: near, and rather straight ahead than aside.
+fn Clutch.nearest(q: Clutch, x: f32, y: f32, dx: f32, dy: f32) -> Option<(f32, f32)> {
+    let best: f32 = 1.0e9
+    let at: Option<(f32, f32)> = .None
+    for p in q.perches {
+        let ahead = (p.x - x) * dx + (p.y - y) * dy
+        let aside = ((p.x - x) * dy).abs() + ((p.y - y) * dx).abs()
+        if ahead < 2.0 { continue }
+        let far = ahead + aside * 2.5
+        if far < best { best = far; at = .Some((p.x, p.y)) }
+    }
+    at
+}
+
+/// How lit the place at `x`, `y` is, 0 to 1: it comes up quickly under the pointer and fades when that leaves.
+fn Clutch.glint(mut q: Clutch, x: f32, y: f32, on: bool) -> f32 {
+    let key = (std.f32.max(x, 0.0) * 4.0).to_u64() * 65536 + (std.f32.max(y, 0.0) * 4.0).to_u64()
+    let at = q.warm.find_index({ w => w.0 == key })
+    if q.still { return if on { 1.0 } else { 0.0 } }
+    let .Some(i) = at else { if on { q.warm.push((key, 0.35)); return 0.35 }; return 0.0 }
+    let k = core.clampf(q.warm[i].1 + (if on { q.dt / 0.08 } else { 0.0 - q.dt / 0.14 }), 0.0, 1.0)
+    if k <= 0.0 { let _ = q.warm.swap_remove(i) ?? (0, 0.0); return 0.0 }
+    q.warm[i] = (key, k)
+    k
+}
+
+fn Clutch.perch(mut q: Clutch, x: f32, y: f32, w: f32, h: f32) { q.perches.push(Roost { x: x + w * 0.5, y: y + h * 0.5 }) }
+
+/// How much of what lies in a place is still in the air on its way there.
+fn Clutch.coming(q: Clutch, id: u64) -> u32 { let n: u32 = 0; for f in q.flights { if f.to == id { n += f.s.n } }; n }
+
+// ---- how things look ----
+
+/// How round a place of this size is.
+fn round_of(z: f32, s: f32) -> f32 { z * (if z > 60.0 * s { 0.165 } else { 0.21 }) }
+
+/// A place on the glass: a drop of dark ichor when there is something in it, else a dent. It lights up
+/// under the pointer, and has a ring around it when the arrows brought one there.
+fn Face.nook(mut f: Face, mut u: Ui, x: f32, y: f32, z: f32, full: bool, on: bool) {
+    let r = round_of(z, u.s)
+    let k = f.grip.glint(x, y, on)
+    if full { u.drop_of(x, y, z, z, r, blend(u.look.well, 0x9a5238, k * 0.30)) } else { u.well(x, y, z, z, r, false); u.wash(x, y, z, z, r, k) }
+    if k > 0.01 { u.edge(x, y, z, z, r, r, 1.4 * u.s, if full { u.look.on } else { u.look.line }, 0.75 * k) }
+    if on && f.grip.keyed { u.chosen(x, y, z, z, r); u.mark("focus", x, y, z, z) }
+}
+
+/// A place whose thing is chosen: warmer inside, with the ring.
+fn Ui.picked(mut u: Ui, x: f32, y: f32, z: f32, full: bool) {
+    let r = round_of(z, u.s)
+    if full { u.drop_of(x, y, z, z, r, u.look.drop) }
+    u.chosen(x, y, z, z, r)
+}
+
+/// A sunken stretch of the pane for things that belong together.
+fn Ui.tray(mut u: Ui, x: f32, y: f32, w: f32, h: f32) { u.well(x, y, w, h, 14.0 * u.s, false) }
+
+/// What lies in a place: its picture on its own shadow, its brand, its wear and its count.
+fn Ui.wares(mut u: Ui, r: core.Registry, x: f32, y: f32, z: f32, s: core.Stack, big: f32) {
+    if s.n == 0 { return }
+    let k = u.s
+    if r.brand(s.brand) is .Some(m) {
+        // A light of its own color from below, and a rim of it.
+        u.glow(x + z * 0.24, y + z * 0.44, z * 0.52, z * 0.34, z * 0.2, m.color, 0.42)
+        let r = round_of(z, k) - 1.5 * k; u.edge(x + 1.5 * k, y + 1.5 * k, z - 3.0 * k, z - 3.0 * k, r, r, 1.2 * k, m.color, 0.75)
+    }
+    u.glow(x + z * 0.26, y + z * 0.64, z * 0.48, z * 0.12, z * 0.1, 0x000000, 0.5)
+    u.icon(r, s.item, x + z * 0.5, y + z * 0.48, z * 0.34 * big)
+    let life = r.life(s.item)
+    if s.wear > 0 && life > 0 {
+        let left = core.clampf(1.0 - s.wear.to_f32() / life.to_f32(), 0.04, 1.0)
+        let h = std.f32.max(z * 0.055, 2.0)
+        u.leaf(x + z * 0.12, y + z * 0.86, z * 0.76, h, h * 0.5, h * 0.5, 0x000000, 0.8)
+        u.leaf(x + z * 0.12, y + z * 0.86, z * 0.76 * left, h, h * 0.5, h * 0.5, blend(0xe0303c, 0x5fd8a0, left), 1.0)
+    }
+    if s.n > 1 { u.count_text(x + z - 4.0 * k, y + z - 4.0 * k, tally_of(s.n), core.clampf(z / k * 0.177, 7.4, 11.0)) }
+}
+
+/// A count, its lower right corner at a point, readable over any picture.
+fn Ui.count_text(mut u: Ui, x: f32, y: f32, t: str, size: f32) {
+    let w = u.text_width(t, size)
+    let k = u.s
+    // A soft shade that follows the figures: they stay readable on bone and on snow, without a box.
+    u.letters(.Text, x - w, y - size * k + 0.8 * k, t, size, 1.0 * k, SHADE, 0.70)
+    u.letters(.Text, x - w, y - size * k, t, size, 0.028 * size * k, u.look.on, 1.0)
+}
+
+fn tally_of(n: u32) -> str { if n >= 1000000 { "${n / 1000000}m" } else if n >= 10000 { "${n / 1000}k" } else { "$n" } }
+
+/// Everything drawn since `from`, faded.
+fn Ui.dim_since(mut u: Ui, from: u64, a: f32) { let i = from + 7; while i < u.v.len() { u.v[i] *= a; i += 13 } }
+
+/// Everything drawn since `from`, leaning about a height, as a thing does that hangs from there.
+fn Ui.lean_since(mut u: Ui, from: u64, y: f32, k: f32) { let i = from; while i < u.v.len() { u.v[i] += (u.v[i + 1] - y) * k; i += 13 } }
+
+/// A place with something in it, or without. `gives` is one nothing can be put into.
+fn Face.spot(mut f: Face, mut u: Ui, c: core.Client, id: u64, x: f32, y: f32, z: f32, st: core.Stack, gives: bool) -> bool { f.spot_of(mut u, c, id, x, y, z, st, gives, false) }
+
+/// The same, `chosen` for the one in use.
+fn Face.spot_of(mut f: Face, mut u: Ui, c: core.Client, id: u64, x: f32, y: f32, z: f32, st: core.Stack, gives: bool, chosen: bool) -> bool {
+    let on = hover(f, x, y, z, z)
+    f.grip.places.push(Hollow { id, x, y, z, gives })
+    f.grip.perch(x, y, z, z)
+    u.catch(x, y, z, z, if st.n > 0 || f.grip.full { .Carry } else { .Tap })
+    let shown = st
+    let coming = f.grip.coming(id)
+    if coming > 0 { shown.n = if st.n > coming { st.n - coming } else { 0 } }
+    let painted = f.grip.paint.contains(id)
+    f.nook(mut u, x, y, z, shown.n > 0 || painted, on || painted)
+    if chosen { u.picked(x, y, z, shown.n > 0) }
+    // What was just put there settles with a small bounce.
+    let big: f32 = 1.0
+    for (at, t) in f.grip.landed { if at == id { big = 1.0 + 0.16 * (1.0 - t / 0.16) } }
+    u.wares(c.g.r, x, y, z, shown, if on && shown.n > 0 { big * 1.05 } else { big })
+    if painted && !f.grip.single { let n = share_of(c.g.p.carried.n, f.grip.paint.len()); if n > 0 { u.count_text(x + z * 0.5 + 8.0 * u.s, y + 13.0 * u.s, "+$n", 8.0) } }
+    if painted { u.chosen(x, y, z, z, round_of(z, u.s)) }
+    if on && st.n > 0 { f.grip.tip = .Some(st) }
+    on
+}
+
+fn share_of(n: u32, over: u64) -> u32 { if over == 0 { 0 } else { let k = n / over.to_u32(); if k == 0 { 1 } else { k } } }
+
+/// Words that can be pressed. `strong` is the one thing to do here; `off` can't be done now. Looks like
+/// `Ui.press` (parts.blood), but listens to the hands that hold a stack.
+fn Face.press(mut f: Face, mut u: Ui, x: f32, y: f32, w: f32, h: f32, t: str, strong: bool, off: bool) -> bool {
+    let s = u.s
+    let on = hover(f, x, y, w, h) && !off
+    let held = on && f.grip.down
+    let k = f.grip.glint(x, y, on)
+    let r = std.f32.min((if h > 40.0 * s { 14.0 } else { 11.0 }) * s, h * 0.5)
+    if !off { f.grip.perch(x, y, w, h); u.catch(x, y, w, h, .Tap) }
+    let lit = strong && !off
+    if lit { u.lit(x, y, w, h, r, blend(u.look.act, 0xc64322, k * 0.6), if held { 1.0 } else { 0.0 }, k) } else {
+        u.wash(x, y, w, h, r, if off { 0.25 } else { 0.35 + 0.75 * k })
+        if held { u.leaf(x, y, w, h, r, r, 0x120509, 0.14) }
+        u.etch(x, y, w, h, r, if off { 0.25 } else { 0.55 + 0.35 * k })
+    }
+    if on && f.grip.keyed { u.chosen(x, y, w, h, r); u.mark("focus", x, y, w, h) }
+    let c = if lit { u.look.on } else if off { blend(u.look.faint, u.look.pane, 0.30) } else { u.look.words }
+    let big = strong && h > 36.0 * s
+    let face: Type = if big { .Display } else { .Text }
+    let size: f32 = if big { 14.0 } else if h > 30.0 * s { 9.8 } else { 8.8 }
+    let tw = u.width_in(face, t, size)
+    let room = w - 12.0 * s
+    if tw > room { size = std.f32.max(7.6, size * room / tw) }
+    let p = if u.width_in(face, t, size) > room { u.fit(t, size, room) } else { t.clone() }
+    u.text_in(face, (x + (w - u.width_in(face, p, size)) * 0.5).round(), (y + (h - size * s) * 0.5 + (if held { s } else { 0.0 })).round(), p, size, if big { -0.2 } else { 0.022 * size * s }, c, 1.0)
+    on && f.click
+}
+
+/// A line to type a search into.
+fn Face.seek(mut f: Face, mut u: Ui, x: f32, y: f32, w: f32, hint: str) {
+    let s = u.s
+    let h = SEEK_H * s
+    let on = hover(f, x, y, w, h)
+    f.grip.perch(x, y, w, h)
+    u.catch(x, y, w, h, .Tap)
+    if f.browse.typing { u.typing = .Some(Box { x, y, w, h }) }
+    let t = f.browse.query.clone()
+    let shut = u.seek_box(x, y, w, t, hint, f.browse.typing, on, f.grip.still || (f.grip.clock * 1.6) % 1.0 < 0.6)
+    if on && f.grip.keyed { u.chosen(x, y, w, h, h * 0.5); u.mark("focus", x, y, w, h) }
+    if f.browse.typing { u.writing = .Some(Writing { text: t.clone(), caret: t.len(), hint: hint.clone(), top: y, foot: y + h, free: true }) }
+    if t.len() > 0 && hover(f, shut, y, 26.0 * s, h) && f.click { f.browse.query = ""; f.browse.scroll = 0; f.browse.stale = true; f.browse.typing = true; return }
+    if f.click { f.browse.typing = on }
+}
+
+const SEEK_H: f32 = 30.0
+
+/// How a search looks: a glass, the words so far or a hint, and a cross to empty it. Answers where the cross begins.
+fn Ui.seek_box(mut u: Ui, x: f32, y: f32, w: f32, t: str, hint: str, live: bool, on: bool, blink: bool) -> f32 {
+    let s = u.s
+    let h = SEEK_H * s
+    let r = h * 0.5
+    u.well(x, y, w, h, r, false)
+    if live { u.edge(x, y, w, h, r, r, 2.0 * s, u.look.ring, 1.0) } else { u.edge(x, y, w, h, r, r, 1.1 * s, u.look.line, if on { 0.7 } else { 0.30 }) }
+    u.sign("search", x + 17.0 * s, y + h * 0.5, 13.0, u.look.faint, 1.0)
+    let tx = x + 31.0 * s
+    let ty = (y + h * 0.5 - 4.7 * s).round()
+    let shut = x + w - 28.0 * s
+    let room = shut - tx - 2.0 * s
+    if t.len() == 0 && !live { u.text(tx, ty, u.fit(hint, 9.4, room + 20.0 * s), 9.4, u.look.faint, 1.0); return shut }
+    let shown = t.clone()
+    // The end is what one is typing, so that stays in sight.
+    while u.text_width(shown, 9.4) > room && shown.len() > 1 { let k = shown.floor_char_boundary(1); shown = shown[(if k == 0 { shown.len() } else { k })..shown.len()].clone() }
+    u.text(tx, ty, shown, 9.4, u.look.words, 1.0)
+    if live && blink { u.rect(tx + u.text_width(shown, 9.4) + 1.0 * s, y + 7.0 * s, 1.5 * s, 16.0 * s, u.look.ring, 1.0) }
+    if t.len() > 0 { u.sign("close", shut + 12.0 * s, y + h * 0.5, 11.0, u.look.faint, 1.0) }
+    shut
+}
+
+/// Names in a row, one of them chosen. True when that changed.
+fn Face.names(mut f: Face, mut u: Ui, x: f32, y: f32, w: f32, all: [str], mut at: u64) -> bool {
+    let s = u.s
+    let size: f32 = 9.2
+    let sum: f32 = 0.0
+    for t in all { sum += u.text_width(t, size) }
+    if sum > w - 6.0 * s * all.len().to_f32() { size *= (w - 6.0 * s * all.len().to_f32()) / sum; sum = w - 6.0 * s * all.len().to_f32() }
+    let gap = if all.len() > 1 { std.f32.min((w - sum) / (all.len() - 1).to_f32(), (if u.phone { 44.0 } else { 22.0 }) * s) } else { 0.0 }
+    let px = x
+    let was = at
+    if f.grip.flip != 0 && all.len() > 1 { let n = all.len(); at = if f.grip.flip > 0 { (at + 1) % n } else { (at + n - 1) % n }; f.grip.flip = 0 }
+    for i in 0..all.len() {
+        let tw = u.text_width(all[i], size)
+        let over = hover(f, px - gap * 0.45, y - 10.0 * s, tw + gap * 0.9, 30.0 * s)
+        f.grip.perch(px, y - 4.0 * s, tw, 18.0 * s)
+        u.catch(px - gap * 0.45, y - 10.0 * s, tw + gap * 0.9, 30.0 * s, .Tap)
+        if over && f.grip.keyed { u.chosen(px - 4.0 * s, y - 5.0 * s, tw + 8.0 * s, 20.0 * s, 6.0 * s); u.mark("focus", px - 4.0 * s, y - 5.0 * s, tw + 8.0 * s, 20.0 * s) }
+        u.text(px, y, all[i], size, if i == at || over { u.look.words } else { u.look.faint }, 1.0)
+        if i == at { u.leaf(px, y + 14.0 * s, tw, 2.5 * s, 1.2 * s, 1.2 * s, u.look.ring, 1.0) } else if over { u.leaf(px, y + 14.0 * s, tw, 1.4 * s, 0.7 * s, 0.7 * s, u.look.line, 0.5) }
+        if over && f.click { at = i }
+        px += tw + gap
+    }
+    at != was
+}
+
+/// How far along something is, or how full.
+fn Ui.level(mut u: Ui, x: f32, y: f32, w: f32, h: f32, k: f32, c: u32) { u.tube(x, y, w, h, k, c) }
+
+/// The thumb beside a list, `from` rows down of `all` with `shown` in sight.
+fn Ui.thumb(mut u: Ui, x: f32, y: f32, h: f32, from: f32, shown: f32, all: f32) {
+    if all <= shown { return }
+    let s = u.s
+    u.leaf(x, y, 3.5 * s, h, 1.7 * s, 1.7 * s, u.look.line, 0.14)
+    u.leaf(x, y + h * from / all, 3.5 * s, h * shown / all, 1.7 * s, 1.7 * s, u.look.line, 0.65)
+}
+
+// ---- what the hands do ----
+
+/// What lies in a place right now.
+fn lying(c: core.Client, id: u64) -> core.Stack {
+    if id < 32 { return c.g.p.bag[id] }
+    if id >= WORN_AT && id < WORN_AT + 4 { return c.g.p.worn[id - WORN_AT] }
+    if id >= OPEN_AT { if c.panel is .Some(p) { if id - OPEN_AT < p.slots.len() { return p.slots[id - OPEN_AT] } } }
+    core.Stack {}
+}
+
+/// Whether a click with this on the cursor could leave some of it in a place.
+fn takes(slot: core.Stack, c: core.Stack) -> bool { slot.n == 0 || (slot.item == c.item && slot.brand == c.brand) }
+
+/// The plain click on a place.
+fn click_on(id: u64, half: bool) -> (u8, u32, bool) {
+    if id < 32 { (core.ACT_BAG, id.to_u32(), half) } else if id < OPEN_AT { (core.ACT_WORN, (id - WORN_AT).to_u32(), half) } else { (core.ACT_UNIT, (id - OPEN_AT).to_u32(), half) }
+}
+
+/// What clicking, drawing or pressing a key over the places of this frame asks for.
+fn Face.moves(mut f: Face, c: core.Client) -> Vec<(u8, u32, bool)> {
+    let hand = c.g.p.carried
+    let near: Option<Hollow> = .None
+    for p in f.grip.places { if hover(f, p.x, p.y, p.z, p.z) { near = .Some(p) } }
+    let id = if near is .Some(p) { p.id } else { NOWHERE }
+    if id != f.grip.over { f.grip.over = id; f.grip.over_t = 0.0 }
+    // Letting go of the button shares out what was drawn over.
+    if f.grip.paint.len() > 0 {
+        let held = if f.grip.single { f.grip.alt_down } else { f.grip.down }
+        if near is .Some(p) { if !p.gives && takes(lying(c, p.id), hand) && f.grip.paint.len() < hand.n.to_u64() && !f.grip.paint.contains(p.id) && shares_with(f.grip.paint, p.id) { f.grip.paint.push(p.id) } }
+        if held { return [] }
+        let all = std.mem.take(mut f.grip.paint)
+        if all.len() == 1 && !f.grip.single { return [click_on(all[0], false)] }
+        return [spread_of(all, f.grip.single)]
+    }
+    if f.grip.lifted is .Some(from) { if !f.grip.down {
+        f.grip.lifted = .None
+        // Dragged and dropped in one go.
+        if near is .Some(p) { if p.id != from && hand.n > 0 { return [click_on(p.id, false)] } }
+        return []
+    } }
+    let .Some(p) = near else { return [] }
+    let st = lying(c, id)
+    let worn = id >= WORN_AT && id < OPEN_AT
+    if f.grip.number is .Some(k) { if hand.n == 0 && id != k && !worn { return [(core.ACT_NUMBER, (id * 8 + k).to_u32(), false)] } }
+    // Thrown from where it lies: one, or with ctrl all of it.
+    if f.grip.toss && hand.n == 0 && st.n > 0 {
+        f.grip.thrown = 0.0
+        if f.grip.ctrl || st.n == 1 { return [click_on(id, false), (core.ACT_LET_GO, 0, false)] }
+        if !p.gives { return [click_on(id, false), (core.ACT_LET_GO, 0, true), click_on(id, false)] }
+    }
+    if f.click {
+        let twice = f.grip.last == id && f.grip.last_t < 0.32
+        f.grip.last = id
+        f.grip.last_t = 0.0
+        if f.grip.shift { return if st.n > 0 { [(core.ACT_SWIFT, id.to_u32(), false)] } else { [] } }
+        if worn { return [click_on(id, false)] }
+        if twice && hand.n > 0 { return [(core.ACT_GATHER, 0, false)] }
+        if hand.n > 1 && !p.gives && takes(st, hand) { f.grip.paint = [id]; f.grip.single = false; return [] }
+        if hand.n == 0 && st.n > 0 { f.grip.lifted = .Some(id) }
+        return [click_on(id, false)]
+    }
+    if f.alt {
+        // Two worn things of a kind are mended into one; anything else puts down a single one.
+        if hand.n > 0 && !worn && !p.gives && takes(st, hand) && !(st.wear > 0 && hand.wear > 0) { f.grip.paint = [id]; f.grip.single = true; return [] }
+        return [click_on(id, true)]
+    }
+    []
+}
+
+/// Whether a place can be shared into together with those already drawn over: the same side, and for
+/// what is open within three rows of eight, which is what one request can say.
+fn shares_with(all: Vec<u64>, id: u64) -> bool {
+    if (id < 32) != (all[0] < 32) || (id >= OPEN_AT) != (all[0] >= OPEN_AT) { return false }
+    if id < 32 { return true }
+    let low = id
+    let high = id
+    for k in all { if k < low { low = k }; if k > high { high = k } }
+    high - OPEN_AT < (low - OPEN_AT) / 8 * 8 + 24
+}
+
+fn spread_of(all: Vec<u64>, single: bool) -> (u8, u32, bool) {
+    let mask: u32 = 0
+    if all[0] < 32 { for k in all { mask |= 1u32 << k.to_u32() }; return (core.ACT_SPREAD, mask, single) }
+    let low = all[0]
+    for k in all { if k < low { low = k } }
+    let row = (low - OPEN_AT) / 8
+    for k in all { mask |= 1u32 << (k - OPEN_AT - row * 8).to_u32() }
+    (core.ACT_SPREAD_IN, mask | (row.to_u32() << 24), single)
+}
+
+// ---- stacks in the air ----
+
+/// Everything in sight, to compare after something moved.
+fn ledger(c: core.Client) -> Vec<(u64, core.Stack)> {
+    let out: Vec<(u64, core.Stack)> = []
+    for i in 0..32u64 { out.push((i, c.g.p.bag[i])) }
+    for i in 0..4u64 { out.push((WORN_AT + i, c.g.p.worn[i])) }
+    if c.panel is .Some(p) { for i in 0..p.slots.len() { out.push((OPEN_AT + i, p.slots[i])) } }
+    out
+}
+
+/// Sends pictures from the places that have less than before to those that have more. What came from
+/// nowhere in sight, such as something just made, comes from `x`, `y`.
+fn Clutch.fly(mut q: Clutch, was: Vec<(u64, core.Stack)>, now: Vec<(u64, core.Stack)>, x: f32, y: f32) {
+    if q.still || was.len() != now.len() { return }
+    let less: Vec<(u64, core.Stack)> = []
+    let more: Vec<(u64, core.Stack)> = []
+    for i in 0..was.len() {
+        let a = was[i].1
+        let b = now[i].1
+        let same = a.item == b.item && a.brand == b.brand
+        if a.n > 0 && (!same || b.n < a.n) { let s = a; s.n = if same { a.n - b.n } else { a.n }; less.push((was[i].0, s)) }
+        if b.n > 0 && (!same || a.n < b.n) { let s = b; s.n = if same { b.n - a.n } else { b.n }; more.push((now[i].0, s)) }
+    }
+    for (to, s) in more {
+        if q.flights.len() >= 40 { return }
+        let .Some(b) = q.places.find({ p => p.id == to }) else { continue }
+        let from = (x, y)
+        let left = s.n
+        for k in 0..less.len() {
+            if less[k].1.item != s.item || less[k].1.n == 0 { continue }
+            if q.places.find({ p => p.id == less[k].0 }) is .Some(a) { from = (a.x + a.z * 0.5, a.y + a.z * 0.5) }
+            let n = if less[k].1.n < left { less[k].1.n } else { left }
+            less[k].1.n -= n
+            left -= n
+            if left == 0 { break }
+        }
+        let (tx, ty) = (b.x + b.z * 0.5, b.y + b.z * 0.5)
+        if (tx - from.0).abs() + (ty - from.1).abs() < 4.0 { continue }
+        q.flights.push(Flight { s, to, x0: from.0, y0: from.1, x1: tx, y1: ty, z: b.z, t: -1.0 })
+    }
+}
+
+/// Moves and draws what is in the air, and the stack in the hand.
+fn Face.carry(mut f: Face, mut u: Ui, c: core.Client) {
+    // A finger that lifted left the stack where it was.
+    if f.mx < -999.0 && f.grip.hx >= 0.0 { f.mx = f.grip.hx; f.my = f.grip.hy }
+    let dt = f.grip.dt
+    let fast = 1.0 / 0.15
+    let kept: Vec<Flight> = []
+    for i in 0..f.grip.landed.len() { f.grip.landed[i].1 += dt }
+    f.grip.landed.retain { q => q.1 < 0.16 }
+    for one in f.grip.flights.clone() {
+        let q = one
+        // The places of this frame were drawn before it set off, with the stack still in the old one.
+        if q.t < 0.0 { q.t = 0.0; kept.push(q); continue }
+        q.t = std.f32.min(q.t + dt * fast, 1.0)
+        // Quick off the mark, gentle in landing, on a slight arc.
+        let k = 1.0 - (1.0 - q.t) * (1.0 - q.t) * (1.0 - q.t)
+        let x = q.x0 + (q.x1 - q.x0) * k
+        let y = q.y0 + (q.y1 - q.y0) * k - (k * 3.1416).sin() * std.f32.min((q.x1 - q.x0).abs() * 0.08, 18.0 * u.s)
+        u.icon(c.g.r, q.s.item, x, y, q.z * 0.36)
+        if q.t >= 1.0 { f.grip.landed.push((q.to, 0.0)) } else { kept.push(q) }
+    }
+    f.grip.flights = move kept
+    let hand = c.g.p.carried
+    if hand.n == 0 { f.grip.hx = -1.0; f.grip.lift = 0.0; f.grip.sway = 0.0; return }
+    let z = WELL_Z * u.s
+    if f.grip.hx < 0.0 || f.grip.still { f.grip.hx = f.mx; f.grip.hy = f.my }
+    // Ninety-nine blocks follow less readily than one splinter.
+    let light = 46.0 - 20.0 * core.clampf(hand.n.to_f32() / c.g.r.most(hand.item).to_f32(), 0.0, 1.0)
+    let k = 1.0 - (0.0 - light * dt).exp()
+    f.grip.hx += (f.mx - f.grip.hx) * k
+    f.grip.hy += (f.my - f.grip.hy) * k
+    f.grip.lift += (1.0 - f.grip.lift) * (1.0 - (0.0 - 22.0 * dt).exp())
+    let lean = core.clampf((f.grip.hx - f.mx) / z * 0.9, -0.5, 0.5)
+    f.grip.sway += (lean - f.grip.sway) * (1.0 - (0.0 - 16.0 * dt).exp())
+    if f.grip.still { f.grip.sway = 0.0; f.grip.lift = 1.0 }
+    let n = hand
+    // While it is being shared out, the hand shows what will be left in it.
+    if f.grip.paint.len() > 0 { let out = (if f.grip.single { 1u32 } else { share_of(hand.n, f.grip.paint.len()) }) * f.grip.paint.len().to_u32(); n.n = if hand.n > out { hand.n - out } else { 0 } }
+    let up = 7.0 * u.s * f.grip.lift
+    u.glow(f.grip.hx - z * 0.24, f.grip.hy + z * 0.2 + up, z * 0.48, z * 0.16, z * 0.18, 0x000000, 0.45)
+    let from = u.v.len()
+    // Held from above, so the pointer never hides the picture.
+    if n.n > 0 { u.wares(c.g.r, f.grip.hx - z * 0.5, f.grip.hy - z * 0.5 - up, z, n, 1.12) } else { u.wares(c.g.r, f.grip.hx - z * 0.5, f.grip.hy - z * 0.5 - up, z, core.Stack { item: hand.item, n: 1, wear: hand.wear, brand: hand.brand }, 1.12); u.dim_since(from, 0.4) }
+    u.lean_since(from, f.grip.hy - z * 0.5, 0.0 - f.grip.sway)
+}
+
+fn some_coal(n: u32) -> core.Stack { core.Stack { item: core.COAL, n } }
+
+test "a stack that moves flies, and one that was made comes from where it was made" {
+    let q = Clutch {}
+    q.places = [Hollow { id: 0, x: 0.0, y: 0.0, z: 10.0 }, Hollow { id: 1, x: 100.0, y: 0.0, z: 10.0 }]
+    q.fly([(0, some_coal(9)), (1, some_coal(0))], [(0, some_coal(4)), (1, some_coal(5))], 50.0, 90.0)
+    assert q.flights.len() == 1 && q.flights[0].x0 == 5.0 && q.flights[0].to == 1 && q.flights[0].s.n == 5 && q.coming(1) == 5
+    q.flights.clear()
+    q.fly([(0, some_coal(9)), (1, some_coal(0))], [(0, some_coal(9)), (1, some_coal(3))], 50.0, 90.0)
+    assert q.flights.len() == 1 && q.flights[0].x0 == 50.0 && q.flights[0].y0 == 90.0
+    q.flights.clear()
+    q.still = true
+    q.fly([(0, some_coal(9)), (1, some_coal(0))], [(0, some_coal(9)), (1, some_coal(3))], 50.0, 90.0)
+    assert q.flights.len() == 0
+}
+
+test "what is drawn over becomes one request, for the satchel or for three rows of a chest" {
+    assert spread_of([0, 3, 9], false) == (core.ACT_SPREAD, 0b1000001001, false)
+    assert spread_of([OPEN_AT + 17, OPEN_AT + 26], true) == (core.ACT_SPREAD_IN, (2u32 << 24) | 0b10000000010, true)
+    assert shares_with([OPEN_AT + 17], OPEN_AT + 26) && !shares_with([OPEN_AT + 1], OPEN_AT + 26) && !shares_with([3], OPEN_AT)
+}
+
+test "the arrows go to the next place, not to one far aside" {
+    let q = Clutch {}
+    for y in 0..3u32 { for x in 0..8u32 { q.perch(x.to_f32() * 60.0, y.to_f32() * 60.0, 50.0, 50.0) } }
+    assert q.nearest(25.0, 25.0, 1.0, 0.0) == .Some((85.0, 25.0))
+    assert q.nearest(25.0, 25.0, 0.0, 1.0) == .Some((25.0, 85.0))
+    assert q.nearest(25.0, 25.0, -1.0, 0.0).is_none()
+}

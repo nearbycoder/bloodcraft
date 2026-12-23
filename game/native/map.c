@@ -1,10 +1,8 @@
 // The map's share of the shim: one array texture of tiles, the quads that show them, and pictures
 // for the gallery. It keeps its own buffers so the interface can change its vertex layout freely.
-#define GL_GLEXT_PROTOTYPES
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
 #include <stdint.h>
+#include "gl.h"
 
 extern const int32_t hg_at_tiles, hg_at_pic; // the list of units is in gfx.c
 

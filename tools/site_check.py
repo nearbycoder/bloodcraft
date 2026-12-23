@@ -21,62 +21,24 @@ def bad(where, what):
 
 
 # Downloads: one file says what exists, and the pages carry it, so that they work without a script.
-# Files for one kind of computer stand together, best first: the first that is ready is the button, the rest are links.
-KINDS = {"AppImage": "AppImage", "gz": "as a .tar.gz", "dmg": "disk image", "exe": "installer", "zip": "as a .zip"}
-STEPS = {
-    "AppImage": "<li>Download it.</li>\n<li>Allow it to run: in your file manager, under Properties, or with <code>chmod +x {a}</code>.</li>\n<li>Double-click it.</li>",
-    "gz": "<li>Unpack it anywhere: <code>tar xf {a}</code></li>\n<li>Start it: <code>{dir}/Bloodcraft</code></li>",
-    "dmg": "<li>Open it and drag Bloodcraft to Applications.</li>\n<li>Start it from there.</li>",
-    "exe": "<li>Run it and follow it through.</li>\n<li>Start Bloodcraft from the Start menu.</li>",
-    "zip": "<li>Unpack it anywhere.</li>\n<li>Start <code>Bloodcraft.exe</code>.</li>",
-}
-
-
-def machines(d):
-    """[(first entry, the files that are ready)], one for each kind of computer, in the order of the list."""
-    out = {}
-    for f in d["files"]:
-        out.setdefault((f["os"], f["cpu"]), (f, []))[1].extend([f] if f["ready"] else [])
-    return list(out.values())
-
-
-def kind(f):
-    return f["asset"].rsplit(".", 1)[1]
-
-
 def rows(d):
     out = []
-    for f, ready in machines(d):
-        go = '<span class="wait">Not yet</span>'
-        if ready:
-            go = f'<a class="act" href="{d["from"]}{ready[0]["asset"]}">Download</a>' + "".join(f' <a class="or" href="{d["from"]}{g["asset"]}">or {KINDS[kind(g)]}</a>' for g in ready[1:])
-        out.append(f'<li data-os="{f["os"]}" data-cpu="{f["cpu"]}"><h3>{html.escape(f["name"])}</h3><p class="quiet">{html.escape(f["for"])}</p>{go}</li>')
-    return "\n".join(out) + "\n"
-
-
-def steps(d):
-    """How to start each kind of file somebody can have, one list for each."""
-    out, seen = [], set()
-    for f, ready in machines(d):
-        for g in ready[:1]:
-            if (g["os"], kind(g)) in seen:
-                continue
-            seen.add((g["os"], kind(g)))
-            name = {"linux": "Linux", "macos": "macOS", "windows": "Windows"}[g["os"]]
-            out.append(f"<h3>First steps on {name}</h3>\n<ol>\n" + STEPS[kind(g)].format(a=g["asset"], dir=g["asset"].removesuffix(".tar.gz")) + "\n</ol>")
+    for f in d["files"]:
+        go = f'<a class="act" href="{d["from"]}{f["asset"]}">Download</a>' if f["ready"] else '<span class="wait">Not yet</span>'
+        out.append(f'<li data-os="{f["os"]}" data-cpu="{f["cpu"]}"><div><h3>{html.escape(f["name"])}</h3><p class="quiet">{html.escape(f["for"])}</p></div>{go}</li>')
     return "\n".join(out) + "\n"
 
 
 def button(d):
-    for f, ready in machines(d):
-        if ready:
-            return f'<a class="act" href="{d["from"]}{ready[0]["asset"]}">Download for {html.escape(f["name"])}</a>\n'
-    return f'<a class="act" href="{REPO}">See the source</a>\n'
+    ready = [f for f in d["files"] if f["ready"]]
+    if not ready:
+        return f'<a class="act" href="{REPO}">See the source</a>\n'
+    return f'<a class="act" href="{d["from"]}{ready[0]["asset"]}">Download for {html.escape(ready[0]["name"])}</a>\n'
 
 
 def downloads(write):
     d = json.loads((SITE / "downloads.json").read_text())
-    want = {"list": rows(d), "button": button(d), "steps": steps(d)}
+    want = {"list": rows(d), "button": button(d)}
     for p in SITE.rglob("*.html"):
         s = p.read_text()
         t = MARK.sub(lambda m: m[1] + want[m[2]] + m[4], s)
@@ -88,12 +50,6 @@ def downloads(write):
                 bad(p.relative_to(SITE), "its downloads differ from downloads.json; run tools/site_check.py --write")
     ok = {d["from"] + f["asset"] for f in d["files"] if f["ready"]} | {d["from"] + d["sums"]}
     return ok
-
-
-def spread(film):
-    """/clip/open-{day,night}{,-tall} is four films, each there twice, as .webm and .mp4. See films in site.js."""
-    m = re.search(r"\{([^}]*)\}", film)
-    return [u for w in m[1].split(",") for u in spread(film[:m.start()] + w + film[m.end():])] if m else [film] * bool(film)
 
 
 class Page(HTMLParser):
@@ -129,8 +85,6 @@ class Page(HTMLParser):
         for k in ("href", "src", "poster", "data-large"):
             if a.get(k):
                 self.links.append((a[k], where, tag))
-        for u in spread(a.get("data-film") or ""):
-            self.links += [(f"{u}.webm", where, tag), (f"{u}.mp4", where, tag)]
         for part in (a.get("srcset") or "").split(","):
             if part.strip():
                 self.links.append((part.split()[0], where, tag))
@@ -226,15 +180,6 @@ def main():
     if f"Sitemap: {HOME}/sitemap.xml" not in (SITE / "robots.txt").read_text():
         bad("robots.txt", "doesn't name the sitemap")
 
-    # The living piece of a world (site/live) fetches its own pictures: as many sheets as its list fills, and one for browsers that can't show it.
-    if (SITE / "live/pictures.json").exists():
-        p = json.loads((SITE / "live/pictures.json").read_text())
-        mine = {SITE / "live/still.webp", *(SITE / f"live/sheet-{i}.webp" for i in range(-(-len(p["tone"]) // p["tiles"])))}
-        used |= mine
-        for f in mine:
-            if not f.exists():
-                bad(f.relative_to(SITE), "is missing")
-
     total = 0
     for f in SITE.rglob("*"):
         if f.is_symlink():
@@ -246,8 +191,8 @@ def main():
             bad(f.relative_to(SITE), "has a home folder or an address in it")
         if f.suffix in (".avif", ".webp", ".jpg", ".png", ".svg", ".mp4", ".webm", ".m4a", ".ogg") and f not in used:
             bad(f.relative_to(SITE), "no page uses it")
-    if total > 60e6:
-        bad("site", f"{total / 1e6:.1f} MB is more than the 60 we allow")
+    if total > 25e6:
+        bad("site", f"{total / 1e6:.1f} MB is more than the 25 we allow")
 
     for w in wrong:
         print(w)

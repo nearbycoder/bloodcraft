@@ -1,8 +1,5 @@
 // The interface's share of the shim: the type atlas, clipping, the clipboard and game controllers.
-#define GL_GLEXT_PROTOTYPES
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
 #include <fcntl.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -10,6 +7,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
+#include "gl.h"
 
 extern const int32_t hg_at_type; // the list of units is in gfx.c
 
@@ -37,27 +35,6 @@ int32_t hs_keep(const uint8_t *p, size_t pn, const uint8_t *d, size_t n) {
   size_t k = 0; while (k < n) { ssize_t r = write(f, d + k, n - k); if (r <= 0) break; k += (size_t)r; }
   int ok = k == n; if (close(f)) ok = 0; if (ok && !rename(b, a)) return 1; unlink(b); return 0;
 }
-void hs_full(int32_t on) { int n; SDL_Window **w = SDL_GetWindows(&n); if (w && n) SDL_SetWindowFullscreen(w[0], on != 0); SDL_free(w); }
+void hs_full(int32_t on) { if (PHONE) return; int n; SDL_Window **w = SDL_GetWindows(&n); if (w && n) SDL_SetWindowFullscreen(w[0], on != 0); SDL_free(w); }
 
-/* A controller, if one is plugged in: both sticks, both triggers, and the buttons as bits. */
-static SDL_Gamepad *stick;
-static int look_again;
-int32_t hs_pad(float *m, size_t n) {
-  if (n < 8) return 0;
-  if (stick && !SDL_GamepadConnected(stick)) { SDL_CloseGamepad(stick); stick = 0; }
-  if (!stick) {
-    if (look_again-- > 0) return 0;
-    look_again = 90;
-    if (!SDL_WasInit(SDL_INIT_GAMEPAD) && !SDL_InitSubSystem(SDL_INIT_GAMEPAD)) { look_again = 1 << 30; return 0; }
-    int k = 0; SDL_JoystickID *ids = SDL_GetGamepads(&k);
-    if (ids && k > 0) stick = SDL_OpenGamepad(ids[0]);
-    SDL_free(ids);
-    if (!stick) return 0;
-  }
-  for (int i = 0; i < 6; i++) m[i] = SDL_GetGamepadAxis(stick, (SDL_GamepadAxis)i) / 32767.0f;
-  uint32_t b = 0;
-  for (int i = 0; i < 15; i++) if (SDL_GetGamepadButton(stick, (SDL_GamepadButton)i)) b |= 1u << i;
-  m[6] = (float)b;
-  return 1;
-}
 void hs_warp(float x, float y) { SDL_Window *win = SDL_GL_GetCurrentWindow(); if (!win) return; float d = SDL_GetWindowPixelDensity(win); if (d > 0) SDL_WarpMouseInWindow(win, x / d, y / d); }

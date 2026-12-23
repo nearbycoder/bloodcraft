@@ -1,0 +1,154 @@
+/// Moving things about from far away: every click shows at once, and once the line is quiet both
+/// ends agree and nothing was made or lost.
+namespace core
+
+/// Coal in the world, wherever it lies. `held` is what players and boxes have, drops included.
+fn coal_about(g: Game) -> u32 {
+    let n: u32 = 0
+    for q in g.seats { for s in q.p.bag { if s.n > 0 && s.item == COAL { n += s.n } }; if q.p.carried.n > 0 && q.p.carried.item == COAL { n += q.p.carried.n } }
+    for u in g.f.units { for s in u.slots { if s.n > 0 && s.item == COAL { n += s.n } } }
+    for d in g.drops { if d.s.item == COAL { n += d.s.n } }
+    n
+}
+
+/// A far player with a chest open and some coal on them. Returns where the chest stands.
+fn far_chest(mut n: Sim, box: str) -> (i32, i32, i32) {
+    let p = n.s.g.seats[0].p.body.p
+    let at = (p.x.floor().to_i32() + 2, p.y.floor().to_i32(), p.z.floor().to_i32())
+    if box == "crate" { for l in ["defblock crate", "defmachine crate in=8"] { assert n.s.command(0, l).starts_with("ok") } }
+    assert n.s.command(0, "set ${at.0} ${at.1} ${at.2} $box").starts_with("ok")
+    assert n.s.command(0, "give coal 130").starts_with("ok")
+    n.run(60)
+    n.s.g.seats[0].p.open = .Some(at)
+    n.run(40)
+    assert n.all[0].c.panel.is_some()
+    at
+}
+
+fn same_box(n: Sim, at: (i32, i32, i32)) -> bool {
+    let .Some(u) = n.s.g.unit_at(at.0, at.1, at.2) else { return false }
+    let .Some(p) = n.all[0].c.panel else { return false }
+    for k in 0..p.slots.len() { let a = n.s.g.f.units[u].slots[k]; let b = p.slots[k]; if a.n != b.n || (a.n > 0 && a != b) { return false } }
+    true
+}
+
+fn first_place(c: Client) -> u32 { if c.panel is .Some(p) { p.slots[0].n } else { 0 } }
+
+test "at 150 ms a stack goes into a chest and out again at once, with no step back" {
+    let n = far_player(FAR, .Survival)
+    let at = far_chest(mut n, "crate")
+    let slot = n.all[0].c.g.p.bag.find_index({ s => s.n == 99 }) ?? 0
+    n.all[0].c.act(ACT_SWIFT, slot.to_u32(), false)
+    // Before a single byte could have come back.
+    assert first_place(n.all[0].c) == 99 && n.all[0].c.g.p.bag[slot].n == 0
+    for _k in 0..60u32 { n.step(); assert first_place(n.all[0].c) == 99 && n.all[0].c.g.p.bag[slot].n == 0 }
+    n.all[0].c.act(ACT_SWIFT, 200, false)
+    assert first_place(n.all[0].c) == 0
+    for _k in 0..60u32 { n.step(); assert first_place(n.all[0].c) == 0 && n.all[0].c.g.count(COAL) == 130 }
+    assert same_bag(n, 0) && same_box(n, at) && n.all[0].c.guess.clicks.len() == 0
+}
+
+test "whatever is clicked at whatever pace, nothing is made or lost" (seed: u64) {
+    let q = Rng { s: seed.to_u32() + 5 }
+    let n = far_player(Road { delay: 0.05, jitter: 0.03 }, .Survival)
+    let at = far_chest(mut n, ["crate", "forge"][seed % 2])
+    assert coal_about(n.s.g) == 130
+    for _i in 0..120u32 {
+        let half = q.next() % 2 == 0
+        match q.next() % 12 {
+            0 | 1 | 2 => n.all[0].c.act(ACT_BAG, q.next() % 32, half),
+            3 | 4 => n.all[0].c.act(ACT_UNIT, q.next() % 24, half),
+            5 => n.all[0].c.act(ACT_SWIFT, if half { q.next() % 32 } else { 200 + q.next() % 24 }, false),
+            6 => n.all[0].c.act(ACT_ALIKE, q.next() % 2, false),
+            7 => n.all[0].c.act(ACT_EMPTY, 0, false),
+            8 => n.all[0].c.act(ACT_SPREAD, q.next(), half),
+            9 => n.all[0].c.act(ACT_SPREAD_IN, q.next() & 0xffffff, half),
+            10 => n.all[0].c.act(ACT_NUMBER, (if half { q.next() % 32 } else { 200 + q.next() % 24 }) * 8 + q.next() % 8, false),
+            _ => n.all[0].c.act([ACT_SORT, ACT_GATHER, ACT_LET_GO, ACT_UNDO][(q.next() % 4).to_u64()], q.next() % 2, half),
+        }
+        for _k in 0..q.next() % 6 { n.step() }
+    }
+    n.run(60)
+    assert same_bag(n, 0) && same_box(n, at) && n.all[0].c.guess.clicks.len() == 0
+    // A forge that was given nothing to make burns nothing, so all of it is still somewhere.
+    assert coal_about(n.s.g) == 130
+    n.all[0].c.act(ACT_CLOSE, 0, false)
+    n.run(40)
+    assert n.all[0].c.panel.is_none() && coal_about(n.s.g) == 130
+}
+
+test "what was put in a chest just before closing it doesn't jump back" {
+    let n = far_player(FAR, .Survival)
+    let _ = far_chest(mut n, "crate")
+    let slot = n.all[0].c.g.p.bag.find_index({ s => s.n == 99 }) ?? 0
+    n.all[0].c.act(ACT_SWIFT, slot.to_u32(), false)
+    n.all[0].c.act(ACT_CLOSE, 0, false)
+    for _k in 0..60u32 { n.step(); assert n.all[0].c.g.count(COAL) == 31 }
+    assert same_bag(n, 0)
+}
+
+test "making with the steps in between shows at once and agrees with the server" {
+    let n = far_player(FAR, .Survival)
+    assert n.s.command(0, "give ribwood 4").starts_with("ok") && n.s.command(0, "give bonestone 3").starts_with("ok")
+    n.run(40)
+    let pick = named(n.all[0].c.g, "bone_pick")
+    n.all[0].c.act(ACT_MAKE, pick.to_u32() | (1 << 16), true)
+    let item = n.all[0].c.g.r.recipes[pick].out.item
+    assert n.all[0].c.g.count(item) == 1
+    for _k in 0..60u32 { n.step(); assert n.all[0].c.g.count(item) == 1 }
+    assert same_bag(n, 0) && n.s.g.seats[0].p.bag.any({ s => s.n > 0 && s.item == item })
+}
+
+test "a full cart opens and the player stays" {
+    let n = far_player(Road { delay: 0.02 }, .Survival)
+    let p = n.s.g.seats[0].p.body.p
+    let _ = n.s.command(0, "give coal 130")
+    assert n.s.command(0, "defvehicle barrow drive=cart hold=12").starts_with("ok")
+    assert n.s.command(0, "park barrow ${p.x.floor().to_i32() + 2} ${p.y.floor().to_i32()} ${p.z.floor().to_i32()}").starts_with("ok")
+    n.run(20)
+    assert n.s.g.fleet.list.len() == 1
+    n.s.g.seats[0].p.open_ride = n.s.g.fleet.list[0].id
+    n.run(30)
+    assert n.all[0].c.joined && n.all[0].c.panel.is_some()
+    let slot = n.all[0].c.g.p.bag.find_index({ s => s.n == 99 }) ?? 0
+    n.all[0].c.act(ACT_SWIFT, slot.to_u32(), false)
+    n.run(30)
+    assert same_bag(n, 0) && n.s.g.fleet.list[0].hold.any({ s => s.n == 99 })
+}
+
+test "what is alike goes into the box, the belt stays, and it all comes back" {
+    let g = arena()
+    for l in ["defblock crate", "defmachine crate in=6", "set 4 42 4 crate"] { assert g.exec(l).starts_with("ok") }
+    g.tick_world(STEP)
+    g.p.open = .Some((4, 42, 4))
+    let _ = g.exec("put 4 42 4 coal 5")
+    g.p.bag[0] = Stack { item: COAL, n: 7 }
+    g.p.bag[9] = Stack { item: COAL, n: 97 }
+    g.p.bag[10] = Stack { item: BONESTONE, n: 3 }
+    assert g.satchel_act(ACT_ALIKE, 0, false)
+    assert g.p.bag[0].n == 7 && g.p.bag[9].n == 0 && g.p.bag[10].n == 3
+    assert g.satchel_act(ACT_ALIKE, 1, false)
+    assert g.p.bag[10].n == 0
+    assert g.satchel_act(ACT_EMPTY, 0, false)
+    assert g.count(COAL) == 109 && g.count(BONESTONE) == 3
+}
+
+test "a creature's bags open like any box, and stacks go in and out in one go" {
+    let n = far_player(Road { delay: 0.02 }, .Survival)
+    let p = n.s.g.seats[0].p.body.p
+    let _ = n.s.command(0, "give coal 40")
+    let id = kept(mut n.s.g, "hodder", v3(p.x + 1.5, p.y, p.z))
+    let k = n.s.g.pet_of(id) ?? 0
+    n.s.g.herd.pets[k].bag = Vec.filled<Stack>(HODDER_SLOTS, Stack {})
+    n.s.g.herd.pets[k].owner = ""
+    n.s.g.seats[0].p.open_ride = BAGS_OPEN | id
+    n.run(20)
+    assert n.all[0].c.joined && n.all[0].c.panel.is_some()
+    let slot = n.all[0].c.g.p.bag.find_index({ s => s.n == 40 }) ?? 0
+    n.all[0].c.act(ACT_SWIFT, slot.to_u32(), false)
+    n.run(20)
+    assert same_bag(n, 0) && n.s.g.herd.pets[k].bag.any({ s => s.item == COAL && s.n == 40 }) && n.s.g.seats[0].p.bag[slot].n == 0
+    n.all[0].c.act(ACT_EMPTY, 0, false)
+    n.run(20)
+    assert same_bag(n, 0) && n.all[0].c.g.count(COAL) == 40 && !n.s.g.herd.pets[k].bag.any({ s => s.n > 0 })
+}

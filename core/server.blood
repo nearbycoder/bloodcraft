@@ -37,13 +37,9 @@ pub struct Peer {
     /// Files it may still send for now.
     files_left: f32 = FILES_BURST
     pub goal: V3 = V3 {}
-    /// The box this player marked for companions to work in.
-    pub zone: Option<Zone> = .None
     token: str = ""
     /// The address it comes from, empty for this machine's own player.
     pub from: str = ""
-    /// What this connection was sealed with; empty for one inside this process.
-    pub bond: Vec<u8> = []
     /// The number its hello must sign.
     nonce: Vec<u8> = []
     /// What this player was called here before keys, for the host's own saves.
@@ -87,7 +83,6 @@ pub struct Peer {
     /// Here only to look so far, and whether it said so before its hello. See peek.blood.
     look: Peep = Peep {}
     shy: bool = false
-    guard: Guard = Guard {}
 }
 
 /// Work for the program around the server. `id` is whose place it is done from. `finish` takes the
@@ -95,15 +90,13 @@ pub struct Peer {
 pub struct Errand { pub id: u32, pub tag: u32 = 0, pub line: str, pub to: u32 = 0, pub ask: u32 = 0 }
 
 /// Who a player is between visits.
-pub struct Saved { pub token: str, pub name: str, pub p: Player, pub played: f32 = 0.0 }
+pub struct Saved { pub token: str, pub name: str, pub p: Player }
 
 pub struct Server {
     pub g: Game
     /// Answers kept for whoever loses their line, and when the first visitor came. See kept.blood.
     told: Vec<Kept> = []
     up_since: f64 = 0.0
-    /// Who used a power over others. See ledger.blood.
-    pub ledger: Ledger = Ledger {}
     pub peers: Vec<Peer>
     /// What the world is called, in menus and on the local network.
     pub title: str = "home"
@@ -140,20 +133,6 @@ pub struct Server {
     pub plots: Vec<Plot> = []
     plots_rev: u32 = 1
     said: Vec<Word> = []
-    /// Companions. See mates.blood.
-    pub crew: Vec<Mate> = []
-    crew_new: bool = false
-    /// Whether companions live by survival's rules.
-    pub crew_mortal: bool = false
-    pub asleep: Vec<MateAsleep> = []
-    tasks: u32 = 0
-    bygone: Vec<Bygone> = []
-    /// What companions remember, and what was made for whom, for the program around the server to keep.
-    pub notes: Vec<str> = []
-    pub notes_new: bool = false
-    pub made: Vec<str> = []
-    /// Companions back from a save, for the program around the server to give minds to.
-    pub woken: Vec<u32> = []
     pub shelf: Shelf = Shelf {}
     pub offers: Offers = Offers {}
     looks: Vec<Looked> = []
@@ -221,11 +200,17 @@ fn Server.unseat(mut s: Server, i: u64) {
     s.g.climb_off()
     s.g.sit(-1)
     let gone = s.g.seats.remove(seat.to_u64()) ?? Seat { id: 0, name: "", p: Player {} }
-    if s.peers[i].agent { let id = s.peers[i].id; s.crew.retain { c => c.id != id }; s.crew_new = true }
     s.g.say("${gone.name} left.")
     s.g.events.push("leave ${gone.name}")
     s.roster_new = true
-    if !s.peers[i].agent { let token = s.peers[i].token.clone(); let n = s.peers[i].guard.played; s.keep(token, gone.name, move gone.p, n) }
+    if !s.peers[i].agent { let token = s.peers[i].token.clone(); s.keep(token, gone.name, move gone.p) }
+}
+
+fn Server.keep(mut s: Server, token: str, name: str, move p: Player) {
+    s.vault.retain { v => v.token != token }
+    // Old visitors make room for new ones, or a stranger could fill the save file.
+    if s.vault.len() >= 500 { let _ = s.vault.remove(0) ?? Saved { token: "", name: "", p: Player {} } }
+    s.vault.push(Saved { token: token.clone(), name: name.clone(), p: move p })
 }
 
 pub fn hex_of(b: [u8]) -> str { let v: Vec<u8> = []; for x in b { v.push_hex(x.to_u64(), 2, .Lower) }; std.text.from_utf8_lossy(v) }
@@ -244,9 +229,7 @@ fn Server.add_seat(mut s: Server, i: u64, name: str, move p: Player) {
     let n = clean_name(name)
     let base = n.clone()
     let k: u32 = 2
-    let remote = s.peers[i].link >= 0
-    let token = s.peers[i].token.clone()
-    while s.name_taken(n, token, remote) { n = "$base$k"; k += 1 }
+    while s.g.seats.any({ q => q.name == n }) { n = "$base$k"; k += 1 }
     s.g.seats.push(Seat { id: s.peers[i].id, name: n.clone(), p: move p })
     s.peers[i].joined = true
     s.roster_new = true
@@ -276,13 +259,9 @@ pub fn Server.summon(mut s: Server, name: str, near: V3) -> u32 {
     p.flying = true
     p.body.p = near.add(v3(1.5, 1.0, 1.5))
     p.spawn = p.body.p
-    if s.crew_mortal { p.mode = .Survival; p.flying = false }
-    let at = p.body.p
+    s.peers[i].goal = p.body.p
     s.add_seat(i, name, move p)
-    let k = s.g.seats.len() - 1
-    s.g.seats[k].helper = true
-    let n = s.g.seats[k].name.clone()
-    s.enlist(id, n, at)
+    s.g.seats[s.g.seats.len() - 1].helper = true
     id
 }
 
@@ -304,9 +283,6 @@ fn Server.take_seat(mut s: Server, i: u64, token: str, name: str) -> bool {
     if s.peers[i].old_token.len() > 0 { let old = s.peers[i].old_token.clone(); s.adopt(old, token) }
     // Their old line may have ended this very moment, before anyone put their things away.
     for k in 0..s.peers.len() { if s.peers[k].gone && s.peers[k].joined && s.peers[k].token == token { s.unseat(k) } }
-    // An old line already given up, but not swept yet, still holds their seat, name and things.
-    let ghost = s.peers.find_index { q => q.joined && q.gone && q.token == token }
-    if ghost is .Some(k) { s.unseat(k) }
     let twin = s.peers.find_index { q => q.joined && !q.gone && q.token == token }
     if twin is .Some(k) {
         // Back after a drop the server hasn't noticed yet: the old connection makes way. One that is
@@ -318,9 +294,9 @@ fn Server.take_seat(mut s: Server, i: u64, token: str, name: str) -> bool {
     if s.peers[i].link >= 0 && s.crowd() >= s.most { s.bye(i, .Full, ""); return false }
     s.peers[i].token = token.clone()
     // Whoever's machine a world runs on owns it, and still does when it moves to a server.
-    if s.peers[i].link < 0 && s.role_of(token) != .Owner { s.take_over(token, clean_name(name)) }
+    if s.peers[i].link < 0 && s.role_of(token) != .Owner { s.set_role(token, clean_name(name), .Owner) }
     let at = s.vault.find_index { v => v.token == token }
-    let p: Player = if at is .Some(k) { let v = s.vault.remove(k) ?? Saved { token: "", name: "", p: Player {} }; s.peers[i].guard.played = v.played; v.p } else { s.newcomer() }
+    let p: Player = if at is .Some(k) { (s.vault.remove(k) ?? Saved { token: "", name: "", p: Player {} }).p } else { s.newcomer() }
     s.settle_veil(mut p)
     s.add_seat(i, name, move p)
     true
@@ -359,14 +335,11 @@ fn put_huds(mut b: Vec<u8>, h: Vec<Hud>) {
 /// Reads everything a client has sent.
 pub fn Server.receive(mut s: Server, i: u64) {
     let b = std.mem.take(mut s.peers[i].inb)
-    // The start of a frame that never ends is not a sign of life, and before hello or a look in nothing is: a byte now and then can't
-    // hold a place open.
-    if b.len() > s.peers[i].begun && (s.peers[i].joined || s.is_looking(i)) { s.peers[i].quiet = 0.0 }
+    // The start of a frame that never ends is not a sign of life.
+    if b.len() > s.peers[i].begun { s.peers[i].quiet = 0.0 }
     s.peers[i].begun = 0
     let at: u64 = 0
-    let spent: f32 = 0.0
-    let away = s.peers[i].link >= 0
-    while !s.peers[i].gone && !(away && (spent >= EFFORT || s.peers[i].out.len() > BACKLOG)) {
+    while !s.peers[i].gone {
         // Only a skin is ever this long, and only from someone who is in.
         match next_frame(b, at, if s.peers[i].joined { SKIN_PACK_MOST.to_u32() + 64 } else { 8192 }) {
             .Wait => break
@@ -374,7 +347,6 @@ pub fn Server.receive(mut s: Server, i: u64) {
             .Rest(to) => at = to
             .Got(from, to) => {
                 let r = std.bytes.Reader.new(b.view_of()[from + 1..to])
-                spent += effort_of(b[from])
                 if s.take_frame(i, b[from], mut r) is .None { s.drop_peer(i, "Bad data.") }
                 at = to
             }
@@ -415,7 +387,7 @@ fn Server.take_frame(mut s: Server, i: u64, kind: u8, mut r: std.bytes.Reader) -
             else if what == ACT_PICK { s.g.pick(a); if half && s.g.p.carried.n > 1 { s.g.p.carried.n = 1 } }
             else if what == ACT_CLOSE { s.g.stow(); s.g.p.open = .None; s.g.p.open_ride = 0 }
             else if what == ACT_ALIGHT { s.g.dismount() }
-            else if what == ACT_UNIT && s.g.p.open_ride != 0 { s.g.cargo_click(a.to_u64(), half) }
+            else if what == ACT_UNIT { s.g.lid_click(a.to_u64(), half) }
             else if what == ACT_BUTTON && s.g.p.open_ride != 0 { if s.g.fleet.find(s.g.p.open_ride) is .Some(i) { s.g.engine_press(i, a.to_u64()) } }
             else if what == ACT_TOSS { s.g.toss_held() }
             else if what == ACT_WORN { s.g.worn_click(a.to_u64(), half) }
@@ -423,9 +395,9 @@ fn Server.take_frame(mut s: Server, i: u64, kind: u8, mut r: std.bytes.Reader) -
             else if s.g.p.open is .Some((x, y, z)) {
                 if s.g.unit_at(x, y, z) is .Some(u) {
                     if what == ACT_FORGE { let _ = s.g.forge_order(u, a.to_u64()) }
+                    else if what == ACT_SMELT { let most = if a >> 16 < 99 { a >> 16 } else { 99 }; for _k in 0..most { if !s.g.forge_order(u, (a & 0xffff).to_u64()) { break } } }
                     else if what == ACT_STOKE { let _ = s.g.stoke(u) }
-                    else if what >= ACT_SIDE && what <= ACT_ORDER { s.g.unit_act(u, what, a, half) }
-                    else if what == ACT_UNIT { s.g.unit_click(u, a.to_u64(), half) }
+                    else if what >= ACT_SIDE && what <= ACT_FETCH { s.g.unit_act(u, what, a, half) }
                     else if what == ACT_BUTTON && s.g.machine_of(s.g.f.units[u].block) is .Some(m) {
                         if a.to_u64() < s.g.f.machines[m].buttons.len() { let who = s.g.actor(); s.g.events.push("press ${s.g.f.machines[m].buttons[a.to_u64()]} $x $y $z $who") }
                     }
@@ -477,18 +449,8 @@ pub fn Server.command(mut s: Server, id: u32, raw: str) -> str { s.run_line(s.sp
 
 /// Runs a line with one speaker's rights from another's place in the world.
 fn Server.run_line(mut s: Server, by: Speaker, id: u32, raw: str) -> str {
-    let whole = tidy(raw).trim().clone()
-    let line = (whole.strip_prefix("/") ?? whole).clone()
-    let out = s.carry_out(by, id, raw)
-    let a = words(line)
-    if a.len() > 0 { s.enter(by, a, line, power_of(a), out) }
-    out
-}
-
-fn Server.carry_out(mut s: Server, by: Speaker, id: u32, raw: str) -> str {
     // People used to other games start commands with a slash.
-    let whole = tidy(raw).trim().clone()
-    let line = (whole.strip_prefix("/") ?? whole).clone()
+    let line = raw.trim().strip_prefix("/") ?? raw.trim()
     if line.len() == 0 { return "ok" }
     if line.len() > 8000 && !line.starts_with("plugin file ") { return "error: that line is too long" }
     let a = words(line)
@@ -500,12 +462,9 @@ fn Server.carry_out(mut s: Server, by: Speaker, id: u32, raw: str) -> str {
     // Plain chat, and prompts for a companion, start with say or @.
     if s.exec_chat(by, id, a, line) is .Some(r) { return r }
     if c == "plot" { return s.exec_plot(by, id, a) }
-    if c.starts_with("@") || c == "make" { s.errands.push(Errand { id, line: line.clone() }); return "host" }
+    if c.starts_with("@") { s.errands.push(Errand { id, line: line.clone() }); return "host" }
     if s.exec_role(by, a) is .Some(r) { return r }
     if s.exec_access(by, id, a, line) is .Some(r) { return r }
-    if c == "companion" || c == "companions" { return s.crew_command(id, a) }
-    if c == "zone" { return s.exec_zone(id, a) }
-    if c == "region" || c == "flat" { return s.exec_survey(id, a) }
     if c == "who" { return "ok ${std.text.join([q.name.clone() for q in s.g.seats], " ")}" }
     if c == "skin" { return s.exec_skin(by, a, line) }
     if c == "sign" && !s.allows(by, .World) { return s.pen_sign(id, a) }
@@ -513,7 +472,7 @@ fn Server.carry_out(mut s: Server, by: Speaker, id: u32, raw: str) -> str {
     if c == "marker" { return s.exec_marker(a) }
     if c == "as" { return s.exec_as(by, a) }
     // Tools with no player of their own act from the first person's place in the world.
-    let seat = if id == 0 { s.lead() } else { s.seat(id) }
+    let seat = if id == 0 { if s.g.seats.len() > 0 { 0 } else { -1 } } else { s.seat(id) }
     s.g.sit(seat)
     let out = s.g.exec(line)
     s.g.sit(-1)
@@ -529,13 +488,33 @@ fn Server.exec_as(mut s: Server, by: Speaker, a: Vec<str>) -> str {
     if rest[0] == "as" { return "error: as NAME COMMAND, once" }
     let who = s.peers[i].id
     // This machine's tools are how a companion acts. They lend it their voice, not their rights.
-    // On another machine, the player it answers to does the same through their own game.
-    if s.peers[i].agent && (by.voice is .Console || (by.voice is .Player && s.answers_to(i, by.id))) { return s.act_as_agent(i, std.text.join(rest, " ")) }
+    if s.peers[i].agent && by.voice is .Console { return s.act_as_agent(i, std.text.join(rest, " ")) }
     if by.voice is .Player && who != by.id {
         if !s.above(by, s.peers[i].token, s.at_home(who)) || s.peers[i].agent { return "error: ${a[1]} stands as high as you do" }
     }
     if !(by.voice is .Console) && (rest[0] == "say" || rest[0].starts_with("@")) && who != by.id { return "error: nobody else can speak for ${a[1]}" }
     s.run_line(by, who, std.text.join(rest, " "))
+}
+
+/// A companion's command. Its body heads for whatever it is working on, so people can follow it.
+fn Server.act_as_agent(mut s: Server, i: u64, line: str) -> str {
+    let id = s.peers[i].id
+    let seat = s.seat(id)
+    if seat < 0 { return "error: the companion is gone" }
+    let a = words(line)
+    if a[0] == "say" { return s.command(id, line) }
+    let by = s.speaker(id)
+    // `~` means the person it works for, not its own drifting body.
+    let boss: i32 = 0
+    for k in 0..s.g.seats.len() { if s.g.seats[k].id != id { boss = k.to_i32(); break } }
+    let from: u64 = if a[0] == "spawn" { 2 } else { 1 }
+    s.g.sit(boss)
+    let spot: Option<V3> = if a.len() >= from + 3 { s.g.point(a, from) } else { .None }
+    s.g.sit(-1)
+    if spot is .Some(q) { s.peers[i].goal = q.add(v3(1.8, 2.6, 1.8)); s.g.sit(seat); s.g.act_out(DEED_USE); s.g.sit(-1) }
+    if a[0] == "come" { s.peers[i].goal = s.g.seats[boss.to_u64()].p.body.p.add(v3(1.8, 1.2, 1.8)); return "ok" }
+    let who = s.g.seats[boss.to_u64()].id
+    s.run_line(by, if who == id { 0 } else { who }, line)
 }
 
 /// One sixtieth of a second.
@@ -545,7 +524,7 @@ pub fn Server.step(mut s: Server) {
     s.g.sit(-1)
     for i in 0..s.peers.len() {
         let id = s.peers[i].id
-        if s.peers[i].agent { s.tend(i); continue }
+        if s.peers[i].agent { s.move_agent(i); continue }
         s.peers[i].quiet += STEP
         if s.peers[i].joined { s.peers[i].stay += STEP }
         if s.peers[i].link >= 0 && s.peers[i].quiet > (if s.peers[i].joined || s.is_looking(i) { 20.0 } else { 6.0 }) { s.drop_peer(i, "Timed out."); continue }
@@ -581,7 +560,6 @@ pub fn Server.step(mut s: Server) {
     at.append_copy(s.g.warm_points())
     s.load_ground(at)
     s.g.tick_world(STEP)
-    s.tick_guard()
     s.beat += 1
     // Twice a second for each, but not for all of them in the same step.
     { for i in 0..s.peers.len() { if (s.beat.to_u64() + i) % 30 == 0 && s.peers[i].joined && !s.peers[i].agent { s.g.sit(s.seat(s.peers[i].id)); s.g.tend_journal() } }; s.g.sit(-1) }
@@ -591,12 +569,8 @@ pub fn Server.step(mut s: Server) {
     s.tend_looks()
     s.push_answers()
     s.age_claim(STEP)
-    s.ledger.age(STEP)
     if s.beat % 60 == 0 { s.put_pings() }
     if s.beat % 60 == 0 { s.g.clear_signs() }
-    s.wake_crew()
-    if s.beat % 30 == 0 { s.tend_jobs(STEP * 30.0) }
-    if s.beat % 60 == 0 { s.g.grow_gifts(at) }
     if s.beat % 2 == 0 { s.keep_past(); s.publish() } else if s.g.changes.len() > 0 && s.g.defs_new.len() == 0 { s.publish_edits() }
 }
 
@@ -609,6 +583,19 @@ fn Server.publish_edits(mut s: Server) {
         put_blobs(mut b, edits, s.peers[i].holds)
         if b.len() > 0 { s.send(i, b) }
     }
+}
+
+fn Server.move_agent(mut s: Server, i: u64) {
+    let seat = s.seat(s.peers[i].id)
+    if seat < 0 { return }
+    let k = seat.to_u64()
+    let to = s.peers[i].goal.sub(s.g.seats[k].p.body.p)
+    let far = to.len()
+    s.g.seats[k].p.swing = clampf(s.g.seats[k].p.swing - STEP * 2.0, 0.0, 1.0)
+    if far < 0.15 { return }
+    let pace = clampf(far * 2.5, 1.0, 26.0) * STEP
+    s.g.seats[k].p.body.p = s.g.seats[k].p.body.p.add(to.mul(if pace >= far { 1.0 } else { pace / far }))
+    if far > 0.6 { s.g.seats[k].p.yaw = to.x.atan2(-to.z) }
 }
 
 /// Tells every client what changed since last time.
@@ -633,12 +620,10 @@ fn Server.publish(mut s: Server) {
         for q in s.g.seats { shared.push_u32_le(q.id); shared.push_u32_le(s.tint(q.id)); put_s(mut shared, q.name) }
         end(mut shared, at)
         s.roster_new = false
-        s.crew_new = true
     }
     if s.g.sky.changed { put_sky_frame(mut shared, s.g.sky); s.g.sky.changed = false }
     for q in s.g.signs_new { put_sign(mut shared, q) }
     s.g.signs_new.clear()
-    if s.crew_new && s.beat % 6 == 0 || s.beat % 12 == 0 && s.crew.any({ q => q.plans.len() > 0 }) { s.put_crew(mut shared); s.crew_new = false }
     let fx = std.mem.take(mut s.g.fx)
     let shows = std.mem.take(mut s.g.shows)
     let news = std.mem.take(mut s.g.f.news)

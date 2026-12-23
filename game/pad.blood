@@ -1,105 +1,245 @@
 /// A controller: what its sticks and buttons mean where the player is, told to input.blood as deeds.
-/// Playing, the sticks walk and look. In menus the pad and A move and choose. Where things are moved by
-/// hand, the left stick moves a pointer of its own; the mouse is never touched.
+/// Playing, every button does what the player gave it, by a press or by being held. On pages the buttons are
+/// fixed, as everywhere: A chooses, B goes back, the shoulders turn to the next tab.
+///
+/// native/pad.c reads it, pad_prefs.blood keeps what the player set, glyphs.blood draws its buttons.
 namespace game
 
 /// Where the player is, which decides what a button does.
-pub enum Hands { Playing, Choosing, Pointing }
+@derive(Copy, Eq) pub enum Hands {
+    Playing
+    /// A page of buttons and lists: the pad and the left stick go from one to the next.
+    Choosing
+    /// Places with things in them: the same, and the right stick moves a pointer freely.
+    Pointing
+    /// The map: a pointer that moves the land when it reaches the edge.
+    Roaming
+    /// The keyboard on the screen.
+    Writing
+}
 
-/// (deed, button) while playing.
-const PAD_BINDS: [(str, u32); 15] = [
-    ("jump", P_A), ("sink", P_B), ("alight", P_X), ("satchel", P_Y), ("sprint", P_LEFT_STICK), ("sight", P_RIGHT_STICK), ("map", P_BACK), ("pause", P_START),
-    ("toss", P_DOWN), ("journal", P_UP), ("mark", P_RIGHT), ("prev", P_LB), ("next", P_RB), ("use", P_LT), ("strike", P_RT),
-]
-/// What is printed on each, by its bit.
-const PAD_NAMES: [str; 18] = ["A", "B", "X", "Y", "View", "", "Menu", "Left stick", "Right stick", "LB", "RB", "Up", "Down", "Left", "Right", "", "LT", "RT"]
+/// The buttons in SDL's order, then the triggers, which count as buttons too.
+pub const PAD_MOST: u64 = 28
+pub const P_A: u64 = 0
+pub const P_B: u64 = 1
+pub const P_X: u64 = 2
+pub const P_Y: u64 = 3
+pub const P_VIEW: u64 = 4
+pub const P_GUIDE: u64 = 5
+pub const P_MENU: u64 = 6
+pub const P_L3: u64 = 7
+pub const P_R3: u64 = 8
+pub const P_LB: u64 = 9
+pub const P_RB: u64 = 10
+pub const P_UP: u64 = 11
+pub const P_DOWN: u64 = 12
+pub const P_LEFT: u64 = 13
+pub const P_RIGHT: u64 = 14
+pub const P_LT: u64 = 26
+pub const P_RT: u64 = 27
+
+/// Seconds until a button with two deeds means the second.
+const PAD_HOLD: f32 = 0.32
+/// How fast a stick pushed all the way turns the view, in radians a second, and how much faster it gets when it stays there.
+const PAD_YAW: f32 = 2.9
+const PAD_PITCH: f32 = 1.9
+const PAD_RUSH: f32 = 0.7
 
 pub struct Pad {
-    raw: [f32; 8] = [0.0; 8]
+    /// As hs_pad fills it: six axes, buttons low and high, SDL's type, how many, a number for which, its charge.
+    pub raw: [f32; 12] = [0.0; 12]
+    pub here: bool = false
+    /// Buttons down now, and in the last frame.
+    pub now: u32 = 0
     was: u32 = 0
+    /// Held since before this page opened: they mean nothing until let go.
+    spent: u32 = 0
+    /// How long each has been down.
+    age: [f32; 28] = [0.0; 28]
+    hands: Hands = .Playing
+    /// Sprinting or crouching goes on without the button.
+    runs: bool = false
+    ducks: bool = false
+    /// The direction the left stick points on a page, kept until it nearly comes to rest.
+    leans: u64 = 0
+    /// How long the view has been turning at full speed.
+    rush: f32 = 0.0
     /// Its own pointer. Below zero until it is first used.
     x: f32 = -1.0
     y: f32 = -1.0
+    who: f32 = 0.0
+    /// Until a held trigger scrolls another notch.
+    roll: f32 = 0.0
 }
 
-/// SDL's order: south east west north, back guide start, the sticks pressed, the shoulders, the four arrows.
-const P_A: u32 = 1
-const P_B: u32 = 2
-const P_X: u32 = 4
-const P_Y: u32 = 8
-const P_BACK: u32 = 16
-const P_START: u32 = 64
-const P_LEFT_STICK: u32 = 128
-const P_RIGHT_STICK: u32 = 256
-const P_LB: u32 = 512
-const P_RB: u32 = 1024
-const P_UP: u32 = 2048
-const P_DOWN: u32 = 4096
-const P_LEFT: u32 = 8192
-const P_RIGHT: u32 = 16384
-/// The triggers count as buttons too, once they are far enough down.
-const P_LT: u32 = 65536
-const P_RT: u32 = 131072
-const TRIGGER: f32 = 0.4
-
-/// What to show for a deed. Empty when it is on no button.
-pub fn pad_cap(name: str) -> str {
-    let want = match name { "confirm" => P_A, "close" => P_B, _ => 0u32 }
-    for (n, b) in PAD_BINDS { if n == name { want = b } }
-    for i in 0..18u64 { if want == 1u32 << i.to_u32() { return PAD_NAMES[i].clone() } }
-    ""
+/// What only the rest of the game knows.
+@derive(Copy) pub struct Plight {
+    /// A gate asks whether to travel.
+    pub asked: bool = false
+    /// The mason wand, or rails, are in hand.
+    pub wand: bool = false
+    pub rails: bool = false
+    /// How close the crosshair is to a creature, 0 to 1. See aid.blood.
+    pub near: f32 = 0.0
 }
 
-/// A stick at rest is never quite still. Beyond that, a small push is a fine one.
-fn push_of(v: f32) -> f32 { let a = core.clampf((v.abs() - 0.16) / 0.80, 0.0, 1.0); a * a * (if v < 0.0 { -1.0 } else { 1.0 }) }
+/// A stick's push without its dead middle and with its curve: the length runs from 0 to 1 and the direction is kept,
+/// so walking a slanted line stays slanted. `rim` is where the stick counts as all the way out.
+pub fn push_of(x: f32, y: f32, dead: f32, curve: f32) -> (f32, f32) {
+    let rim: f32 = 0.96
+    let far = (x * x + y * y).sqrt()
+    if far <= dead || far <= 0.0001 { return (0.0, 0.0) }
+    let k = core.clampf((far - dead) / std.f32.max(rim - dead, 0.05), 0.0, 1.0).pow(curve) / far
+    (core.clampf(x * k, -1.0, 1.0), core.clampf(y * k, -1.0, 1.0))
+}
+
+/// Whether a trigger counts as pressed: a little further to press it than to keep it, so a finger resting on the edge doesn't rattle.
+pub fn pulled(v: f32, at: f32, was: bool) -> bool { v > (if was { std.f32.max(at - 0.12, 0.04) } else { at }) }
 
 /// Reads the controller, if there is one, and says what it wants.
-pub fn Pad.poll(mut q: Pad, mut set: Settings, hands: Hands, m: [f32], dt: f32) needs { Win } {
-    if Win.pad(mut q.raw) == 0 { q.was = 0; return }
-    q.turn(mut set, hands, m, dt)
+pub fn Pad.poll(mut q: Pad, mut set: Settings, hands: Hands, plight: Plight, hidden: bool, m: [f32], dt: f32) needs { Win } {
+    let had = q.here
+    q.here = Win.pad(if hidden { 1 } else { 0 }, mut q.raw) != 0
+    set.deeds.here = q.here
+    set.deeds.raw = q.raw
+    if !q.here {
+        // Taken out in the middle of something: nothing stays pressed, and the hints go back to the keys.
+        if had { let raw = q.raw; q = Pad { raw, hands, who: q.who }; if set.deeds.device == .Pad { set.deeds.used(.Keys) } }
+        return
+    }
+    // Plugged in before anything else was touched: whoever starts the game from a sofa sees its buttons at once.
+    if !had && !set.deeds.begun { set.deeds.used(.Pad) }
+    if q.who != q.raw[10] { q.who = q.raw[10]; q.spent = 0; set.deeds.brand = brand_of(q.raw[8]) }
+    q.turn(mut set, hands, plight, m, dt)
 }
 
-fn Pad.turn(mut q: Pad, mut set: Settings, hands: Hands, m: [f32], dt: f32) {
-    let now = q.raw[6].to_u32() | (if q.raw[4] > TRIGGER { P_LT } else { 0 }) | (if q.raw[5] > TRIGGER { P_RT } else { 0 })
-    let fresh = now & ~q.was
-    q.was = now
-    let (lx, ly, rx, ry) = (push_of(q.raw[0]), push_of(q.raw[1]), push_of(q.raw[2]), push_of(q.raw[3]))
-    if fresh != 0 || lx.abs() + ly.abs() + rx.abs() + ry.abs() > 0.02 { set.deeds.used(.Pad) }
+/// Whether a button is down and wasn't pressed for something else.
+fn Pad.on(q: Pad, b: u64) -> bool { q.now & ~q.spent & (1u32 << b.to_u32()) != 0 }
+fn Pad.fresh(q: Pad, b: u64) -> bool { q.on(b) && q.was & (1u32 << b.to_u32()) == 0 }
+
+pub fn Pad.turn(mut q: Pad, mut set: Settings, hands: Hands, plight: Plight, m: [f32], dt: f32) {
+    q.was = q.now
+    let was = q.was
+    q.now = q.raw[6].to_u32() | (q.raw[7].to_u32() << 16)
+    if pulled(q.raw[4], set.pad.trigger, was & (1u32 << 26) != 0) { q.now |= 1u32 << 26 }
+    if pulled(q.raw[5], set.pad.trigger, was & (1u32 << 27) != 0) { q.now |= 1u32 << 27 }
+    q.spent = q.spent & q.now
+    if hands != q.hands { q.hands = hands; q.spent = q.now & was; q.leans = 0; q.rush = 0.0; q.x = -1.0; for i in 0..28u64 { q.age[i] = 0.0 }; if hands != .Playing { q.runs = false } }
+    let (ax, ay, bx, by) = if set.pad.swap { (q.raw[2], q.raw[3], q.raw[0], q.raw[1]) } else { (q.raw[0], q.raw[1], q.raw[2], q.raw[3]) }
+    let (lx, ly) = push_of(ax, ay, set.pad.dead_walk, 1.0)
+    let (rx, ry) = push_of(bx, by, set.pad.dead_look, set.pad.curve)
+    // The first press on a page only shows where the focus is. Nobody means to press what they can't see.
+    if set.deeds.device != .Pad && hands != .Playing { q.spent |= q.now & ~was }
+    if q.now & ~was != 0 || lx.abs() + ly.abs() + rx.abs() + ry.abs() > 0.02 { set.deeds.used(.Pad) }
     match hands {
-        .Playing => {
-            q.x = -1.0
-            let (side, fwd) = (full_of(q.raw[0]), -full_of(q.raw[1]))
-            set.deeds.stroll(side, fwd)
-            set.deeds.turn(rx * dt * 3.12 * set.sensitivity, -ry * dt * 2.16 * set.sensitivity * (if set.invert { -1.0 } else { 1.0 }))
-            for (name, bit) in PAD_BINDS { if now & bit != 0 { set.deeds.push(name, if bit == P_LT { q.raw[4] } else if bit == P_RT { q.raw[5] } else { 1.0 }) } }
-        }
+        .Playing => q.play(mut set, plight, lx, ly, rx, ry, dt)
         .Choosing => {
-            q.arrows(mut set.deeds, now, q.raw[0], q.raw[1])
-            if now & P_A != 0 { set.deeds.push("confirm", 1.0) }
-            if now & (P_B | P_START) != 0 { set.deeds.push("close", 1.0) }
-            if ry != 0.0 { set.deeds.scroll(-ry * dt * 14.0) }
+            q.step_by(mut set.deeds, lx, ly)
+            q.page(mut set.deeds, set.pad.crossed(set.deeds.brand))
+            if q.on(P_A) && !set.pad.crossed(set.deeds.brand) || q.on(P_B) && set.pad.crossed(set.deeds.brand) { set.deeds.push("confirm", 1.0) }
+            if q.on(P_X) { set.deeds.push("option", 1.0) }
+            if q.on(P_Y) { set.deeds.push("more", 1.0) }
+            if ry != 0.0 { set.deeds.scroll(-ry * dt * 16.0) }
+            if q.on(P_LT) { set.deeds.scroll(dt * 26.0) }
+            if q.on(P_RT) { set.deeds.scroll(-dt * 26.0) }
         }
         .Pointing => {
-            q.arrows(mut set.deeds, now, 0.0, 0.0)
-            if q.x < 0.0 { q.x = m[7] * 0.5; q.y = m[8] * 0.5 }
-            let fast = std.f32.max(m[8], 400.0) * 1.1 * dt
-            q.x = core.clampf(q.x + lx * fast, 0.0, m[7] - 1.0)
-            q.y = core.clampf(q.y + ly * fast, 0.0, m[8] - 1.0)
-            if set.deeds.device == .Pad { set.deeds.point(q.x, q.y) }
-            if now & P_Y != 0 { set.deeds.push("across", 1.0) }
-            if now & (P_A | P_Y) != 0 { set.deeds.push("strike", 1.0) }
-            if now & P_X != 0 { set.deeds.push("use", 1.0) }
-            if now & P_LB != 0 { set.deeds.push("prev", 1.0) }
-            if now & P_RB != 0 { set.deeds.push("next", 1.0) }
-            if now & (P_B | P_START) != 0 { set.deeds.push("close", 1.0) }
+            q.step_by(mut set.deeds, lx, ly)
+            q.page(mut set.deeds, set.pad.crossed(set.deeds.brand))
+            let crossed = set.pad.crossed(set.deeds.brand)
+            q.drift(mut set.deeds, m, rx, ry, 0.9, dt)
+            if q.on(if crossed { P_B } else { P_A }) { set.deeds.push("strike", 1.0) }
+            if q.on(P_X) { set.deeds.push("use", 1.0) }
+            if q.on(P_Y) { set.deeds.push("across", 1.0); set.deeds.push("strike", 1.0) }
+            if q.on(P_L3) { set.deeds.push("sort", 1.0) }
+            if q.on(P_R3) { set.deeds.push("tell", 1.0) }
+            if q.on(P_VIEW) { set.deeds.push("toss", 1.0) }
+            // Notches, as from a wheel: one at once, and more while a trigger is held.
+            let way: f32 = if q.on(P_LT) { 1.0 } else if q.on(P_RT) { -1.0 } else { 0.0 }
+            if way == 0.0 { q.roll = 0.0 } else { if q.roll <= 0.0 { set.deeds.scroll(way); q.roll += if q.fresh(P_LT) || q.fresh(P_RT) { 0.32 } else { 0.09 } }; q.roll -= dt }
+        }
+        .Writing => {
+            q.step_by(mut set.deeds, lx, ly)
+            q.page(mut set.deeds, set.pad.crossed(set.deeds.brand))
+            for (b, name) in [(if set.pad.crossed(set.deeds.brand) { P_B } else { P_A }, "confirm"), (P_X, "wipe"), (P_Y, "more"), (P_L3, "sort"), (P_LT, "option"), (P_MENU, "pause")] { if q.on(b) { set.deeds.push(name, 1.0) } }
+        }
+        .Roaming => {
+            q.page(mut set.deeds, set.pad.crossed(set.deeds.brand))
+            q.drift(mut set.deeds, m, lx, ly, 0.75, dt)
+            // The land follows the right stick, and the pointer where it meets the edge.
+            let edge = m[8] * 0.06
+            let px: f32 = if q.x <= edge { -lx.abs() } else if q.x >= m[7] - edge { lx.abs() } else { 0.0 }
+            let py: f32 = if q.y <= edge { -ly.abs() } else if q.y >= m[8] - edge { ly.abs() } else { 0.0 }
+            set.deeds.stroll(rx + px, -(ry + py))
+            if q.on(if set.pad.crossed(set.deeds.brand) { P_B } else { P_A }) { set.deeds.push("strike", 1.0) }
+            if q.on(P_X) { set.deeds.push("use", 1.0) }
+            if q.on(P_Y) { set.deeds.push("more", 1.0) }
+            if q.on(P_LT) { set.deeds.scroll(-dt * 9.0 * std.f32.max(q.raw[4], 0.2)) }
+            if q.on(P_RT) { set.deeds.scroll(dt * 9.0 * std.f32.max(q.raw[5], 0.2)) }
+            if q.on(P_VIEW) { set.deeds.push("map", 1.0) }
+            q.pad_only(mut set.deeds)
         }
     }
 }
 
-/// The game's own walk has one speed, until the wire carries more.
-fn full_of(v: f32) -> f32 { if v > 0.4 { 1.0 } else if v < -0.4 { -1.0 } else { 0.0 } }
+/// What holds on every page.
+fn Pad.page(mut q: Pad, mut to: Deeds, crossed: bool) {
+    if q.on(if crossed { P_A } else { P_B }) || q.on(P_MENU) && q.hands != .Writing { to.push("close", 1.0) }
+    if q.on(P_LB) { to.push("tab_prev", 1.0) }
+    if q.on(P_RB) { to.push("tab_next", 1.0) }
+}
 
-/// Up, down and to the sides, by the pad or a stick.
-fn Pad.arrows(mut q: Pad, mut to: Deeds, now: u32, x: f32, y: f32) {
-    if now & P_UP != 0 || y < -0.5 { to.push("to_up", 1.0) } else if now & P_DOWN != 0 || y > 0.5 { to.push("to_down", 1.0) } else if now & P_LEFT != 0 || x < -0.5 { to.push("to_left", 1.0) } else if now & P_RIGHT != 0 || x > 0.5 { to.push("to_right", 1.0) }
+fn Pad.pad_only(q: Pad, mut to: Deeds) { for (b, name) in [(P_UP, "to_up"), (P_DOWN, "to_down"), (P_LEFT, "to_left"), (P_RIGHT, "to_right")] { if q.on(b) { to.push(name, 1.0); return } } }
+
+/// Up, down and to the sides, by the pad or the left stick. A stick takes the way it leans most, and has to come back
+/// before it takes another, so a thumb that isn't quite straight doesn't wander.
+fn Pad.step_by(mut q: Pad, mut to: Deeds, x: f32, y: f32) {
+    let far = std.f32.max(x.abs(), y.abs())
+    if far < 0.30 { q.leans = 0 } else if far > 0.52 {
+        let want: u64 = if y.abs() > x.abs() * 1.15 { if y < 0.0 { 1 } else { 2 } } else if x.abs() > y.abs() * 1.15 { if x < 0.0 { 3 } else { 4 } } else { q.leans }
+        q.leans = want
+    }
+    if q.now & (15u32 << 11) != 0 { q.pad_only(mut to); return }
+    if q.leans > 0 { to.push(match q.leans { 1 => "to_up", 2 => "to_down", 3 => "to_left", _ => "to_right" }, 1.0) }
+}
+
+/// Moves the pointer of its own.
+fn Pad.drift(mut q: Pad, mut to: Deeds, m: [f32], x: f32, y: f32, pace: f32, dt: f32) {
+    if to.px >= 0.0 { q.x = to.px; q.y = to.py } else if q.x < 0.0 { q.x = m[7] * 0.5; q.y = m[8] * 0.5 }
+    let fast = std.f32.max(m[8], 400.0) * pace * dt
+    q.x = core.clampf(q.x + x * fast, 0.0, std.f32.max(m[7] - 1.0, 0.0))
+    q.y = core.clampf(q.y + y * fast, 0.0, std.f32.max(m[8] - 1.0, 0.0))
+    if to.device == .Pad { to.point(q.x, q.y) }
+}
+
+fn Pad.play(mut q: Pad, mut set: Settings, plight: Plight, lx: f32, ly: f32, rx: f32, ry: f32, dt: f32) {
+    let far = (lx * lx + ly * ly).sqrt()
+    set.deeds.stroll(lx, -ly)
+    // The view: quicker the longer a stick stays all the way out, slower across somebody to hit. It only ever turns while the stick is pushed.
+    let push = (rx * rx + ry * ry).sqrt()
+    q.rush = if push > 0.97 { std.f32.min(q.rush + dt * 2.2, 1.0) } else { std.f32.max(q.rush - dt * 6.0, 0.0) }
+    let fast = (1.0 + PAD_RUSH * q.rush) * (if set.pad.aid { 1.0 - 0.45 * core.clampf(plight.near, 0.0, 1.0) } else { 1.0 })
+    set.deeds.turn(rx * dt * PAD_YAW * set.pad.speed * fast, -ry * dt * PAD_PITCH * set.pad.speed * set.pad.tall * fast * (if set.pad.invert { -1.0 } else { 1.0 }))
+    if far < 0.35 { q.runs = false }
+    for i in 0..PAD_MOST {
+        let (tap, hold) = set.pad.on_button(i, plight)
+        let bit = 1u32 << i.to_u32()
+        let down = q.on(i)
+        let let_go = !down && q.was & bit != 0 && q.age[i] > 0.0
+        let long = q.age[i] >= PAD_HOLD
+        if down { q.age[i] += dt } else { q.age[i] = 0.0 }
+        if tap.len() == 0 && hold.len() == 0 { continue }
+        if hold.len() > 0 {
+            // Two on one button: which it is shows when it is let go, or held long enough.
+            if down && q.age[i] >= PAD_HOLD { q.does(mut set, hold, 1.0, !long) } else if let_go && !long && tap.len() > 0 { set.deeds.tap(tap) }
+        } else if down { q.does(mut set, tap, if i == P_LT { q.raw[4] } else if i == P_RT { q.raw[5] } else { 1.0 }, q.was & bit == 0) }
+    }
+    if q.runs { set.deeds.push("sprint", 1.0); if q.ducks { q.ducks = false } }
+    if q.ducks { set.deeds.push("sink", 1.0) }
+}
+
+fn Pad.does(mut q: Pad, mut set: Settings, deed: str, far: f32, fresh: bool) {
+    if deed == "sprint" && set.pad.keeps_run { if fresh { q.runs = !q.runs }; return }
+    if deed == "sink" && set.pad.keeps_duck { if fresh { q.ducks = !q.ducks }; return }
+    set.deeds.push(deed, std.f32.max(far, 0.01))
 }

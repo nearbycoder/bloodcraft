@@ -56,7 +56,7 @@ class Climb:
 
     def make(self, item, times=1):
         """Clicks the recipe in the open satchel."""
-        self.g.do("tap e; wait 0.25", f"on {item.replace('_', ' ')}", *["click left; wait 0.12"] * times, "tap escape; wait 0.15")
+        self.g.do("tap e; wait 0.25", f"on #recipe {item.replace('_', ' ')}", "click left; wait 0.15", "on Make one", *["click left; wait 0.12"] * times, "tap escape; wait 0.15")
 
     def get(self, p):
         return self.g.cmd("get %d %d %d" % p).split()[1]
@@ -117,9 +117,8 @@ class Climb:
             self.best()
             name = what.replace("_", " ")
             g.do("aim %f %f %f; wait 0.1; click right; wait 0.4" % (at[0][0] + .5, at[0][1] + .5, at[0][2] + .5),
-                 # Off the slots first: what the pointer rests on is named in a box that covers the list.
-                 f"point 0.5 0.95; tap /; type {name[:-1]}; wait 0.2; tap enter; wait 0.1", *[f"on {name}; click left; wait 0.3"] * times, *look,
-                 f"wait {5 + times * 5}", "point 0.5 0.95; wait 0.1; on #forge 4; click left; wait 0.2", self.spot(31), "tap escape; wait 0.2", limit=30 + times * 6)
+                 f"tap /; type {name[:-1]}; wait 0.2; tap enter; wait 0.1", f"on #recipe {name}; click left; wait 0.2; on Smelt one", *["click left; wait 0.3"] * times, *look,
+                 f"wait {5 + times * 5}", "on #forge 4; click left; wait 0.2", self.spot(31), "tap escape; wait 0.2", limit=30 + times * 6)
         self.clear(at[0])
         g.do(f"walk {at[0][0] + .5} {at[0][2] + .5} 1.5", limit=4)
         return self.has(item) > 0

@@ -1,0 +1,247 @@
+/// Everything there is, for worlds where it costs nothing: shelves, a search, what was used lately,
+/// favorites, and belts that can be kept and put on again. The list is made once for each shelf and
+/// search, so five thousand blocks scroll as easily as fifty.
+namespace game
+
+/// What outlasts a screen: favorites, the last things taken, and kept belts. By name, since numbers
+/// differ from world to world.
+@derive(std.Default) pub struct Attic {
+    pub loved: Vec<str> = []
+    pub recent: Vec<str> = []
+    pub belts: Vec<Vec<str>> = []
+    /// It should be written down.
+    pub fresh: bool = false
+    list: Vec<u32> = []
+    list_for: str = ""
+}
+
+const SHELVES: [str; 9] = ["All", "Yours", "Blocks", "Plants", "Works", "Tools", "Worn", "Food", "Goods"]
+const KEPT_BELTS: u64 = 4
+
+pub fn Attic.lines(q: Attic) -> str {
+    let out = "loved ${std.text.join(q.loved, " ")}\nrecent ${std.text.join(q.recent, " ")}\n"
+    for b in q.belts { out.push("belt ${std.text.join([if n.len() > 0 { n.clone() } else { "-" } for n in b], " ")}\n") }
+    out
+}
+
+pub fn Attic.read(t: str) -> Attic {
+    let q = Attic {}
+    for l in t.split("\n") {
+        let w = [v.clone() for v in l.trim().split(" ") if v.len() > 0]
+        if w.len() == 0 { continue }
+        let rest = [w[i].clone() for i in 1..w.len()]
+        if w[0] == "loved" { q.loved = move rest } else if w[0] == "recent" { rest.truncate(20); q.recent = move rest }
+        else if w[0] == "belt" && q.belts.len() < KEPT_BELTS { let b = [if v == "-" { "" } else { v.clone() } for v in rest]; while b.len() < 8 { b.push("") }; b.truncate(8); q.belts.push(move b) }
+    }
+    q
+}
+
+fn Attic.used(mut q: Attic, name: str) {
+    q.recent.retain { n => n != name }
+    let all: Vec<str> = []
+    all.push(name.clone())
+    for n in q.recent { all.push(n.clone()) }
+    q.recent = move all
+    q.recent.truncate(20)
+    q.fresh = true
+}
+
+fn Attic.love(mut q: Attic, name: str) {
+    let had = q.loved.contains(name)
+    q.loved.retain { n => n != name }
+    if !had { q.loved.push(name.clone()); if q.loved.len() > 60 { let _ = q.loved.remove(0) ?? "" } }
+    q.fresh = true
+    q.list_for = ""
+}
+
+/// Which of the shelves a thing is on: 1 blocks, 2 plants, 3 works, 4 tools, 5 worn, 6 food, 7 goods.
+fn on_shelf(g: core.Game, item: u32, tab: u64) -> bool {
+    if tab == 0 { return true }
+    if item < core.ITEM_BASE {
+        let b = g.r.blocks[item.to_u64()]
+        let works = !(b.role is .Plain) || g.machine_of(item).is_some()
+        let grows = b.shape is .Plant
+        return if tab == 1 { !works && !grows } else if tab == 2 { grows } else { tab == 3 && works && !grows }
+    }
+    let k = g.shelf_of(item)
+    match tab { 4 => k <= 3, 5 => k == 4, 6 => k == 5, 7 => k == 6, _ => false }
+}
+
+/// Every item and block there is, narrowed to a shelf and a search. What starts with the words asked
+/// for comes before what only holds them.
+fn stock(g: core.Game, tab: u64, find: str) -> Vec<u32> {
+    let want = small_letters(find.trim())
+    let out: Vec<u32> = []
+    let late: Vec<u32> = []
+    for i in 1..g.r.blocks.len() { let id = i.to_u32(); if !g.r.blocks[i].spare && on_shelf(g, id, tab) { shelve(id, g.r.blocks[i].name, want, mut out, mut late) } }
+    for i in 0..g.r.items.len() { let id = core.ITEM_BASE + i.to_u32(); if on_shelf(g, id, tab) { shelve(id, g.r.items[i].name, want, mut out, mut late) } }
+    out.append_copy(late)
+    out
+}
+
+fn shelve(id: u32, name: str, want: str, mut out: Vec<u32>, mut late: Vec<u32>) {
+    if want.len() == 0 { out.push(id); return }
+    let t = label(name)
+    if t.starts_with(want) { out.push(id) } else if t.contains(want) { late.push(id) }
+}
+
+fn catalogue(mut u: Ui, c: core.Client, mut f: Face, x: f32, y: f32, w: f32, h: f32) -> Vec<(u8, u32, bool)> {
+    let s = u.s
+    let q = u.look
+    let out: Vec<(u8, u32, bool)> = []
+    let at = f.grip.tab
+    if f.names(mut u, x, y, w, SHELVES, mut at) { f.grip.tab = at; f.browse.scroll = 0 }
+    let key = "${f.grip.tab} ${c.g.r.blocks.len()} ${c.g.r.items.len()} ${f.browse.query}"
+    if f.grip.attic.list_for != key {
+        f.grip.attic.list_for = key.clone()
+        f.grip.attic.list = if f.grip.tab == 1 {
+            let want = small_letters(f.browse.query.trim())
+            let mine: Vec<u32> = []
+            for n in f.grip.attic.loved { if c.g.r.find_item(n) is .Some(i) { if want.len() == 0 || label(n).contains(want) { mine.push(i) } } }
+            move mine
+        } else { stock(c.g, if f.grip.tab == 0 { 0 } else { f.grip.tab - 1 }, f.browse.query) }
+    }
+    let z = 45.0 * s
+    let step = 50.8 * s
+    let per: u64 = 9
+    let top = y + 30.0 * s
+    // What was used last stays in reach whatever shelf is open.
+    let late: Vec<u32> = []
+    for n in f.grip.attic.recent { if c.g.r.find_item(n) is .Some(i) { if late.len() < per { late.push(i) } } }
+    let kept = f.grip.attic.belts.len()
+    let belts_h = (if kept == 0 { 26.0 } else if kept < 3 { 48.0 } else { 76.0 }) * s
+    let late_h = if late.len() > 0 { 66.0 * s } else { 0.0 }
+    let rows = ((h - 30.0 * s - belts_h - late_h) / step).to_u64()
+    let n = f.grip.attic.list.len()
+    let lines = (n + per - 1) / per
+    let most = if lines > rows { lines - rows } else { 0 }
+    if f.browse.scroll > most { f.browse.scroll = most }
+    for k in 0..rows * per {
+        let i = k + f.browse.scroll * per
+        if i >= n { break }
+        let id = f.grip.attic.list[i]
+        let r = ware(mut u, c, mut f, id, x + (k % per).to_f32() * step, top + (k / per).to_f32() * step, z)
+        out.append_copy(r)
+    }
+    if n == 0 { let at = top + 12.0 * s; for l in u.wrap(if f.browse.query.len() > 0 { "Nothing is called that." } else { u.told_as("Hold ctrl and click anything to keep it here.") }, 9.6, w) { u.text(x + 4.0 * s, at, l, 9.6, q.faint, 1.0); at += 17.0 * s } }
+    if most > 0 { u.thumb(x + w + 6.0 * s, top, rows.to_f32() * step - 5.0 * s, f.browse.scroll.to_f32(), rows.to_f32(), lines.to_f32()) }
+    let low = y + h - belts_h - late_h + 4.0 * s
+    if late.len() > 0 {
+        u.text(x, low, "Used lately", 8.6, q.faint, 1.0)
+        for k in 0..late.len() { let r = ware(mut u, c, mut f, late[k], x + k.to_f32() * step, low + 13.0 * s, z); out.append_copy(r) }
+        low += late_h
+    }
+    out.append_copy(kept_belts(mut u, c, mut f, x, low, w))
+    // With something in hand, the shelves are where it goes to vanish.
+    if out.len() == 0 && (f.click || f.alt) && c.g.p.carried.n > 0 && hover(f, x, top, w, rows.to_f32() * step) { out.push((core.ACT_BIN, 0, false)) }
+    out
+}
+
+/// One thing on the shelves.
+fn ware(mut u: Ui, c: core.Client, mut f: Face, id: u32, x: f32, y: f32, z: f32) -> Vec<(u8, u32, bool)> {
+    let s = u.s
+    let on = hover(f, x, y, z, z)
+    let st = core.Stack { item: id, n: 1 }
+    f.grip.perch(x, y, z, z)
+    f.nook(mut u, x, y, z, true, on)
+    u.wares(c.g.r, x, y, z, st, if on { 1.06 } else { 1.0 })
+    let name = c.g.r.item_name(id)
+    u.mark("ware $name", x, y, z, z)
+    if f.grip.attic.loved.contains(name) { u.pin_mark(x + 8.0 * s, y + 8.0 * s, 4.0 * s, DARK.ring) }
+    if !on { return [] }
+    f.grip.tip = .Some(st)
+    let hand = c.g.p.carried
+    if f.click && f.grip.ctrl || f.grip.toss && u.hand == .Pad { f.grip.toss = false; f.grip.attic.love(name); return [] }
+    if (f.click || f.alt) && hand.n > 0 && hand.item != id { return [(core.ACT_BIN, 0, false)] }
+    if hand.n == 0 {
+        // Straight to a place on the belt by its number, or with shift to the first free one.
+        let to = if f.grip.number.is_some() { f.grip.number } else if f.click && f.grip.shift { ([i for i in 0..32u64]).find({ i => c.g.p.bag[i].n == 0 }) } else { Option<u64>.None }
+        if to is .Some(k) { f.grip.attic.used(name); return belt_acts(c, [(k, id)]) }
+        if f.click && f.grip.shift { return [] }
+    }
+    if f.click || f.alt { f.grip.attic.used(name); return [(core.ACT_PICK, id, f.alt)] }
+    []
+}
+
+/// What it takes to have these things in these places, whatever was there before.
+fn belt_acts(c: core.Client, all: Vec<(u64, u32)>) -> Vec<(u8, u32, bool)> {
+    let out: Vec<(u8, u32, bool)> = []
+    for (k, id) in all {
+        let had = c.g.p.bag[k]
+        if had.n > 0 { out.push((core.ACT_BAG, k.to_u32(), false)); out.push((core.ACT_BIN, 0, false)) }
+        if id == 0 { continue }
+        out.push((core.ACT_PICK, id, false))
+        out.push((core.ACT_BAG, k.to_u32(), false))
+    }
+    out
+}
+
+/// Belts put by for later. A click puts one on; the one worn now is kept with the button.
+fn kept_belts(mut u: Ui, c: core.Client, mut f: Face, x: f32, y: f32, w: f32) -> Vec<(u8, u32, bool)> {
+    let s = u.s
+    let q = u.look
+    let out: Vec<(u8, u32, bool)> = []
+    let n = f.grip.attic.belts.len()
+    u.text(x, y, if n == 0 { "Keep a belt to put on again later" } else { "Kept belts" }, 8.6, q.faint, 1.0)
+    let full = [i for i in 0..8u64].any({ i => c.g.p.bag[i].n > 0 })
+    if f.press(mut u, x + w - 108.0 * s, y - 7.0 * s, 108.0 * s, 22.0 * s, "Keep this belt", false, !full || n >= KEPT_BELTS) {
+        let b = [if c.g.p.bag[i].n > 0 { c.g.r.item_name(c.g.p.bag[i].item).clone() } else { "" } for i in 0..8u64]
+        f.grip.attic.belts.push(move b)
+        f.grip.attic.fresh = true
+        f.click = false
+        return []
+    }
+    let z = 23.0 * s
+    let bw = (w - 12.0 * s) * 0.5
+    let gone: Option<u64> = .None
+    for i in 0..n {
+        let px = x + (i % 2).to_f32() * (bw + 12.0 * s)
+        let py = y + 17.0 * s + (i / 2).to_f32() * 29.0 * s
+        let on = hover(f, px, py, bw - 18.0 * s, z)
+        f.grip.perch(px, py, bw - 18.0 * s, z)
+        u.mark("belt $i", px, py, bw - 18.0 * s, z)
+        for k in 0..8u64 {
+            let name = f.grip.attic.belts[i][k].clone()
+            let it = if name.len() > 0 { c.g.r.find_item(name) ?? 0 } else { 0 }
+            let cx = px + k.to_f32() * 25.0 * s
+            f.nook(mut u, cx, py, z, it != 0, on)
+            if it != 0 { u.icon(c.g.r, it, cx + z * 0.5, py + z * 0.48, z * 0.36) }
+        }
+        if on { u.chosen(px, py, bw - 18.0 * s, z, 6.0 * s) }
+        if on && f.click && c.g.p.carried.n == 0 {
+            let list: Vec<(u64, u32)> = []
+            for k in 0..8u64 { let name = f.grip.attic.belts[i][k].clone(); list.push((k, if name.len() > 0 { c.g.r.find_item(name) ?? 0 } else { 0 })) }
+            out = belt_acts(c, list)
+        }
+        let bx = px + bw - 14.0 * s
+        let over = hover(f, bx, py, 14.0 * s, z)
+        u.sign("close", bx + 7.0 * s, py + z * 0.5, 10.0, if over { q.words } else { q.faint }, 1.0)
+        if over && f.click { gone = .Some(i) }
+    }
+    if gone is .Some(i) { let _ = f.grip.attic.belts.remove(i) ?? []; f.grip.attic.fresh = true }
+    out
+}
+
+test "favorites, the last things used and kept belts come back as they were" {
+    let q = Attic {}
+    q.love("coal")
+    q.love("loam")
+    q.love("coal")
+    for i in 0..30u32 { q.used("thing$i") }
+    q.used("thing5")
+    q.belts.push(["coal", "", "loam", "", "", "", "", "bone_pick"])
+    assert q.loved == ["loam"] && q.recent.len() == 20 && q.recent[0] == "thing5"
+    let p = Attic.read(q.lines())
+    assert p.loved == q.loved && p.recent == q.recent && p.belts == q.belts
+    assert Attic.read("belt a b\nnonsense\n\nbelt").belts[0].len() == 8
+}
+
+test "a search finds what starts with it first, and every shelf has something" {
+    let g = core.Game.new(3)
+    let all = stock(g, 0, "bone")
+    assert all.len() > 3 && label(g.r.item_name(all[0])).starts_with("bone")
+    for t in 0..8u64 { assert stock(g, t, "").len() > 0 }
+    let n: u64 = 0
+    for t in 1..8u64 { n += stock(g, t, "").len() }
+    assert n == stock(g, 0, "").len()
+}

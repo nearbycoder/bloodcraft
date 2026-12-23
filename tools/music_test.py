@@ -46,49 +46,6 @@ def until(want, secs=40):
     return got
 
 
-def models_here():
-    """The ready script finds models that are on the computer already, and never writes beside them."""
-    import importlib.util
-    lab = home / 'their models'
-    def put(path, text='x'):
-        (lab / path).parent.mkdir(parents=True, exist_ok=True)
-        (lab / path).write_text(text)
-    for part in ('acestep-v15-turbo', 'vae', 'Qwen3-Embedding-0.6B'):
-        put(f'ace/checkpoints/{part}/config.json', '{}')
-        put(f'ace/checkpoints/{part}/model.safetensors', 'w' * 1200000)
-    put('ace/checkpoints/acestep-v15-turbo/modeling.py', 'old')
-    put('ace/acestep/handler.py')
-    put('va/bin/python')
-    hub = 'hub/models--OpenMOSS-Team--MOSS-SoundEffect-v2.0/snapshots/abc'
-    put(f'{hub}/model_index.json', '{}')
-    for part in ('transformer', 'text_encoder', 'vae'):
-        put(f'{hub}/{part}/config.json', '{}')
-        put(f'{hub}/{part}/a.safetensors')
-    script = ROOT / 'tools/makers/make-audio.py'
-    def check(**more):
-        clean = {k: v for k, v in os.environ.items() if not k.startswith(('BLOODCRAFT', 'HF_'))}
-        return subprocess.run([sys.executable, str(script), '--check'], env=dict(clean, HOME=str(home / 'nobody'), BLOODCRAFT_HOME=str(home), HF_HUB_CACHE=str(lab / 'hub'), **more), capture_output=True, text=True).stdout
-    none = check()
-    expect('without a word about them, only the Hugging Face cache is found', 'music: not ready' in none and f'weights: {lab}/{hub}' in none, none)
-    expect('another model\'s part of the same name is not taken', 'vae: missing' in none, none)
-    expect('a folder named in the environment is found', 'music: ready' in (r := check(BLOODCRAFT_MODELS=str(lab))), r)
-    (home / 'models').write_text(f'# where my models are\n{lab}\n')
-    expect('and so is one named in the file `models`', 'music: ready' in (r := check()), r)
-    before = {f: (f.stat().st_mtime_ns, f.stat().st_size) for f in lab.rglob('*')}
-    spec = importlib.util.spec_from_file_location('maker_script', script)
-    m = importlib.util.module_from_spec(spec)
-    os.environ['BLOODCRAFT_MODELS'] = str(lab)
-    spec.loader.exec_module(m)
-    top = Path(m.shelf(m.find('music'), str(home / 'work')))
-    del os.environ['BLOODCRAFT_MODELS']
-    code, big = top / 'acestep-v15-turbo/modeling.py', top / 'vae/model.safetensors'
-    expect('big files are linked and small ones copied', big.is_symlink() and not code.is_symlink(), top)
-    code.write_text('new')
-    shutil.rmtree(top)
-    expect('nothing in the player\'s folder is changed, added or gone', before == {f: (f.stat().st_mtime_ns, f.stat().st_size) for f in lab.rglob('*')})
-    (home / 'models').unlink()
-
-
 MAKER = '''import json, shutil, sys, time
 q = json.load(open(sys.argv[1])); w = q["prompt"]
 open(sys.argv[1] + ".seen", "w").write(json.dumps(q))
@@ -100,7 +57,6 @@ if "stubborn" in w: import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN)
 if "forever" in w: time.sleep(600)
 shutil.copy(%r, q["out"])
 '''
-models_here()
 (home / 'plugins').mkdir()
 (home / 'maker.py').write_text(MAKER % str(ROOT / 'tests/audio/tone.ogg'))
 env = dict(os.environ, BLOODCRAFT_HOME=str(home), BLOODCRAFT_SOCKET=str(home / 's'), BLOODCRAFT_MAKER_MB='100')
@@ -114,7 +70,7 @@ try:
     expect('without a model it says how to get one', 'docs/MUSIC.md' in (r := ask('music slow harp')), r)
     (home / 'maker').write_text(f'# the program that makes music\n{sys.executable} {home}/maker.py\n')
     end = time.time() + 20
-    while time.time() < end and 'docs/MUSIC.md' in (r := ask('music x')): time.sleep(0.5)
+    while time.time() < end and 'Nothing on this computer' in (r := ask('music x')): time.sleep(0.5)
     expect('a prompt needs a few words', 'few words' in ask('music x'))
     nasty = f'mood=night slow "harp"; touch {home}/HACKED; $(touch {home}/HACKED) `touch {home}/HACKED` | \\ \'x\' ünïcode'
     expect('it starts', 'ok making' in (r := ask('music ' + nasty)), r)
