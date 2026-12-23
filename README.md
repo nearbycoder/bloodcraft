@@ -23,9 +23,9 @@ Everything else happens in the menus.
 
 **Start a world.** Choose *New world*, give it a name, pick *Survival* or *Creative*, and press *Make it and play*. That choice is for good: a world never changes from one to the other. *Continue* takes you back to the last one you played.
 
-**Play with friends.** Under *Who can play*, choose *Friends on my network*, with a password if you like. You can also open a world while you are in it: press `escape`, then *Open to friends*. That page shows the address to give them. Your friend chooses *Servers*, then *Add a server*, and types it; worlds on the same network are listed there by themselves.
+**Play with friends.** Under *Who can play*, choose *Friends on my network*, with a password if you like. You can also open a world while you are in it: press `escape`, then *Friends*. That page shows the address to give them. Your friend chooses *Servers*, then *Add a server*, and types it; worlds on the same network are listed there by themselves.
 
-**Friends who live elsewhere** join with an invite code. In your world press `escape`, then *Open to friends*, then *Invite code*, and send them the code. They choose *Servers*, then *Add a server*, and paste it. They need no address and no account, and neither of you changes a router. What you send each other is encrypted from end to end. The code works like a password, so give it only to people you want there. This uses a small helper program, [tailcat](https://github.com/tailscale/tailcat): a packaged copy of the game may have it, and otherwise that page offers to download it. [docs/ONLINE.md](docs/ONLINE.md) says what else is good to know.
+**Friends who live elsewhere** join with an invite code. In your world press `escape`, then *Friends*, then *Invite code*, and send them the code. They choose *Servers*, then *Add a server*, and paste it. They need no address and no account, and neither of you changes a router. What you send each other is encrypted from end to end. The code works like a password, so give it only to people you want there. This uses a small helper program, [tailcat](https://github.com/tailscale/tailcat): a packaged copy of the game may have it, and otherwise that page offers to download it. [docs/ONLINE.md](docs/ONLINE.md) says what else is good to know.
 
 ### Your first day
 

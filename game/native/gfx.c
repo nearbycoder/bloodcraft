@@ -7,11 +7,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
-enum { SURFACES = 40, FBOS = 64, WORK = 15 };
+enum { PLAIN_ONES = 40, SURFACES = PLAIN_ONES * 2, FBOS = 128, WORK = 15 };
 static struct { GLuint tex; int w, h, layers, fmt; } sf[SURFACES];
 static struct { GLuint fb; int c0, c1, d, layer; } fbs[FBOS]; static int nfbs;
 static GLuint raw;
+// A second set of surfaces, for the view through a gate: the same numbers mean other surfaces while it is on. The noise
+// tile (1) is shared. Pictures of the view are only drawn inside `crop`, a part of the screen from 0 to 1.
+static int bank; static float crop[4] = {0, 0, 1, 1};
+static int banked(int i) { return bank && i >= 0 && i != 1 && i < PLAIN_ONES ? i + PLAIN_ONES : i; }
 
 static void drop_fbos(int s) {
   for (int i = 0; i < nfbs;) if (fbs[i].c0 == s || fbs[i].c1 == s || fbs[i].d == s) { glDeleteFramebuffers(1, &fbs[i].fb); fbs[i] = fbs[--nfbs]; } else i++;
@@ -19,6 +24,7 @@ static void drop_fbos(int s) {
 // fmt: 0 RGBA16F, 1 RGBA8, 2 R8, 3 R11G11B10F, 4 depth, 5 depth with comparison, 6 R16F, 7 RG16F, 8 R32F. +16 repeats, +32 nearest.
 // layers above 0 makes an array. Does nothing if the surface already looks like this; returns 1 when it was made anew.
 int32_t hg_surface(int32_t i, int32_t w, int32_t h, int32_t layers, int32_t fmt) {
+  i = banked(i);
   if (i < 0 || i >= SURFACES || w < 1 || h < 1) return 0;
   if (sf[i].tex && sf[i].w == w && sf[i].h == h && sf[i].layers == layers && sf[i].fmt == fmt) return 0;
   if (sf[i].tex) { drop_fbos(i); glDeleteTextures(1, &sf[i].tex); }
@@ -33,6 +39,7 @@ int32_t hg_surface(int32_t i, int32_t w, int32_t h, int32_t layers, int32_t fmt)
 }
 // Draws into up to two colors and a depth, -1 for none. `layer` picks a layer of an array depth.
 void hg_into(int32_t c0, int32_t c1, int32_t d, int32_t layer) {
+  int whole = c0 == 2 || c0 < 0; c0 = banked(c0); c1 = banked(c1); d = banked(d);
   int s = c0 >= 0 ? c0 : d; if (s < 0 || s >= SURFACES || c1 >= SURFACES || d >= SURFACES) return;
   int k = 0; while (k < nfbs && !(fbs[k].c0 == c0 && fbs[k].c1 == c1 && fbs[k].d == d && fbs[k].layer == layer)) k++;
   if (k == nfbs) {
@@ -46,9 +53,14 @@ void hg_into(int32_t c0, int32_t c1, int32_t d, int32_t layer) {
     GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER); if (st != GL_FRAMEBUFFER_COMPLETE) fprintf(stderr, "surface %d/%d/%d: framebuffer 0x%x\n", c0, c1, d, st);
   }
   glBindFramebuffer(GL_FRAMEBUFFER, fbs[k].fb); glViewport(0, 0, sf[s].w, sf[s].h);
+  if (bank && !whole) {
+    int x = (int)(crop[0] * (float)sf[s].w), y = (int)(crop[1] * (float)sf[s].h);
+    glEnable(GL_SCISSOR_TEST); glScissor(x, y, (int)(crop[2] * (float)sf[s].w) - x + 1, (int)(crop[3] * (float)sf[s].h) - y + 1);
+  } else glDisable(GL_SCISSOR_TEST);
 }
 // Reads a surface through a texture unit. `plain` reads depth as numbers instead of comparisons.
 void hg_tex(int32_t unit, int32_t i, int32_t plain) {
+  i = banked(i);
   if (i < 0 || i >= SURFACES || unit < 0 || unit > 15) return;
   if (!raw) { glGenSamplers(1, &raw); glSamplerParameteri(raw, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glSamplerParameteri(raw, GL_TEXTURE_MAG_FILTER, GL_NEAREST); glSamplerParameteri(raw, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glSamplerParameteri(raw, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); }
   glActiveTexture(GL_TEXTURE0 + unit); glBindTexture(sf[i].layers ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D, sf[i].tex); glBindSampler(unit, plain ? raw : 0);
@@ -57,7 +69,7 @@ void hg_veil(int32_t unit, int32_t i) { if (i < 0 || i >= SURFACES) return; glAc
 // Copies depth between two surfaces of one size.
 void hg_copy_depth(int32_t from, int32_t to) {
   hg_into(-1, -1, to, 0); GLint dst; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dst); hg_into(-1, -1, from, 0);
-  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)dst); glDepthMask(1); glBlitFramebuffer(0, 0, sf[from].w, sf[from].h, 0, 0, sf[to].w, sf[to].h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)dst); glDepthMask(1); from = banked(from); to = banked(to); glBlitFramebuffer(0, 0, sf[from].w, sf[from].h, 0, 0, sf[to].w, sf[to].h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
 }
 void hg_wipe(int32_t color, int32_t depth) { glDepthMask(1); glClearColor(0, 0, 0, 0); glClear((color ? GL_COLOR_BUFFER_BIT : 0) | (depth ? GL_DEPTH_BUFFER_BIT : 0)); }
 // Blending: 0 off, 1 over, 2 add, 3 mix by a constant, 4 times the shader's second color plus its first. Depth test: 0 off, 1 nearer, 2 nearer or equal.
@@ -82,7 +94,15 @@ extern void hg_forget(void); // in host.c
 void hg_program_free(uint32_t p) { if (p) glDeleteProgram(p); hg_forget(); }
 
 // ---- light volume: sky and lamp light for each cell, wrapped around the player ----
-static GLuint vol; static int vw, vh;
+static GLuint vols[2]; static int vws[2], vhs[2], which;
+#define vol vols[which]
+#define vw vws[which]
+#define vh vhs[which]
+// Chooses the set of surfaces and the light volume everything after this uses.
+void hg_bank(int32_t surfaces, int32_t volume) { bank = surfaces != 0; which = volume != 0; if (!bank) glDisable(GL_SCISSOR_TEST); }
+void hg_crop(float x0, float y0, float x1, float y1) { crop[0] = x0; crop[1] = y0; crop[2] = x1; crop[3] = y1; }
+// Leaves out what lies behind the plane `cut` in the block and body programs.
+void hg_cut(int32_t on) { (on ? glEnable : glDisable)(GL_CLIP_DISTANCE0); }
 int32_t hg_volume(int32_t unit, int32_t w, int32_t h) {
   glActiveTexture(GL_TEXTURE0 + (GLenum)unit); int fresh = !vol || vw != w || vh != h;
   if (fresh) {
@@ -125,7 +145,7 @@ enum { RING = 5, MARKS = 24, KEEP = 180 };
 static GLuint tq[RING][MARKS]; static uint8_t used[RING][MARKS]; static int ring, timing; static float past[MARKS][KEEP]; static int np[MARKS];
 void hg_timing(int32_t on) { timing = on; memset(np, 0, sizeof np); }
 void hg_mark(int32_t k) {
-  if (!timing || k < 0 || k >= MARKS) return;
+  if (bank || !timing || k < 0 || k >= MARKS) return;
   if (!tq[0][0]) glGenQueries(RING * MARKS, &tq[0][0]);
   if (k == 0) {
     ring = (ring + 1) % RING; GLuint64 t0 = 0, last = 0;
@@ -143,3 +163,16 @@ int32_t hg_times(float *o, size_t n) {
   }
   return c;
 }
+// How long the GPU last took between a start and an end, in milliseconds; below zero before the first answer.
+float hg_span(int32_t start) {
+  enum { N = 6 }; static GLuint q[N][2]; static uint8_t live[N]; static int at; static float last = -1;
+  if (!q[0][0]) glGenQueries(N * 2, &q[0][0]);
+  if (start) {
+    at = (at + 1) % N; GLint done = 0;
+    if (live[at]) { glGetQueryObjectiv(q[at][1], GL_QUERY_RESULT_AVAILABLE, &done); if (done) { GLuint64 a, b; glGetQueryObjectui64v(q[at][0], GL_QUERY_RESULT, &a); glGetQueryObjectui64v(q[at][1], GL_QUERY_RESULT, &b); last = (float)(b - a) / 1e6f; } }
+    glQueryCounter(q[at][0], GL_TIMESTAMP); live[at] = 0;
+  } else { glQueryCounter(q[at][1], GL_TIMESTAMP); live[at] = 1; }
+  return last;
+}
+// Milliseconds of work this thread has done, however busy the machine is with others.
+double hg_worked(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6; }

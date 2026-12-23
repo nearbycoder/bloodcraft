@@ -1,0 +1,107 @@
+namespace core
+
+/// A flat place with a gate at each end of a street and one player a few steps before the first.
+fn street(turned_far: bool, dx: i32, form: u8) -> Game {
+    let g = arena()
+    g.serving = true
+    let _ = g.raise_gate(0, 41, -6, false, form, "Here")
+    let _ = g.raise_gate(dx, 41, -14, turned_far, form, "Here")
+    g.p.body.p = v3(0.5, 41.01, -2.5)
+    g.p.yaw = 0.0
+    g.p.pitch = 0.0
+    g
+}
+
+fn heed_gates(mut g: Game) { let one: Vec<Person> = [Person { seat: 0, p: g.p.body.p, prey: false }]; for _i in 0..90u32 { g.tick_gates(one, STEP) } }
+
+test "a crossing keeps pace, stride and the way one looks, whichever way the far ring stands" {
+    for turned_far in [false, true] { for pace in 0..3u32 { for form in 0..4u8 {
+        let g = street(turned_far, 24, form)
+        if pace == 2 { g.p.mode = .Creative; g.p.flying = true }
+        heed_gates(mut g)
+        assert g.portals.list[0].ways[0].is_some()
+        let .Some(w) = g.portals.list[0].ways[0] else { return }
+        assert w.turn & 1 == (if turned_far { 1 } else { 0 })
+        g.p.yaw = 0.12
+        // At an angle, yet through the middle: the narrowest opening is no wider than a door.
+        g.p.body.p.x -= 0.36
+        let input = Input { fwd: 1.0, sprint: pace > 0 }
+        for _i in 0..300u32 {
+            let was = g.p.body
+            let yaw = g.p.yaw
+            let slid = g.p.foot.slide
+            g.tick_player(input, STEP)
+            if g.p.passes == 0 { continue }
+            // The step that crosses is a step like any other, only somewhere else.
+            assert (g.p.body.p.sub(w.carry(was.p)).len() - was.v.len() * STEP).abs() < 0.08
+            let off = g.p.body.v.sub(was.v.quarter(w.turn)).len()
+            assert if off < (if pace == 2 { 2.0 } else { 0.6 }) { "" } else { "$turned_far $pace $form ${was.v.len()} $off" } == ""
+            assert (g.p.yaw - yaw - yaw_of(w.turn)).abs() < 0.001 && g.p.trip.is_none() && g.p.foot.slide == slid
+            break
+        }
+        assert "$turned_far $pace $form: ${g.p.passes}" == "$turned_far $pace $form: 1"
+        // On and away without falling back in; then about, and home by the same gate.
+        for _i in 0..(if pace == 2 { 12u32 } else { 60 }) { g.tick_player(input, STEP) }
+        for _i in 0..40u32 { g.tick_player(Input {}, STEP) }
+        assert g.p.passes == 1 && g.p.body.p.sub(w.to).len() > 1.5
+        g.p.yaw = yaw_of(w.turn) + 3.1415927 + 0.12
+        for _i in 0..200u32 { g.tick_player(input, STEP); if g.p.passes == 2 { break } }
+        assert "$turned_far $pace $form home: ${g.p.passes}" == "$turned_far $pace $form home: 2"
+        assert g.p.body.p.sub(v3(0.5, 41.0, -5.5)).len() < 2.5
+    } } }
+}
+
+test "standing in an open veil does nothing, and stepping back out is stepping back out" {
+    let g = street(false, 24, 1)
+    heed_gates(mut g)
+    g.p.body.p = v3(0.5, 41.01, -5.2)
+    for _i in 0..200u32 { g.tick_player(Input {}, STEP) }
+    assert g.p.passes == 0 && g.p.trip.is_none() && g.p.body.p.sub(v3(0.5, 41.0, -5.2)).len() < 0.1
+    for _i in 0..60u32 { g.tick_player(Input { fwd: -1.0 }, STEP) }
+    assert g.p.passes == 0 && g.p.body.p.z > -4.5
+}
+
+test "both ends of the line agree about a crossing over a slow one, and nothing is covered" {
+    let (s, cs, ids) = party(1)
+    let p = s.g.seats[0].p.body.p
+    assert s.command(ids[0], "gate ${fi(p.x)} ${fi(p.y)} ${fi(p.z)} eye").starts_with("ok")
+    let g = s.g.portals.list[0].at
+    assert s.command(ids[0], "tp ${g.x} ${g.y - 3} ${g.z + 2}") == "ok"
+    for _i in 0..240u32 { cs[0].step(Input {}); let _ = cs[0].stream(5, 12); cs[0].animate(STEP); exchange(mut s, mut cs, ids); s.step(); exchange(mut s, mut cs, ids) }
+    assert cs[0].beyond.is_some() && cs[0].way_ahead(cs[0].g.eye()).is_some()
+    cs[0].jolt = 0.0
+    cs[0].g.p.yaw = 0.0
+    let l = lane(6)
+    let covered: u32 = 0
+    let longest: f32 = 0.0
+    for i in 0..200u32 {
+        let was = cs[0].g.p.body.p
+        let n = cs[0].g.p.passes
+        cs[0].step(Input { fwd: 1.0, sprint: true })
+        // Going up a ledge isn't a jump.
+        if cs[0].g.p.passes == n { let d = cs[0].g.p.body.p.sub(was); let far = v3(d.x, 0.0, d.z).len(); if far > longest { longest = far } }
+        let _ = cs[0].stream(5, 12)
+        l.pass(mut s, mut cs[0], ids[0])
+        s.step()
+        cs[0].animate(STEP)
+        if cs[0].cover() > 0.0 { covered += 1 }
+        if i > 150 { assert cs[0].g.p.passes == 1 }
+    }
+    assert covered == 0 && longest < 0.4
+    assert s.g.seats[0].p.passes == 1 && realm_of(fi(s.g.seats[0].p.body.p.x)) == 1
+    assert (if cs[0].jolt < 0.3 { "" } else { "${cs[0].jolt}" }) == ""
+}
+
+test "a gate nobody is near holds nothing, and a broken far ring closes the way" {
+    let g = street(false, 24, 1)
+    heed_gates(mut g)
+    assert g.portals.list[0].ways[0].is_some()
+    let far = g.portals.list[1].at
+    let _ = g.w.set(far.x, far.y, far.z, AIR)
+    g.portals.list[1].stale = true
+    heed_gates(mut g)
+    if g.portals.list[0].ways[0] is .Some(w) { assert w.to.sub(v3(24.5, 41.0, -13.5)).len() > 4.0 }
+    let away: Vec<Person> = [Person { seat: 0, p: v3(900.0, 41.0, 900.0), prey: false }]
+    for _i in 0..2000u32 { g.tick_gates(away, STEP) }
+    assert g.portals.list[0].ways[0].is_none() && g.portals.warm.len() == 0
+}

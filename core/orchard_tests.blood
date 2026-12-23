@@ -1,0 +1,246 @@
+namespace core
+
+/// Loam to stand on, noon, and a player looking down at it.
+fn orchard_ground() -> Game {
+    let g = arena()
+    let _ = g.exec("fill -8 40 -8 8 40 8 loam")
+    g.p.pitch = -0.75
+    g
+}
+
+/// Has crop `c` seen `n` times at a place.
+fn seen_n(mut g: Game, x: i32, y: i32, z: i32, n: u32) { for _i in 0..n { let b = g.w.get(x, y, z); if b != AIR { g.random_tick(x, y, z, b) } } }
+
+fn at_stage(g: Game, x: i32, y: i32, z: i32) -> i32 { let c = g.w.cell(x, y, z); if g.r.breed_of(c & ID).is_none() { -1 } else { sprout_of(c).stage.to_i32() } }
+
+fn tossed(g: Game, item: u32) -> u32 { let n: u32 = 0; for d in g.drops { if d.s.item == item { n += d.s.n } }; n }
+
+/// Sets a crop in the best place it could wish for, and returns where.
+fn bed_for(mut g: Game, c: u32) -> (i32, i32, i32) {
+    let q = g.r.breed_of(plant_b(c)) ?? Breed {}
+    let (x, y, z): (i32, i32, i32) = (3, 41, 3)
+    match q.way {
+        .Tree => { y = 44; let _ = g.w.set(x, y + 1, z, q.bed); let _ = g.w.set(x, y + 2, z, ORCHARDS[(q.bed - ORCHARD_LEAF).to_u64()]) }
+        .Hang => { y = 44; let _ = g.exec("fill 0 45 0 6 45 6 bonestone") }
+        .Pool => { let _ = g.w.set(x, 40, z, q.sea[0]) }
+        _ => { let _ = g.w.set(x, 40, z, RICH_FURROW) }
+    }
+    if q.glare < 15.0 { g.time = 0.75 }
+    if q.quirk is .Night { g.time = 0.25 }
+    let _ = g.w.set(x, y, z, crop_cell(q.block, 0, 0))
+    (x, y, z)
+}
+
+test "all fifteen are listed, with an item to sow, an item to gain and a picture for each stage" {
+    let g = arena()
+    for c in 0..15u32 {
+        let q = g.r.breed_of(plant_b(c)) ?? Breed {}
+        assert q.block == plant_b(c) && g.r.breed_name(q.block) == CROP_B_NAMES[c.to_u64()]
+        assert g.r.item_name(q.gives) == FRUIT_NAMES_B[c.to_u64()]
+        assert q.seed == seed_b(c) && (g.r.item_name(q.seed) == g.r.item_name(q.gives) || g.r.item_name(q.seed).starts_with(CROP_B_NAMES[c.to_u64()]))
+        assert q.home != 0 && q.stages >= 4
+    }
+}
+
+test "each of the fifteen grows to its last stage where it is happy, and starts again when picked" {
+    for c in 0..15u32 {
+        let g = orchard_ground()
+        let (x, y, z) = bed_for(mut g, c)
+        let q = g.r.breed_of(plant_b(c)) ?? Breed {}
+        seen_n(mut g, x, y, z, 200)
+        if !(q.quirk is .None) {
+            // Held back until what it waits for comes.
+            assert at_stage(g, x, y, z) == q.ripe().to_i32() - 1
+            assert g.quirk_waits(q, q.ripe() - 1, x, y, z).len() > 0
+            match q.quirk { .Storm => under(mut g, "thunder"), .Night => { g.time = 0.75 }, _ => g.set_stage(q, x, y, z, 0, 4) }
+            seen_n(mut g, x, y, z, 200)
+        }
+        assert at_stage(g, x, y, z) == q.ripe().to_i32()
+        g.p.bag[0] = Stack {}
+        let was = g.drops.len()
+        g.p.swing = 0.0
+        assert g.use_crop(Hit { x, y, z, nx: 0, ny: 1, nz: 0, d: 1.0 })
+        assert g.drops.len() > was && tossed(g, q.gives) >= 1
+        assert at_stage(g, x, y, z) == q.keeps
+        if q.keeps >= 0 && q.quirk is .None { seen_n(mut g, x, y, z, 200); assert at_stage(g, x, y, z) == q.ripe().to_i32() }
+    }
+}
+
+test "what a crop can't bear stops it: light, darkness, a dry bed, no roof" {
+    for (c, dark) in [(KNUCKLEFIG, true), (INKCURRANT, true), (GLASSCABBAGE, true), (PEEPCAP, false), (STONEBEARD, false), (GUTBLOOM, false)] {
+        let g = orchard_ground()
+        let (x, y, z) = bed_for(mut g, c)
+        g.time = if dark { 0.75 } else { 0.25 }
+        if !dark { let _ = g.w.set(x + 1, y, z, EMBERLAMP) }
+        seen_n(mut g, x, y, z, 200)
+        assert at_stage(g, x, y, z) == 0
+        let q = g.r.breed_of(plant_b(c)) ?? Breed {}
+        assert g.crop_wants(q, x, y, z) == (if dark { "too dark" } else { "too bright" })
+    }
+    // Pools drain and roofs fall in.
+    for (c, dy) in [(DEWPADDLE, -1i32), (TALLOWRUSH, -1), (STONEBEARD, 1), (HEARTPEAR, 1)] {
+        let g = orchard_ground()
+        let (x, y, z) = bed_for(mut g, c)
+        let _ = g.w.set(x, y + dy, z, AIR)
+        seen_n(mut g, x, y, z, 2)
+        assert g.w.get(x, y, z) == AIR
+    }
+}
+
+test "a pit becomes a sapling, then a tree with fruit that is picked and comes again" {
+    for k in 0..3u32 {
+        let g = orchard_ground()
+        g.p.bag[0] = Stack { item: seed_b(k), n: 2 }
+        let .Some(t) = g.look() else { assert false; return }
+        g.p.body.p = v3(-6.0, 41.0, -6.0)
+        assert g.use_crop(t) && g.p.bag[0].n == 1
+        assert g.w.get(t.x, 41, t.z) == ORCHARD_SAPLING + k
+        seen_n(mut g, t.x, 41, t.z, 60)
+        let fruit: Vec<(i32, i32, i32)> = []
+        for y in 41..50i32 { for z in -6..7i32 { for x in -6..7i32 { if g.w.get(x, y, z) == plant_b(k) { fruit.push((x, y, z)) } } } }
+        assert g.w.get(t.x, 41, t.z) == ORCHARDS[k.to_u64()] && fruit.len() >= 2 && fruit.len() <= 12
+        for (x, y, z) in fruit {
+            assert is_crown(g.w.get(x, y + 1, z))
+            seen_n(mut g, x, y, z, 150)
+            assert at_stage(g, x, y, z) == 3
+        }
+        // Knocked off, one comes back under the same leaf.
+        let (x, y, z) = fruit[0]
+        let _ = g.w.set(x, y, z, AIR)
+        for _i in 0..200u32 { g.random_tick(x, y + 1, z, ORCHARD_LEAF + k) }
+        assert g.w.get(x, y, z) == plant_b(k) || !bears_here(x, z)
+        // Felled, all of it goes.
+        for yy in 41..50i32 { for zz in -8..9i32 { for xx in -8..9i32 { if g.w.get(xx, yy, zz) == ORCHARDS[k.to_u64()] { g.break_block(xx, yy, zz, 0, true) } } } }
+        for _i in 0..60u32 * 90 { g.tick_flora() }
+        for yy in 41..50i32 { for zz in -8..9i32 { for xx in -8..9i32 { let b = g.w.get(xx, yy, zz); assert !is_crown(b) && b != plant_b(k) } } }
+    }
+}
+
+test "a tree knocked about before its time gives nothing, so pits never come cheap" {
+    let g = orchard_ground()
+    let (x, y, z) = bed_for(mut g, KNUCKLEFIG)
+    for s in 0..3u32 { let _ = g.w.set(x, y, z, crop_cell(plant_b(KNUCKLEFIG), s, 0)); g.break_block(x, y, z, 0, true) }
+    assert g.drops.len() == 0
+    let _ = g.w.set(x, y, z, crop_cell(plant_b(KNUCKLEFIG), 3, 0))
+    g.break_block(x, y, z, 0, true)
+    assert tossed(g, fruit_b(KNUCKLEFIG)) >= 1
+}
+
+test "breaking a young plant gives back what was sown and no more" {
+    for c in 3..15u32 {
+        let g = orchard_ground()
+        let (x, y, z) = bed_for(mut g, c)
+        g.break_block(x, y, z, 0, true)
+        assert g.drops.len() == 1 && g.drops[0].s.item == seed_b(c) && g.drops[0].s.n == 1
+    }
+}
+
+test "a hanging plant doesn't care what goes on below it, and falls with its roof" {
+    let g = orchard_ground()
+    let (x, y, z) = bed_for(mut g, STONEBEARD)
+    let _ = g.w.set(x, y - 1, z, BONESTONE)
+    g.break_block(x, y - 1, z, 9, true)
+    assert g.w.get(x, y, z) == plant_b(STONEBEARD)
+    g.break_block(x, y + 1, z, 9, true)
+    assert g.w.get(x, y, z) == AIR && tossed(g, seed_b(STONEBEARD)) == 1
+}
+
+test "a voltquill waits for thunder in the open; marrowmeal can't stand in for the sky" {
+    let g = orchard_ground()
+    let (x, y, z) = bed_for(mut g, VOLTQUILL)
+    seen_n(mut g, x, y, z, 200)
+    assert at_stage(g, x, y, z) == 2
+    g.p.bag[0] = Stack { item: MARROWMEAL, n: 4 }
+    assert g.use_crop(Hit { x, y, z, nx: 0, ny: 1, nz: 0, d: 1.0 })
+    assert at_stage(g, x, y, z) == 2 && g.p.bag[0].n == 4
+    under(mut g, "rain")
+    seen_n(mut g, x, y, z, 50)
+    assert at_stage(g, x, y, z) == 2
+    under(mut g, "thunder")
+    let _ = g.w.set(x, y + 5, z, BONESTONE)
+    seen_n(mut g, x, y, z, 50)
+    assert at_stage(g, x, y, z) == 2
+    let _ = g.w.set(x, y + 5, z, AIR)
+    seen_n(mut g, x, y, z, 50)
+    assert at_stage(g, x, y, z) == 3
+}
+
+test "an hourbell opens at night, shuts by day, and loses nothing by it" {
+    let g = orchard_ground()
+    let (x, y, z) = bed_for(mut g, HOURBELL)
+    seen_n(mut g, x, y, z, 200)
+    assert at_stage(g, x, y, z) == 3
+    let t = Hit { x, y, z, nx: 0, ny: 1, nz: 0, d: 1.0 }
+    assert g.use_crop(t) && at_stage(g, x, y, z) == 3 && g.drops.len() == 0
+    g.time = 0.75
+    seen_n(mut g, x, y, z, 100)
+    assert at_stage(g, x, y, z) == 4
+    g.time = 0.25
+    seen_n(mut g, x, y, z, 3)
+    assert at_stage(g, x, y, z) == 3
+    // It opens to a hand as soon as it is dark.
+    g.time = 0.75
+    g.p.swing = 0.0
+    assert g.use_crop(t) && tossed(g, fruit_b(HOURBELL)) >= 1
+}
+
+test "a hungry gnashgourd bites, meat calms it, creeping gets past it, and it guards a field" {
+    let g = orchard_ground()
+    let (x, y, z) = bed_for(mut g, GNASHGOURD)
+    let q = g.r.breed_of(plant_b(GNASHGOURD)) ?? Breed {}
+    let t = Hit { x, y, z, nx: 0, ny: 1, nz: 0, d: 1.0 }
+    g.set_stage(q, x, y, z, 0, 3)
+    let was = g.p.health
+    assert g.use_crop(t) && g.p.health < was && g.p.health > was - 12.0 && g.drops.len() == 0
+    g.p.ails = Ails {}
+    g.p.health = 100.0
+    g.p.body.p = v3(x.to_f32() + 0.5, 41.0, z.to_f32() + 1.3)
+    g.p.sneak = true
+    for _i in 0..180u32 { g.tick_gnash(g.people(), STEP) }
+    assert g.p.health == 100.0
+    g.p.sneak = false
+    for _i in 0..70u32 { g.tick_gnash(g.people(), STEP) }
+    assert g.p.health < 100.0 && g.p.health > 80.0
+    g.p.body.p = v3(-6.0, 41.0, -6.0)
+    // Something nobody keeps walks into it.
+    let _ = g.exec("spawn clot 3.5 41 4.2")
+    assert g.mobs.len() == 1
+    g.mobs[0].hp = 5.0
+    for _i in 0..70u32 { g.tick_gnash(g.people(), STEP) }
+    assert g.mobs[0].hp <= 0.0 && at_stage(g, x, y, z) == 4
+    g.mobs.clear()
+    g.set_stage(q, x, y, z, 0, 3)
+    g.p.bag[0] = Stack { item: RAW_HAUNCH, n: 1 }
+    assert g.use_crop(t) && g.p.bag[0].n == 0 && at_stage(g, x, y, z) == 4
+    assert g.use_crop(t) && tossed(g, fruit_b(GNASHGOURD)) >= 1 && at_stage(g, x, y, z) == q.keeps
+}
+
+test "stage, quirk and tree survive a save" {
+    let s = Server.new(11)
+    let _ = s.g.w.fetch(s.g.r, 64, 66)
+    for c in 0..15u32 { let _ = s.g.w.set(64 + c.to_i32(), 100, 66, crop_cell(plant_b(c), (c % 4), 0)) }
+    let _ = s.g.w.set(70, 100, 70, ORCHARD_SAPLING + 1)
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    let _ = t.g.w.fetch(t.g.r, 64, 66)
+    for c in 0..15u32 { assert t.g.w.cell(64 + c.to_i32(), 100, 66) == crop_cell(plant_b(c), (c % 4), 0) }
+    assert t.g.w.get(70, 100, 70) == ORCHARD_SAPLING + 1
+}
+
+test "every one of them grows wild, and none is hard to come by" {
+    let g = Game.new(2026)
+    let patches: Vec<u32> = Vec.filled<u32>(15, 0)
+    // Spread over seven thousand blocks each way, so every region is met; and the same in the underworld.
+    for k in 0..1600i32 {
+        let (cx, cz) = ((k % 40 - 20) * 11, (k / 40 - 20) * 11)
+        for far in 0..2i32 {
+            if far == 1 && k % 8 != 0 { continue }
+            let c = generate_with(2026, cx + far * 2048, cz, g.r)
+            let met: u32 = 0
+            for cell in c { if cell & ID >= CROP_B_PLANTS && cell & ID < CROP_B_PLANTS + 15 { met |= 1u32 << ((cell & ID) - CROP_B_PLANTS) } }
+            for i in 0..15u64 { if (met >> i.to_u32()) & 1 == 1 { patches[i] += 1 } }
+        }
+    }
+    let rare = ""
+    for i in 0..15u64 { if patches[i] < 3 { rare = "$rare ${CROP_B_NAMES[i]}:${patches[i]}" } }
+    assert rare == ""
+}

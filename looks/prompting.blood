@@ -1,0 +1,98 @@
+/// Orders for the wardrobe, in words. Asking an agent for a look goes here too once agents are part of the game.
+namespace looks
+
+/// The skin file inside an answer, without the talk and fences some models put around it.
+pub fn answer_text(t: str) -> str {
+    let out: Vec<str> = []
+    let on = false
+    for l in t.lines() {
+        let s = l.trim()
+        if !on { if !s.starts_with("skin ") && !s.starts_with("# ") && !s.starts_with("color ") && !s.starts_with("build ") { continue }; on = true }
+        if s.starts_with("```") { break }
+        out.push(l.clone())
+    }
+    if out.len() == 0 { t.clone() } else { "${std.text.join(out, "\n")}\n" }
+}
+
+/// The text of what someone wears.
+pub fn Dresser.text_of(d: Dresser, whom: str) -> str needs { std.sys.Fs } { if whom.len() == 0 { d.text.clone() } else { read(d.path(whom)) ?? d.find("attendant") ?? "" } }
+
+/// Puts a text on the player, or on a companion. Says what is wrong with it if it can't.
+pub fn Dresser.dress(mut d: Dresser, whom: str, text: str) -> Option<str> needs { std.sys.Fs } { if whom.len() == 0 { d.change(text) } else { d.dress_other(whom, text) } }
+
+/// Dresses a companion in a text.
+fn Dresser.dress_other(mut d: Dresser, whom: str, text: str) -> Option<str> needs { std.sys.Fs } {
+    match d.paint(text) {
+        .Ok(_) => {
+            if read(d.path(whom)) is .Some(was) { if was != text { d.remember(whom, was) } }
+            if write(d.path(whom), text) { .None } else { .Some("${d.path(whom)} could not be written") }
+        }
+        .Err(why) => .Some(why)
+    }
+}
+
+pub const USE: str = """
+    skin undo | random | list
+    skin wear NAME             one of the list; skin @NAME wear NAME for a companion
+    skin save NAME             keep this one under a name
+    skin import FILE.png       a 64x64 skin of your own, or our 128x128 picture
+    skin export FILE.png       this one's picture, for a paint program
+    skin picture [FILE.png]    front, back, side and face, to look at
+    skin hide | show [PLAYER]  others' own skins, on your screen
+    skin near                  who around you wears what
+    skin status
+    Or edit skins/me.skin while you play; docs/SKINS.md says how.
+    """
+
+const FILE_WORDS: str = " import export picture check lineup save wear "
+
+/// Carries out one line, `skin` first. It came from this computer's own keyboard or tools.
+pub fn Dresser.order(mut d: Dresser, line: str, luck: u32) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Process } {
+    let a = core.words(line.trim().strip_prefix("/") ?? line.trim())
+    if a.len() < 2 { return "ok you are ${d.title()}\n$USE" }
+    let whom = ""
+    if a[1].starts_with("@") {
+        whom = a[1][1..a[1].len()].clone()
+        if !core.file_word(whom) { return "error: skin @NAME WORDS, with a companion's name" }
+        let _ = a.remove(1) ?? ""
+        if a.len() < 2 { return "error: say how $whom should look" }
+    }
+    let c = a[1].clone()
+    let rest = std.text.join([a[k].clone() for k in 2..a.len()], " ")
+    // A word like `save` is an order only where it makes sense as one, so "save the last moth" is a wish.
+    if a.len() == 3 && c == "wear" {
+        let .Some(t) = d.find(a[2]) else { return "error: there is no skin called ${a[2]}; `skin list` shows them" }
+        if d.dress(whom, t) is .Some(why) { return "error: $why" }
+        return if whom.len() > 0 { "ok $whom wears ${a[2]}" } else { "ok you are ${d.title()}" }
+    }
+    if a.len() == 2 && c == "undo" { return d.undo(whom) }
+    if whom.len() == 0 {
+        if a.len() == 2 {
+            if c == "help" { return "ok\n$USE" }
+            if c == "list" { return "ok ${std.text.join(d.list(), " ")}" }
+            if c == "random" { return d.surprise(luck) }
+            if c == "status" { return "ok ${if d.doing.len() > 0 { d.doing.clone() } else { "you are ${d.title()}" }}${if d.wrong.len() > 0 { "\n${d.wrong}" } else { "" }}" }
+        }
+        if a.len() == 3 && c == "save" {
+            if !core.file_word(a[2]) || a[2] == "me" || a[2].starts_with("me-") { return "error: a skin's name is lowercase letters, digits, - and _" }
+            if ready_made(a[2]) { return "error: ${a[2]} comes with the game; choose another name" }
+            return if write("${d.root}/skins/${a[2]}.skin", d.text) { "ok kept as skins/${a[2]}.skin" } else { "error: skins/${a[2]}.skin could not be written" }
+        }
+        if c == "import" && rest.ends_with(".png") { return d.bring(rest) }
+        if c == "export" && rest.ends_with(".png") { return if d.put_png(rest, d.skin.px, 128, 128) { "ok $rest" } else { "error: $rest could not be written" } }
+        if c == "picture" && (a.len() == 2 || rest.ends_with(".png")) { let to = if a.len() == 2 { "${d.root}/skins/me.png" } else { rest.clone() }; return if d.put_png(to, core.portrait(d.skin, 1280, 480).px, 1280, 480) { "ok $to" } else { "error: $to could not be written" } }
+    }
+    // An order about a file that came out wrong is never a wish: a path says whose computer this is.
+    if FILE_WORDS.contains(" $c ") { for w in a { if w.contains("/") || w.contains("\\") || w.ends_with(".png") || w.ends_with(".skin") || w.starts_with("--") { return "error: I didn't follow that.\n$USE" } } }
+    "error: no agent can be asked for a look in this version yet. You can use: skin list, skin wear NAME, skin random, skin import FILE.png, or edit skins/me.skin (docs/SKINS.md)."
+}
+
+/// One of the ready-made skins in other colors.
+fn Dresser.surprise(mut d: Dresser, luck: u32) -> str needs { std.sys.Fs } {
+    let all = [n.clone() for n in d.starters() if n != d.name]
+    if all.len() == 0 { return "error: the ready-made skins are missing from ${d.ready}" }
+    let n = all[(luck % all.len().to_u32()).to_u64()].clone()
+    let t = d.find(n) ?? ""
+    if (luck >> 8) % 4 > 0 { t = core.turn_colors(t, 30.0 + ((luck >> 12) % 300).to_f32()) }
+    if d.change(t) is .Some(why) { "error: $why" } else { "ok you are ${d.title()}" }
+}

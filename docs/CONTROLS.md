@@ -27,6 +27,8 @@ This is the one list of keys. `tools/keys.py` compares it with the code on every
 | `t` | talk |
 | `c` | talk to your companion |
 | `p` | texture packs |
+| `y` | walking up to a gate to another server: yes, travel there |
+| `g` | the same, and always trust that gate |
 | `escape` | menu, or close what is open |
 | Escape, Friends, Invite code | play with friends anywhere, by code (docs/ONLINE.md) |
 | `f2` | save a picture in `shots/` |

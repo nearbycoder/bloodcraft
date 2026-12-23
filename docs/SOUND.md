@@ -14,6 +14,8 @@ A block's material comes from `defblock ... sound=wood`, or else from its name a
 
 A creature named `KIND` uses `KIND_idle`, `KIND_alert`, `KIND_hurt` and `KIND_death` where they exist. Without them it gets a voice made from its name, build and size. Other calls are named too: `g.call_out(m, "lull_call", 1.0)` plays one from its head, pitched to its size. `--play check` lists the kinds still without a voice of their own.
 
+A world event plays `omen_NAME` as its warning and `omen_NAME_peak` when it breaks; without the first it gets `omen_near`. So `defevent` and one `defsound` make an event with a sound of its own. Each boss attack is given away by one of `tell_ground`, `tell_fire`, `tell_charge`, `tell_light` and `tell_above` (`boss_tell` in core/sound_doom.blood).
+
 ## Describing a sound
 
     defsound NAME [vol= jitter= range= bus= loop= takes=] | SOURCE key=value ... | SOURCE ...

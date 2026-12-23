@@ -1,0 +1,268 @@
+/// `Dresser` keeps the skin a player wears. The text lives in `skins/me.skin`: save it from any
+/// editor and the character changes. Companions have `skins/me-NAME.skin`. Nothing here ever reads a
+/// path a server or another player gave.
+namespace looks
+
+/// How many looks back `undo` goes.
+const PAST_MOST: u64 = 30
+/// What parts one old look from the next in the file they are kept in.
+const PAGE: str = "\u{1}\n"
+
+pub struct Dresser {
+    /// The game's folder.
+    pub root: str
+    /// Where the ready-made skins are, when not in that folder.
+    ready: str = ""
+    pub name: str = ""
+    pub about: str = ""
+    pub text: str = ""
+    pub skin: core.Skin
+    /// The skin as it is sent, and its name between machines.
+    pub packed: Vec<u8> = []
+    pub key: str = ""
+    /// The picture it paints over, as last read.
+    picture: Vec<u8> = []
+    /// What is wrong with the file as it is on disk; the last good skin stays on.
+    pub wrong: str = ""
+    seen: str = ""
+    /// What was worn before something was tried on.
+    before: str = ""
+    look_t: f32 = 0.0
+    /// How it goes, for the screen; empty when nobody is being asked.
+    pub doing: str = ""
+    /// Lines for the player to read.
+    pub tell: Vec<str> = []
+    /// Companions' looks as last read: name, text, packed skin.
+    fellows: Vec<(str, str, Vec<u8>)> = []
+}
+
+fn read(path: str) -> Option<str> needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() }
+fn write(path: str, b: [u8]) -> bool needs { std.sys.Fs } { let v: Vec<u8> = [c for c in b]; try { std.sys.Fs.write_atomic(path, v)?; true } catch { std.sys.IoError { .. } => false } }
+fn is_there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
+
+/// A wardrobe with no one in it.
+pub fn nobody(root: str) -> Dresser { Dresser { root: root.clone(), skin: core.default_skin() } }
+
+/// Opens the wardrobe. Someone new gets one of the ready-made skins, chosen by the key that tells
+/// servers who they are, so a crowd of newcomers doesn't look the same.
+pub fn open(root: str) -> Dresser needs { std.sys.Fs, std.sys.Process } {
+    let d = Dresser { root: root.clone(), skin: core.default_skin() }
+    let _ = try { std.sys.Fs.make_dir_all("$root/skins")?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+    // The folder this program was built in has them when the game's own folder doesn't.
+    let me = (try std.sys.Process.self_path()).ok() ?? ""
+    let up: str = (try std.path.parent((try std.path.parent(me)).ok() ?? "")).ok() ?? ""
+    d.ready = if is_there("$root/skins/saltwidow.skin") { "$root/skins" } else { "$up/skins" }
+    let old = read(d.path(""))
+    if old is .Some(t) { d.seen = t.clone(); if d.put_on(t) is .Some(why) { d.wrong = why } }
+    if old.is_none() || d.packed.len() == 0 {
+        let all = d.starters()
+        if all.len() > 0 {
+            let who: Vec<u8> = (try std.sys.Fs.read("$root/player.id")).ok() ?? []
+            let h = std.hash.blake3(who)
+            let pick = all[(h[0].to_u64() + h[1].to_u64() * 256) % all.len()].clone()
+            if d.find(pick) is .Some(t) { let _ = d.put_on(t); if old.is_none() { d.keep(t) } }
+        }
+        if d.packed.len() == 0 { d.packed = d.skin.pack(); d.key = core.skin_name(d.packed) }
+    }
+    d
+}
+
+pub fn Dresser.path(d: Dresser, whom: str) -> str { if whom.len() == 0 { "${d.root}/skins/me.skin" } else { "${d.root}/skins/me-$whom.skin" } }
+fn Dresser.past_path(d: Dresser, whom: str) -> str { if whom.len() == 0 { "${d.root}/skins/.past" } else { "${d.root}/skins/.past-$whom" } }
+fn Dresser.past(d: Dresser, whom: str) -> Vec<str> needs { std.sys.Fs } { [p.clone() for p in (read(d.past_path(whom)) ?? "").split(PAGE) if p.len() > 0] }
+fn Dresser.keep(mut d: Dresser, text: str) needs { std.sys.Fs } { d.seen = text.clone(); let _ = write(d.path(""), text) }
+
+/// Names of all skins there are to wear, the ready-made ones first.
+pub fn Dresser.list(d: Dresser) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for dir in [d.ready.clone(), "${d.root}/skins"] {
+        let here: Vec<str> = []
+        for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+            if !e.name.ends_with(".skin") { continue }
+            let n = e.name[0..e.name.len() - 5].clone()
+            if core.file_word(n) && n != "me" && !n.starts_with("me-") && !out.contains(n) { here.push(n) }
+        }
+        here.sort()
+        for n in here { out.push(n.clone()) }
+    }
+    out
+}
+
+/// What newcomers may be given: everything that comes with the game but the companions' look.
+fn Dresser.starters(d: Dresser) -> Vec<str> needs { std.sys.Fs } { [n.clone() for n in READY if is_there("${d.ready}/$n.skin")] }
+
+pub const READY: [str; 12] = ["choirbell", "cinderpilgrim", "lanternjaw", "lymphling", "marrowsmith", "mossback", "palemoth", "patchling", "pipewright", "redcourt", "ribwarden", "saltwidow"]
+
+/// The text of a skin by its name.
+pub fn Dresser.find(d: Dresser, name: str) -> Option<str> needs { std.sys.Fs } {
+    if !core.file_word(name) { return .None }
+    if read("${d.root}/skins/$name.skin") is .Some(t) { return .Some(t) }
+    read("${d.ready}/$name.skin")
+}
+
+/// Paints a text, with the picture it names if any. The error is ready to show.
+pub fn Dresser.paint(d: Dresser, text: str) -> Result<(core.Painted, Vec<u8>), str> needs { std.sys.Fs } {
+    let raw: Vec<u8> = []
+    let base: Option<Vec<u8>> = .None
+    if core.picture_of(text) is .Some(file) {
+        raw = (try std.sys.Fs.read("${d.root}/skins/$file")).ok() ?? []
+        let (px, w, h) = match unpng(raw) { .Ok(q) => q, .Err(why) => return .Err("skins/$file: $why") }
+        match core.own_picture(px, w, h) { .Ok(p) => base = .Some(p), .Err(why) => return .Err("skins/$file: $why") }
+    }
+    let p = match core.paint_over(text, base) { .Ok(p) => p, .Err(v) => return .Err(core.say_mistakes(v)) }
+    let n = p.skin.pack().len()
+    if n > core.SKIN_PACK_MOST { return .Err("line 1: This skin is too busy to send to others: $n bytes, and ${core.SKIN_PACK_MOST} is the most. Use less noise, fewer gradients or grain=0.") }
+    .Ok((p, raw))
+}
+
+fn unpng(raw: Vec<u8>) -> Result<(Vec<u8>, u32, u32), str> {
+    if raw.len() == 0 { return .Err("there is no such file") }
+    if raw.len() > 4000000 { return .Err("that is far too large for a skin") }
+    let .Some(img) = (try image.png_decode(raw, image.Caps { max_pixels: 65536 }, .Libpng)).ok() else { return .Err("that is not a PNG picture I can read") }
+    .Ok((img.pixels.clone(), img.w, img.h))
+}
+
+/// Wears a text at once, without keeping it. Says what is wrong if it can't.
+fn Dresser.put_on(mut d: Dresser, text: str) -> Option<str> needs { std.sys.Fs } {
+    match d.paint(text) {
+        .Ok((p, raw)) => {
+            d.name = if p.name.len() > 0 { p.name.clone() } else { "unnamed" }
+            d.about = p.about.clone()
+            d.packed = p.skin.pack()
+            d.skin = p.skin.clone()
+            d.key = core.skin_name(d.packed)
+            d.text = text.clone()
+            d.picture = raw.clone()
+            d.wrong = ""
+            .None
+        }
+        .Err(why) => .Some(why)
+    }
+}
+
+/// Changes what the player wears, remembering what they wore.
+pub fn Dresser.change(mut d: Dresser, text: str) -> Option<str> needs { std.sys.Fs } {
+    let was = if d.before.len() > 0 { d.before.clone() } else { d.text.clone() }
+    if d.put_on(text) is .Some(why) { return .Some(why) }
+    d.before = ""
+    if was.len() > 0 && was != text { d.remember("", was) }
+    d.keep(text)
+    .None
+}
+
+/// Shows a text in the mirror without keeping or sending it, as while a slider moves. `change` keeps it.
+pub fn Dresser.try_on(mut d: Dresser, text: str) -> Option<str> needs { std.sys.Fs } {
+    if d.before.len() == 0 { d.before = d.text.clone() }
+    d.put_on(text)
+}
+
+pub fn Dresser.trying(d: Dresser) -> bool { d.before.len() > 0 }
+
+/// What a skin on the list looks like.
+pub fn Dresser.look_at(d: Dresser, name: str) -> Option<core.Skin> needs { std.sys.Fs } { match d.paint(d.find(name)?) { .Ok((p, _)) => .Some(p.skin.clone()), .Err(_) => .None } }
+
+/// Another program may have changed the skin and remembered the old one already.
+fn Dresser.remember(d: Dresser, whom: str, text: str) needs { std.sys.Fs } {
+    let past = d.past(whom)
+    if past.len() > 0 && past[past.len() - 1] == text { return }
+    past.push(text.clone())
+    if past.len() > PAST_MOST { let _ = past.remove(0) ?? "" }
+    let _ = write(d.past_path(whom), std.text.join(past, PAGE))
+}
+
+/// Goes back one look.
+pub fn Dresser.undo(mut d: Dresser, whom: str) -> str needs { std.sys.Fs } {
+    let past = d.past(whom)
+    if past.len() == 0 { return "error: there is nothing to go back to" }
+    let t = past.pop() ?? ""
+    let _ = write(d.past_path(whom), std.text.join(past, PAGE))
+    if whom.len() > 0 { return if write(d.path(whom), t) { "ok $whom looks as before" } else { "error: ${d.path(whom)} could not be written" } }
+    if d.put_on(t) is .Some(why) { return "error: that skin no longer paints: $why" }
+    d.keep(t)
+    "ok you are ${d.name} again"
+}
+
+/// Reads the player's own picture and makes it what they wear.
+fn Dresser.bring(mut d: Dresser, file: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let path = if file.starts_with("~/") { "${(try std.os.env("HOME")).ok() ?? ""}/${file[2..file.len()]}" } else { file.clone() }
+    let raw: Vec<u8> = (try std.sys.Fs.read(path)).ok() ?? []
+    let (px, w, h) = match unpng(raw) { .Ok(q) => q, .Err(why) => return "error: $path: $why" }
+    let made: Result<Vec<u8>, str> = if w == 128 { core.own_picture(px, w, h) } else { match core.import_skin(px, w, h) { .Ok(s) => .Ok(s.px.clone()), .Err(why) => .Err(why) } }
+    let own = match made { .Ok(p) => p, .Err(why) => return "error: $why" }
+    let n = plain_name((try std.path.parent("$path/x")).ok() ?? path)
+    let k: u32 = 1
+    let to = n.clone()
+    while is_there("${d.root}/skins/$to.png") { k += 1; to = "$n-$k" }
+    if !d.put_png("${d.root}/skins/$to.png", own, 128, 128) { return "error: skins/$to.png could not be written" }
+    if d.change("skin $to\nabout brought in from a picture\npicture $to.png\n") is .Some(why) { return "error: $why" }
+    "ok you are $to. Paint skins/$to.png in any program, or add horns and more in skins/me.skin."
+}
+
+/// The last part of a path as a plain name.
+fn plain_name(path: str) -> str {
+    let p = path.split("/")
+    let out = ""
+    let raw: str = if p.len() > 0 { p[p.len() - 1].clone() } else { "" }
+    let b: [u8] = raw.replace(".png", "").replace(".PNG", "")
+    for c in b {
+        let k = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if (k >= 'a' && k <= 'z') || (k >= '0' && k <= '9') || k == '_' { let one: Vec<u8> = [k]; out.push(std.text.from_utf8_lossy(one)) } else if out.len() > 0 && !out.ends_with("_") { out.push("_") }
+    }
+    if out.len() > 30 { out = out[0..30].clone() }
+    if out.len() == 0 || out == "me" { "picture" } else { out }
+}
+
+fn Dresser.put_png(d: Dresser, path: str, px: Vec<u8>, w: u32, h: u32) -> bool needs { std.sys.Fs } {
+    let png: Vec<u8> = (try image.png_encode(image.Image { w, h, pixels: px.clone() })).ok() ?? []
+    png.len() > 0 && write(path, png)
+}
+
+/// Looks after everything that takes time. Call it every frame.
+pub fn Dresser.step(mut d: Dresser, dt: f32) needs { std.sys.Fs } {
+    d.watch(dt)
+}
+
+/// Wears what someone saved to the file, and says once what is wrong with it.
+fn Dresser.watch(mut d: Dresser, dt: f32) needs { std.sys.Fs } {
+    d.look_t -= dt
+    if d.look_t > 0.0 { return }
+    d.look_t = 0.4
+    let .Some(t) = read(d.path("")) else { return }
+    let same = t == d.seen
+    if same && core.picture_of(d.text) is .Some(file) { let raw: Vec<u8> = (try std.sys.Fs.read("${d.root}/skins/$file")).ok() ?? []; same = raw.len() == 0 || raw == d.picture }
+    if same { return }
+    // Some editors empty a file before they fill it.
+    if t.trim().len() == 0 { return }
+    let was = d.text.clone()
+    d.seen = t.clone()
+    if d.put_on(t) is .Some(why) { if d.wrong != why { d.tell.push("skins/me.skin isn't right yet, so you look as before.\n$why") }; d.wrong = why; return }
+    if was.len() > 0 && was != t { d.remember("", was) }
+    d.tell.push("You are ${d.title()}.")
+}
+
+fn Dresser.title(d: Dresser) -> str { if d.about.len() > 0 { "${named_of(d.name)}: ${d.about}" } else { named_of(d.name) } }
+
+fn ready_made(n: str) -> bool { for q in READY { if q == n { return true } }; n == "attendant" }
+
+/// A companion's look, packed, when it has changed since the last call. One that was never dressed wears the attendant's.
+pub fn Dresser.fellow(mut d: Dresser, name: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    if !core.file_word(name) { return .None }
+    let t = read(d.path(name)) ?? d.find("attendant") ?? ""
+    if t.trim().len() == 0 { return .None }
+    let at = d.fellows.find_index { q => q.0 == name }
+    if at is .Some(i) { if d.fellows[i].1 == t { return .None } }
+    let made: Vec<u8> = match d.paint(t) { .Ok((p, _)) => p.skin.pack(), .Err(why) => { d.tell.push("skins/me-$name.skin isn't right yet.\n$why"); Vec.new() } }
+    if at is .Some(i) { d.fellows[i] = (name.clone(), t, made.clone()) } else { d.fellows.push((name.clone(), t, made.clone())) }
+    if made.len() == 0 { .None } else { .Some(made) }
+}
+
+/// The server has forgotten us: everything is to be sent again.
+pub fn Dresser.afresh(mut d: Dresser) { d.fellows.clear() }
+
+/// `red_coat` as people write it: Red coat.
+pub fn named_of(name: str) -> str {
+    let raw: [u8] = name
+    let b: Vec<u8> = [if c == '_' { ' ' } else { c } for c in raw]
+    if b.len() > 0 && b[0] >= 'a' && b[0] <= 'z' { b[0] = b[0] - 32 }
+    std.text.from_utf8_lossy(b)
+}

@@ -32,19 +32,19 @@ def alone(me):
     me.do(*press("Creative"), "expect see changed later", *press("Make it and play"))
     me.do("until 20 pos = mode=creative", "wait 1", "expect clear", "shot 3-creative")
     me.do("tap escape", "wait 0.4", "expect see Back to the world", "expect clear", "shot 4-pause", *press("Save and leave"))
-    me.do("until 15 see Continue", *press("Worlds"), "expect see Creative", "expect see just you", "expect clear", "shot 5-worlds")
+    me.do("until 15 see Continue", *press("Worlds"), "expect see Creative", "expect see Only you can play here", "expect clear", "shot 5-worlds")
 
 
 def together(me, friend):
     """A world for friends, with a password, and a friend who gets it wrong first."""
-    me.do(*press("New world"), *fill("Home", "Our place"), *press("Friends on my network"))
+    me.do(*press("New world"), *fill("#name", "Our place"), *press("Who can play", "Friends on my network"))
     me.do(*fill("Nobody needs one", "red kettle"), *press("Advanced"), *fill("25077", PORT), "expect clear", "shot 1-friends", *press("Make it and play"))
-    me.do("until 20 pos = mode=survival", "wait 1", "expect clear", "tap escape", "wait 0.3", *press("Open to friends"), "expect clear", "shot 2-tell-them", "tap escape", "wait 0.3", "tap escape", "wait 0.3")
+    me.do("until 20 pos = mode=survival", "wait 1", "expect clear", "tap escape", "wait 0.3", *press("Friends"), "expect clear", "shot 2-tell-them", "tap escape", "wait 0.3", "tap escape", "wait 0.3")
     friend.do(*press("Servers"), "expect clear", *press("Add a server"), *fill("192.168.1.20 or an invite code", f"127.0.0.1:{PORT}"), *press("Save and join"))
     friend.do("until 15 see asks for a password", "expect clear", "shot 1-asked", "type blue kettle", "tap enter", "until 15 see That password wasn't right", "shot 2-wrong")
-    friend.do("hold ctrl", "tap a", "free ctrl", "type red kettle", "tap enter", "until 20 see joined", "wait 1", "expect clear", "shot 3-in")
+    friend.do("hold ctrl", "tap a", "free ctrl", "type red kettle", "tap enter", "until 20 see friend joined", "wait 1", "expect clear", "shot 3-in")
     friend.do("tap escape", "wait 0.4", "expect hidden Save and leave", *press("Leave"), "until 15 see Servers", "expect clear", "shot 4-home")
-    me.do("until 15 see left", "tap escape", "wait 0.3", *press("Save and leave"), "until 15 see Continue", *press("Worlds"), "expect see Our place", "expect see with a password", "expect clear", "shot 3-worlds")
+    me.do("until 15 see left", "tap escape", "wait 0.3", *press("Save and leave"), "until 15 see Continue", *press("Worlds"), "expect see Our place", "expect see Open to friends who know the password", "expect clear", "shot 3-worlds")
 
 
 def helper():
@@ -62,23 +62,23 @@ def say(text):
 
 def afar(me, friend):
     """A world made for one is opened by invite code while playing; the friend pastes the code, and the world never stops for them."""
-    me.do(*press("New world"), *fill("Home", "Far place"), *press("Make it and play"), "until 25 pos = mode=survival", "wait 1", "tap escape", "wait 0.4")
-    me.do(*press("Open to friends", "Invite code"), "expect clear", "shot 1-closed", *press("Open by invite code"), "until 20 see Copy code", "wait 0.3", "expect clear", "shot 2-code")
+    me.do(*press("New world"), *fill("#name", "Far place"), *press("Make it and play"), "until 25 pos = mode=survival", "wait 1", "tap escape", "wait 0.4")
+    me.do(*press("Friends", "Invite code"), "expect clear", "shot 1-closed", *press("Open by invite code"), "until 20 see Copy code", "wait 0.3", "expect clear", "shot 2-code")
     code = next((w for w in me.cmd("far code").split() if w.startswith("tc")), "")
     if not code:
         me.failures.append("no code to give: " + me.cmd("far code"))
         return
     friend.do(*press("Servers", "Add a server"), *fill("192.168.1.20 or an invite code", code), "expect clear", "shot 1-code", *press("Save and join"))
     # The host is still on the page with the code. The world has to go on for the friend all the same.
-    friend.do("until 40 see joined", "wait 3", "expect clear", "shot 2-in", *say("found you"))
+    friend.do("until 40 see farfriend joined", "wait 3", "expect clear", "shot 2-in", *say("found you"))
     me.do("until 30 see Here by invite", "wait 0.3", "expect clear", "shot 3-friend")
     me.do("tap escape", "wait 0.4", "shot 4-back", "tap escape", "wait 0.4", "tap escape", "wait 0.4", "until 20 see found you", *say("hold on"))
     friend.do("until 30 see hold on", "shot 3-talk")
-    me.do("wait 1", "tap escape", "wait 0.4", *press("Open to friends", "Invite code", "New code"), "until 20 see Copy code", "wait 1", "expect who = farfriend")
+    me.do("wait 1", "tap escape", "wait 0.4", *press("Friends", "Invite code", "New code"), "until 20 see Copy code", "wait 1", "expect who = farfriend")
     if code in me.cmd("far code"):
         me.failures.append("New code gave the old one")
     me.do(*press("Close"), "until 20 see Open by invite code")
-    friend.do("until 40 see The host closed this world", "wait 0.5", "expect clear", "shot 4-told")
+    friend.do("until 40 see The world was closed", "wait 0.5", "expect clear", "shot 4-told")
 
 
 PARTS = {"alone": (alone, ["newcomer"]), "together": (together, ["host-by-hand", "friend"]), "afar": (afar, ["inviter", "farfriend"])}

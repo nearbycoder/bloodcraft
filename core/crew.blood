@@ -43,14 +43,14 @@ pub struct Made {
     pub step: i32 = 1
 }
 
-/// Registries the crew copies from: the client's, then the server's.
+/// Registries the crew copies from: a client's, the server's, and those of a client that only looks in.
 pub struct Book { pub lore: Vec<u32>, pub r: Vec<Registry> }
 
 /// The main thread's ends of the lines to the workers. `rush` is for edits, which have workers of
 /// their own and never queue behind the view.
 pub linear struct Crew { pub chores: std.sync.Sink<Chore>, pub rush: std.sync.Sink<Chore>, pub made: std.sync.Channel<Made>, pub book: std.sync.Shared<std.sync.Mutex<Book>> }
 
-pub fn blank_book() -> Book { Book { lore: [0, 0], r: [Registry.standard(), Registry.standard()] } }
+pub fn blank_book() -> Book { Book { lore: [0, 0, 0], r: [Registry.standard(), Registry.standard(), Registry.standard()] } }
 
 pub fn Crew.new(chores: std.sync.Channel<Chore>, rush: std.sync.Channel<Chore>, move made: std.sync.Channel<Made>, book: std.sync.Shared<std.sync.Mutex<Book>>) -> Crew {
     Crew { chores: chores.sink(), rush: rush.sink(), made: move made, book: book.share() }
@@ -107,9 +107,15 @@ pub struct Desk {
     ground: Map<u64, Order>
     meshing: Map<u64, u32>
     /// The registries' own counts when last handed over, and how often that was.
-    seen: [u32; 2] = [0, 0]
-    lore: [u32; 2] = [0, 0]
-    era: u32 = 1
+    seen: [u32; 3] = [0; 3]
+    lore: [u32; 3] = [0; 3]
+    pub era: u32 = 1
+    /// Where this desk's client keeps its registry.
+    shelf: u64 = 0
+    /// Another desk with the same workers, by its era, and what came in here for it.
+    pub other: u32 = 0
+    pub strays: Vec<Made> = []
+    mail: Vec<Made> = []
     spare: Vec<Nine>
     /// Meshes ready for the screen.
     pub fresh: Vec<Made>
@@ -129,6 +135,19 @@ pub struct Desk {
 
 pub fn Desk.new(hands: u64) -> Desk { Desk { hands, ground: Map.new(), meshing: Map.new(), spare: [], fresh: [] } }
 
+/// A desk for a second client, sharing the first one's workers with a part of their time.
+pub fn Desk.beside(first: Desk) -> Desk { let d = Desk.new(if first.hands > 2 { first.hands / 2 } else { first.hands }); d.shelf = if first.shelf == 0 { 2 } else { 0 }; d.era = 0x40000000; d.other = first.era; d }
+
+/// Hands each of two desks what came in at the other.
+pub fn trade_mail(mut a: Desk, mut b: Desk) {
+    let to_b = std.mem.take(mut a.strays)
+    let to_a = std.mem.take(mut b.strays)
+    for m in move to_b { b.mail.push(move m) }
+    for m in move to_a { a.mail.push(move m) }
+    a.other = b.era
+    b.other = a.era
+}
+
 /// Call when the client or the server is replaced by another: what is still being made was for the
 /// old one, and is thrown away as it comes in.
 pub fn Desk.renew(mut d: Desk) {
@@ -137,7 +156,8 @@ pub fn Desk.renew(mut d: Desk) {
     d.meshing = Map.new()
     d.urgent = 0
     d.fresh.clear()
-    for k in 0..2u64 { d.seen[k] = 0xffffffff }
+    d.mail.clear()
+    for k in 0..3u64 { d.seen[k] = 0xffffffff }
 }
 
 /// Whether two games generate the same ground from the same seed.
@@ -155,9 +175,8 @@ fn same_ground(a: Game, b: Game) -> bool {
 fn Desk.publish(mut d: Desk, w: Crew, k: u64, g: Game) {
     if d.lore[k] > 0 && d.seen[k] == g.lore { return }
     d.seen[k] = g.lore
-    d.lore[k] += 1
-    let n = d.lore[k]
-    w.book.with_mutex({ mut b => { b.lore[k] = n; b.r[k] = g.r.clone() } })
+    // Two desks may share a shelf, so it counts for itself.
+    d.lore[k] = w.book.with_mutex({ mut b => { b.lore[k] += 1; b.r[k] = g.r.clone(); b.lore[k] } })
 }
 
 fn Desk.order(mut d: Desk, w: Crew, g: Game, k: u64, side: u8, cx: i32, cz: i32, o: Order) {
@@ -172,7 +191,7 @@ fn Desk.order(mut d: Desk, w: Crew, g: Game, k: u64, side: u8, cx: i32, cz: i32,
 
 /// One frame of handing out and taking in. `until` is when this frame's share of time is up.
 pub fn Desk.turn(mut d: Desk, w: Crew, mut c: Client, mut s: Server, live: bool, radius: i32, until: u64) {
-    d.publish(w, 0, c.g)
+    d.publish(w, d.shelf, c.g)
     if live { d.publish(w, 1, s.g) }
     let same = live && c.joined && same_ground(c.g, s.g)
     d.take(w, mut c, mut s, until)
@@ -183,9 +202,11 @@ pub fn Desk.turn(mut d: Desk, w: Crew, mut c: Client, mut s: Server, live: bool,
     if live {
         let all = s.g.people()
         let ring = reach_for(all.len())
-        for p in all {
-            let px = p.p.x.floor().to_i32() >> 4
-            let pz = p.p.z.floor().to_i32() >> 4
+        let spots = [p.p for p in all]
+        spots.append_copy(s.g.warm_points())
+        for p in spots {
+            let px = p.x.floor().to_i32() >> 4
+            let pz = p.z.floor().to_i32() >> 4
             for q in 0..=ring { for dz in -q..=q { for dx in -q..=q {
                 if (dx.abs() != q && dz.abs() != q) || dx * dx + dz * dz > ring * ring + 2 || s.g.w.has(px + dx, pz + dz) { continue }
                 let key = chunk_key(px + dx, pz + dz)
@@ -202,8 +223,8 @@ pub fn Desk.turn(mut d: Desk, w: Crew, mut c: Client, mut s: Server, live: bool,
         let key = chunk_key(x, z)
         if c.g.w.has(x, z) || (same && c.g.w.adopt(s.g.w, x, z)) { let _ = c.asked.remove(key); d.shared += 1; continue }
         // Answers that took long may be for somewhere the player has left.
-        if far(at, x, z) > (radius + 3) * (radius + 3) * 2 { let _ = c.asked.remove(key); continue }
-        d.order(w, c.g, 0, FOR_CLIENT, x, z, o)
+        if far(at, x, z) > (radius + 3) * (radius + 3) * 2 && !(if c.beyond is .Some(b) { far(b, x, z) <= (BEYOND_RING + 3) * (BEYOND_RING + 3) * 2 } else { false }) { let _ = c.asked.remove(key); continue }
+        d.order(w, c.g, d.shelf, FOR_CLIENT, x, z, o)
     }
     if k > 0 { c.ripe = [c.ripe[i] for i in k..c.ripe.len()] }
     d.hand_out_meshes(w, mut c, radius, until)
@@ -216,10 +237,12 @@ fn far(at: V3, cx: i32, cz: i32) -> i32 {
 }
 
 fn Desk.take(mut d: Desk, w: Crew, mut c: Client, mut s: Server, until: u64) {
+    let mail = std.mem.take(mut d.mail)
+    for m in move mail { if m.era == d.era { if m.work is .Ground { d.place(move m, mut c, mut s) } else { d.keep_mesh(move m) } } }
     loop {
         match w.made.try_recv() {
             .Ok(m) => {
-                if m.era != d.era { continue }
+                if m.era != d.era { if m.era == d.other { d.strays.push(move m) }; continue }
                 if !(m.work is .Ground) { d.keep_mesh(move m); continue }
                 d.place(move m, mut c, mut s)
                 if std.perf.now_ns() > until { break }
@@ -261,9 +284,10 @@ fn Desk.hand_out_meshes(mut d: Desk, w: Crew, mut c: Client, radius: i32, until:
     for i in 0..c.g.w.slots.len() {
         let q = c.g.w.slots[i]
         if !q.ready || !q.dirty { continue }
-        let x = q.cx - px
-        let z = q.cz - pz
-        list.push(Near { d: x * x + z * z - (if q.urgent { 100000 } else { 0 }), i: i.to_u32() })
+        let d = far(at, q.cx, q.cz)
+        // Beyond a gate counts as a little farther off than it is, so home comes first where it matters.
+        if c.beyond is .Some(b) { let e = far(b, q.cx, q.cz) + 9; if e < d { d = e } }
+        list.push(Near { d: d - (if q.urgent { 100000 } else { 0 }), i: i.to_u32() })
     }
     if list.len() == 0 { return }
     list.sort_by({ a, b => if a.d < b.d { .Less } else if a.d > b.d { .Greater } else { .Equal } })
@@ -274,14 +298,14 @@ fn Desk.hand_out_meshes(mut d: Desk, w: Crew, mut c: Client, radius: i32, until:
         let q = c.g.w.slots[i]
         let key = chunk_key(q.cx, q.cz)
         if d.meshing.contains(key) { continue }
-        if !q.urgent && !c.g.w.ringed(q.cx, q.cz, px, pz, radius) { continue }
+        if !q.urgent && !(if c.beyond is .Some(b) { if far(b, q.cx, q.cz) < far(at, q.cx, q.cz) { c.g.w.ringed(q.cx, q.cz, fi(b.x) >> 4, fi(b.z) >> 4, if radius < BEYOND_RING { radius } else { BEYOND_RING }) } else { c.g.w.ringed(q.cx, q.cz, px, pz, radius) } } else { c.g.w.ringed(q.cx, q.cz, px, pz, radius) }) { continue }
         let nine = d.spare.pop() ?? Nine { cells: [] }
         c.g.w.nine(q.cx, q.cz, mut nine)
         d.meshing.insert(key, if q.urgent { 1 } else { 0 })
         if q.urgent { d.urgent += 1 }
         c.g.w.slots[i].dirty = false
         c.g.w.slots[i].urgent = false
-        let job = Chore { work: .Mesh, cx: q.cx, cz: q.cz, lore: d.lore[0], era: d.era, nine: move nine }
+        let job = Chore { work: .Mesh, cx: q.cx, cz: q.cz, shelf: d.shelf, lore: d.lore[d.shelf], era: d.era, nine: move nine }
         let _ = if q.urgent { w.rush.send(move job) } else { w.chores.send(move job) }
         if !q.urgent && std.perf.now_ns() > until { return }
     }
@@ -305,7 +329,7 @@ pub fn Desk.wait_for_edits(mut d: Desk, w: Crew, mut c: Client, mut s: Server, u
         let now = std.perf.now_ns()
         if now >= until { return }
         match w.made.recv_timeout(until - now) {
-            .Ok(m) => { if m.era != d.era { continue }; if !(m.work is .Ground) { d.keep_mesh(move m) } else { d.place(move m, mut c, mut s) } }
+            .Ok(m) => { if m.era != d.era { if m.era == d.other { d.strays.push(move m) }; continue }; if !(m.work is .Ground) { d.keep_mesh(move m) } else { d.place(move m, mut c, mut s) } }
             .Err(_) => return
         }
     }
@@ -325,6 +349,6 @@ pub fn Client.far_chore(c: Client, cx: i32, cz: i32, step: i32) -> Chore {
 
 /// Hands out one far chunk.
 pub fn Desk.send_far(mut d: Desk, w: Crew, c: Client, cx: i32, cz: i32, step: i32) {
-    d.publish(w, 0, c.g)
-    let _ = w.chores.send(Chore { lore: d.lore[0], era: d.era, ..c.far_chore(cx, cz, step) })
+    d.publish(w, d.shelf, c.g)
+    let _ = w.chores.send(Chore { shelf: d.shelf, lore: d.lore[d.shelf], era: d.era, ..c.far_chore(cx, cz, step) })
 }

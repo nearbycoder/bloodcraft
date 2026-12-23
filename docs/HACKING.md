@@ -11,6 +11,7 @@ An original voxel sandbox written in [Blood](https://github.com/anomalyco/blood)
 | `core/command.blood` | The command language. Console, CLI, MCP, plugins and companions all send these lines. |
 | `core/growth.blood`, `farm.blood` | Random ticks for anything that changes slowly (`random_tick`), and crops. |
 | `core/crops.blood` | Every crop after the first eight: one block each, stage in the state bits, four ways of growing. How to add one is at its top; `crops_a.blood` and `crops_b.blood` list them, `game/crops_*_art.blood` draw them, `tools/crop_sheet.sh` shows them. |
+| `core/orchard.blood`, `crops_b.blood` | Crops that aren't plain rows: fruit trees, plants on liquid and under roofs, and quirks (waits for a storm, opens at night, bites). `tools/orchard_sheet.sh OUT.png` draws every stage. |
 | `core/stride.blood`, `vehicles.blood` | Moving on foot, and driving. Both are predicted: the client replays the same functions. |
 | `core/ship.blood`, `ride.blood` | Ships built of blocks, and hands on vehicles. |
 | `core/rail*.blood`, `train*.blood`, `engine.blood` | The railway: joins and curves, what each rail does, trains, timetables, posts, and laying a line. See [RAILS.md](RAILS.md). |
@@ -26,8 +27,9 @@ An original voxel sandbox written in [Blood](https://github.com/anomalyco/blood)
 | `core/kitchen.blood`, `slumber.blood` | The cook pot's dishes and what a varied table does; sleeping mats and skipping the night. |
 | `core/pose.blood`, `stances.blood`, `moves.blood`, `hands.blood` | The body's motion, as pure functions: `witness.blood` boils a player down to a `Cue`, `Poser.step` follows it, `Poser.bones` gives sixteen parts and two grips. Feet lead: a foot on the ground stays where it was put and steps are as long as the speed asks. `hands.blood` is the same arm from inside. |
 | `core/watch.blood` | How others are seen: what the server says of each is kept a moment and played back at their own pace, so jitter and a lost packet don't show. |
-| `game/person.blood`, `firsthand.blood`, `worn.blood`, `tailor.blood` | Drawing people from their bones: joints that stay closed, your own arms, armor and held things, and who wears which skin. |
+| `game/person.blood`, `firsthand.blood`, `fingers.blood`, `worn.blood`, `tailor.blood` | Drawing people from their bones: joints that stay closed, your own arms, the fingers around what they hold, armor and held things, and who wears which skin. |
 | `core/skin.blood` | How a character looks: picture, build, extra boxes. One table says where each face of each body part lies in the picture; painters and the body's drawing both read it. |
+| `looks/` | What a player wears, on their own disk: the watched file, undo and import (docs/CHARACTER.md). `game/skins.blood` and `cli/skin_cmd.blood` both use it. The text format is `core/skin_text.blood`, sharing is `core/wardrobe.blood`. |
 | `core/*_blocks.blood` | Blocks and items by feature, with chained id ranges. |
 | `core/gen.blood`, `realm.blood` | Terrain, a pure function of seed, chunk and registry. Server and client both run it. |
 | `core/caves.blood` | Everything hollow under the ground: worms, caverns, lakes, mouths, the deep stone and what glows. One call from `gen.blood`. A worm is walked again in every chunk it may reach, so nothing is cut at a border; use square roots there and not sines, which differ between machines. |
@@ -119,6 +121,8 @@ In a realm without sky, `den_at` in `frame.blood` says what color its air, fill 
     tools/x shot out.png --gfx low|medium|high|ultra --frames 32     pictures build up over several frames
     tools/x shot out.png --frames 200 --size 1920,1080               also prints graphics card time per pass
 Sounds are lines of text (docs/SOUND.md). Say `g.sound_at("name", at, volume, pitch)` for something that happened; add its line to `core/sound_bank.blood` or a bank of your own. `g.note` is the old way and still works. A new body plan needs a line in `gait_of` in `game/ears.blood`. Recordings (docs/MUSIC.md) replace a sound by its name, so nothing in code changes for them; `core/vorbis.blood` decodes them and trusts no file. After changing how music is made or kept, run `python3 tools/music_test.py`; it needs a build.
+
+Gates and realm edges: a membrane 16320 blocks from each realm's middle turns everyone back (`realm_edge.blood`, `fence`). To move a player far, use `g.arrive(place, yaw, label)`: it covers the client's screen until the land is there and keeps them safe meanwhile. `find_room` and `clear_room` (`portal_site.blood`) give a safe place to put them.
 
 ## Daily use
 

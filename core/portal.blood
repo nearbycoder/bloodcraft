@@ -1,0 +1,461 @@
+/// Gates between places. A gate is a ring of gateribs, in any of a few forms, with a socket at its
+/// crown. Set a wayheart in the socket and a veil closes over the opening; stand in the veil and you
+/// come out of another gate. Gates that share a name lead to each other, in this realm or any other.
+/// A gate with no namesake leads to the matching place in the other realm, and grows its own way back.
+namespace core
+
+/// Where a gate stands: its heart's cell, the way its ring faces and which form the ring takes.
+@derive(Copy, Eq) pub struct GateSpot { pub x: i32, pub y: i32, pub z: i32, pub along_z: bool = false, pub form: u8 = 0 }
+
+/// One entry for every heart set in a socket, whether or not its ring is whole.
+pub struct Gate {
+    pub id: u32
+    pub at: GateSpot
+    pub name: str = ""
+    /// The gate it leads to when its name leads nowhere. 0 is none yet.
+    pub link: u32 = 0
+    /// Another server it leads to instead. See hop.blood.
+    pub server: Option<Destination> = .None
+    pub open: bool = false
+    stale: bool = true
+    /// Where going through toward -1 and toward 1 leads, once known. See crossing.blood.
+    pub ways: [Option<Crossway>; 2] = [.None; 2]
+    heed: f32 = 0.0
+}
+
+/// Cells of a ring as (across, up) steps from the heart.
+pub struct RingForm { pub name: str, pub ribs: Vec<(i32, i32)>, pub holes: Vec<(i32, i32)>, pub half: i32, pub tall: i32 }
+
+/// A creature or item between gates. It waits until somebody is near enough to see it come out.
+@derive(Copy) pub struct GatePass { pub to: u32, pub at: V3, pub mob: Option<Mob> = .None, pub drop: Option<Drop> = .None }
+
+/// What a client is told when its player goes through.
+pub struct GateTrip { pub label: str, pub yaw: f32 }
+
+pub struct Portals {
+    pub list: Vec<Gate>
+    pub forms: Vec<RingForm>
+    pub next: u32 = 1
+    /// The list changed since clients were last told.
+    pub fresh: bool = false
+    ways_new: bool = false
+    /// The far side is ready for whoever moves just now, so no veil holds them. A step says so: see `Step`.
+    pub smooth: bool = false
+    pub passages: Vec<GatePass>
+    /// Far places somebody is about to step into, and how long to keep them loaded.
+    warm: Vec<(V3, f32)>
+}
+
+pub const GATE_NAME_MAX: u64 = 24
+const MOST_GATES: u64 = 2000
+/// How long a player stands in the veil before it takes them.
+pub const VEIL_SECS: f32 = 1.1
+
+/// S is the socket, R a rib, o the opening. Every ring is open to a body standing at its lowest row.
+fn drawn_forms() -> Vec<RingForm> {
+    [
+        form("needle", [".S.", "RoR", "RoR", "RoR", ".R."]),
+        form("eye", [".RSR.", "RoooR", "RoooR", "RoooR", ".RRR."]),
+        form("almond", ["..S..", ".RoR.", "RoooR", "RoooR", "RoooR", ".RoR.", "..R.."]),
+        form("halo", ["..RSR..", ".RoooR.", "RoooooR", "RoooooR", "RoooooR", ".RoooR.", "..RRR.."]),
+    ]
+}
+
+fn form(name: str, rows: [str]) -> RingForm {
+    let f = RingForm { name: name.clone(), ribs: [], holes: [], half: (rows[0].len() / 2).to_i32(), tall: rows.len().to_i32() - 2 }
+    for r in 0..rows.len() { for k in 0..rows[r].len() {
+        let c = (k.to_i32() - f.half, -(r.to_i32()))
+        if rows[r].byte(k) == 'R' { f.ribs.push(c) } else if rows[r].byte(k) == 'o' { f.holes.push(c) }
+    } }
+    f
+}
+
+pub fn Portals.new() -> Portals { Portals { list: [], forms: drawn_forms(), passages: [], warm: [] } }
+
+@inline pub fn GateSpot.cell(s: GateSpot, u: i32, v: i32) -> (i32, i32, i32) { (s.x + (if s.along_z { 0 } else { u }), s.y + v, s.z + (if s.along_z { u } else { 0 })) }
+/// The cell `out` steps in front of the ring, `u` across and `v` up from the heart.
+fn GateSpot.before(s: GateSpot, u: i32, v: i32, out: i32) -> (i32, i32, i32) { let (x, y, z) = s.cell(u, v); (x + (if s.along_z { out } else { 0 }), y, z + (if s.along_z { 0 } else { out })) }
+pub fn GateSpot.middle(s: GateSpot, f: RingForm) -> V3 { v3(s.x.to_f32() + 0.5, s.y.to_f32() - f.tall.to_f32() * 0.5, s.z.to_f32() + 0.5) }
+
+fn Game.spot_loaded(g: Game, s: GateSpot) -> bool {
+    for (u, w) in [(-4i32, -4i32), (4, -4), (-4, 4), (4, 4)] { if !g.w.has((s.x + u) >> 4, (s.z + w) >> 4) { return false } }
+    true
+}
+
+fn Game.ring_whole(g: Game, s: GateSpot) -> bool {
+    let k = s.form.to_u64()
+    for i in 0..g.portals.forms[k].ribs.len() {
+        let (u, v) = g.portals.forms[k].ribs[i]
+        let (x, y, z) = s.cell(u, v)
+        if g.w.get(x, y, z) != GATERIB { return false }
+    }
+    for i in 0..g.portals.forms[k].holes.len() {
+        let (u, v) = g.portals.forms[k].holes[i]
+        let (x, y, z) = s.cell(u, v)
+        let b = g.w.get(x, y, z)
+        if b != AIR && b != GATE_VEIL && !(g.r.blocks[b.to_u64()].shape is .Plant) { return false }
+    }
+    true
+}
+
+/// Lets a gate's veil fill its opening, or takes it away.
+fn Game.hang_veil(mut g: Game, s: GateSpot, on: bool) {
+    let k = s.form.to_u64()
+    for i in 0..g.portals.forms[k].holes.len() {
+        let (u, v) = g.portals.forms[k].holes[i]
+        let (x, y, z) = s.cell(u, v)
+        if on || g.w.get(x, y, z) == GATE_VEIL { let _ = g.w.set(x, y, z, if on { GATE_VEIL } else { AIR }) }
+    }
+}
+
+pub fn Game.gate_named(g: Game, id: u32) -> Option<u64> { if id == 0 { return .None }; for i in 0..g.portals.list.len() { if g.portals.list[i].id == id { return .Some(i) } }; .None }
+
+/// The gate whose heart is here, or whose ring or opening holds this cell.
+pub fn Game.gate_at(g: Game, x: i32, y: i32, z: i32) -> Option<u64> {
+    for i in 0..g.portals.list.len() {
+        let s = g.portals.list[i].at
+        if (x - s.x).abs() > 3 || (z - s.z).abs() > 3 || y > s.y || y < s.y - 6 { continue }
+        if x == s.x && y == s.y && z == s.z { return .Some(i) }
+        if !g.portals.list[i].open { continue }
+        let k = s.form.to_u64()
+        for c in 0..g.portals.forms[k].holes.len() { let (u, v) = g.portals.forms[k].holes[c]; if s.cell(u, v) == (x, y, z) { return .Some(i) } }
+        for c in 0..g.portals.forms[k].ribs.len() { let (u, v) = g.portals.forms[k].ribs[c]; if s.cell(u, v) == (x, y, z) { return .Some(i) } }
+    }
+    .None
+}
+
+/// Called for every block that changed, however it changed.
+fn Game.gate_edit(mut g: Game, raw: Edit) {
+    let e = raw
+    e.b = raw.b & ID
+    if g.portals.list.len() == 0 && e.b != GATE_HEART && e.b != GATE_VEIL { return }
+    let known = false
+    for i in 0..g.portals.list.len() {
+        let s = g.portals.list[i].at
+        if (e.x - s.x).abs() > 3 || (e.z - s.z).abs() > 3 || e.y > s.y || e.y < s.y - 6 { continue }
+        g.portals.list[i].stale = true
+        if e.x == s.x && e.y == s.y && e.z == s.z { known = true }
+    }
+    if e.b == GATE_HEART && !known && g.portals.list.len() < MOST_GATES && g.w.get(e.x, e.y, e.z) == GATE_HEART { let _ = g.add_gate(GateSpot { x: e.x, y: e.y, z: e.z }, "") }
+    // A veil belongs to a gate; anywhere else it fades at once.
+    if e.b == GATE_VEIL && g.w.get(e.x, e.y, e.z) == GATE_VEIL {
+        let i = g.gate_at(e.x, e.y, e.z)
+        if i.is_none() { let _ = g.w.set(e.x, e.y, e.z, AIR) }
+    }
+}
+
+fn Game.add_gate(mut g: Game, at: GateSpot, name: str) -> u32 {
+    let id = g.portals.next
+    g.portals.next += 1
+    g.portals.list.push(Gate { id, at, name: name.clone() })
+    id
+}
+
+/// Opens or closes a gate to match the blocks around it. False when the gate is gone.
+fn Game.check_gate(mut g: Game, i: u64) -> bool {
+    let s = g.portals.list[i].at
+    if !g.spot_loaded(s) { return true }
+    g.portals.list[i].stale = false
+    let was = g.portals.list[i].open
+    let heart = g.w.get(s.x, s.y, s.z) == GATE_HEART
+    let now: Option<GateSpot> = .None
+    if heart {
+        if was && g.ring_whole(s) { now = .Some(s) } else {
+            for k in 0..g.portals.forms.len() { for along_z in [false, true] {
+                let t = GateSpot { x: s.x, y: s.y, z: s.z, along_z, form: k.to_u8() }
+                if now.is_none() && g.ring_whole(t) { now = .Some(t) }
+            } }
+        }
+    }
+    let mid = s.middle(g.portals.forms[s.form.to_u64()])
+    if now is .Some(t) {
+        g.portals.list[i].at = t
+        g.portals.list[i].open = true
+        g.hang_veil(t, true)
+        if !was || t != s {
+            g.portals.fresh = true
+            g.burst(t.middle(g.portals.forms[t.form.to_u64()]), 0x7ff0e0, 60, 3.0, 1.0)
+            g.note_at(5, 1.0, mid)
+            g.events.push("gate_open ${t.x} ${t.y} ${t.z}")
+        }
+        return true
+    }
+    if was {
+        g.portals.list[i].open = false
+        g.hang_veil(s, false)
+        g.portals.fresh = true
+        g.burst(mid, 0x7a1f6a, 50, 2.0, 0.8)
+        g.note_at(9, 0.8, mid)
+        g.events.push("gate_close ${s.x} ${s.y} ${s.z}")
+    }
+    if !heart { let _ = g.portals.list.remove(i) ?? Gate { id: 0, at: s }; return false }
+    true
+}
+
+/// A use of the hands on part of a gate: setting the heart, taking it out, or asking for a name.
+/// True when it was meant for the gate.
+fn Game.gate_touch(mut g: Game, x: i32, y: i32, z: i32, sink: bool) -> bool {
+    let b = g.w.get(x, y, z)
+    let h = g.held()
+    let at = v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5)
+    if b == GATE_SOCKET && h.n > 0 && h.item == WAYHEART {
+        if !g.w.set(x, y, z, GATE_HEART) { return true }
+        if !(g.p.mode is .Creative) { g.p.bag[g.p.held].n -= 1 }
+        g.p.swing = 1.0
+        g.note_at(5, 0.9, at)
+        return true
+    }
+    if b != GATE_HEART { return false }
+    if sink {
+        if h.n > 0 { return false }
+        let _ = g.w.set(x, y, z, GATE_SOCKET)
+        g.toss(at, Stack { item: WAYHEART, n: 1 })
+        g.p.swing = 1.0
+        return true
+    }
+    g.p.naming = .Some((x, y, z))
+    true
+}
+
+/// Names the gate at a cell and says where it leads, for a player who can reach it. `server` is
+/// an address or an invite code, empty for a gate between realms, or `.None` to leave that alone. The caller decides
+/// who may set it.
+pub fn Game.tune_gate(mut g: Game, x: i32, y: i32, z: i32, raw: str, server: Option<str>, near: bool) -> bool {
+    if near && g.p.body.p.sub(v3(x.to_f32(), y.to_f32(), z.to_f32())).len() > 12.0 { return false }
+    let .Some(i) = g.gate_at(x, y, z) else { return false }
+    let to = g.portals.list[i].server.clone()
+    if server is .Some(t) {
+        if t.trim().len() == 0 { to = .None } else {
+            let .Some(a) = read_destination(t) else { g.tell("That is not an address or an invite code. Try play.example.org or 192.168.1.20:25077."); return false }
+            to = .Some(a)
+        }
+    }
+    let n = clean_label(raw)
+    g.portals.list[i].name = n.clone()
+    g.portals.list[i].server = to.clone()
+    g.portals.fresh = true
+    if to is .Some(d) { g.tell(match d { .Direct(p) => "This gate leads to the server at ${p.text()}.", .Code(_) => "This gate leads to another server, by invite code." }); return true }
+    if n.len() == 0 { g.tell("The gate has no name now."); return true }
+    let same = g.namesakes(i).len()
+    g.tell(if same == 0 { "This gate is $n. Give another gate the same name to join them." } else if same == 1 { "This gate is $n, and it leads to its namesake." } else { "This gate is $n, one of ${same + 1} in a ring." })
+    true
+}
+
+fn clean_label(raw: str) -> str {
+    let out: Vec<u8> = []
+    let b: [u8] = raw.trim()
+    for c in b { if c >= 32 && c < 127 && out.len() < GATE_NAME_MAX { out.push(c) } }
+    std.text.from_utf8_lossy(out).trim().clone()
+}
+
+/// Gates that share this one's name, starting with the one after it, so three or more make a ring.
+fn Game.namesakes(g: Game, i: u64) -> Vec<u64> {
+    let key = std.text.ascii_lower_str(g.portals.list[i].name)
+    let out: Vec<u64> = []
+    if key.len() == 0 || g.portals.list[i].server.is_some() { return out }
+    for k in 1..g.portals.list.len() { let j = (i + k) % g.portals.list.len(); if std.text.ascii_lower_str(g.portals.list[j].name) == key && g.portals.list[j].server.is_none() { out.push(j) } }
+    out
+}
+
+// ---- standing in the veil ----
+
+pub fn Game.in_veil(g: Game, p: V3, tall: f32) -> Option<(i32, i32, i32)> {
+    let x = p.x.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    for k in [0.1f32, 0.55] { let y = (p.y + tall * k).floor().to_i32(); if g.w.get(x, y, z) == GATE_VEIL { return .Some((x, y, z)) } }
+    .None
+}
+
+/// Metres a second through a veil: slow enough that walking straight at a gate goes through it.
+const VEIL_PACE: f32 = 0.12
+
+/// Whether a body here is in a veil that leads to another server.
+pub fn Game.clings(g: Game, p: V3, tall: f32) -> bool { g.cling(p, tall).is_some() }
+
+/// How far past the middle of a veil that holds them they are, below zero on the one side.
+fn Game.cling(g: Game, p: V3, tall: f32) -> Option<f32> {
+    let (x, y, z) = g.in_veil(p, tall)?
+    let i = g.gate_at(x, y, z)?
+    if g.portals.list[i].server.is_none() || g.portals.smooth { return .None }
+    let a = g.portals.list[i].at.ahead(p)
+    if a.abs() < CLING { .Some(a) } else { .None }
+}
+
+/// How far from its middle a veil to another server holds people.
+const CLING: f32 = 0.2
+
+/// A veil to another server clings: it stops whoever steps in at its middle and lets them on slowly. Away from
+/// the middle they are free, whether they just came out or thought better of it. `was` is where this step began. Server and client both run it, so prediction agrees.
+fn Game.wade_veil(mut g: Game, was: V3, dt: f32) {
+    if g.portals.list.len() == 0 { return }
+    let tall = g.p.body.tall
+    let d = g.p.body.p.sub(was)
+    let far = v3(d.x, 0.0, d.z).len()
+    if far < 0.0001 { return }
+    let k: f32 = 1.0
+    if g.cling(was, tall) is .Some(a) {
+        if g.cling(was.add(d.mul(0.01 / far)), tall) is .Some(b) { if b * a > 0.0 && b.abs() > a.abs() { return } }
+        k = VEIL_PACE * dt / far
+    } else {
+        // However fast they came, look along the whole step.
+        let n = (far / 0.05).ceil().to_u32()
+        if n > 160 { return }
+        let hit = false
+        for i in 1..=n { let q = i.to_f32() / n.to_f32(); if g.clings(was.add(d.mul(q)), tall) { k = q; hit = true; break } }
+        if !hit { return }
+    }
+    if k < 1.0 {
+        let to = v3(was.x + d.x * k, g.p.body.p.y, was.z + d.z * k)
+        if !collides(g.w, g.r, to, g.p.body.half, tall) { g.p.body.p = to }
+    }
+    let pace = v3(g.p.body.v.x, 0.0, g.p.body.v.z).len()
+    if pace > VEIL_PACE { g.p.body.v.x *= VEIL_PACE / pace; g.p.body.v.z *= VEIL_PACE / pace }
+}
+
+/// Counts how long the player has stood in a veil. A client runs this too, to darken its edges.
+pub fn Game.tick_veil(mut g: Game, dt: f32) {
+    g.p.calm = clampf(g.p.calm - dt, 0.0, 10.0)
+    let at = g.in_veil(g.p.body.p, g.p.body.tall)
+    let .Some((x, y, z)) = at else { g.p.veil = if g.p.veil < 0.0 { clampf(g.p.veil + dt * 4.0, -9.0, 0.0) } else { clampf(g.p.veil - dt * 3.0, 0.0, 9.0) }; return }
+    // Below zero the veil is spent: only stepping out readies it again, so no gate fires twice.
+    if g.p.veil < 0.0 { return }
+    g.p.veil = clampf(g.p.veil + dt, 0.0, VEIL_SECS)
+    if g.replica { return }
+    let i = g.gate_at(x, y, z)
+    let .Some(k) = i else { return }
+    // An open way is a doorway: standing in it does nothing, walking through does. A seat has no legs.
+    if g.p.perch.on == 0 && (g.portals.list[k].ways[0].is_some() || g.portals.list[k].ways[1].is_some()) { g.p.veil = 0.0; return }
+    // Load the far side while they wait, so nobody else notices the crossing.
+    if g.p.veil < dt * 1.5 && g.portals.list[k].server.is_none() { let (to, _wide) = g.far_target(k); g.warm(to) }
+    if g.p.veil < VEIL_SECS { return }
+    if g.portals.list[k].server.is_some() { let s = g.portals.list[k].at; g.p.hail = .Some((s.x, s.y, s.z)); g.p.veil = -1.0; return }
+    if !g.go_through(k) { g.p.veil = -1.0 }
+}
+
+/// Places a server should load as if somebody were there.
+pub fn Game.warm_points(g: Game) -> Vec<V3> { [q.0 for q in g.portals.warm] }
+
+fn Game.warm(mut g: Game, to: V3) {
+    for k in 0..g.portals.warm.len() { if g.portals.warm[k].0.sub(to).len() < 8.0 { g.portals.warm[k].1 = 4.0; return } }
+    if g.portals.warm.len() < 40 { g.portals.warm.push((to, 4.0)) }
+}
+
+/// Sends the player whose turn it is out of the gate this one leads to.
+fn Game.go_through(mut g: Game, i: u64) -> bool {
+    let s = g.portals.list[i].at
+    let look = look_dir(g.p.yaw, 0.0)
+    let side: i32 = if (if s.along_z { look.x } else { look.z }) >= 0.0 { 1 } else { -1 }
+    let id = g.portals.list[i].id
+    let from = g.p.body.p
+    let .Some((k, p, yaw)) = g.far_side(i, side) else { g.tell("The far side is walled in."); return false }
+    let label = if g.portals.list[k].name.len() > 0 { g.portals.list[k].name.clone() } else { realm_title(realm_of(p.x.floor().to_i32())) }
+    let to = g.portals.list[k].id
+    g.pets_along(i, Crossway { from, to: g.portals.list[k].at.sill(g.portals.forms[g.portals.list[k].at.form.to_u64()]) }, from)
+    g.burst(from.add(v3(0.0, 0.9, 0.0)), 0x7ff0e0, 40, 2.6, 1.0)
+    g.come_out(p, yaw, label)
+    let who = g.actor()
+    g.events.push("travel $who $id $to")
+    true
+}
+
+/// Puts the player somewhere far away and tells their client to cover the change.
+pub fn Game.come_out(mut g: Game, p: V3, yaw: f32, label: str) {
+    g.put_at(p, yaw)
+    g.p.veil = -1.0
+    g.p.calm = 4.0
+    g.p.trip = .Some(GateTrip { label: label.clone(), yaw })
+    g.note(5, 1.0)
+}
+
+/// Puts the player somewhere else, done with whatever they were doing.
+fn Game.put_at(mut g: Game, p: V3, yaw: f32) {
+    g.p.perch = Perch {}
+    g.p.body.p = p
+    g.p.body.v = V3 {}
+    g.p.body.grounded = true
+    g.p.body.wet = false
+    g.p.fall = 0.0
+    g.p.foot = Stride {}
+    g.p.body.tall = TALL
+    g.p.mine_t = 0.0
+    g.p.open = .None
+    g.p.naming = .None
+    g.p.yaw = yaw
+    g.p.calm = 2.0
+    g.p.veil = 0.0
+}
+
+// ---- creatures and things ----
+
+fn Game.tick_gates(mut g: Game, all: Vec<Person>, dt: f32) {
+    let i: u64 = 0
+    while i < g.portals.list.len() { if g.portals.list[i].stale && !g.check_gate(i) { continue }; i += 1 }
+    for k in 0..g.portals.warm.len() { g.portals.warm[k].1 -= dt }
+    g.tend_ways(all, dt)
+    g.portals.warm.retain { q => q.1 > 0.0 }
+    for k in 0..g.mobs.len() { fence(mut g.mobs[k].body) }
+    if g.portals.list.len() == 0 && g.portals.passages.len() == 0 { return }
+    let room = g.portals.passages.len() < 300
+    let m: u64 = 0
+    while m < g.mobs.len() {
+        let q = g.mobs[m]
+        let on: Option<(i32, i32, i32)> = if room { g.in_veil(q.body.p, q.body.tall) } else { .None }
+        if on is .Some((x, y, z)) {
+            q.veil += dt
+            g.mobs[m] = q
+            if q.veil > 0.8 && g.gate_at(x, y, z) is .Some(k) {
+                g.mobs[m].veil = -4.0
+                if g.leads_to(k) is .Some((to, at)) { q.veil = -4.0; let _ = g.mobs.swap_remove(m) ?? q; g.portals.passages.push(GatePass { to, at, mob: .Some(q) }); continue }
+            }
+        } else if q.veil != 0.0 { g.mobs[m].veil = if q.veil < 0.0 { clampf(q.veil + dt, -9.0, 0.0) } else { 0.0 } }
+        m += 1
+    }
+    let d: u64 = 0
+    while d < g.drops.len() {
+        let q = g.drops[d]
+        let on: Option<(i32, i32, i32)> = if room { g.in_veil(q.body.p, q.body.tall) } else { .None }
+        if on is .Some((x, y, z)) {
+            q.veil += dt
+            g.drops[d] = q
+            if q.veil > 0.25 && g.gate_at(x, y, z) is .Some(k) {
+                g.drops[d].veil = -2.0
+                if g.leads_to(k) is .Some((to, at)) { q.veil = -2.0; let _ = g.drops.swap_remove(d) ?? q; g.portals.passages.push(GatePass { to, at, drop: .Some(q) }); continue }
+            }
+        } else if q.veil != 0.0 { g.drops[d].veil = if q.veil < 0.0 { clampf(q.veil + dt, -9.0, 0.0) } else { 0.0 } }
+        d += 1
+    }
+    g.emerge(all)
+}
+
+/// The gate at the far end, by id, for something that can wait to come out.
+fn Game.leads_to(mut g: Game, i: u64) -> Option<(u32, V3)> {
+    // Only people cross to another server.
+    if g.portals.list[i].server.is_some() { return .None }
+    for j in g.namesakes(i) { if g.portals.list[j].open { let s = g.portals.list[j].at; return .Some((g.portals.list[j].id, s.middle(g.portals.forms[s.form.to_u64()]))) } }
+    if g.gate_named(g.portals.list[i].link) is .Some(j) { if g.portals.list[j].open { let s = g.portals.list[j].at; return .Some((g.portals.list[j].id, s.middle(g.portals.forms[s.form.to_u64()]))) } }
+    let (k, p, _yaw) = g.far_side(i, 1)?
+    .Some((g.portals.list[k].id, p))
+}
+
+/// Lets things out of gates that somebody is near.
+fn Game.emerge(mut g: Game, all: Vec<Person>) {
+    let i: u64 = 0
+    while i < g.portals.passages.len() {
+        let q = g.portals.passages[i]
+        let near = false
+        for w in all { if w.p.sub(q.at).len() < 64.0 { near = true; break } }
+        let s = v3(q.at.x, q.at.y, q.at.z)
+        if !near || !g.spot_loaded(GateSpot { x: fi(s.x), y: fi(s.y), z: fi(s.z) }) { i += 1; continue }
+        let out: Option<(V3, V3)> = .None
+        if g.gate_named(q.to) is .Some(k) {
+            let at = g.portals.list[k].at
+            if g.step_out(at, if g.rng.f() < 0.5 { 1 } else { -1 }) is .Some((p, side)) { out = .Some((p, v3(if at.along_z { side.to_f32() } else { 0.0 }, 0.0, if at.along_z { 0.0 } else { side.to_f32() }))) }
+        } else { let (x, y, z) = g.find_room(fi(s.x), fi(s.z), 1, 3, false); g.clear_room(x, y, z, 1, 3, false); out = .Some((v3(x.to_f32() + 0.5, y.to_f32() + 0.01, z.to_f32() + 0.5), V3 {})) }
+        // Its gate is walled in, so it waits inside.
+        let .Some((p, dir)) = out else { i += 1; continue }
+        let _ = g.portals.passages.swap_remove(i) ?? q
+        if q.mob is .Some(m) { m.body.p = p; m.body.v = dir.mul(2.0); g.mobs.push(m) }
+        if q.drop is .Some(d) { d.body.p = p.add(v3(0.0, 0.5, 0.0)); d.body.v = dir.mul(2.4).add(v3(0.0, 2.0, 0.0)); d.age = 0.0; g.drops.push(d) }
+        g.burst(p.add(v3(0.0, 0.6, 0.0)), 0x7ff0e0, 14, 1.8, 1.0)
+    }
+}

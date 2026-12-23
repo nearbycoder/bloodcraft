@@ -1,0 +1,258 @@
+/// Looking in before stepping through. Once a person has agreed to go to another server, or trusts
+/// the gate that leads there, their game knocks while they are still walking up to it: it proves
+/// who it is and that it knows the password, as for joining, and is then told of the land around
+/// the gate it will come out of. Nobody there can tell: a looker has no body, no name on any list
+/// and wakes nothing. The step through the gate takes a place in that world, and only then.
+///
+///     peek, hello      client: as in door.blood, but only to look
+///     welcome ...      server: as for anyone, and `porch`: where they would step out
+///     want, forget     client: land, as always; and need, for plugins' pictures and sounds
+///     step in          client: from here on they are there
+///
+/// Looking costs a server a line and some land out of its save, so only a few may at once, not
+/// often from one place, not for long, and they get only so much.
+namespace core
+
+/// Lookers at once, and from one address.
+const LOOKERS: u64 = 6
+const LOOKERS_EACH: u64 = 2
+/// Times one address may begin to look in a minute.
+const LOOKS_EACH: u32 = 10
+const LOOK_SECS: f32 = 90.0
+/// Chunks one look is told of: all it may see, and as much again for what got lost on the way.
+const LOOK_CHUNKS: u32 = 4802
+
+/// Chunks around where they would come out that they may see.
+const LOOK_RING: i32 = 24
+
+/// How far into the opening someone may be as they step in.
+const DOORSTEP: f32 = 1.2
+
+/// Someone looking in: how long already, who they said they are, and where they would come out.
+struct Peep { on: bool = false, t: f32 = 0.0, name: str = "", chunks: u32 = 0, pics: u64 = 0, gate: u32 = 0, side: i32 = 1, at: V3 = V3 {} }
+struct Looked { from: str, at: u32, n: u32 }
+
+// ---- server ----
+
+fn Server.is_looking(s: Server, i: u64) -> bool { s.peers[i].look.on }
+
+/// A hello that only wants to look, already found good.
+fn Server.let_look(mut s: Server, i: u64, token: str, name: str) {
+    let from = s.peers[i].from.clone()
+    let now = s.beat / 60
+    s.looks.retain { q => now - q.at < 60 }
+    let all: u64 = 0
+    let theirs: u64 = 0
+    for k in 0..s.peers.len() { if s.is_looking(k) && !s.peers[k].gone { all += 1; if s.peers[k].from == from { theirs += 1 } } }
+    let often = false
+    if s.looks.find_index({ q => q.from == from }) is .Some(k) { s.looks[k].n += 1; often = s.looks[k].n > LOOKS_EACH } else if s.looks.len() < 4096 { s.looks.push(Looked { from: from.clone(), at: now, n: 1 }) } else { often = true }
+    if all >= LOOKERS || theirs >= LOOKERS_EACH || often { s.bye(i, .Other, "Too many are looking in just now."); return }
+    s.peers[i].token = token.clone()
+    let at = s.g.p.spawn
+    for v in s.vault { if v.token == token { at = v.p.body.p } }
+    s.peers[i].look = Peep { on: true, name: name.clone(), at }
+    let b = std.mem.take(mut s.peers[i].out)
+    s.put_welcome(mut b, i, at, 0.0)
+    s.peers[i].out = move b
+}
+
+/// What a looker may say.
+fn Server.take_look(mut s: Server, i: u64, kind: u8, mut r: std.bytes.Reader) -> Option<()> {
+    match kind {
+        PEEK => return .Some(())
+        FORGET => return s.take_forget(i, mut r)
+        WANT => {
+            let x = get_i(mut r)?
+            let z = get_i(mut r)?
+            if s.peers[i].look.chunks >= LOOK_CHUNKS { return .Some(()) }
+            s.peers[i].look.chunks += 1
+            let at = s.peers[i].look.at
+            if (x - (at.x.floor().to_i32() >> 4)).abs() > LOOK_RING || (z - (at.z.floor().to_i32() >> 4)).abs() > LOOK_RING { return .Some(()) }
+            s.want_chunk(i, x, z)?
+            return .Some(())
+        }
+        ASSET_NEED => {
+            // Each once, and perhaps once more after a hiccup.
+            s.peers[i].look.pics += 1
+            if s.peers[i].look.pics > ASSET_COUNT * 2 { return .None }
+            return s.take_need(i, mut r)
+        }
+        CAME => {
+            if s.peers[i].trailed { return .None }
+            s.peers[i].trailed = true
+            let gate = s.claimed_gate(i, mut r)?
+            let at = begin(mut s.peers[i].out, PORCH)
+            if gate is .Some(k) {
+                let id = s.g.portals.list[k].id
+                if s.g.usable(id, 1) is .Some((_, p, _yaw)) {
+                    let g = s.g.portals.list[k].at
+                    let side: i32 = if g.ahead(p) > 0.0 { 1 } else { -1 }
+                    s.peers[i].look.gate = id
+                    s.peers[i].look.side = side
+                    s.peers[i].look.at = p
+                    put_i(mut s.peers[i].out, g.x)
+                    put_i(mut s.peers[i].out, g.y)
+                    put_i(mut s.peers[i].out, g.z)
+                    s.peers[i].out.push(if side > 0 { 1 } else { 0 })
+                }
+            }
+            end(mut s.peers[i].out, at)
+            return .Some(())
+        }
+        STEP_IN => return s.take_step_in(i, mut r)
+        _ => return .None
+    }
+}
+
+/// From looking to being there. Everything that can keep someone out is asked again.
+fn Server.take_step_in(mut s: Server, i: u64, mut r: std.bytes.Reader) -> Option<()> {
+    let u = get_f(mut r)?
+    let y = get_f(mut r)?
+    let d = get_f(mut r)?
+    let v = get_v(mut r)?
+    let yaw = get_f(mut r)?
+    let pitch = get_f(mut r)?
+    if !(yaw.abs() <= 100000.0 && pitch.abs() <= 1.571) { return .None }
+    let k = std.mem.replace(mut s.peers[i].look, Peep {})
+    let token = s.peers[i].token.clone()
+    if s.peers[i].link >= 0 { if s.unwelcome(i, token, k.name) is .Some(why) { s.bye(i, why, ""); return .Some(()) } }
+    if !s.take_seat(i, token, k.name) { return .Some(()) }
+    let seat = s.seat(s.peers[i].id).to_u64()
+    s.roster_new = true
+    s.g.redraw_sketch(s.g.seats[seat].name.clone())
+    let .Some(g) = s.g.gate_named(k.gate) else { return .Some(()) }
+    let .Some((_, p, turn)) = s.g.usable(k.gate, k.side) else { return .Some(()) }
+    let at = s.g.portals.list[g].at
+    let form = s.g.portals.forms[at.form.to_u64()].half.to_f32()
+    let out = v3(0.0, 0.0, -1.0).quarter(at.heading(k.side))
+    let to = at.sill(s.g.portals.forms[at.form.to_u64()]).add(out.quarter(1).mul(clampf(u, -form, form))).add(out.mul(clampf(d, 0.0, DOORSTEP)))
+    to.y += clampf(y, 0.0, 4.0)
+    s.g.sit(seat.to_i32())
+    let name = s.g.portals.list[g].name.clone()
+    if u.is_finite() && y.is_finite() && d.is_finite() && !collides(s.g.w, s.g.r, to, s.g.p.body.half, s.g.p.body.tall) {
+        s.g.put_at(to, yaw)
+        let fast = v.len()
+        // As fast as anyone runs or flies, and no faster.
+        if fast < 1000.0 { s.g.p.body.v = if fast > 14.0 { v.mul(14.0 / fast) } else { v } }
+        s.g.p.pitch = pitch
+    } else { s.g.come_out(p, turn, name) }
+    s.g.sit(-1)
+    .Some(())
+}
+
+/// Ends looks that go on too long.
+fn Server.tend_looks(mut s: Server) {
+    for i in 0..s.peers.len() {
+        if s.peers[i].gone { continue }
+        if !s.is_looking(i) { continue }
+        s.peers[i].look.t += STEP
+        if s.peers[i].look.t > LOOK_SECS { s.bye(i, .LostTouch, "") }
+    }
+}
+
+/// What changed that lookers are told of too: how things are defined and where gates stand. Never
+/// words, names or people. Call it before the marks for those are taken down.
+fn Server.for_lookers(s: Server) -> Vec<u8> {
+    let b: Vec<u8> = []
+    if !s.peers.any({ q => q.look.on }) { return b }
+    for d in s.g.defs_new { text_frame(mut b, DEFINE, d) }
+    if s.g.huds_new { put_huds(mut b, s.g.huds) }
+    for q in s.g.signs_new { put_sign(mut b, q) }
+    if s.g.rules_new { put_rules_frame(mut b, s.g) }
+    if s.g.portals.fresh { put_gates(mut b, s.g) }
+    if s.g.portals.ways_new { put_ways(mut b, s.g) }
+    if s.g.sky.changed { put_sky_frame(mut b, s.g.sky) }
+    b
+}
+
+/// Sends a looker what it asked for and what changed in it.
+fn Server.show_looker(mut s: Server, i: u64, news: Vec<u8>) {
+    let behind = s.peers[i].out.len()
+    let b = news.clone()
+    s.serve_chunks(mut b, i, behind)
+    s.put_shelf(mut b, i)
+    if b.len() > 0 { s.send(i, b) }
+}
+
+// ---- client ----
+
+/// Only to look, for now. Call it after `hello`.
+pub fn Client.only_look(mut c: Client) { c.looking = true }
+
+/// Says we are still looking. A server drops lines that say nothing for a few seconds.
+pub fn Client.keep_looking(mut c: Client) { let at = begin(mut c.out, PEEK); end(mut c.out, at) }
+
+fn Client.take_porch(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    c.porch_known = true
+    if r.is_empty() { return .Some(()) }
+    let x = get_i(mut r)?
+    let y = get_i(mut r)?
+    let z = get_i(mut r)?
+    let side: i32 = if r.u8()? != 0 { 1 } else { -1 }
+    for q in c.g.portals.list {
+        if q.at.x != x || q.at.y != y || q.at.z != z { continue }
+        let out = v3(0.0, 0.0, -1.0).quarter(q.at.heading(side))
+        let sill = q.at.sill(c.g.portals.forms[q.at.form.to_u64()])
+        c.porch = .Some(Porch { sill, heading: q.at.heading(side) })
+        c.g.p.body.p = sill.add(out.mul(0.6))
+        c.before = c.g.p.body.p
+    }
+    .Some(())
+}
+
+/// Where a looker would come out: the middle of the opening's sill, and which way is out in quarter turns.
+@derive(Copy) pub struct Porch { pub sill: V3, pub heading: i32 }
+
+/// The way through a gate here, `side` being where they are going, into a world that is being looked at.
+pub fn Game.way_to_porch(g: Game, i: u64, side: i32, p: Porch) -> Crossway {
+    let s = g.portals.list[i].at
+    Crossway { from: s.sill(g.portals.forms[s.form.to_u64()]), to: p.sill, turn: (p.heading - s.heading(side)) & 3 }
+}
+
+/// Goes in. `p` and `v` are where they are and how they move, in that world's own terms, for someone
+/// who came through the gate; without a porch the server puts them where it likes.
+pub fn Client.step_in(mut c: Client, p: V3, v: V3, yaw: f32, pitch: f32) {
+    if !c.looking { return }
+    c.looking = false
+    let (u, y, d) = (0.0f32, 0.0f32, 0.6f32)
+    if c.porch is .Some(q) {
+        let out = v3(0.0, 0.0, -1.0).quarter(q.heading)
+        let on = p.sub(q.sill)
+        u = on.x * out.quarter(1).x + on.z * out.quarter(1).z
+        d = on.x * out.x + on.z * out.z
+        y = on.y
+        c.g.p.body.p = p
+        c.g.p.body.v = v
+        c.before = p
+        c.g.p.yaw = yaw
+        c.g.p.pitch = pitch
+    }
+    let at = begin(mut c.out, STEP_IN)
+    for x in [u, y, d] { put_f(mut c.out, x) }
+    put_v(mut c.out, v)
+    put_f(mut c.out, yaw)
+    put_f(mut c.out, pitch)
+    end(mut c.out, at)
+}
+
+/// Takes somebody's step through the veil of our gate `i`, toward `side`, into a world that was only
+/// looked at. False when there is no room to stand where they would come out.
+pub fn Client.cross_into(c: Client, mut to: Client, i: u64, side: i32, at: V3) -> bool {
+    let .Some(q) = to.porch else { return false }
+    let w = c.g.way_to_porch(i, side, q)
+    let was = to.g.p.body
+    to.g.p.body = c.g.p.body
+    let .Some((_, p)) = to.g.fit(w) else { to.g.p.body = was; return false }
+    let on = v3(0.0, 0.0, -1.0).quarter(q.heading)
+    let past = p.sub(q.sill)
+    let past_by = past.x * on.x + past.z * on.z
+    to.g.p.foot = c.g.p.foot
+    to.g.p.held = c.g.p.held
+    to.g.p.flying = c.g.p.flying
+    to.g.p.mode = c.g.p.mode
+    to.step_in(p.add(on.mul(clampf(0.04 - past_by, 0.0, 0.5))), c.g.p.body.v.quarter(w.turn), c.g.p.yaw + yaw_of(w.turn), c.g.p.pitch)
+    to.g.p.passes = c.g.p.passes + 1
+    to.g.p.sill = w.carry(at)
+    to.before = to.g.p.sill
+    true
+}

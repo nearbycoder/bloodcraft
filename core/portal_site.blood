@@ -1,0 +1,204 @@
+/// Finding and making the far side of a gate. Nothing here may leave anyone in liquid, in rock or
+/// over a drop: every arrival stands on a solid block with two clear cells to fit in.
+namespace core
+
+@inline fn Game.wet_cell(g: Game, x: i32, y: i32, z: i32) -> bool { g.r.blocks[g.w.get(x, y, z).to_u64()].shape is .Liquid }
+@inline fn Game.clear_at(g: Game, x: i32, y: i32, z: i32) -> bool { y > 0 && y < CH && !solid_at(g.w, g.r, x, y, z) && !g.wet_cell(x, y, z) }
+
+/// Somebody can stand with their feet in this cell.
+pub fn Game.stands(g: Game, x: i32, y: i32, z: i32) -> bool { g.w.has(x >> 4, z >> 4) && g.clear_at(x, y, z) && g.clear_at(x, y + 1, z) && solid_at(g.w, g.r, x, y - 1, z) }
+
+/// A place to step out of a gate and which side of it that is, trying `side` first.
+fn Game.step_out(g: Game, s: GateSpot, side: i32) -> Option<(V3, i32)> {
+    let k = s.form.to_u64()
+    let foot = -g.portals.forms[k].tall
+    for out in [side, -side] { for du in [0i32, 1, -1] {
+        if !g.portals.forms[k].holes.contains((du, foot)) { continue }
+        for dy in [0i32, 1, -1, -2, -3] {
+            let (x, y, z) = s.before(du, foot + dy, out)
+            // Lower ground counts only if the way down from the opening is clear.
+            let open = true
+            for up in 1..=(if dy < 0 { -dy + 1 } else { 1 }) { if !g.clear_at(x, y + up, z) { open = false } }
+            if open && g.stands(x, y, z) { return .Some((v3(x.to_f32() + 0.5, y.to_f32() + 0.01, z.to_f32() + 0.5), out)) }
+        }
+    } }
+    .None
+}
+
+/// Loads the land around a gate, checks its blocks and finds where to step out.
+fn Game.usable(mut g: Game, id: u32, side: i32) -> Option<(u64, V3, f32)> {
+    let i = g.gate_named(id)?
+    let s = g.portals.list[i].at
+    let _ = g.w.stream(g.r, v3(s.x.to_f32(), 0.0, s.z.to_f32()), 1, 9)
+    if !g.check_gate(i) || !g.portals.list[i].open { return .None }
+    let at = g.portals.list[i].at
+    let (p, out) = g.step_out(at, side)?
+    // Look away from the gate on arrival.
+    let yaw: f32 = if at.along_z { if out > 0 { 1.5707964 } else { -1.5707964 } } else if out > 0 { 3.1415927 } else { 0.0 }
+    .Some((i, p, yaw))
+}
+
+/// Where a gate leads: a namesake, the gate it is tied to, one already standing near the matching
+/// place, or a new one built there. `.None` only when its namesakes are all walled in.
+fn Game.far_side(mut g: Game, i: u64, side: i32) -> Option<(u64, V3, f32)> {
+    let me = g.portals.list[i].id
+    let s = g.portals.list[i].at
+    let same = [g.portals.list[j].id for j in g.namesakes(i)]
+    for id in same { if g.usable(id, side) is .Some(r) { return .Some(r) } }
+    if same.len() > 0 { return .None }
+    let link = g.portals.list[i].link
+    if link != 0 { if g.usable(link, side) is .Some(r) { return .Some(r) } }
+    let realm = other_realm(realm_of(s.x))
+    let (tx, tz) = across(s.x, s.z, realm)
+    let _ = g.w.stream(g.r, v3(tx.to_f32(), 0.0, tz.to_f32()), 3, 60)
+    // An unnamed gate already near the matching place will do; the closest that works.
+    let reach: i32 = if realm == 1 { 20 } else { 120 }
+    let near: Vec<(i32, u32)> = []
+    for q in g.portals.list {
+        let dx = (q.at.x - tx).abs()
+        let dz = (q.at.z - tz).abs()
+        if q.id != me && q.id != link && q.name.len() == 0 && q.server.is_none() && dx <= reach && dz <= reach { near.push((dx + dz, q.id)) }
+    }
+    while near.len() > 0 {
+        let b: u64 = 0
+        for k in 1..near.len() { if near[k].0 < near[b].0 { b = k } }
+        let (_, id) = near.swap_remove(b) ?? (0, 0)
+        if g.usable(id, side) is .Some(r) { g.tie(me, id); return .Some(r) }
+    }
+    let form = g.portals.forms[s.form.to_u64()].half
+    let tall = g.portals.forms[s.form.to_u64()].tall
+    let (x, y, z) = g.find_room(tx, tz, form, tall, s.along_z)
+    let id = g.raise_gate(x, y, z, s.along_z, s.form, "")
+    g.tie(me, id)
+    g.usable(id, side)
+}
+
+/// Joins two gates. The far one keeps an older tie if it has one that still stands.
+fn Game.tie(mut g: Game, a: u32, b: u32) {
+    if g.gate_named(a) is .Some(i) { g.portals.list[i].link = b }
+    if g.gate_named(b) is .Some(i) { if g.gate_named(g.portals.list[i].link).is_none() { g.portals.list[i].link = a } }
+}
+
+/// Builds a gate whose opening starts at this cell, with a floor under it and room around it.
+pub fn Game.raise_gate(mut g: Game, x: i32, y: i32, z: i32, along_z: bool, form: u8, name: str) -> u32 {
+    let k = form.to_u64()
+    let tall = g.portals.forms[k].tall
+    g.clear_room(x, y, z, g.portals.forms[k].half, tall, along_z)
+    let s = GateSpot { x, y: y + tall, z, along_z, form }
+    for i in 0..g.portals.forms[k].ribs.len() { let (u, v) = g.portals.forms[k].ribs[i]; let (a, b, c) = s.cell(u, v); let _ = g.w.set(a, b, c, GATERIB) }
+    let _ = g.w.set(s.x, s.y, s.z, GATE_HEART)
+    let old = g.gate_at(s.x, s.y, s.z)
+    let id = if old is .Some(i) { g.portals.list[i].at = s; g.portals.list[i].name = clean_label(name); g.portals.list[i].id } else { g.add_gate(s, clean_label(name)) }
+    if g.gate_named(id) is .Some(i) { let _ = g.check_gate(i) }
+    g.portals.fresh = true
+    id
+}
+
+/// How much would have to change to make room here. Work a player did costs far more than rock.
+fn Game.room_cost(g: Game, x: i32, y: i32, z: i32, half: i32, tall: i32, along_z: bool, best: i32) -> i32 {
+    let cost: i32 = 0
+    for d in -2..=2i32 { for u in -half..=half {
+        let px = x + (if along_z { d } else { u })
+        let pz = z + (if along_z { u } else { d })
+        if !g.w.has(px >> 4, pz >> 4) { return 1000000 }
+        if g.wet_cell(px, y - 1, pz) { cost += 10 } else if !solid_at(g.w, g.r, px, y - 1, pz) { cost += 2 }
+        for h in 0..=tall {
+            if solid_at(g.w, g.r, px, y + h, pz) { cost += 3; if g.w.edited(px, y + h, pz) { cost += 60 } }
+            else if g.wet_cell(px, y + h, pz) { cost += 14 }
+        }
+        if cost >= best { return best }
+    } }
+    cost
+}
+
+/// The best spot near a column for a room `half` wide to each side and `tall` high.
+fn Game.find_room(g: Game, tx: i32, tz: i32, half: i32, tall: i32, along_z: bool) -> (i32, i32, i32) {
+    let y0: i32 = 44
+    let best = g.room_cost(tx, y0, tz, half, tall, along_z, 900000) + 30
+    let at = (tx, y0, tz)
+    for ring in 0..=10i32 { for a in -ring..=ring { for b in -ring..=ring {
+        if a.abs() != ring && b.abs() != ring { continue }
+        // Nothing further out can win by enough to matter.
+        if ring * 2 >= best { return at }
+        let x = tx + a * 2
+        let z = tz + b * 2
+        if !g.w.has(x >> 4, z >> 4) { continue }
+        for y in 5..(CH - tall - 3) {
+            if solid_at(g.w, g.r, x, y, z) || g.wet_cell(x, y, z) { continue }
+            let wet = g.wet_cell(x, y - 1, z)
+            if !wet && !solid_at(g.w, g.r, x, y - 1, z) { continue }
+            let c = g.room_cost(x, y, z, half, tall, along_z, best) + ring * 2
+            if c < best { best = c; at = (x, y, z) }
+        }
+    } } }
+    at
+}
+
+/// Empties a room, floors it and holds liquid out of it.
+fn Game.clear_room(mut g: Game, x: i32, y: i32, z: i32, half: i32, tall: i32, along_z: bool) {
+    for h in -1..=(tall + 1) { for d in -3..=3i32 { for u in (-half - 1)..=(half + 1) {
+        let px = x + (if along_z { d } else { u })
+        let pz = z + (if along_z { u } else { d })
+        let inside = d.abs() <= 2 && u.abs() <= half
+        let py = y + h
+        if inside && h >= 0 && h <= tall { if g.w.get(px, py, pz) != AIR { let _ = g.w.set(px, py, pz, AIR) } }
+        else if inside && h < 0 { if !solid_at(g.w, g.r, px, py, pz) { let _ = g.w.set(px, py, pz, BONEBRICK) } }
+        else if g.wet_cell(px, py, pz) { let _ = g.w.set(px, py, pz, BONEBRICK) }
+    } } }
+}
+
+/// Moves the player to the matching place in a realm without a gate.
+pub fn Game.visit(mut g: Game, realm: i32) {
+    let p = g.p.body.p
+    let (tx, tz) = across(fi(p.x), fi(p.z), realm)
+    let _ = g.w.stream(g.r, v3(tx.to_f32(), 0.0, tz.to_f32()), 3, 60)
+    let (x, y, z) = g.find_room(tx, tz, 1, 3, false)
+    if !g.stands(x, y, z) { g.clear_room(x, y, z, 1, 3, false) }
+    let yaw = g.p.yaw
+    g.come_out(v3(x.to_f32() + 0.5, y.to_f32() + 0.01, z.to_f32() + 0.5), yaw, realm_title(realm))
+}
+
+pub fn Game.exec_realm(mut g: Game, a: Vec<str>) -> str {
+    let here = realm_of(fi(g.p.body.p.x))
+    if a.len() < 2 { return "ok ${realm_name(here)}; realms: ${std.text.join([realm_name(k) for k in 0..REALMS], " ")}" }
+    let to: Option<i32> = .None
+    for k in 0..REALMS { if realm_name(k) == a[1] || "$k" == a[1] { to = .Some(k) } }
+    let .Some(k) = to else { return "error: no realm named ${a[1]}" }
+    if k == here { return "ok already there" }
+    g.visit(k)
+    "ok ${realm_name(k)}"
+}
+
+/// `gate` lists gates, `gate X Y Z [NAME]` builds one there or renames the one standing there.
+pub fn Game.exec_gate(mut g: Game, a: Vec<str>) -> str {
+    if a.len() == 1 {
+        let out = "ok ${g.portals.list.len()}"
+        for q in g.portals.list { out.push("\n${realm_name(realm_of(q.at.x))} ${q.at.x} ${q.at.y} ${q.at.z} ${g.portals.forms[q.at.form.to_u64()].name} ${if q.open { "open" } else { "closed" }} ${if q.server is .Some(d) { "server ${d.label()} " } else { "" }}${q.name}") }
+        return out
+    }
+    let .Some(p) = g.point(a, 1) else { return "error: gate X Y Z [FORM] [NAME]" }
+    let x = fi(p.x)
+    let y = fi(p.y)
+    let z = fi(p.z)
+    // A form's name may come first: `gate ~ ~ ~4 halo Old Road`.
+    let from: u64 = 4
+    let form: u8 = 1
+    if a.len() > 4 { for k in 0..g.portals.forms.len() { if g.portals.forms[k].name == a[4] { form = k.to_u8(); from = 5 } } }
+    // `gate X Y Z server HOST[:PORT] [NAME]` leads to another server. An invite code does too.
+    let server: Option<Destination> = .None
+    if a.len() > from && a[from] == "server" {
+        let to: Option<Destination> = if a.len() > from + 1 { read_destination(a[from + 1]) } else { .None }
+        let .Some(t) = to else { return "error: gate X Y Z server HOST[:PORT] [NAME]" }
+        server = .Some(t)
+        from += 2
+    }
+    let name = if a.len() > from { std.text.join([a[k].clone() for k in from..a.len()], " ") } else { "" }
+    if g.gate_at(x, y, z) is .Some(i) { let s = g.portals.list[i].at; let _ = g.tune_gate(s.x, s.y, s.z, name, .Some(if server is .Some(d) { d.text() } else { "" }), false); return if server is .Some(d) { "ok leads to ${d.label()}" } else { "ok renamed" } }
+    if y < 2 || y + 10 >= CH || past_edge(x.to_f32(), z.to_f32()) { return "error: a gate can't stand there" }
+    if g.portals.list.len() >= MOST_GATES { return "error: too many gates" }
+    let _ = g.w.stream(g.r, v3(x.to_f32(), 0.0, z.to_f32()), 1, 9)
+    let look = look_dir(g.p.yaw, 0.0)
+    let id = g.raise_gate(x, y, z, look.x.abs() > look.z.abs(), form, name)
+    if server.is_some() { if g.gate_named(id) is .Some(i) { g.portals.list[i].server = server } }
+    "ok gate $id at $x ${y + g.portals.forms[form.to_u64()].tall} $z"
+}

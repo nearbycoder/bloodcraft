@@ -1,0 +1,325 @@
+/// Walking into another server as through a doorway. While somebody walks up to a gate that leads to
+/// one, a small question appears that doesn't stop them. Once they have said yes, or if they trust
+/// that gate, their game looks in there (core/peek.blood): it holds a second client, with the land
+/// around the gate they will come out of, meshed and on the GPU. The step that takes them through the
+/// veil then swaps the two, and the old world is kept until the new one has answered: if it won't
+/// have them after all, they turn round and walk back out.
+///
+/// Before the yes nothing at all is sent, not even to see whether anyone is there.
+namespace game
+
+/// Blocks from a gate at which the question appears, and at which a gate they said yes to is made ready.
+const ASK_AT: f32 = 10.0
+const READY_AT: f32 = 16.0
+/// Seconds the far side is kept once they turn away.
+const KEPT_SECS: f32 = 20.0
+/// Seconds between signs of life while looking in, and how long the new world has to answer a step.
+const NOD_NS: u64 = 2000000000
+const ANSWER_SECS: f32 = 6.0
+
+@derive(Copy, Eq) pub enum Assent { Nothing, Yes }
+
+/// The session just walked out of, until the new one has answered.
+struct LeftWorld { c: core.Client, l: Line, here: Stop, trail: Vec<Stop>, port: u32, name: str, gate: core.GateSpot, side: i32, t: f32 = 0.0 }
+
+/// The gate ahead and what is ready behind it.
+pub struct Scout {
+    at: Option<core.GateSpot> = .None
+    pub said: Assent = .Nothing
+    trust: bool = false
+    /// Seconds since they last headed for it, and until the next sign of life.
+    away: f32 = 0.0
+    nodded: u64 = 0
+    /// It can't be looked into: it leads home, or that server wouldn't. The veil's own question does it.
+    shut: bool = false
+    /// The far land is on the GPU, and its textures are the ones in use.
+    pub drawn: bool = false
+    pub alike: bool = false
+    ours: u32 = 0xffffffff
+    theirs: u32 = 0
+    pics: u64 = 0
+    pub desk: core.Desk
+    eras: u32 = 0
+    past: Vec<LeftWorld> = []
+    /// Seconds they still walk out of the gate on their own, turned away by the far side.
+    pub out: f32 = 0.0
+    /// Seconds until the world left behind, if nobody is in it, is saved and closed.
+    close: f32 = 0.0
+}
+
+pub fn Scout.new() -> Scout { Scout { desk: core.Desk.new(0) } }
+
+/// The gate to another server they are walking or looking toward.
+fn Voyage.ahead(v: Voyage, c: core.Client) -> Option<(u64, f32)> {
+    let best: Option<(u64, f32)> = .None
+    let p = c.g.p.body.p
+    let look = core.look_dir(c.g.p.yaw, 0.0)
+    let least = READY_AT
+    for i in 0..c.g.portals.list.len() {
+        if !(c.g.portals.list[i].server is .Some(.Direct(_))) || !c.g.portals.list[i].open { continue }
+        let s = c.g.portals.list[i].at
+        let d = s.sill(c.g.portals.forms[s.form.to_u64()]).sub(p)
+        let far = d.len()
+        if far >= least { continue }
+        let flat = core.v3(d.x, 0.0, d.z).len() + 0.001
+        let v = c.g.p.body.v
+        let seen = (look.x * d.x + look.z * d.z) / flat
+        let going = v.x * d.x + v.z * d.z > flat * 1.0
+        if far > 2.5 && !(seen > 0.7 || (going && seen > -0.2)) { continue }
+        least = far
+        best = .Some((i, far))
+    }
+    let _ = v
+    best
+}
+
+/// Which of our gates this is about, if it still stands.
+fn Voyage.scouted(v: Voyage, c: core.Client) -> Option<u64> { let .Some(s) = v.scout.at else { return .None }; c.g.portals.list.find_index { q => q.at == s && q.server.is_some() } }
+
+/// Whether the small question is up.
+pub fn Voyage.asks(v: Voyage, c: core.Client) -> bool {
+    if v.state != .Idle || v.scout.said != .Nothing || v.scout.at.is_none() || v.scout.away > 0.4 || v.scout.shut || v.deaf > 0.0 || c.travelling() || c.ended.len() > 0 { return false }
+    if v.scouted(c) is .Some(i) { let s = c.g.portals.list[i].at; s.sill(c.g.portals.forms[s.form.to_u64()]).sub(c.g.p.body.p).len() < ASK_AT } else { false }
+}
+
+/// What the small question says: where the gate leads, and what that means.
+pub fn Voyage.question(v: Voyage) -> (str, str) {
+    let near = match v.to { .Direct(a) => if core.near_here(a.host) { ", on this computer" } else if core.on_own_net(a.host) { ", on your own network" } else { "" }, .Code(_) => "" }
+    (if v.name.len() > 0 { "${v.name}: another server" } else { "Another server" }, "${v.to.label()}$near. Nothing you carry goes with you.")
+}
+
+/// Yes to the small question.
+pub fn Voyage.agree(mut v: Voyage, h: Hall, always: bool) needs { std.sys.Fs } {
+    v.scout.said = .Yes
+    if always { v.trust(h) }
+}
+
+/// Watches where they are going, asks, and once allowed gets the far side ready. Once a frame.
+pub fn Voyage.scan(mut v: Voyage, mut c: core.Client, mut h: Hall, me: Me, dt: f32) needs { Net, Plug, std.sys.Fs, std.sys.Stdio } {
+    c.g.portals.smooth = false
+    if v.scout.out > 0.0 { v.scout.out -= dt }
+    if v.scout.close > 0.0 { v.scout.close -= dt; if v.scout.close <= 0.0 && v.here.at != .Home && h.live && h.s.crowd() == 0 { h.shelve() } }
+    if v.state != .Idle { if v.joins.len() > 0 { v.nod(dt) }; return }
+    let near = v.ahead(c)
+    let same = if near is .Some((i, _)) { v.scout.at == .Some(c.g.portals.list[i].at) } else { false }
+    if v.scout.at.is_some() && !same { v.scout.away += dt } else { v.scout.away = 0.0 }
+    // Another gate takes over at once; turning away from this one only after a while.
+    let fresh = if near is .Some(_) { !same } else { false }
+    if v.scout.at.is_some() && (fresh || v.scouted(c).is_none() || v.scout.away > (if v.joins.len() > 0 { KEPT_SECS } else { 4.0 }) || c.ended.len() > 0) { v.lose_sight() }
+    if near is .Some((i, _)) { if v.scout.at.is_none() && c.ended.len() == 0 { v.sight(c, h, i) } }
+    if v.scout.at.is_none() { return }
+    if v.scout.said == .Nothing && v.trusted.contains(v.bond(h)) && v.since > SETTLE_SECS { v.scout.said = .Yes }
+    if v.scout.said != .Yes || v.scout.shut { return }
+    if v.joins.len() == 0 {
+        if near.is_none() { return }
+        let .Direct(a) = v.to else { v.scout.shut = true; return }
+        if v.is_home(v.to) { v.scout.shut = true; return }
+        let j = Join.start(.At(a.host.clone(), a.port), me, "")
+        j.peek = true
+        j.c.only_look()
+        j.c.came_from(v.origins(h))
+        v.joins.push(move j)
+        v.t = 0.0
+        v.scout.eras += 100000
+        v.scout.drawn = false
+        v.scout.ours = 0xffffffff
+    }
+    v.t += dt
+    v.nod(dt)
+    let bad = v.joins[0].state is .Refused(_) || (v.joins[0].state is .Dialling && v.t > DIAL_SECS)
+    // Whatever stands in the way is said when they get to the gate and ask properly.
+    if bad { v.drop_join(); v.scout.shut = true; return }
+    if v.ready() { c.g.portals.smooth = v.scouted(c).is_some() }
+}
+
+/// Turns to a gate for the first time.
+fn Voyage.sight(mut v: Voyage, c: core.Client, h: Hall, i: u64) {
+    let .Some(to) = c.g.portals.list[i].server.clone() else { return }
+    v.scout.at = .Some(c.g.portals.list[i].at)
+    v.scout.said = .Nothing
+    v.scout.shut = false
+    v.scout.away = 0.0
+    v.to = move to
+    v.name = c.g.portals.list[i].name.clone()
+    v.back = false
+    v.word = ""
+    let _ = h
+}
+
+fn Voyage.lose_sight(mut v: Voyage) needs { Net } { if v.state == .Idle { v.drop_join() }; v.scout.at = .None; v.scout.said = .Nothing; v.scout.drawn = false }
+
+/// Keeps a look going: a sign of life now and then, and whatever has come in.
+fn Voyage.nod(mut v: Voyage, dt: f32) needs { Net } {
+    if !v.joins[0].c.looking { return }
+    if !(v.joins[0].state is .Settling) { let _ = v.joins[0].poll(dt); return }
+    // By the clock on the wall: on a slow machine the game's own runs behind, and they would think us gone.
+    let now = std.perf.now_ns()
+    if now - v.scout.nodded > NOD_NS { v.scout.nodded = now; v.joins[0].c.keep_looking() }
+    v.joins[0].tend()
+    v.joins[0].c.animate(dt)
+    if v.joins[0].c.refusal is .Some(why) {
+        let _ = v.joins[0].refuse(why)
+    }
+}
+
+/// Whether the next step through the veil can simply go on over there.
+pub fn Voyage.ready(v: Voyage) -> bool {
+    if v.joins.len() == 0 || !v.scout.drawn || !(v.joins[0].state is .Settling) || !v.joins[0].c.looking { return false }
+    if v.joins[0].c.porch is .Some(q) { v.joins[0].c.g.land_here(q.sill, 1) } else { false }
+}
+
+/// Makes and meshes the land over there and puts it on the GPU, a little each frame.
+pub fn Voyage.furnish(mut v: Voyage, c: core.Client, mut h: Hall, mut gpu: Gpu, mut desk: core.Desk, crew: core.Crew) needs { Gl } {
+    if v.scout.past.len() > 0 { return }
+    if v.joins.len() == 0 || !v.joins[0].peek || !v.joins[0].c.joined || !v.joins[0].c.porch_known { gpu.let_go(); return }
+    if v.scout.desk.era != v.scout.eras {
+        v.scout.desk = core.Desk.beside(desk)
+        v.scout.desk.era = v.scout.eras
+    }
+    let at = if v.joins[0].c.porch is .Some(q) { q.sill } else { v.joins[0].c.g.p.body.p }
+    let now = std.perf.now_ns()
+    if desk.hands > 0 {
+        core.trade_mail(mut desk, mut v.scout.desk)
+        v.joins[0].c.seek(core.BEYOND_RING, 64)
+        v.scout.desk.turn(crew, mut v.joins[0].c, mut h.s, false, core.BEYOND_RING, now + 1000000)
+        core.trade_mail(mut desk, mut v.scout.desk)
+    } else { let _ = v.joins[0].c.stream(3, 2) }
+    gpu.attend(mut v.joins[0].c, mut v.scout.desk, crew, at, now + 2500000)
+    if v.scout.ours != c.g.lore || v.scout.theirs != v.joins[0].c.g.lore || v.scout.pics != v.joins[0].c.trunk.lacks.len() {
+        v.scout.pics = v.joins[0].c.trunk.lacks.len()
+        v.scout.ours = c.g.lore
+        v.scout.theirs = v.joins[0].c.g.lore
+        v.scout.alike = same_look(c.g.r, v.joins[0].c.g.r)
+    }
+    v.scout.drawn = gpu.far.abroad && gpu.far_ready(at, true)
+}
+
+/// What a texture's picture comes down to: its hash once it has arrived, or nothing.
+fn picture_print(r: core.Registry, name: str) -> str { if name.len() == 0 { return "" }; if r.pics.find_index({ q => q.name == name }) is .Some(k) { if r.prints.contains(r.pics[k].hash) { return r.pics[k].hash.clone() } }; "" }
+
+/// Whether two worlds' blocks are painted alike, so one set of textures does for both.
+fn same_look(a: core.Registry, b: core.Registry) -> bool {
+    if a.texs.len() != b.texs.len() || a.items.len() != b.items.len() || a.blocks.len() != b.blocks.len() { return false }
+    for i in 0..a.texs.len() { if a.texs[i].paint != b.texs[i].paint || a.texs[i].base != b.texs[i].base || a.texs[i].accent != b.texs[i].accent || a.texs[i].form != b.texs[i].form || a.texs[i].pack != b.texs[i].pack || picture_print(a, a.texs[i].picture) != picture_print(b, b.texs[i].picture) { return false } }
+    for i in 0..a.items.len() { if a.items[i].name != b.items[i].name || a.items[i].color != b.items[i].color { return false } }
+    true
+}
+
+/// The way through the gate ahead, from the side the eye is on, once the far side can be shown.
+pub fn Voyage.view(v: Voyage, c: core.Client, eye: core.V3) -> Option<(u64, core.Crossway)> {
+    if !v.ready() || !v.scout.alike { return .None }
+    let .Some(i) = v.scouted(c) else { return .None }
+    let .Some(q) = v.joins[0].c.porch else { return .None }
+    .Some((i, c.g.way_to_porch(i, if c.g.portals.list[i].at.ahead(eye) < 0.0 { 1 } else { -1 }, q)))
+}
+
+/// After each step: whether it went through the veil. True when `c` and `l` are the far world's now.
+pub fn Voyage.stride(mut v: Voyage, mut c: core.Client, mut l: Line, mut h: Hall, me: Me, was: core.V3) -> bool needs { Net, std.sys.Fs } {
+    if v.state != .Idle || v.scout.said != .Yes || v.scout.past.len() > 0 { return false }
+    let .Some(i) = v.scouted(c) else { return false }
+    if !v.ready() {
+        // Agreed, but not ready: what is left to do goes on behind the smoke, without another question.
+        if c.g.clings(c.g.p.body.p, c.g.p.body.tall) && v.deaf <= 0.0 { v.set_out(mut h, me) }
+        return false
+    }
+    let .Some((k, side, at)) = c.g.plane_between(was, c.g.p.body.p) else { return false }
+    if k != i || !c.cross_into(mut v.joins[0].c, i, side, at) { return false }
+    let (c2, l2) = v.joins[0].take()
+    v.joins.clear()
+    if l.peer != 0 { v.port = h.out.port }
+    let next = Stop { at: .Far(v.to.clone()), title: if v.name.len() > 0 { v.name.clone() } else { c2.greeting.title.clone() } }
+    let gate = c.g.portals.list[i].at
+    let old_c = std.mem.replace(mut c, move c2)
+    let old_l = std.mem.replace(mut l, move l2)
+    v.scout.past.push(LeftWorld { c: move old_c, l: move old_l, here: v.here.clone(), trail: v.trail.clone(), port: v.port, name: next.title.clone(), gate, side })
+    v.go_on(move next)
+    v.arrived()
+    c.g.art_dirty = !v.scout.alike
+    if !v.scout.alike { c.travel_to(v.here.title) }
+    true
+}
+
+/// Agreed and at the veil: goes with what there is.
+fn Voyage.set_out(mut v: Voyage, mut h: Hall, me: Me) needs { Net, std.sys.Fs } {
+    v.ask = Prompt { title: "Travel there?", tick_label: "Always trust this gate", yes: "Travel", no: "Stay" }
+    v.t = 0.0
+    if v.joins.len() > 0 { v.state = .Going; return }
+    v.state = .Asking
+    v.go(mut h, me, "")
+}
+
+/// About turn, and a few steps out by the side they came in: the far side won't have them, or they
+/// thought better of it.
+pub fn Voyage.turn_round(mut v: Voyage, mut c: core.Client) {
+    for q in c.g.portals.list {
+        let s = q.at
+        if q.server.is_none() || s.sill(c.g.portals.forms[s.form.to_u64()]).sub(c.g.p.body.p).len() > 2.5 { continue }
+        c.g.p.yaw = core.yaw_of(s.heading(if s.ahead(c.g.p.body.p) < 0.0 { -1 } else { 1 }))
+        v.scout.out = 0.6
+        return
+    }
+}
+
+/// Writes down where we are now, and the way back.
+fn Voyage.go_on(mut v: Voyage, move next: Stop) {
+    let old = std.mem.replace(mut v.here, move next)
+    if v.trail.len() >= TRAIL_MOST { v.trail.drop_front(1) }
+    v.trail.push(move old)
+}
+
+fn Voyage.arrived(mut v: Voyage) {
+    v.state = .Idle
+    v.word = ""
+    v.back = false
+    v.deaf = 1.5
+    v.noes = 0
+    v.since = 0.0
+    v.scout.at = .None
+    v.scout.said = .Nothing
+    v.scout.drawn = false
+}
+
+@derive(Copy, Eq) pub enum Answered { Waiting, In, Back }
+
+/// Waits for the new world's first word. Only then does the old one hear that we have gone. If the
+/// new one won't have us, `c` and `l` are the old ones again. Call it right after `line.take`.
+pub fn Voyage.answer(mut v: Voyage, mut c: core.Client, mut l: Line, mut h: Hall, dt: f32) -> Answered needs { Net, Plug, std.sys.Fs, std.sys.Stdio } {
+    if v.scout.past.len() == 0 { return .Waiting }
+    v.scout.past[0].t += dt
+    v.scout.past[0].l.take(mut v.scout.past[0].c, mut h)
+    if c.answered && c.refusal.is_none() {
+        let home = v.scout.past[0].l.peer != 0
+        v.scout.past[0].l.leave(mut v.scout.past[0].c, mut h)
+        v.scout.past.clear()
+        // Saving takes a moment, so it waits until nobody is busy looking round.
+        if home { v.scout.close = 3.0 }
+        return .In
+    }
+    if c.refusal.is_none() && l.wire >= 0 && v.scout.past[0].t < ANSWER_SECS { return .Waiting }
+    let why = if c.ended.len() > 0 { c.ended.clone() } else { core.Refusal.LostTouch.text() }
+    l.leave(mut c, mut h)
+    let p = try { v.scout.past.pop()? } catch { std.NotFound { .. } => return .Waiting }
+    let LeftWorld { c: old_c, l: old_l, here, trail, port, name, gate, side, t } = move p
+    let _ = t
+    c = move old_c
+    l = move old_l
+    v.here = move here
+    v.trail = move trail
+    v.port = port
+    v.arrived()
+    // About turn, and out by the side they came in.
+    c.g.p.yaw = core.yaw_of(gate.heading(-side))
+    v.scout.out = 0.6
+    v.deaf = 4.0
+    c.offer = .None
+    c.g.say("$name: $why")
+    .Back
+}
+
+/// The two worlds trade places, so their workers' lists do too.
+pub fn Scout.trade(mut s: Scout, mut d: core.Desk) {
+    std.mem.swap(mut s.desk, mut d)
+    std.mem.swap(mut s.desk.hands, mut d.hands)
+    d.other = 0
+    s.desk.renew()
+}

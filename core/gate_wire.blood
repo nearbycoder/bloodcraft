@@ -1,0 +1,257 @@
+/// Gates over the wire and in the save file, and a client's side of a crossing: while the land at
+/// the far end arrives, a screen covers the view and controls do nothing.
+namespace core
+
+fn put_gates(mut b: Vec<u8>, g: Game) {
+    let at = begin(mut b, GATES)
+    let open = [i for i in 0..g.portals.list.len() if g.portals.list[i].open]
+    b.push_u16_le(open.len().to_u16())
+    for i in open {
+        let s = g.portals.list[i].at
+        put_i(mut b, s.x)
+        put_i(mut b, s.y)
+        put_i(mut b, s.z)
+        b.push(s.form | (if s.along_z { 128u8 } else { 0 }))
+        put_s(mut b, g.portals.list[i].name)
+        put_destination(mut b, if g.portals.list[i].server is .Some(d) { .Some(d.hidden()) } else { .None })
+    }
+    end(mut b, at)
+}
+
+fn Game.get_spot(g: Game, mut r: std.bytes.Reader) -> Option<GateSpot> {
+    let x = get_i(mut r)?
+    let y = get_i(mut r)?
+    let z = get_i(mut r)?
+    let k = r.u8()?
+    if y < 0 || y >= CH || (k & 127).to_u64() >= g.portals.forms.len() { return .None }
+    .Some(GateSpot { x, y, z, along_z: k & 128 != 0, form: k & 127 })
+}
+
+fn Client.take_gates(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let old = std.mem.take(mut c.g.portals.list)
+    for i in 0..r.u16_le()? {
+        let at = c.g.get_spot(mut r)?
+        let name = clean_label(get_s(mut r)?)
+        let server = get_destination(mut r)?
+        c.g.portals.list.push(Gate { id: i.to_u32() + 1, at, name, open: true, server, ways: [.None; 2] })
+        for q in old { if q.at == at && !c.g.portals.list[i.to_u64()].server.is_some() { c.g.portals.list[i.to_u64()].ways = q.ways } }
+    }
+    if c.joined && c.me.from.len() > 0 { c.put_trail() }
+    .Some(())
+}
+
+/// Tells one client its player went somewhere, or that the server wants a name for a gate.
+fn Server.put_trip(mut s: Server, mut b: Vec<u8>, k: u64, op: bool) {
+    if s.g.seats[k].p.trip is .Some(t) {
+        let at = begin(mut b, TRIP)
+        put_f(mut b, t.yaw)
+        put_s(mut b, t.label)
+        end(mut b, at)
+        s.g.seats[k].p.trip = .None
+    }
+    if s.g.seats[k].p.naming is .Some((x, y, z)) {
+        let at = begin(mut b, NAMING)
+        put_i(mut b, x)
+        put_i(mut b, y)
+        put_i(mut b, z)
+        let i = s.g.gate_at(x, y, z)
+        put_s(mut b, if i is .Some(q) { s.g.portals.list[q].name.clone() } else { "" })
+        let to: Option<Destination> = if i is .Some(q) { s.g.portals.list[q].server.clone() } else { .None }
+        put_destination(mut b, if to is .Some(d) { .Some(if op { d.clone() } else { d.hidden() }) } else { .None })
+        b.push(if op { 1 } else { 0 })
+        end(mut b, at)
+        s.g.seats[k].p.naming = .None
+    }
+    if s.g.seats[k].p.hail is .Some((x, y, z)) {
+        s.g.seats[k].p.hail = .None
+        if s.g.gate_at(x, y, z) is .Some(i) { if s.g.portals.list[i].server is .Some(d) {
+            let at = begin(mut b, OFFER)
+            put_i(mut b, x)
+            put_i(mut b, y)
+            put_i(mut b, z)
+            put_s(mut b, s.g.portals.list[i].name)
+            put_destination(mut b, .Some(d.clone()))
+            end(mut b, at)
+        } }
+    }
+}
+
+fn Server.take_gate_name(mut s: Server, id: u32, mut r: std.bytes.Reader) -> Option<()> {
+    let x = get_i(mut r)?
+    let y = get_i(mut r)?
+    let z = get_i(mut r)?
+    let name = get_s(mut r)?
+    let to = get_s(mut r)?
+    s.g.sit(s.seat(id))
+    let now: Option<Destination> = if s.g.gate_at(x, y, z) is .Some(i) { s.g.portals.list[i].server.clone() } else { .None }
+    // Anyone may name a gate between realms. A gate to another server is the host's business alone.
+    let may = s.may(id, .Gates)
+    let asks = to.trim() != (if now is .Some(d) { d.text() } else { "" })
+    if (asks || now.is_some()) && !may { s.g.tell("Only the host and operators can change where a gate to another server leads.") }
+    else { let _ = s.g.tune_gate(x, y, z, name, if asks { .Some(to) } else { .None }, true) }
+    s.g.sit(-1)
+    .Some(())
+}
+
+/// Answers `naming`. `server` is an address or an invite code, or empty for a gate between realms.
+pub fn Client.name_gate(mut c: Client, name: str, server: str) {
+    let .Some((x, y, z)) = c.naming else { return }
+    let at = begin(mut c.out, NAME_GATE)
+    put_i(mut c.out, x)
+    put_i(mut c.out, y)
+    put_i(mut c.out, z)
+    put_s(mut c.out, name)
+    put_s(mut c.out, server)
+    end(mut c.out, at)
+    c.naming = .None
+}
+
+fn Client.take_naming(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let x = get_i(mut r)?
+    let y = get_i(mut r)?
+    let z = get_i(mut r)?
+    c.naming_was = clean_label(get_s(mut r)?)
+    c.naming_server = get_destination(mut r)?
+    c.naming_op = r.u8()? != 0
+    c.naming = .Some((x, y, z))
+    .Some(())
+}
+
+/// An offer of another server. It moves nobody: what to do about it is the person's choice, in
+/// voyage.blood. An address that isn't plainly one is dropped here, whoever sent it.
+fn Client.take_offer(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let x = get_i(mut r)?
+    let y = get_i(mut r)?
+    let z = get_i(mut r)?
+    let name = clean_label(get_s(mut r)?)
+    let .Some(to) = get_destination(mut r)? else { return .Some(()) }
+    if to.text().len() == 0 { return .Some(()) }
+    c.offer = .Some(Offer { name, to, at: v3(x.to_f32() + 0.5, y.to_f32(), z.to_f32() + 0.5) })
+    .Some(())
+}
+
+// ---- crossing ----
+
+/// Chunks each way that must be here before the screen lifts.
+pub const LANDFALL: i32 = 2
+/// Longest a screen stays up when chunks don't come.
+const TRIP_MOST: f32 = 25.0
+/// How long the screen takes to clear.
+pub const TRIP_FADE: f32 = 0.45
+
+pub fn Client.travelling(c: Client) -> bool { c.trip_t >= 0.0 }
+
+fn Client.take_trip(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    c.g.p.yaw = get_f(mut r)?
+    c.trip_to = clean_label(get_s(mut r)?)
+    c.set_off()
+    .Some(())
+}
+
+fn Client.set_off(mut c: Client) {
+    c.trip_t = 0.0
+    c.slip = V3 {}
+    // Land still on its way for the old place is no use now.
+    c.ripe.clear()
+    c.asked.clear()
+    c.g.p.veil = 0.0
+}
+
+/// Covers the view until the land here has arrived, as when stepping into another world.
+pub fn Client.travel_to(mut c: Client, name: str) { c.trip_to = clean_label(name); c.set_off() }
+
+/// A leap onto land that isn't here yet, as after a long `tp` or a death far from home.
+fn Client.noticed_leap(mut c: Client, far: f32) {
+    if far < 48.0 { return }
+    c.before = c.g.p.body.p
+    c.slip = V3 {}
+    if c.travelling() || c.g.w.has(fi(c.g.p.body.p.x) >> 4, fi(c.g.p.body.p.z) >> 4) { return }
+    c.trip_to = ""
+    c.set_off()
+}
+
+fn Client.tick_trip(mut c: Client, dt: f32) {
+    c.look_beyond(dt)
+    c.g.p.veil = if c.travelling() { 0.0 } else if c.g.clings(c.g.p.body.p, c.g.p.body.tall) { clampf(c.g.p.veil + dt, 0.0, VEIL_SECS) } else { clampf(c.g.p.veil - dt * 3.0, 0.0, VEIL_SECS) }
+    if c.trip_t <= -1.0 { return }
+    if c.trip_t < 0.0 { c.trip_t -= dt / TRIP_FADE; if c.trip_t < -1.0 { c.trip_t = -1.0 }; return }
+    c.trip_t += dt
+    // It stays only as long as there is nothing to see.
+    if (c.settled(LANDFALL) && c.seen_land) || c.trip_t > TRIP_MOST { c.trip_t = -0.0001 }
+}
+
+/// Whether the far side is coming into view at the end of a crossing.
+pub fn Client.opening(c: Client) -> bool { c.trip_t < 0.0 && c.trip_t > -1.0 }
+
+/// How much the crossing covers the view, from 0 to 1.
+pub fn Client.cover(c: Client) -> f32 {
+    if c.trip_t >= 0.0 { 1.0 } else if c.trip_t > -1.0 { 1.0 + c.trip_t } else { let k = c.g.p.veil / VEIL_SECS; k * k * 0.75 }
+}
+
+// ---- the save file ----
+
+fn save_gates(g: Game) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(g.portals.next)
+    b.push_u32_le(g.portals.list.len().to_u32())
+    for q in g.portals.list {
+        b.push_u32_le(q.id)
+        b.push_u32_le(q.link)
+        put_i(mut b, q.at.x)
+        put_i(mut b, q.at.y)
+        put_i(mut b, q.at.z)
+        b.push(q.at.form | (if q.at.along_z { 128u8 } else { 0 }))
+        b.push(if q.open { 1 } else { 0 })
+        put_s(mut b, q.name)
+        put_destination(mut b, q.server)
+    }
+    // Things on their way through, so nothing is lost by saving at the wrong moment.
+    let goods = [q for q in g.portals.passages if q.drop.is_some()]
+    b.push_u32_le(goods.len().to_u32())
+    for q in goods { if q.drop is .Some(d) { b.push_u32_le(q.to); put_v(mut b, q.at); save_stack(mut b, g.r, d.s) } }
+    let beasts = [q for q in g.portals.passages if q.mob.is_some()]
+    b.push_u32_le(beasts.len().to_u32())
+    for q in beasts { if q.mob is .Some(m) {
+        b.push_u32_le(q.to)
+        put_v(mut b, q.at)
+        put_s(mut b, g.kinds[m.kind.to_u64()].name)
+        put_f(mut b, m.size)
+        put_f(mut b, m.hp)
+        b.push(if m.tame { 1 } else { 0 })
+    } }
+    b
+}
+
+fn Game.load_gates(mut g: Game, mut r: std.bytes.Reader) -> Option<()> {
+    g.portals.next = r.u32_le()?
+    g.portals.list.clear()
+    for _i in 0..r.u32_le()? {
+        let id = r.u32_le()?
+        let link = r.u32_le()?
+        let at = g.get_spot(mut r)?
+        let open = r.u8()? != 0
+        let name = clean_label(get_s(mut r)?)
+        let server = get_destination(mut r)?
+        if g.portals.list.len() < MOST_GATES { g.portals.list.push(Gate { id, link, at, name, open, server }) }
+    }
+    for _i in 0..r.u32_le()? {
+        let to = r.u32_le()?
+        let at = get_v(mut r)?
+        let s = load_stack(mut r, g.r, false)?
+        if s.n > 0 { g.portals.passages.push(GatePass { to, at, drop: .Some(Drop { body: Body { p: at, half: 0.12, tall: 0.24 }, s, veil: -2.0 }) }) }
+    }
+    for _i in 0..r.u32_le()? {
+        let to = r.u32_le()?
+        let at = get_v(mut r)?
+        let name = get_s(mut r)?
+        let size = clampf(get_f(mut r)?, 0.05, 40.0)
+        let hp = get_f(mut r)?
+        let tame = r.u8()? != 0
+        let .Some(kind) = g.find_kind(name) else { continue }
+        let (wide, high) = g.kinds[kind.to_u64()].girth()
+        let id = g.next_id
+        g.next_id += 1
+        g.portals.passages.push(GatePass { to, at, mob: .Some(Mob { id, kind, body: Body { p: at, half: size * wide, tall: size * high }, hp, size, tame, veil: -4.0 }) })
+    }
+    .Some(())
+}

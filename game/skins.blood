@@ -1,0 +1,67 @@
+/// Joins a player's wardrobe (the `looks` package) to the game: `/skin`, telling the server what
+/// they and their companions wear, and whose skins they would rather not see.
+namespace game
+
+pub struct Skins {
+    pub mine: looks.Dresser
+    /// What the server was last told we wear.
+    sent: str = ""
+    fellows: Vec<(str, Vec<u8>)> = []
+    calm: f32 = 0.0
+    joined: bool = false
+    /// How many the server will still take; it allows a few at once and then one every three seconds.
+    left: f32 = 4.0
+    /// For the Character screen: the last thing said, its cards, and the figure's stride.
+    last: str = ""
+    wall: Vec<u8> = []
+    phase: f32 = 0.0
+    painted: bool = false
+}
+
+/// A server with no screen has nobody to dress.
+pub fn Skins.new(root: str, someone: bool) -> Skins needs { std.sys.Fs, std.sys.Process } { Skins { mine: if someone { looks.open(root) } else { looks.nobody(root) } } }
+
+/// Lines this computer answers itself. `skin reset NAME` and `skin allow NAME` are the server's.
+pub fn for_skins(l: str) -> bool {
+    let a = core.words(l.trim().strip_prefix("/") ?? l.trim())
+    a.len() > 0 && a[0] == "skin" && !(a.len() == 3 && (a[1] == "reset" || a[1] == "allow"))
+}
+
+/// Carries out a line typed here, or sent by a tool on this computer. Never one from a server.
+pub fn Skins.typed(mut q: Skins, mut c: core.Client, line: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Process } {
+    let a = core.words(line.trim().strip_prefix("/") ?? line.trim())
+    if a.len() > 1 && a.len() < 4 && (a[1] == "hide" || a[1] == "show") {
+        let hide = a[1] == "hide"
+        if a.len() == 2 { c.closet.hidden = hide; if !hide { c.closet.hiding.clear() } } else { let who = a[2].clone(); c.closet.hiding.retain { n => n != who }; if hide { c.closet.hiding.push(who) } }
+        return if hide { "ok ${if a.len() == 2 { "everyone else" } else { a[2].clone() }} wears an ordinary look on your screen; skin show brings theirs back" } else { "ok" }
+    }
+    if a.len() == 2 && a[1] == "near" {
+        // Skins travel without their names, so each is told by the start of its fingerprint.
+        let out = "ok you wear ${tag_of(q.mine.key)}"
+        for o in c.others { let wears = if c.look_of(o.id) is .Some(n) { tag_of(n) } else { "an ordinary look" }; out.push("\n${c.names.lookup(o.id) ?? "someone"} wears $wears") }
+        return out
+    }
+    let b: Vec<u8> = (try std.sys.Random.bytes(4)).ok() ?? Vec.zeroed_u8(4)
+    q.mine.order(line, b[0].to_u32() | b[1].to_u32() << 8 | b[2].to_u32() << 16 | (b[3].to_u32() & 127) << 24)
+}
+
+/// Every frame: reads what was saved, follows an agent at work, and sends what is new.
+pub fn Skins.step(mut q: Skins, mut c: core.Client, dt: f32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process } {
+    q.mine.step(dt)
+    let say = std.mem.take(mut q.mine.tell)
+    for t in say { q.last = t.clone(); c.g.say(t) }
+    if !c.joined || c.ended.len() > 0 { q.joined = false; return }
+    if !q.joined { q.joined = true; q.sent = ""; q.fellows.clear(); q.mine.afresh(); q.calm = 0.0; q.left = 4.0 }
+    q.left = core.clampf(q.left + dt * 0.3, 0.0, 4.0)
+    q.calm -= dt
+    if q.calm > 0.0 { return }
+    q.calm = 0.5
+    c.seek_skins()
+    if q.left < 1.0 || q.mine.trying() { return }
+    if q.sent != q.mine.key { q.sent = q.mine.key.clone(); q.left -= 1.0; c.wear("", q.mine.packed.clone()); return }
+}
+
+/// The player is in another world now, whose server knows nothing of them yet.
+pub fn Skins.moved(mut q: Skins) { q.joined = false; q.last = "" }
+
+fn tag_of(key: str) -> str { if key.len() > 8 { key[0..8].clone() } else { "nothing yet" } }

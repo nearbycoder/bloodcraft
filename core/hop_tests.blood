@@ -1,0 +1,332 @@
+namespace core
+
+test "an address is a host and a port and nothing more" {
+    for (raw, want) in [("play.example.org", "play.example.org:25077"), (" Play.Example.org:9000 ", "play.example.org:9000"), ("192.168.1.20:1", "192.168.1.20:1"), ("localhost", "localhost:25077"), ("[fe80::1]:7000", "[fe80::1]:7000"), ("a-b.c1", "a-b.c1:25077")] {
+        let .Some(a) = read_address(raw) else { assert false; return }
+        assert a.text() == want
+        assert read_address(a.text()) == .Some(a)
+    }
+    let long = "a"
+    while long.len() < 300 { let k = long.clone(); long.push(k) }
+    for bad in ["", " ", ":", ":25077", "host:", "host:0", "host:65536", "host:99999999999", "host:12a", "host:-1", "a b", "a;b", "a/b", "http://a", "user@host", "a..b", ".a", "a.", "-a", "a-", "a_b", "h`id`", "h\n25", "h\0", "é.org", "::1", "[::1", "[::1]x", "[::1]:", "[gg::]:1", "[localhost]", "1.2.3", "1.2.3.4.5", "1.2.3.256", "01.2.3.4", "2130706433", "0x7f.1", "a.1", "%31.2.3.4", "--help", "a:1:2", long] { assert read_address(bad).is_none() }
+}
+
+test "any text at all reads as an address or as nothing" (seed: u64) {
+    let q = Rng { s: seed.to_u32() | 1 }
+    let b: Vec<u8> = []
+    for _i in 0..(q.next() % 24) { b.push("ab19.:-[]%/ @_f".byte((q.next() % 15).to_u64())) }
+    if read_address(std.text.from_utf8_lossy(b)) is .Some(a) { assert a.port > 0 && read_address(a.text()) == .Some(a) }
+}
+
+/// Where the first gate leads, as text.
+fn first_leads(g: Game) -> str { if g.portals.list[0].server is .Some(d) { d.text() } else { "" } }
+/// An invite code of the usual kind.
+fn long_code() -> str { far_made(0xa4, [0x61, 'i', 1]) }
+
+/// A gate three blocks from the first player, tuned to another server, and that player in its veil.
+fn tuned_gate(mut s: Server, mut cs: Vec<Client>, ids: [u32]) -> GateSpot {
+    assert s.command(ids[0], "gate ~ ~ ~3 needle server 127.0.0.1:9001 The Far Shore").starts_with("ok")
+    let g = s.g.portals.list[0].at
+    turns(mut s, mut cs, ids, 4, Input {})
+    assert s.command(ids[0], "tp ${g.x} ${g.y - 3} ${g.z}") == "ok"
+    g
+}
+
+test "a gate to another server offers once, and moves nobody" {
+    let (s, cs, ids) = party(2)
+    let at = tuned_gate(mut s, mut cs, ids)
+    assert first_leads(cs[1].g) == "127.0.0.1:9001"
+    turns(mut s, mut cs, ids, 120, Input {})
+    let .Some(o) = cs[0].offer else { assert false; return }
+    assert o.name == "The Far Shore" && o.to.text() == "127.0.0.1:9001" && cs[1].offer.is_none()
+    assert cs[0].joined && s.crowd() == 2 && s.g.portals.list.len() == 1
+    // Standing on in the veil asks nothing more; stepping out and back in does.
+    cs[0].offer = .None
+    turns(mut s, mut cs, ids, 400, Input {})
+    assert cs[0].offer.is_none()
+    let _ = s.command(ids[0], "tp ${at.x} ${at.y - 3} ${at.z - 2}")
+    turns(mut s, mut cs, ids, 60, Input {})
+    let _ = s.command(ids[0], "tp ${at.x} ${at.y - 3} ${at.z}")
+    turns(mut s, mut cs, ids, 90, Input {})
+    assert cs[0].offer.is_some()
+}
+
+test "only operators say where a gate to another server leads" {
+    let (s, cs, ids) = party(2)
+    assert s.command(0, "gate ~ ~ ~3 needle").starts_with("ok")
+    let g = s.g.portals.list[0].at
+    for (who, name, to, name_after, to_after) in [(1u64, "mine", "evil.example:1", "", ""), (1, "mine", "", "mine", ""), (0, "Shore", "far.example", "Shore", "far.example:25077"), (1, "renamed", "far.example:25077", "Shore", "far.example:25077"), (1, "x", "", "Shore", "far.example:25077"), (0, "Shore", "not an address", "Shore", "far.example:25077"), (0, "", "", "", "")] {
+        cs[who].naming = .Some((g.x, g.y, g.z))
+        cs[who].name_gate(name, to)
+        turns(mut s, mut cs, ids, 4, Input {})
+        assert s.g.portals.list[0].name == name_after && first_leads(s.g) == to_after
+    }
+    assert s.command(ids[1], "gate ${g.x} ${g.y} ${g.z} server evil.example").starts_with("error")
+    assert s.plugin_command("gate ${g.x} ${g.y} ${g.z} server evil.example").starts_with("error")
+    assert s.g.portals.list[0].server.is_none()
+    assert s.command(ids[0], "gate ${g.x} ${g.y} ${g.z} server a/b").starts_with("error")
+}
+
+test "a hostile offer is dropped before anyone sees it" {
+    let c = Client.new()
+    c.joined = true
+    for (host, port) in [("a b", 5u16), ("a;b", 5), ("../../etc", 5), ("ok.example", 0), ("0x7f.1", 5), ("", 5), ("a\nb", 5)] {
+        let at = begin(mut c.inb, OFFER)
+        for _k in 0..3u32 { put_i(mut c.inb, 1) }
+        put_s(mut c.inb, "Free Gold")
+        c.inb.push(1)
+        put_s(mut c.inb, host)
+        c.inb.push_u16_le(port)
+        end(mut c.inb, at)
+    }
+    for code in ["", "tc", "tcshort", "${long_code()} --help", "${long_code()}/../x"] {
+        let at = begin(mut c.inb, OFFER)
+        for _k in 0..3u32 { put_i(mut c.inb, 1) }
+        put_s(mut c.inb, "Free Gold")
+        c.inb.push(2)
+        put_s(mut c.inb, code)
+        end(mut c.inb, at)
+    }
+    assert c.receive() && c.offer.is_none()
+}
+
+test "a gate remembers its server, and nothing but people goes in" {
+    let (s, cs, ids) = party(1)
+    let g = tuned_gate(mut s, mut cs, ids)
+    s.g.drops.push(Drop { body: Body { p: v3(g.x.to_f32() + 0.5, g.y.to_f32() - 2.5, g.z.to_f32() + 0.5), half: 0.12, tall: 0.24 }, s: Stack { item: COAL, n: 7 } })
+    turns(mut s, mut cs, ids, 90, Input {})
+    assert s.g.portals.passages.len() == 0 && s.g.portals.list.len() == 1
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    assert first_leads(t.g) == "127.0.0.1:9001" && t.g.portals.list[0].name == "The Far Shore"
+}
+
+test "an invite code is read strictly and keeps its capitals" {
+    let code = long_code()
+    assert read_destination(" $code\n") == .Some(.Code(code.clone()))
+    // Addresses that begin like one are still addresses.
+    for host in ["tc", "tcp.example.org", "tcshort"] { assert read_destination(host) == .Some(.Direct(Address { host: host.clone(), port: PORT })) }
+    let long = code.clone()
+    while long.len() <= CODE_MAX { let k = long.clone(); long.push(k) }
+    assert code.len() <= CODE_MAX
+    for bad in ["$code:25077", "$code x", "$code/", "$code'", "x$code", "${code}é", long] { assert read_destination(bad).is_none() }
+}
+
+test "only an operator and the traveller ever see an invite code" {
+    let (s, cs, ids) = party(2)
+    let at = tuned_gate(mut s, mut cs, ids)
+    s.g.portals.list[0].server = .Some(.Code(long_code()))
+    s.g.portals.fresh = true
+    for k in 0..2u64 { s.g.seats[k].p.naming = .Some((at.x, at.y, at.z)) }
+    turns(mut s, mut cs, ids, 120, Input {})
+    for c in cs { assert c.g.portals.list[0].server == .Some(.Code("")) }
+    assert cs[0].naming_server == .Some(.Code(long_code())) && cs[1].naming_server == .Some(.Code(""))
+    let .Some(o) = cs[0].offer else { assert false; return }
+    assert o.to == .Code(long_code()) && cs[1].offer.is_none()
+    assert !s.command(ids[1], "gate").contains(long_code())
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    assert first_leads(t.g) == long_code()
+}
+
+test "a gate takes an invite code from an operator, and tells nobody else" {
+    let (s, cs, ids) = party(2)
+    let at = tuned_gate(mut s, mut cs, ids)
+    let said = s.command(ids[0], "gate ${at.x} ${at.y} ${at.z} server ${long_code()} Home")
+    assert said.starts_with("ok") && !said.contains(long_code())
+    assert first_leads(s.g) == long_code()
+    assert s.command(ids[0], "gate ${at.x} ${at.y} ${at.z} server ${long_code()}A Home").starts_with("error")
+    assert s.command(ids[1], "gate ${at.x} ${at.y} ${at.z} server 10.0.0.9 Mine").starts_with("error")
+    assert first_leads(s.g) == long_code()
+}
+
+/// Two worlds, each with a gate to the other, and someone who has just walked from the first.
+fn two_worlds(from: Vec<Destination>, back: str) -> (Server, Client, u32) {
+    let s = Server.new(11)
+    s.g.spawn_t = 1000000.0
+    let sp = s.g.p.spawn
+    let _ = s.command(0, "tp ${sp.x} ${sp.y} ${sp.z}")
+    let x = sp.x.floor().to_i32() + 24
+    let z = sp.z.floor().to_i32() + 9
+    let _ = s.g.w.stream(s.g.r, v3(x.to_f32(), 0.0, z.to_f32()), 1, 9)
+    let y = s.g.w.ground(s.g.r, x, z) + 1
+    if back.len() > 0 { assert s.command(0, "gate $x $y $z eye server $back Home").starts_with("ok") }
+    let c = Client.new()
+    let key: [u8; 16] = [9; 16]
+    c.hello(key, "ruth", "")
+    c.came_from(from)
+    let id = s.open(5)
+    (move s, move c, id)
+}
+
+fn arrive_in(mut s: Server, mut c: Client, id: u32, n: u32) {
+    for _i in 0..n {
+        c.step(Input {})
+        let _ = c.stream(3, 4)
+        for _k in 0..2u32 {
+            if s.peer(id) is .Some(i) { s.peers[i].inb.append_copy(c.out); c.out.clear(); c.inb.append_copy(s.peers[i].out); s.peers[i].out.clear() }
+            assert c.receive()
+            if _k == 0 { s.step() }
+        }
+    }
+}
+
+test "a traveller comes out of the gate that leads back, and it does not fire again" {
+    let home: Destination = .Direct(Address { host: "10.0.0.5", port: 9001 })
+    let (s, c, id) = two_worlds([.Code("nothing"), home.clone()], "10.0.0.5:9001")
+    arrive_in(mut s, mut c, id, 30)
+    assert c.joined
+    let p = s.g.seats[0].p.body.p
+    let g = s.g.portals.list[0].at
+    assert (p.x - g.x.to_f32()).abs() < 3.0 && (p.z - g.z.to_f32()).abs() < 3.0
+    assert s.g.stands(p.x.floor().to_i32(), (p.y + 0.05).floor().to_i32(), p.z.floor().to_i32())
+    // Loops end here: five seconds beside the gate offer nothing.
+    arrive_in(mut s, mut c, id, 300)
+    assert c.offer.is_none() && c.joined
+    // Leaving from inside the veil and coming back wakes nothing either, until they step out.
+    let foot = v3(g.x.to_f32() + 0.5, g.y.to_f32() - s.g.portals.forms[g.form.to_u64()].tall.to_f32() + 0.01, g.z.to_f32() + 0.5)
+    s.g.seats[0].p.body.p = foot
+    s.g.seats[0].p.veil = -1.0
+    if s.peer(id) is .Some(i) { s.peers[i].gone = true }
+    s.sweep()
+    let again = Client.new()
+    let key: [u8; 16] = [9; 16]
+    again.hello(key, "ruth", "")
+    let id2 = s.open(6)
+    arrive_in(mut s, mut again, id2, 300)
+    assert again.joined && again.offer.is_none() && s.g.in_veil(s.g.seats[0].p.body.p, 1.75).is_some()
+    s.g.seats[0].p.body.p = foot.add(v3(0.0, 0.0, 3.0))
+    arrive_in(mut s, mut again, id2, 60)
+    s.g.seats[0].p.body.p = foot
+    arrive_in(mut s, mut again, id2, 90)
+    assert again.offer.is_some()
+}
+
+test "a claim about where someone came from only ever picks one of our own gates" {
+    let there: Destination = .Direct(Address { host: "10.0.0.5", port: 9001 })
+    for (from, back) in [(there.clone(), ""), (there.clone(), "10.0.0.5:9002"), (there.clone(), "10.0.0.6:9001")] {
+        let (s, c, id) = two_worlds([from.clone()], back)
+        arrive_in(mut s, mut c, id, 20)
+        let far = s.g.seats[0].p.body.p.sub(s.g.p.spawn)
+        assert c.joined && v3(far.x, 0.0, far.z).len() < 16.0
+    }
+    // Names for this computer are one place; a claim of nothing, or of nonsense, is no trouble.
+    let (s, c, id) = two_worlds([.Direct(Address { host: "localhost", port: 7000 })], "127.0.0.1:7000")
+    arrive_in(mut s, mut c, id, 20)
+    assert (s.g.seats[0].p.body.p.x - s.g.portals.list[0].at.x.to_f32()).abs() < 3.0
+    // Before joining nobody has a say, and nonsense afterwards ends the connection.
+    let (s2, c2, id2) = two_worlds([], "10.0.0.5:9001")
+    claim(mut s2, id2, [0])
+    s2.step()
+    assert s2.g.seats.len() == 0 && c2.g.portals.list.len() == 0
+    let junk: Vec<Vec<u8>> = [[], [0], [0, 2], [1, 2, 3], [255]]
+    for bad in junk {
+        let (s, c, id) = two_worlds([], "10.0.0.5:9001")
+        arrive_in(mut s, mut c, id, 20)
+        assert c.joined
+        claim(mut s, id, bad)
+        s.step()
+        assert s.g.seats.len() == 0
+    }
+}
+
+fn claim(mut s: Server, id: u32, what: Vec<u8>) {
+    let .Some(i) = s.peer(id) else { return }
+    let at = begin(mut s.peers[i].inb, CAME)
+    s.peers[i].inb.push_bytes(what)
+    end(mut s.peers[i].inb, at)
+}
+
+fn claim_cell(a: GateSpot) -> Vec<u8> { let b: Vec<u8> = [0]; put_i(mut b, a.x); put_i(mut b, a.y); put_i(mut b, a.z); b }
+
+test "which gate someone came by is heard once, and only just after they join" {
+    for late in [false, true] {
+        let (s, c, id) = two_worlds([], "10.0.0.5:9001")
+        arrive_in(mut s, mut c, id, 20)
+        let g = s.g.portals.list[0].at
+        let was = s.g.seats[0].p.body.p
+        if late { if s.peer(id) is .Some(i) { s.peers[i].stay = TRAIL_SECS + 1.0 } }
+        claim(mut s, id, claim_cell(g))
+        s.step()
+        assert s.g.seats.len() == 1
+        let far = s.g.seats[0].p.body.p.sub(v3(g.x.to_f32(), was.y, g.z.to_f32()))
+        assert (v3(far.x, 0.0, far.z).len() < 4.0) != late
+        claim(mut s, id, claim_cell(g))
+        s.step()
+        assert s.g.seats.len() == 0
+    }
+}
+
+test "a traveller's own addresses are never sent, not even as hashes" {
+    let (s, c, id) = two_worlds([.Direct(Address { host: "192.168.1.7", port: 9001 }), .Direct(Address { host: "10.1.2.3", port: 9001 })], "10.0.0.5:9001")
+    for _i in 0..20u32 {
+        c.step(Input {})
+        assert !holds_frame(c.out, CAME)
+        if s.peer(id) is .Some(i) { s.peers[i].inb.append_copy(c.out); c.out.clear(); c.inb.append_copy(s.peers[i].out); s.peers[i].out.clear() }
+        assert c.receive()
+        s.step()
+    }
+    assert c.joined && c.me.from.len() == 0
+}
+
+fn holds_frame(b: Vec<u8>, kind: u8) -> bool {
+    let at: u64 = 0
+    loop { match next_frame(b, at, 1000000) { .Got(from, to) => { if b[from] == kind { return true }; at = to }, _ => return false } }
+}
+
+test "a gate with an invite code knows who came by it" {
+    for (mine, there) in [(long_code(), true), ("${long_code()}x", false)] {
+        let (s, c, id) = two_worlds([.Code(mine.clone())], "10.0.0.5:9001")
+        s.g.portals.list[0].server = .Some(.Code(long_code()))
+        arrive_in(mut s, mut c, id, 30)
+        let g = s.g.portals.list[0].at
+        let p = s.g.seats[0].p.body.p
+        assert ((p.x - g.x.to_f32()).abs() < 3.0 && (p.z - g.z.to_f32()).abs() < 3.0) == there
+    }
+}
+
+test "addresses on this computer and its own network are told from the rest" {
+    for h in ["localhost", "127.0.0.1", "127.9.0.1", "10.0.0.5", "192.168.1.20", "172.16.0.1", "172.31.9.9", "169.254.1.1", "100.100.1.1", "attic.local", "fd00::1", "fe80::1", "::1", "::ffff:10.0.0.1"] { assert on_own_net(h) }
+    for h in ["8.8.8.8", "172.32.0.1", "192.169.1.1", "100.128.0.1", "example.org", "fd.example.org", "10.example.org", "2001:db8::1", "::ffff:8.8.8.8"] { assert !on_own_net(h) }
+}
+
+test "whoever comes back as their old line ends is themselves, with their place and their things" {
+    let (s, c, id) = two_worlds([], "")
+    arrive_in(mut s, mut c, id, 30)
+    assert s.command(0, "as ruth give coal 5").starts_with("ok")
+    s.g.seats[0].p.body.p = s.g.seats[0].p.body.p.add(v3(3.0, 0.0, 0.0))
+    let was = s.g.seats[0].p.body.p
+    // Both in one step: the old line is over, and nobody has swept yet.
+    if s.peer(id) is .Some(i) { s.peers[i].gone = true }
+    let again = Client.new()
+    let key: [u8; 16] = [9; 16]
+    again.hello(key, "ruth", "")
+    let id2 = s.open(6)
+    if s.peer(id2) is .Some(i) { again.inb.append_copy(s.peers[i].out); s.peers[i].out.clear(); assert again.receive(); s.peers[i].inb.append_copy(again.out); again.out.clear(); s.receive(i) }
+    assert s.g.seats.len() == 1 && s.g.seats[0].name == "ruth" && s.g.seats[0].id == id2
+    assert s.g.count_all("coal") == 5 && s.g.seats[0].p.body.p.sub(was).len() < 0.5
+    s.step()
+    assert s.g.seats.len() == 1 && s.peers.len() == 1
+}
+
+test "a veil lets a walker through at an even pace once the far side is ready, however slow the line" {
+    let (s, cs, ids) = party(1)
+    let g = tuned_gate(mut s, mut cs, ids)
+    let from = v3(g.x.to_f32() + 0.5, g.y.to_f32() - 2.99, g.z.to_f32() - 3.5)
+    for z in -6..=6i32 { for x in -1..=1i32 { for y in 0..4i32 { if z != 0 { let _ = s.g.w.set(g.x + x, g.y - 3 + y, g.z + z, AIR) } }; let _ = s.g.w.set(g.x + x, g.y - 4, g.z + z, BONESTONE) } }
+    s.g.p.body.v = V3 {}
+    s.g.seats[0].p.body.p = from
+    turns(mut s, mut cs, ids, 90, Input {})
+    cs[0].g.p.yaw = 3.1415927
+    let l = lane(6)
+    let (slow, fast) = (9.0f32, 0.0f32)
+    for i in 0..120u32 {
+        cs[0].g.portals.smooth = true
+        let was = cs[0].g.p.body.p
+        cs[0].step(Input { fwd: 1.0 })
+        l.pass(mut s, mut cs[0], ids[0])
+        s.step()
+        cs[0].animate(STEP)
+        let d = cs[0].g.p.body.p.z - was.z
+        if i > 20 && i < 90 { if d < slow { slow = d }; if d > fast { fast = d } }
+    }
+    assert (if slow > 0.06 && fast < 0.1 && s.g.seats[0].p.body.p.z > g.z.to_f32() + 1.5 { "" } else { "$slow $fast ${cs[0].g.p.body.p.z} ${s.g.seats[0].p.body.p.z} ${g.z}" }) == ""
+}

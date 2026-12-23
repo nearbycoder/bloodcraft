@@ -1,4 +1,4 @@
-// Pictures from texture packs that aren't blocks. Each sheet has a texture unit of its own, 20 and up.
+// Pictures from texture packs that aren't blocks. Each sheet has a texture unit of its own: 20, 21, 32 and 33.
 #define GL_GLEXT_PROTOTYPES
 #include <SDL3/SDL_opengl.h>
 #include <SDL3/SDL_opengl_glext.h>
@@ -6,10 +6,10 @@
 #include <stdint.h>
 
 void hk_send(int32_t sheet, int32_t size, int32_t layers, const uint8_t *px, size_t n) {
-  static GLuint t[2];
-  if (sheet < 0 || sheet > 1 || size < 1 || layers < 1 || n < (size_t)size * size * 4 * layers) return;
+  static GLuint t[4];
+  if (sheet < 0 || sheet > 3 || size < 1 || layers < 1 || n < (size_t)size * size * 4 * layers) return;
   if (!t[sheet]) glGenTextures(1, &t[sheet]);
-  glActiveTexture(GL_TEXTURE0 + 20 + sheet); glBindTexture(GL_TEXTURE_2D_ARRAY, t[sheet]);
+  glActiveTexture(GL_TEXTURE0 + (sheet < 2 ? 20 : 30) + sheet); glBindTexture(GL_TEXTURE_2D_ARRAY, t[sheet]);
   glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, size, size, layers, 0, GL_RGBA, GL_UNSIGNED_BYTE, px); glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
   glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR); glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
   glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);

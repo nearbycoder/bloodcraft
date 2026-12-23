@@ -1,0 +1,296 @@
+/// Three things crops.blood asks for on behalf of crops_b.blood: small trees that fruit for ever, plants
+/// that hang from a roof, and quirks, the odd conditions a few crops set.
+///
+/// A TREE is sown as a pit, stands a while as a sapling, and then is a trunk, a crown and its fruit. The
+/// fruit is the crop: each hangs in a cell of its own under a leaf, flowers, swells and ripens there, and
+/// begins again when picked. Leaves put out new fruit where some was broken off, so a tree outlives
+/// careless hands, and a trunk felled takes the rest with it like any other.
+///
+/// A QUIRK holds a crop at the stage before its last until something happens. What it waits for is said by
+/// `crop_note` under the ring, in the journal, and by the plant itself when it is touched.
+namespace core
+
+@derive(Copy, Eq) pub enum Quirk {
+    None
+    /// Its last stage needs thunder overhead.
+    Storm
+    /// Opens after dark and shuts again by day.
+    Night
+    /// Bites whatever comes close until it has been given raw meat.
+    Bites
+}
+
+/// What the three trees are built of, in the order of their leaves.
+const ORCHARDS: [u32; 3] = [RIBWOOD, HUSKWOOD, CHARWOOD]
+/// Chance that a sapling becomes its tree when the rounds find it.
+const TAKES_HOLD: f32 = 0.3
+
+@inline fn is_crown(b: u32) -> bool { b >= ORCHARD_LEAF && b < ORCHARD_LEAF + 3 }
+@inline fn is_pitling(b: u32) -> bool { b >= ORCHARD_SAPLING && b < ORCHARD_SAPLING + 3 }
+/// Hangs from the block above it, so what lies below doesn't matter.
+@inline fn Registry.hung(r: Registry, b: u32) -> bool { let k = r.blocks[b.to_u64()].crop; k != 0 && r.breeds[k.to_u64() - 1].way is .Hang | .Tree }
+
+/// The two columns in five where a crown bears. Fixed by place, so fruit comes back where it was.
+@inline fn bears_here(x: i32, z: i32) -> bool { hash3(0x0f12, x, 0, z) % 5 < 2 }
+
+/// A whole tree as offsets from the foot of its trunk: wood, then leaves. Never wider than two blocks from the
+/// trunk, so a wild one always fits in the chunk it stands in.
+fn orchard_shape(k: u64, h: u32) -> Vec<(i32, i32, i32, u32)> {
+    let out: Vec<(i32, i32, i32, u32)> = []
+    let wood = ORCHARDS[k]
+    let leaf = ORCHARD_LEAF + k.to_u32()
+    let (bx, bz) = BESIDE[(h & 3).to_u64()]
+    let more = ((h >> 2) & 1).to_i32()
+    match k {
+        // Knucklefig: a crooked trunk under a low flat hat.
+        0 => {
+            for (dx, dy, dz) in [(0i32, 0i32, 0i32), (0, 1, 0), (bx, 2, bz), (bx, 3, bz)] { out.push((dx, dy, dz, wood)) }
+            out.push((0, 2, 0, wood))
+            for dz in -2..=2i32 { for dx in -2..=2i32 {
+                if dx.abs() + dz.abs() < 4 && !(dx == bx && dz == bz) { out.push((dx, 3, dz, leaf)) }
+                if dx.abs() + dz.abs() < 2 { out.push((dx, 4, dz, leaf)) }
+            } }
+        }
+        // Heartpear: tall and narrow, with a skirt of leaves let down all around.
+        1 => {
+            for y in 0..(4 + more) { out.push((0, y, 0, wood)) }
+            for dz in -2..=2i32 { for dx in -2..=2i32 {
+                let far = dx.abs() + dz.abs()
+                if far == 3 || (far == 2 && dx.abs() != dz.abs()) { out.push((dx, 3 + more, dz, leaf)) }
+                if far < 3 && far > 0 { out.push((dx, 4 + more, dz, leaf)) }
+                if far < 2 { out.push((dx, 5 + more, dz, leaf)) }
+            } }
+            out.push((0, 4 + more, 0, leaf))
+            out.push((0, 6 + more, 0, leaf))
+        }
+        // Slagnut: a black candlestick, four arms with a tuft on each.
+        _ => {
+            for y in 0..(3 + more) { out.push((0, y, 0, wood)) }
+            for (dx, dz) in BESIDE {
+                out.push((dx, 2 + more, dz, wood))
+                out.push((dx * 2, 3 + more, dz * 2, leaf))
+                out.push((dx, 3 + more, dz, leaf))
+                out.push((dx + dz, 3 + more, dz - dx, leaf))
+            }
+            out.push((0, 3 + more, 0, wood))
+            out.push((0, 4 + more, 0, leaf))
+            out.push((bx, 4 + more, bz, leaf))
+        }
+    }
+    out
+}
+
+/// Where fruit hangs in a tree standing at a place in the world: under the outer leaves of the crown.
+fn orchard_fruit(all: Vec<(i32, i32, i32, u32)>, x: i32, z: i32) -> Vec<(i32, i32, i32)> {
+    let out: Vec<(i32, i32, i32)> = []
+    let spare: Vec<(i32, i32, i32)> = []
+    for (dx, dy, dz, b) in all {
+        if !is_crown(b) || dy < 2 || all.any({ q => q.0 == dx && q.2 == dz && q.1 < dy }) { continue }
+        // Not in a pocket among the leaves, where no light would reach it.
+        let lit = false
+        for (sx, sz) in BESIDE { if !all.any({ q => q.1 == dy - 1 && (q.0 - dx) * sz == (q.2 - dz) * sx && (q.0 - dx) * sx + (q.2 - dz) * sz > 0 }) { lit = true } }
+        if !lit { continue }
+        if bears_here(x + dx, z + dz) { out.push((dx, dy - 1, dz)) } else { spare.push((dx, dy - 1, dz)) }
+    }
+    // A tree with nowhere to bear would be a sad thing to have waited for.
+    for q in spare { if out.len() >= 2 { break }; out.push(q) }
+    out
+}
+
+/// A pit in the soil becomes a sapling. False when the ground or the space is wrong.
+fn Game.sow_tree(mut g: Game, q: Breed, x: i32, y: i32, z: i32) -> bool {
+    let on = g.w.get(x, y - 1, z)
+    if !g.r.is_soil(on) && !is_furrow(on) { return false }
+    g.w.set(x, y, z, ORCHARD_SAPLING + q.bed - ORCHARD_LEAF)
+}
+
+/// Random ticks for saplings and crowns. True if the block was one.
+fn Game.orchard_tick(mut g: Game, x: i32, y: i32, z: i32, b: u32) -> bool {
+    if is_pitling(b) {
+        let on = g.w.get(x, y - 1, z)
+        if !g.r.is_soil(on) && !is_furrow(on) { g.break_block(x, y, z, 0, true); return true }
+        if g.rounds.rng.f() < TAKES_HOLD * g.grow_rate(x, y, z) && g.light_at(x, y, z) >= 9.0 { let _ = g.raise_orchard(x, y, z) }
+        return true
+    }
+    if !is_crown(b) { return false }
+    // The cheap questions first: nearly every leaf stops at one of them.
+    if y < 2 || g.w.get(x, y - 1, z) != AIR || !bears_here(x, z) || g.rounds.rng.f() > 0.25 { return true }
+    if g.light_at(x, y - 1, z) >= 7.0 && g.leaf_lives(x, y, z) { let _ = g.w.set(x, y - 1, z, plant_b(b - ORCHARD_LEAF)) }
+    true
+}
+
+fn Game.gives_room(g: Game, x: i32, y: i32, z: i32) -> bool { let was = g.w.get(x, y, z); was == AIR || is_sprig(was) || is_pitling(was) }
+
+/// Turns a sapling into its tree. It only takes empty space, like every tree. False while there is too little.
+fn Game.raise_orchard(mut g: Game, x: i32, y: i32, z: i32) -> bool {
+    let b = g.w.get(x, y, z)
+    if !is_pitling(b) || !g.room_loaded(x, z) || y + 8 >= CH { return false }
+    let k = (b - ORCHARD_SAPLING).to_u64()
+    let all = orchard_shape(k, hash3(g.w.seed, x, y, z))
+    for (dx, dy, dz, c) in all { if !is_crown(c) && !g.gives_room(x + dx, y + dy, z + dz) { return false } }
+    let who = g.people()
+    for (dx, dy, dz, c) in all {
+        if !g.gives_room(x + dx, y + dy, z + dz) || who.any({ q => body_in(q.p, x + dx, y + dy, z + dz) }) { continue }
+        let _ = g.w.set(x + dx, y + dy, z + dz, c)
+    }
+    for (dx, dy, dz) in orchard_fruit(all, x, z) { if g.w.get(x + dx, y + dy, z + dz) == AIR && is_crown(g.w.get(x + dx, y + dy + 1, z + dz)) { let _ = g.w.set(x + dx, y + dy, z + dz, plant_b(k.to_u32())) } }
+    let at = v3(x.to_f32() + 0.5, y.to_f32() + 1.0, z.to_f32() + 0.5)
+    g.burst(at, g.r.texs[g.r.blocks[(ORCHARD_LEAF + k.to_u32()).to_u64()].side.to_u64()].accent, 30, 2.6, 0.2)
+    g.note_at(4, 1.0, at)
+    g.events.push("grown sapling_${CROP_B_NAMES[k]} $x $y $z")
+    true
+}
+
+/// Marrowmeal on a sapling. True if that is what was asked.
+fn Game.use_orchard(mut g: Game, t: Hit) -> bool {
+    let h = g.held()
+    if h.n == 0 || h.item != MARROWMEAL || !is_pitling(g.w.get(t.x, t.y, t.z)) { return false }
+    g.spend(t, 0x9dffb0)
+    if g.rng.f() < 0.4 && !g.raise_orchard(t.x, t.y, t.z) { g.tell("It wants more room above it.") }
+    true
+}
+
+/// A wild tree in a fresh chunk, its fruit in every stage. `y` is the first cell above the ground.
+fn wild_orchard(mut c: [u32], q: Breed, x: i32, y: i32, z: i32, cx: i32, cz: i32, h: u32) {
+    if y + 8 >= CH { return }
+    let all = orchard_shape((q.bed - ORCHARD_LEAF).to_u64(), h)
+    for (dx, dy, dz, b) in all { put(mut c, x + dx, y + dy, z + dz, b, dx == 0 && dz == 0) }
+    for (dx, dy, dz) in orchard_fruit(all, cx * 16 + x, cz * 16 + z) {
+        if y + dy + 1 < CH && is_crown(c[cell_at(x + dx, y + dy + 1, z + dz)]) { put(mut c, x + dx, y + dy, z + dz, crop_cell(q.block, hash3(h, dx, 5, dz) % 4, 0), false) }
+    }
+}
+
+// ---- quirks
+
+/// What holds a crop back from the stage after this one, in words. Empty when nothing does.
+pub fn Game.quirk_waits(g: Game, q: Breed, stage: u32, x: i32, y: i32, z: i32) -> str {
+    if stage + 2 != q.stages { return "" }
+    match q.quirk {
+        .None => "",
+        .Storm => if g.open_sky(x, y, z) && g.air_at(v3(x.to_f32() + 0.5, y.to_f32(), z.to_f32() + 0.5)).thunder > 0.3 { "" } else { "waiting for thunder" },
+        .Night => if g.dark_out(x) { "" } else { "shut until dark" },
+        .Bites => "hungry: give it raw meat",
+    }
+}
+
+/// Everything a crop at this stage lacks. A quirk is all its last step asks for: a bell that needs sun to grow
+/// opens in the dark.
+pub fn Game.waits_for(g: Game, q: Breed, stage: u32, x: i32, y: i32, z: i32) -> str {
+    if !(q.quirk is .None) && stage + 2 == q.stages { g.quirk_waits(q, stage, x, y, z) } else { g.crop_wants(q, x, y, z) }
+}
+
+/// Night, or a realm that never has a day.
+fn Game.dark_out(g: Game, x: i32) -> bool { realm_of(x) != 0 || g.daylight() < 0.35 }
+
+/// A hand on a crop that has conditions. True if that settled the matter.
+fn Game.use_quirk(mut g: Game, q: Breed, s: Sprout, t: Hit) -> bool {
+    if q.quirk is .None || s.wild || s.stage + 2 != q.stages { return false }
+    let h = g.held()
+    // Marrowmeal can hurry a plant but not the sky, and is no meat.
+    match q.quirk {
+        .Bites => {
+            g.act_out(DEED_USE)
+            if h.n > 0 && (h.item == RAW_HAUNCH) {
+                g.set_stage(q, t.x, t.y, t.z, 0, s.stage + 1)
+                g.spend(t, 0xc25763)
+                g.note(7, 0.9)
+                let who = g.actor()
+                g.events.push("feed ${g.r.breed_name(q.block)} ${t.x} ${t.y} ${t.z} $who")
+                return true
+            }
+            g.snap_at(t.x, t.y, t.z)
+            g.tell("It bites! Give it raw meat first. Then it will let you pick.")
+            true
+        }
+        .Night => {
+            // Open to a hand as soon as it is dark, whether or not it has got round to it.
+            if g.dark_out(t.x) { g.set_stage(q, t.x, t.y, t.z, 0, s.stage + 1); return false }
+            if g.p.swing <= 0.0 { g.tell("It has shut for the day. Come back after dark.") }
+            g.act_out(DEED_USE)
+            true
+        }
+        _ => {
+            if h.n > 0 && h.item != MARROWMEAL { return false }
+            if g.p.swing <= 0.0 { g.tell("It is full grown, and empty. Only thunder overhead will fill it.") }
+            g.act_out(DEED_USE)
+            true
+        }
+    }
+}
+
+const SNAP: f32 = 7.0
+
+/// The player in turn is bitten by the plant in this cell.
+fn Game.snap_at(mut g: Game, x: i32, y: i32, z: i32) {
+    let from = v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5)
+    let away = g.p.body.p.sub(from)
+    let shove = v3(away.x, 0.0, away.z).unit().mul(5.0)
+    let _ = g.wound(SNAP * g.peril(), v3(shove.x, 2.5, shove.z), from, Boon { kind: BLEEDING, secs: 2.0 }, "a gnashgourd")
+    g.note_at(3, 0.8, from)
+    g.burst(from, 0xfff4dc, 8, 2.0, 0.0)
+}
+
+/// Once a second hungry gourds snap at what stands against them: people who aren't creeping, and creatures
+/// nobody keeps. One that kills has fed itself. Each body asks about the few cells around its feet, so it
+/// costs the same however many are planted.
+fn Game.tick_gnash(mut g: Game, all: [Person], dt: f32) {
+    g.gnash_t += dt
+    if g.gnash_t < 1.0 { return }
+    g.gnash_t = 0.0
+    let was = g.turn
+    for q in all {
+        g.sit(q.seat)
+        if g.p.mode is .Creative || g.p.sneak { continue }
+        if g.jaws_by(g.p.body.p) is .Some((x, y, z)) { g.snap_at(x, y, z) }
+    }
+    g.sit(was)
+    let i: u64 = 0
+    while i < g.mobs.len() {
+        let m = g.mobs[i]
+        i += 1
+        if m.tame || m.hp <= 0.0 { continue }
+        let .Some((x, y, z)) = g.jaws_by(m.body.p) else { continue }
+        let from = v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5)
+        let away = m.body.p.sub(from)
+        g.hit_mob(i - 1, 9.0, v3(away.x, 0.4, away.z).mul(3.0), Boon { kind: BLEEDING, secs: 3.0 }, 0.3)
+        g.note_at(3, 0.6, from)
+        g.burst(from, 0xfff4dc, 8, 2.0, 0.0)
+        if m.hp <= 9.0 { let _ = g.w.set(x, y, z, crop_cell(plant_b(GNASHGOURD), 4, 0)) }
+    }
+}
+
+/// A hungry gourd within reach of a body's feet.
+fn Game.jaws_by(g: Game, p: V3) -> Option<(i32, i32, i32)> {
+    let y = fi(p.y + 0.1)
+    for dz in -1..=1i32 { for dx in -1..=1i32 {
+        let x = fi(p.x) + dx
+        let z = fi(p.z) + dz
+        let c = g.w.cell(x, y, z)
+        if c & ID != plant_b(GNASHGOURD) || sprout_of(c).stage != 3 || sprout_of(c).wild { continue }
+        let ox = p.x - x.to_f32() - 0.5
+        let oz = p.z - z.to_f32() - 0.5
+        if ox * ox + oz * oz < 1.2 { return .Some((x, y, z)) }
+    } }
+    .None
+}
+
+/// How a crop is grown, in words, for the recipe browser.
+fn Registry.how_grown(r: Registry, q: Breed, name: str) -> str {
+    let sea: Vec<str> = []
+    for b in q.sea { if b != 0 { sea.push(label_of(r.blocks[b.to_u64()].name)) } }
+    let how = match q.way {
+        .Row => "grow $name on tilled ground",
+        .Climb => "grow $name up a pole in tilled ground",
+        .Bush => if q.bed != 0 { "grow $name on ${label_of(r.blocks[q.bed.to_u64()].name)}, or any soil" } else { "grow $name in any soil" },
+        .Pool => "grow $name on still ${if sea.len() > 0 { std.text.join(sea, " or ") } else { "liquid" }} one block deep",
+        .Tree => "plant a $name tree and pick it",
+        .Hang => "grow $name under a roof of stone",
+    }
+    if q.glare < 15.0 { how = "$how, away from light" }
+    match q.quirk {
+        .None => how,
+        .Storm => "$how, and wait for thunder to fill it",
+        .Night => "$how, and pick it after dark",
+        .Bites => "$how, and give it raw meat before you pick it",
+    }
+}

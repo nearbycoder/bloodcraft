@@ -15,11 +15,15 @@
 ///     dig X Y Z [SECS]              aim, hold the left button until the block is gone
 ///     run COMMAND                   a game command (setup only: a real player types it)
 ///     shot NAME                     a picture in shots/
+///     film NAME N [EVERY]           the next N frames, or every EVERYth, as pictures; time runs at 60 a second
+///     time NAME                     starts timing frames; `time` alone stops and prints what it saw
 ///     expect COMMAND = TEXT         the answer must contain TEXT
 ///     expect see TEXT               the screen must show it; `expect hidden TEXT` the opposite
 ///     expect fly = yes              the player is in the air on purpose
 ///     expect clear                  no two pieces of text may overlap
 ///     until SECS COMMAND = TEXT     like expect, but wait for it
+///     until SECS beyond = ready     the far side of the gate ahead can be walked into
+///     expect files = NAME#HASH+     a plugin's picture or sound has arrived; `expect not ...` turns any check about
 ///     words                         print every piece of text on the screen
 namespace game
 
@@ -47,6 +51,21 @@ pub struct Robot {
     words: Vec<Word> = []
     last: core.V3 = core.V3 {}
     said: str = ""
+    /// Whether the far side of the gate ahead is ready: `ready` or `closed`.
+    pub beyond: str = "closed"
+    film: str = ""
+    left: u32 = 0
+    each: u32 = 1
+    frame: u32 = 0
+    /// Milliseconds each timed frame took, how many the screen was covered for, and where the player was.
+    timing: str = ""
+    laps: Vec<f32> = []
+    works: Vec<f32> = []
+    work_was: f64 = 0.0
+    covered_ms: f32 = 0.0
+    covered: u32 = 0
+    passed: Option<u64> = .None
+    passes: u32 = 0
 }
 
 pub fn Robot.new(path: str) -> Robot needs { std.sys.Fs, std.sys.Stdio } {
@@ -145,24 +164,32 @@ fn Robot.fail(mut r: Robot, why: str) needs { std.sys.Stdio } {
 }
 
 /// `COMMAND = TEXT`, `see TEXT`, `hidden TEXT` or `clear`. Empty when it holds, else what was found.
-fn Robot.judge(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh: Shell, what: str) -> str needs { Net, Gl, Plug, std.sys.Fs, std.sys.Random } {
+fn Robot.judge(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh: Shell, what: str) -> str needs { Net, Gl, Plug, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if what == "clear" { return if r.clash() is .Some(s) { "text overlaps: $s" } else { "" } }
     if what.starts_with("see ") { return if r.find(what[4..what.len()].trim()).is_some() { "" } else { "not on the screen" } }
     if what.starts_with("hidden ") { return if r.find(what[7..what.len()].trim()).is_some() { "it is on the screen" } else { "" } }
     // What only this end knows.
     if what == "fly = yes" { return if c.g.p.flying { "" } else { "not flying" } }
     if what == "fly = no" { return if c.g.p.flying { "flying" } else { "" } }
+    if what.starts_with("not ") { return if r.judge(mut h, line, mut c, mut sh, what[4..what.len()].trim().clone()).len() > 0 { "" } else { "just that" } }
+    if what.starts_with("files = ") {
+        // Plugins' pictures and sounds as this client knows them; `+` when it has the bytes.
+        let all = "${c.trunk.list.len()}:"
+        for a in c.trunk.list { all.push(" ${a.name}#${a.hash[0..8]}${if c.g.r.prints.contains(a.hash) { "+" } else { "" }}") }
+        return if all.contains(what[8..what.len()].trim()) { "" } else { all }
+    }
+    if what.starts_with("beyond = ") { return if r.beyond == what[9..what.len()].trim() { "" } else { "the far side is ${r.beyond}" } }
     let p = what.split(" = ")
     if p.len() != 2 { return "write COMMAND = TEXT" }
     // A guest can only ask its own copy of the world.
-    let got = if h.live { h.s.command(line.peer, p[0]) } else { c.g.exec(p[0]) }
+    let got = if line.peer != 0 { h.s.command(line.peer, p[0]) } else { c.g.exec(p[0]) }
     // About the window, not the world.
     if got == "host" { got = settle(mut h, mut sh, mut c) }
     if got.contains(p[1].trim()) { "" } else { got }
 }
 
 /// Adds the script's hands to this frame's input. Returns how many bytes were typed.
-pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh: Shell, mut keys: [u8], mut hits: [u8], mut m: [f32], mut text: [u8], typed: i32, dt: f32) -> i32 needs { Net, Plug, Gl, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh: Shell, mut keys: [u8], mut hits: [u8], mut m: [f32], mut text: [u8], typed: i32, dt: f32) -> i32 needs { Net, Plug, Gl, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if !r.on || r.over { return typed }
     let n = typed
     r.t += dt
@@ -251,13 +278,21 @@ pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut
             break
         }
         if v == "run" {
-            let got = if h.live { h.s.command(line.peer, rest) } else { let _ = c.ask(rest); "sent" }
+            let got = if line.peer != 0 { h.s.command(line.peer, rest) } else { let _ = c.ask(rest); "sent" }
             r.said = got.clone()
             if got.starts_with("error") { r.fail(got); continue }
             r.next()
             break
         }
         if v == "shot" { let got = sh.perform(mut c.g, l) ?? ""; std.sys.Stdio.eprintln("script: $got"); r.said = got; r.next(); continue }
+        if v == "film" { r.film = one; r.left = arg(a, 2).to_u32(); r.each = if a.len() > 3 { arg(a, 3).to_u32() } else { 1 }; r.frame = 0; r.next(); continue }
+        if v == "time" {
+            if one.len() > 0 { r.timing = one; r.laps.clear(); r.works.clear(); r.work_was = Gl.worked(); r.covered = 0; r.covered_ms = 0.0; r.passed = .None; r.passes = c.g.p.passes; r.next(); continue }
+            r.next()
+            std.sys.Stdio.eprintln(r.told())
+            r.timing = ""
+            continue
+        }
         if v == "words" { for w in r.words { std.sys.Stdio.eprintln("  ${w.at.x.to_i32()},${w.at.y.to_i32()} ${w.s}") }; r.next(); continue }
         if v == "expect" {
             let bad = r.judge(mut h, line, mut c, mut sh, rest)
@@ -280,3 +315,38 @@ pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut
     if r.px >= 0.0 { m[3] = r.px * sh.w.to_f32(); m[4] = r.py * sh.h.to_f32() }
     n
 }
+
+/// A frame's length to play with: a film runs at a steady 60 a second, however long its pictures take.
+pub fn Robot.pace(r: Robot, dt: f32) -> f32 { if r.left > 0 { 1.0 / 60.0 } else { dt } }
+
+/// Called when a frame is done: keeps a picture of it, and notes how long it took.
+pub fn Robot.lap(mut r: Robot, mut c: core.Client, mut sh: Shell, covered: bool, took: f32) needs { Gl, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if r.timing.len() > 0 {
+        r.laps.push(took)
+        let done = Gl.worked()
+        r.works.push((done - r.work_was).to_f32())
+        r.work_was = done
+        if covered { r.covered += 1; r.covered_ms += took }
+        if r.passed.is_none() && c.g.p.passes != r.passes { r.passed = .Some(r.laps.len() - 1) }
+    }
+    if r.left == 0 { return }
+    if r.frame % r.each == 0 { let n = r.frame / r.each; let _ = sh.perform(mut c.g, "shot ${r.film}-${if n < 10 { "00" } else if n < 100 { "0" } else { "" }}$n") }
+    r.frame += 1
+    r.left -= 1
+}
+
+/// What was timed, in milliseconds. The second of each pair is the work this thread did, which other
+/// programs on a busy machine don't add to.
+fn Robot.told(r: Robot) -> str {
+    let n = r.laps.len()
+    if n == 0 { return "time: ${r.timing}: no frames" }
+    let k = r.passed ?? 0
+    let from = if k > 20 { k - 20 } else { 0 }
+    let to = if k + 40 < n { k + 40 } else { n }
+    let near = if r.passed.is_some() { "; crossed at frame $k in ${to_tenths(r.laps[k])}/${to_tenths(r.works[k])}, longest around it ${to_tenths(longest_of(r.laps, from, to))}/${to_tenths(longest_of(r.works, from, to))}" } else { "" }
+    "time: ${r.timing}: $n frames, median ${to_tenths(median_of(r.laps))}/${to_tenths(median_of(r.works))} ms, longest ${to_tenths(longest_of(r.laps, 0, n))}/${to_tenths(longest_of(r.works, 0, n))}, covered ${r.covered} (${to_tenths(r.covered_ms)} ms)$near"
+}
+
+priv fn to_tenths(x: f32) -> f32 { (x * 10.0).round() / 10.0 }
+priv fn longest_of(v: Vec<f32>, from: u64, to: u64) -> f32 { let m: f32 = 0.0; for i in from..to { if v[i] > m { m = v[i] } }; m }
+priv fn median_of(v: Vec<f32>) -> f32 { let s = v.clone(); s.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }); s[s.len() / 2] }

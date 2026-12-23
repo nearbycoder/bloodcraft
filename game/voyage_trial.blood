@@ -1,0 +1,188 @@
+/// Part of `--nettest`: a player walks through gates between worlds, over real sockets on 127.0.0.1.
+/// Everything a person would decide is decided here by the same calls the screens make.
+namespace game
+
+/// The player's side of a journey, and the world they host.
+struct Road { h: Hall, c: core.Client, l: Line, v: Voyage, me: Me, landed: u32 = 0, walk: core.Input = core.Input {}, strode: u32 = 0, back: u32 = 0, covered: u32 = 0, leap: f32 = 0.0 }
+
+fn Road.on(mut r: Road, mut b: Hall, n: u32) needs { Net, Plug, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    for _k in 0..n {
+        r.v.hear(mut r.c, mut r.l, mut r.h, r.me)
+        let was = r.c.g.p.body.p
+        r.c.step(r.walk)
+        if r.v.stride(mut r.c, mut r.l, mut r.h, r.me, was) { r.strode += 1; r.landed += 1 }
+        r.l.give(mut r.c, mut r.h)
+        if r.h.live { r.h.run(core.STEP, false) }
+        b.run(core.STEP, false)
+        r.v.scan(mut r.c, mut r.h, r.me, core.STEP)
+        // No window here, so ground that has come is ground that is drawn.
+        if r.v.joins.len() > 0 { if r.v.joins[0].peek { let _ = r.v.joins[0].c.stream(3, 4); r.v.scout.drawn = r.v.joins[0].c.settled(2); r.v.scout.alike = true } }
+        if r.v.tick(mut r.c, mut r.l, mut r.h, r.me, core.STEP) { r.landed += 1 }
+        r.l.take(mut r.c, mut r.h)
+        if r.v.answer(mut r.c, mut r.l, mut r.h, core.STEP) is .Back { r.back += 1 }
+        if r.c.travelling() { r.covered += 1 }
+        let _ = r.c.stream(3, 4)
+        r.c.animate(core.STEP)
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Goes on until the journey is decided.
+fn Road.settle(mut r: Road, mut b: Hall) needs { Net, Plug, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    for _k in 0..1500u32 { if r.v.state != .Going { break }; r.on(mut b, 1) }
+    r.on(mut b, 20)
+}
+
+/// Out of the veil, and in again. True once the player is asked.
+fn Road.walk_in(mut r: Road, mut b: Hall, s: core.GateSpot) -> bool needs { Net, Plug, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    let id = r.l.peer
+    // Falls on the way are not what this is about.
+    if r.h.s.seat(id) >= 0 { r.h.s.g.seats[r.h.s.seat(id).to_u64()].p.health = 100.0 }
+    let _ = r.h.s.command(id, "tp ${s.x} ${s.y - 3} ${s.z - 4}")
+    r.on(mut b, 130)
+    let _ = r.h.s.command(id, "tp ${s.x} ${s.y - 3} ${s.z}")
+    for _k in 0..200u32 { if r.v.state != .Idle { break }; r.on(mut b, 1) }
+    r.v.state != .Idle
+}
+
+/// A gate a few blocks from the world's spawn, leading to a port on this machine.
+fn hang_gate(mut h: Hall, port: u32, name: str) -> core.GateSpot {
+    let p = h.s.g.p.spawn
+    let x = p.x.floor().to_i32() + 12
+    let z = p.z.floor().to_i32() + 6
+    let _ = h.s.g.w.stream(h.s.g.r, core.v3(x.to_f32(), 0.0, z.to_f32()), 2, 25)
+    let y = h.s.g.w.ground(h.s.g.r, x, z) + 1
+    let _ = h.s.command(0, "gate $x $y $z eye server 127.0.0.1:$port $name")
+    h.s.g.portals.list[h.s.g.portals.list.len() - 1].at
+}
+
+fn Road.near(r: Road, s: core.GateSpot) -> bool { let p = r.c.g.p.body.p; (p.x - s.x.to_f32()).abs() < 4.0 && (p.z - s.z.to_f32()).abs() < 4.0 }
+
+pub fn voyages(root: str) -> u8 needs { Net, Plug, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+    let t = Trial {}
+    let here = "127.0.0.1"
+    let files = open_files()
+    let a = quiet_hall(root, "ash", .Survival)
+    let b = quiet_hall(root, "beech", .Creative)
+    let pa = match a.host(0) { .Ok(p) => p, .Err(_) => 0 }
+    let pb = match b.host(0) { .Ok(p) => p, .Err(_) => 0 }
+    let out = hang_gate(mut a, pb, "The Far Shore")
+    let home = hang_gate(mut b, pa, "Home")
+    let me = someone("ruth", 21)
+    let (c, l) = enter(mut a, me)
+    let r = Road { h: move a, c: move c, l: move l, v: Voyage.new(root, .Home, "ash", ""), me: someone("ruth", 21) }
+    r.on(mut b, 60)
+    let gave = r.h.s.command(r.l.peer, "give coal 7")
+    t.see(r.h.s.g.count_all("coal") == 7, "they have something to lose: $gave")
+
+    t.see(r.walk_in(mut b, out) && r.v.state is .Asking && r.landed == 0 && b.s.crowd() == 0, "standing in the veil only asks: ${r.v.ask.body}")
+    t.see(r.v.ask.body.contains("The Far Shore, at 127.0.0.1:$pb") && r.v.ask.body.contains("saved and closed"), "the question names the place and says what becomes of this world")
+    r.on(mut b, 90)
+    t.see(b.s.crowd() == 0 && r.v.joins.len() == 0, "and nothing is sent there before the answer")
+    r.v.stay()
+    r.on(mut b, 200)
+    t.see(r.v.state is .Idle && b.s.crowd() == 0 && r.c.joined && r.h.live && r.near(out), "staying means staying, and the veil doesn't ask twice")
+
+    // Every way it can be refused leaves them at the gate.
+    b.unhost()
+    let _ = r.walk_in(mut b, out)
+    r.v.go(mut r.h, r.me, "")
+    r.settle(mut b)
+    t.see(r.v.state is .Idle && r.landed == 0 && r.near(out) && r.c.g.msgs.any({ m => m.text.contains("Nobody answered") }), "a server that is down is said so at the gate")
+    t.see(b.host(pb) is .Ok(_), "it comes back on the same port")
+    b.s.most = 0
+    let _ = r.walk_in(mut b, out)
+    r.v.go(mut r.h, r.me, "")
+    r.settle(mut b)
+    t.see(r.v.state is .Idle && r.landed == 0 && r.near(out) && r.c.g.msgs.any({ m => m.text.contains("full") }), "so is a full one")
+    b.s.most = 32
+    // Something else is listening there, or an older game.
+    b.unhost()
+    let odd = Net.listen(here, pb)
+    let _ = r.walk_in(mut b, out)
+    r.v.go(mut r.h, r.me, "")
+    let f: i32 = -1
+    for _k in 0..400u32 { r.on(mut b, 1); if f < 0 { f = Net.accept(odd); if f >= 0 { let hi: Vec<u8> = []; hi.push_u32_le(9); hi.push(19); hi.push_u32_le(core.MAGIC); hi.push_u32_le(core.PROTOCOL + 1); let _ = Net.write(f, hi) } }; if r.v.state != .Going { break } }
+    Net.close(f)
+    Net.close(odd)
+    t.see(r.v.state is .Idle && r.landed == 0 && r.near(out) && r.c.g.msgs.any({ m => m.text.contains("different version") }), "and one that runs another version")
+    let _ = b.host(pb)
+
+    // A password is typed at the prompt, and only there.
+    b.s.lock("tin whistle")
+    let _ = r.walk_in(mut b, out)
+    r.v.go(mut r.h, r.me, "")
+    r.settle(mut b)
+    t.see(r.v.state is .Asking && r.v.ask.secret_label.len() > 0 && r.landed == 0, "a locked world asks for its password")
+    r.v.go(mut r.h, r.me, "drum")
+    r.settle(mut b)
+    t.see(r.v.state is .Asking && r.v.ask.trouble.len() > 0 && r.v.ask.secret == "" && r.landed == 0, "a wrong one can be tried again: ${r.v.ask.trouble}")
+    r.v.go(mut r.h, r.me, "tin whistle")
+    r.settle(mut b)
+    t.see(r.landed == 1 && b.s.crowd() == 1 && r.c.g.p.mode is .Creative && !r.h.live && r.h.hosting() is .None, "the right one lets them in, and the empty world behind them is saved and closed")
+    t.see(r.near(home) && r.c.greeting.title == "beech", "they come out of the gate that leads back")
+    let there = b.s.g.seats[0].id
+    t.see(b.s.role(there) is .Guest && b.s.g.count_all("coal") == 0, "with nobody's rights and nothing in hand")
+    r.on(mut b, 400)
+    t.see(r.landed == 1 && r.v.state is .Idle, "two gates that face each other pass nobody back and forth")
+
+    t.see(r.v.way_back() == .Some("ash"), "Return knows the way")
+    r.v.go_back(mut r.h, r.me)
+    r.on(mut b, 90)
+    t.see(r.landed == 2 && r.h.live && r.c.joined && b.s.crowd() == 0 && r.h.hosting() == .Some(pa), "Return opens the world again, on its old port")
+    t.see(r.near(out) && r.h.s.g.count_all("coal") == 7 && r.h.s.role(r.l.peer) is .Owner && r.v.way_back() is .None, "at the gate they left by, with everything they had")
+    r.on(mut b, 300)
+    t.see(r.landed == 2 && r.v.state is .Idle, "and that gate waits until they step out")
+
+    // With a guest here, this world goes on without its host.
+    let j = Join.start(.At(here.clone(), pa), someone("anna", 22), "")
+    for _k in 0..900u32 { r.on(mut b, 1); if j.poll(core.STEP) is .Ready | .Refused(_) { break } }
+    let (gc, gl) = j.take()
+    let _ = r.walk_in(mut b, out)
+    t.see(gc.joined && r.v.ask.body.contains("keeps running"), "with a guest here the question says the world stays open")
+    r.v.ask.tick = true
+    r.v.go(mut r.h, r.me, "tin whistle")
+    r.settle(mut b)
+    gl.pull(mut gc)
+    t.see(r.landed == 3 && r.h.live && r.h.s.crowd() == 1 && gc.refusal is .None, "and it does, for its guest")
+    // The gate over there leads to the world this very program runs.
+    let id = b.s.g.seats[0].id
+    let _ = b.s.command(0, "clear")
+    let k = b.s.seat(id).to_u64()
+    b.s.g.seats[k].p.body.p = core.v3(home.x.to_f32() + 0.5, home.y.to_f32() - 3.0, home.z.to_f32() - 4.0)
+    r.on(mut b, 130)
+    b.s.g.seats[k].p.body.p = core.v3(home.x.to_f32() + 0.5, home.y.to_f32() - 2.9, home.z.to_f32() + 0.5)
+    for _k in 0..200u32 { if r.v.state != .Idle { break }; r.on(mut b, 1) }
+    t.see(r.v.state is .Asking && r.v.trusted.len() == 1, "trusting one gate trusts no other, not even the one that faces it")
+    r.v.go(mut r.h, r.me, "")
+    r.settle(mut b)
+    t.see(r.landed == 4 && r.l.peer != 0 && r.h.s.crowd() == 2 && r.v.way_back() is .None, "a gate to one's own world is a way home")
+
+    // Trusted now: no question, but still a locked door.
+    let kept = Voyage.new(root, .Home, "ash", "")
+    t.see(kept.trusted.len() == 1 && !kept.trusted[0].contains("127.0.0.1"), "trust is remembered on this machine, without the address")
+    let _ = r.walk_in(mut b, out)
+    r.settle(mut b)
+    t.see(r.landed == 4 && r.v.state is .Asking && r.v.ask.tick && r.v.ask.secret_label.len() == 0, "this soon after arriving even a trusted gate asks, so two can't throw anyone back and forth")
+    r.v.stay()
+    r.v.since = 100.0
+    let _ = r.walk_in(mut b, out)
+    r.settle(mut b)
+    t.see(r.landed == 4 && r.v.state is .Asking && r.v.ask.secret_label.len() > 0, "a trusted gate sets off at once, and still needs the password")
+    r.v.stay()
+    b.s.lock("")
+    let _ = r.walk_in(mut b, out)
+    r.settle(mut b)
+    t.see(r.landed == 5 && b.s.crowd() == 1, "with no password there it goes straight through")
+
+    r.stroll(mut t, mut b, out, home)
+    r.l.leave(mut r.c, mut r.h)
+    gl.leave(mut gc, mut r.h)
+    r.h.unhost()
+    b.unhost()
+    for _i in 0..300u32 { if Net.busy() == 0 { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+    for _i in 0..5u32 { r.h.run(core.STEP, false); b.run(core.STEP, false) }
+    let left = open_files()
+    t.see(left == files && Net.busy() == 0, "no socket is left behind ($files files before, $left after)")
+    if t.bad == 0 { 0 } else { 1 }
+}

@@ -371,7 +371,7 @@ A whole crop is one line, `defcrop`. It is sown, ripens, drops, turns up wild, s
     defcrop hookvine way=climb tall=3 bonus=clotjelly:1:0.2 feeds=loper home=moor,chalk_leap   // sown at the foot of climbing poles; home= takes regions and biome names
     defcrop glassfig way=bush keeps=2 picture=me/fig stages=4                               // me/fig_0 to me/fig_3, your own pictures
 
-`way=row` needs a furrow, `climb` a pole in one, `bush` any soil and is picked again and again, `pool` still liquid one block deep (`in=lymph` picks which). `tall=2` makes a row crop two blocks high once it reaches stage `rise=`. It waits while it has less than `light=`, more than `glare=`, or with `thirsty=yes` a dry bed. Every step of growth has a chance of `pace=` each 70 seconds or so. `keeps=no` means it is pulled up whole. `crop NAME X Y Z STAGE` stands one in the world. Events: `place dusk_oat X Y Z WHO`, `harvest ...`, and `gather ...` for a wild one.
+`home=` takes the four climates `moor`, `goldwood`, `ash` and `rime`, the name of any biome without its "the" and with `_` for spaces (`home=storm_highlands,lantern_fen`), or `realm1`. `way=row` needs a furrow, `climb` a pole in one, `bush` any soil and is picked again and again, `pool` still liquid one block deep (`in=lymph` picks which). `tall=2` makes a row crop two blocks high once it reaches stage `rise=`. It waits while it has less than `light=`, more than `glare=`, or with `thirsty=yes` a dry bed. Every step of growth has a chance of `pace=` each 70 seconds or so. `keeps=no` means it is pulled up whole. `crop NAME X Y Z STAGE` stands one in the world. Events: `place dusk_oat X Y Z WHO`, `harvest ...`, and `gather ...` for a wild one.
 
 ## Goals and rules
 

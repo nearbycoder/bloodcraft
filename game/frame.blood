@@ -89,6 +89,8 @@ pub struct Lab {
     tint: Rgb = Rgb { r: 1.0, g: 1.0, b: 1.0 }
     ground: Rgb = Rgb { r: 0.2, g: 0.15, b: 0.15 }
     fresh: bool = true
+    /// Through a gate since the last frame: what was drawn is no help, but the eye keeps its brightness.
+    leap: bool = false
 }
 
 pub fn Lab.new() -> Lab needs { Gl } {
@@ -102,6 +104,8 @@ fn chunk_key(cx: i32, cz: i32) -> u64 { (cx + 0x40000000).to_u64() << 32 | (cz +
 
 fn Lab.keep(mut l: Lab, cells: [u16], cx: i32, cz: i32, px: i32, pz: i32) needs { Gl } {
     if (cx - px).abs() > NEAR_CHUNKS || (cz - pz).abs() > NEAR_CHUNKS { return }
+    // The far side's volume is made on first use. Before that, light put in it would be lost and never asked for again.
+    let _ = Gl.volume(2, VOLUME, core.CH)
     Gl.volume_put(cx, cz, cells)
     l.holds[((cx & 31) + (cz & 31) * 32).to_u64()] = chunk_key(cx, cz)
 }
@@ -303,7 +307,9 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     let q = u.lab.gfx
     let iw = core.clampf((w.to_f32() * q.scale).round(), 16.0, 16384.0).to_i32()
     let ih = core.clampf((h.to_f32() * q.scale).round(), 16.0, 16384.0).to_i32()
-    let blend = q.smooth == 2
+    // The view through a gate stops short of the finished picture. See yonder.blood.
+    let glance = u.far.on
+    let blend = q.smooth == 2 && !glance
     let eye = c.eye
     if g.shake > 0.0 { eye = eye.add(u.feel.jolt(g.shake, c.clock)) }
     let fwd = core.look_dir(c.yaw, c.pitch)
@@ -311,12 +317,15 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     let far = core.clampf(reach * 1.6, 700.0, 4000.0)
     let aspect = w.to_f32() / h.to_f32()
     let lens = perspective(c.fov, aspect, NEAR, far)
+    u.troupe.hands.wide = aspect
     u.vp = mul(lens, view(eye, fwd, core.v3(0.0, 1.0, 0.0)))
     u.land.look(u.vp, eye)
     let steady = mul(lens, view(core.V3 {}, fwd, core.v3(0.0, 1.0, 0.0)))
     // Drawn at another size, the last picture is of no use, but nothing else has jumped.
     let resized = u.lab.was_w != iw || u.lab.was_h != ih
     if eye.sub(u.lab.was_eye).len() > 24.0 { u.lab.fresh = true }
+    let leap = u.lab.leap && !glance
+    if leap { u.lab.fresh = true; u.lab.leap = false }
     let fresh = u.lab.fresh
     u.lab.n += 1
     let n = u.lab.n
@@ -334,7 +343,7 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     let den = den_at(g, eye)
     let deep = den.is_some()
     let red: f32 = if deep { 0.0 } else { omen_red(g) }
-    u.lab.feel(g.air_at(eye), dt, fresh)
+    u.lab.feel(g.air_at(eye), dt, fresh && !leap)
     let cover = u.lab.cover
     let rain = u.lab.rain
     let ex = eye.x.floor().to_i32()
@@ -344,7 +353,7 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     let open: f32 = 0.0
     for i in 0..9i32 { if g.w.ground(g.r, ex + (i % 3 - 1) * 5, ez + (i / 3 - 1) * 5).to_f32() <= eye.y + 1.0 { open += 1.0 } }
     open = step_up(0.0, 3.5, open)
-    let ease: f32 = if fresh { 1.0 } else { 1.0 - (-dt * 2.5).exp() }
+    let ease: f32 = if fresh && !leap { 1.0 } else { 1.0 - (-dt * 2.5).exp() }
     u.lab.open += (open - u.lab.open) * ease
     u.lab.tint = u.lab.tint.toward(tint, ease)
     u.lab.ground = u.lab.ground.toward(ground, ease)
@@ -471,6 +480,7 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     Gl.use_program(u.lab.terrain)
     Gl.mat("vp", cam)
     Gl.vec("base", eye.x, eye.y, eye.z, -1.0)
+    u.trim_view(eye)
     u.drawn = u.land.draw(SOLID)
     Gl.vec("base", eye.x, eye.y, eye.z, 0.0)
     u.draw_fine(SHAPED)
@@ -480,12 +490,15 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     Gl.use_program(u.lab.body)
     Gl.mat("vp", cam)
     Gl.vec("base", eye.x, eye.y, eye.z, 0.0)
+    u.trim_view(eye)
     Gl.again(u.geo.len().to_u32())
     u.yard.track(g.w, u.vp, eye, reach, false)
     u.shop.draw_still(g.w, u.vp, eye, reach, false)
     u.packs.dig(g, cam, eye)
+    for q in [u.lab.pelt, u.lab.clay] { Gl.use_program(q); u.trim_view(eye) }
     u.fauna.show(u.lab, cam, eye)
     u.draw_shapes(g, eye, fwd, cam)
+    Gl.cut(0)
     Gl.mark(4)
 
     let hw = (iw + 1) / 2
@@ -538,7 +551,7 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     Gl.fullscreen()
     Gl.mark(9)
 
-    let glassy = u.land.seen.any({ s => u.land.patches[s.i.to_u64()].n[LIQUID] + u.land.patches[s.i.to_u64()].n[TINT] > 0 }) || u.yard.ships.len() > 0 || u.beams.len() > 0
+    let glassy = u.has_veils(g, eye) || u.land.seen.any({ s => u.land.patches[s.i.to_u64()].n[LIQUID] + u.land.patches[s.i.to_u64()].n[TINT] > 0 }) || u.yard.ships.len() > 0 || u.beams.len() > 0
     if glassy {
         Gl.copy_depth(SCENE_Z, WHOLE_Z)
         Gl.into(WHOLE, -1, WHOLE_Z, 0)
@@ -553,6 +566,7 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
         Gl.use_program(u.lab.glass)
         Gl.mat("vp", cam)
         Gl.vec("base", eye.x, eye.y, eye.z, 0.0)
+        u.trim_view(eye)
         let _ = u.land.draw(LIQUID)
         u.yard.sail(g, true)
         // Colored glass goes over all of that, so liquid shows through it.
@@ -560,9 +574,12 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
         Gl.use_program(u.lab.stained)
         Gl.mat("vp", cam)
         Gl.vec("base", eye.x, eye.y, eye.z, 0.0)
+        u.trim_view(eye)
         u.draw_fine(TINT)
         u.yard.sail_shapes(g, true)
-        if u.beams.len() > 0 {
+        Gl.cut(0)
+        if !glance { u.veils(eye, c.clock, reach, w, h) }
+        if !glance && u.beams.len() > 0 {
             if u.beam == 0 { u.beam = Gl.program(BEAM_VS, BEAM_FS) }
             Gl.mode(1, 1, 0, 0, 0, 0.0)
             Gl.use_program(u.beam)
@@ -580,6 +597,7 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     u.feel.motes.draw(eye, fwd)
     Gl.mode(0, 0, 0, 0, 0, 0.0)
     Gl.mark(10)
+    if glance { u.lab.settle(steady, eye, iw, ih, c.clock); return }
 
     // ---- from light to picture ----
     let done = WHOLE
@@ -612,7 +630,7 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     let _ = Gl.surface(EXPO, 1, 1, 0, 0)
     Gl.into(EXPO, -1, -1, 0)
     Gl.tex(14, GLARE + 3, 0)
-    if !fresh { Gl.mode(3, 0, 0, 0, 0, 1.0 - (-dt * 1.4).exp()) }
+    if !fresh || leap { Gl.mode(3, 0, 0, 0, 0, 1.0 - (-dt * 1.4).exp()) }
     Gl.use_program(u.lab.expose)
     Gl.fullscreen()
     Gl.mode(3, 0, 0, 0, 0, 0.58)
@@ -647,10 +665,24 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
         Gl.fullscreen()
         Gl.mark(15)
     }
-    u.lab.was = steady
-    u.lab.was_eye = eye
-    u.lab.was_w = iw
-    u.lab.was_h = ih
-    u.lab.was_clock = c.clock
-    u.lab.fresh = false
+    u.lab.settle(steady, eye, iw, ih, c.clock)
+}
+
+/// Remembers this frame for the next.
+fn Lab.settle(mut l: Lab, steady: [f32; 16], eye: core.V3, iw: i32, ih: i32, clock: f32) {
+    l.was = steady
+    l.was_eye = eye
+    l.was_w = iw
+    l.was_h = ih
+    l.was_clock = clock
+    l.fresh = false
+}
+
+/// Looking through a gate, nothing on this side of its plane may stand in the way.
+fn Gpu.trim_view(u: Gpu, eye: core.V3) needs { Gl } {
+    if !u.far.on { return }
+    // A little before the middle of the gate, so its two halves overlap and no sky shows between them.
+    let n = u.far.plane
+    Gl.vec("cut", n.x, n.y, n.z, dot(n, eye.sub(u.far.spot)) + 0.03)
+    Gl.cut(1)
 }

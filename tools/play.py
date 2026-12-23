@@ -245,6 +245,11 @@ def run_file(path, extra):
         if line.startswith("# pack "):
             pack, pic, *color = line[7:].split()
             paint(f"{home}/packs/{pack}/assets/minecraft/textures/{pic}.png", *map(int, color))
+        if line.startswith("# file "):  # "# file PACK PATH FROM" copies one of the repo's own test files into it
+            pack, to, source = line[7:].split()
+            to = f"{home}/packs/{pack}/assets/minecraft/{to}"
+            os.makedirs(os.path.dirname(to), exist_ok=True)
+            shutil.copy(f"{ROOT}/{source}", to)
         if line.startswith("# rule "):  # "# rule NAME FILE KEY=VALUE..." says how its pictures join
             pack, name, *says = line[7:].split()
             note = f"{home}/packs/{pack}/assets/minecraft/optifine/ctm/{name}.properties"

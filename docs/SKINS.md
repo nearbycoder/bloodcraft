@@ -31,6 +31,7 @@ Rows and columns count from 0 at the top left of each face. `rows=2-5` `rows=3` 
 
     skin NAME                             lowercase, no spaces
     about WORDS                           one line saying who this is
+    picture NAME.png                      starts from a 128x128 picture beside the file; keep it if it is there
     build height=100 shoulders=100 hips=100 limbs=100 head=100
                                           percent: 86-108, 80-130, 75-130, 70-145, 80-125
     color NAME RRGGBB [glow=0.8]          name colors first; one letter if used in grids

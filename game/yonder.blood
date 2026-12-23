@@ -1,0 +1,330 @@
+/// The other side of a gate: its land on the GPU, ready before anybody goes there, and the view of it
+/// through the veil. The far side has a terrain, a light volume and drawing surfaces of its own.
+/// Going through trades the two terrains, so the first frame there has everything the view had.
+/// Which gate leads where is in core/crossing.blood.
+namespace game
+
+/// What one view of the world carries from frame to frame. See `Lab` in frame.blood.
+struct Outlook {
+    holds: Vec<u64>
+    maps: [Cascade; 4] = [Cascade {}; 4]
+    n: u32 = 0
+    was: [f32; 16] = [0.0; 16]
+    was_eye: core.V3 = core.V3 {}
+    was_w: i32 = 0
+    was_h: i32 = 0
+    was_clock: f32 = 0.0
+    open: f32 = 1.0
+    cover: f32 = 0.46
+    wet: f32 = 0.0
+    rain: f32 = 0.0
+    fog: f32 = 0.0
+    dye: Rgb = Rgb { r: 1.0, g: 1.0, b: 1.0 }
+    tint: Rgb = Rgb { r: 1.0, g: 1.0, b: 1.0 }
+    ground: Rgb = Rgb { r: 0.2, g: 0.15, b: 0.15 }
+    fresh: bool = true
+}
+
+pub struct Yonder {
+    pub land: Terrain
+    out: Outlook
+    /// Which light volume belongs to the land underfoot.
+    home: i32 = 0
+    /// The far side held here, when it is too far to be part of the land underfoot.
+    at: Option<core.V3> = .None
+    row: i32 = 0
+    /// Drawing the far side now, and the plane nothing may stand in front of.
+    pub on: bool = false
+    plane: core.V3 = core.V3 {}
+    spot: core.V3 = core.V3 {}
+    gate_at: core.V3 = core.V3 {}
+    /// The gate looked through, how far its veil has cleared, and which way it faces.
+    gate: u64 = 0
+    clear: f32 = 0.0
+    seen: bool = false
+    /// Share of the screen's resolution the view has, chosen by what it costs.
+    pub scale: f32 = 0.66
+    calm: u32 = 0
+    /// Milliseconds the GPU last spent on the view.
+    pub cost: f32 = -1.0
+    /// The far side is another server's world, which has all of `land` to itself from when it is
+    /// `claimed`; and what is taken in just now is for that one.
+    pub abroad: bool = false
+    claimed: bool = false
+    over: bool = false
+    /// The old world's land stays until the new world has answered.
+    held: bool = false
+    /// Chunks whose rails and machines are still to be set up, after a change of worlds.
+    unlaid: Vec<u64> = []
+    /// Off to leave every veil closed.
+    pub open: bool = true
+}
+
+pub fn Yonder.new() -> Yonder { Yonder { land: Terrain.new(), out: Outlook { holds: Vec.filled<u64>(1024, 0) } } }
+
+/// Where the far side's surfaces begin. See native/gfx.c.
+const FAR_SIDE: i32 = 40
+/// Chunks apart from which two places share neither land nor light.
+const APART: i32 = 31
+/// Closer than this the far side is part of the land underfoot.
+const BESIDE: i32 = 8
+/// How far beyond a gate one can see, in chunks.
+const VISTA: i32 = 20
+/// Milliseconds a frame the view may cost.
+const VIEW_COST: f32 = 4.0
+
+fn chunks_off(a: core.V3, b: core.V3) -> i32 {
+    let x = ((a.x.floor().to_i32() >> 4) - (b.x.floor().to_i32() >> 4)).abs()
+    let z = ((a.z.floor().to_i32() >> 4) - (b.z.floor().to_i32() >> 4)).abs()
+    if x > z { x } else { z }
+}
+
+fn Lab.trade(mut l: Lab, mut o: Outlook) {
+    std.mem.swap(mut l.holds, mut o.holds)
+    std.mem.swap(mut l.maps, mut o.maps)
+    std.mem.swap(mut l.n, mut o.n)
+    std.mem.swap(mut l.was, mut o.was)
+    std.mem.swap(mut l.was_eye, mut o.was_eye)
+    std.mem.swap(mut l.was_w, mut o.was_w)
+    std.mem.swap(mut l.was_h, mut o.was_h)
+    std.mem.swap(mut l.was_clock, mut o.was_clock)
+    std.mem.swap(mut l.open, mut o.open)
+    std.mem.swap(mut l.cover, mut o.cover)
+    std.mem.swap(mut l.wet, mut o.wet)
+    std.mem.swap(mut l.rain, mut o.rain)
+    std.mem.swap(mut l.fog, mut o.fog)
+    std.mem.swap(mut l.dye, mut o.dye)
+    std.mem.swap(mut l.tint, mut o.tint)
+    std.mem.swap(mut l.ground, mut o.ground)
+    std.mem.swap(mut l.fresh, mut o.fresh)
+}
+
+/// Both sides wear pictures off the same shelves, so what is worn is counted once for the two of them, and
+/// that count stays with the land underfoot. Whatever changes the far land where it lies borrows it first
+/// and hands it back.
+fn Gpu.lend(mut u: Gpu) { std.mem.swap(mut u.land.stock, mut u.far.land.stock) }
+
+/// Swaps the two sides' land, light and outlook. Twice is as if never.
+fn Gpu.turn_over(mut u: Gpu, surfaces: bool) needs { Gl } {
+    std.mem.swap(mut u.land, mut u.far.land)
+    u.lend()
+    u.lab.trade(mut u.far.out)
+    u.far.home = 1 - u.far.home
+    Gl.bank(if surfaces { 1 } else { 0 }, u.far.home)
+}
+
+/// Whether a chunk belongs to the far side.
+fn Gpu.is_far(u: Gpu, g: core.Game, cx: i32, cz: i32) -> bool {
+    if u.far.claimed { return false }
+    let .Some(b) = u.far.at else { return false }
+    let p = core.v3(cx.to_f32() * 16.0 + 8.0, 0.0, cz.to_f32() * 16.0 + 8.0)
+    chunks_off(p, b) < chunks_off(p, g.p.body.p)
+}
+
+/// Puts a finished mesh and its light on the side it belongs to.
+fn Gpu.land_mesh(mut u: Gpu, g: core.Game, m: core.Made) needs { Gl } {
+    let far = u.is_far(g, m.cx, m.cz)
+    let p = if far { u.far.at ?? g.p.body.p } else { g.p.body.p }
+    if far { u.turn_over(false) }
+    if m.work is .Far { u.land.show_far(m) } else {
+        u.lab.keep(m.light, m.cx, m.cz, p.x.floor().to_i32() >> 4, p.z.floor().to_i32() >> 4)
+        u.land.show(m.cx, m.cz, 1, m.mesh)
+    }
+    if far { u.turn_over(false) }
+}
+
+/// Follows the player: trades sides once they have gone through, and keeps what the far side holds
+/// in step with the gate they are near. Call once a frame, before `tidy`. True after a crossing.
+pub fn Gpu.heed(mut u: Gpu, mut c: core.Client, mut d: core.Desk, w: core.Crew, radius: i32) -> bool needs { Gl } {
+    for _k in 0..6u32 { let k = u.far.unlaid.len(); if k > 0 { let (x, z) = core.key_chunk(u.far.unlaid[k - 1]); u.far.unlaid.truncate(k - 1); if c.g.w.has(x, z) { u.yard.lay(c.g, x, z, mut u.land.stock); u.shop.set_up(c.g, x, z) } } }
+    if u.far.held || u.far.abroad { return false }
+    if u.far.claimed { u.far.at = .None; u.lend(); u.far.land.shed(200); u.lend(); return false }
+    let p = c.g.p.body.p
+    let went = u.far.land.patches.len() > 0 && u.land.off(p) > APART && u.far.land.off(p) <= APART
+    if went {
+        let had = u.far.clear
+        u.turn_over(false)
+        // The brightness the eye is used to stays, and so does everything the view already showed.
+        u.lab.leap = true
+        u.far.clear = if had > 0.9 { 1.0 } else { 0.0 }
+        // Far land ordered by one side and delivered to the other would never be asked for again.
+        u.far.land.asked = Map.new()
+        u.far.land.hungry = true
+        u.land.asked = Map.new()
+        u.land.hungry = true
+    }
+    u.far.at = .None
+    if c.beyond is .Some(b) { if chunks_off(p, b) > APART { u.far.at = .Some(b) } }
+    if u.far.at is .Some(b) {
+        let ring = if radius < VISTA { radius } else { VISTA }
+        u.lend(); u.far.land.tidy(c.g.w.seed, c.g.w.epoch, b, ring); u.lend()
+        u.remind(mut c.g.w, b)
+        // Its far lands come once everything near is there, so they never hold that up.
+        if core.realm_of(b.x.floor().to_i32()) == 0 && u.land.full() && d.hands > 0 { u.turn_over(false); u.look_far(mut c, mut d, w, core.BEYOND_RING, 0); u.turn_over(false) }
+    } else if u.far.land.patches.len() > 0 { u.lend(); u.far.land.shed(200); u.lend() }
+    went
+}
+
+/// Chunks from the last tidied middle.
+fn Terrain.off(t: Terrain, p: core.V3) -> i32 { chunks_off(p, core.v3((t.px * 16 + 8).to_f32(), 0.0, (t.pz * 16 + 8).to_f32())) }
+
+/// Lets go of some patches, so that letting go of a whole land never costs a frame.
+fn Terrain.shed(mut t: Terrain, most: u32) needs { Gl } { for _i in 0..most { if t.patches.len() == 0 { return }; t.remove(t.patches.len() - 1) } }
+
+/// Land the world already had when a gate came near was never meshed for the far side: a row a frame is.
+fn Gpu.remind(mut u: Gpu, mut w: core.World, b: core.V3) {
+    let r = core.BEYOND_RING
+    u.far.row = (u.far.row + 1) % (r * 2 + 1)
+    let cz = (b.z.floor().to_i32() >> 4) + u.far.row - r
+    let cx = b.x.floor().to_i32() >> 4
+    for x in (cx - r)..=(cx + r) {
+        let i = w.find(x, cz)
+        if i == core.TABLE || w.slots[i].dirty || !w.has(x - 1, cz) || !w.has(x + 1, cz) || !w.has(x, cz - 1) || !w.has(x, cz + 1) { continue }
+        if u.far.land.find(x, cz) is .Some(k) { if u.far.land.patches[k].step == 1 && u.far.out.holds[((x & 31) + (cz & 31) * 32).to_u64()] == chunk_key(x, cz) { continue } }
+        w.slots[i].dirty = true
+    }
+}
+
+/// Whether enough of the far side is on the GPU to look at it.
+fn Gpu.far_ready(u: Gpu, to: core.V3, held: bool) -> bool {
+    let cx = to.x.floor().to_i32() >> 4
+    let cz = to.z.floor().to_i32() >> 4
+    for z in -2..=2i32 { for x in -2..=2i32 { if (if held { u.far.land.find(cx + x, cz + z) } else { u.land.find(cx + x, cz + z) }).is_none() { return false } } }
+    true
+}
+
+/// Draws what lies beyond the nearest gate, as seen from here through its opening, for the veil to show.
+/// Call before `frame`.
+pub fn Gpu.glance(mut u: Gpu, c: core.Client, there_g: core.Game, there_o: Vec<core.Other>, out: Option<(u64, core.Crossway)>, cam: Cam, mut art: Painter, w: i32, h: i32) needs { Gl, Art, Pics, std.tasks.Tasks } {
+    let dt = core.clampf(cam.clock - u.far.out.was_clock, 0.0, 0.1)
+    u.far.seen = false
+    let ahead: Option<(u64, core.Crossway)> = if u.far.open && c.cover() < 0.99 { if u.far.abroad { out } else { c.way_ahead(cam.eye) } } else { .None }
+    let .Some((i, way)) = ahead else { u.far.clear = 0.0; return }
+    let held = if u.far.at is .Some(b) { chunks_off(b, way.to) == 0 } else { false }
+    if (!held && chunks_off(c.g.p.body.p, way.to) > BESIDE) || !u.far_ready(way.to, held) { u.far.clear = 0.0; return }
+    if i != u.far.gate { u.far.clear = if u.far.clear >= 1.0 && cam.eye.sub(way.from).len() < 3.0 { 1.0 } else { 0.0 }; u.far.gate = i }
+    u.far.clear = core.clampf(u.far.clear + dt * 2.2, 0.0, 1.0)
+    // Only the part of the screen the opening covers is drawn.
+    let fwd = core.look_dir(cam.yaw, cam.pitch)
+    let aspect = w.to_f32() / h.to_f32()
+    let vp = mul(perspective(cam.fov, aspect, NEAR, 400.0), view(cam.eye, fwd, core.v3(0.0, 1.0, 0.0)))
+    let s = c.g.portals.list[i].at
+    let f = c.g.portals.forms[s.form.to_u64()].half.to_f32() - 0.5
+    let tall = c.g.portals.forms[s.form.to_u64()].tall.to_f32()
+    let (x0, y0, x1, y1) = (1.0f32, 1.0f32, 0.0f32, 0.0f32)
+    let behind: u32 = 0
+    for side in [-1.0f32, 1.0] { for up in [0.0f32, 1.0] { for deep in [-0.5f32, 0.5] {
+        let q = way.from.add(if s.along_z { core.v3(deep, up * tall, side * f) } else { core.v3(side * f, up * tall, deep) })
+        let cw = vp[3] * q.x + vp[7] * q.y + vp[11] * q.z + vp[15]
+        if cw < 0.05 { behind += 1; continue }
+        let sx = (vp[0] * q.x + vp[4] * q.y + vp[8] * q.z + vp[12]) / cw * 0.5 + 0.5
+        let sy = (vp[1] * q.x + vp[5] * q.y + vp[9] * q.z + vp[13]) / cw * 0.5 + 0.5
+        if sx < x0 { x0 = sx }
+        if sy < y0 { y0 = sy }
+        if sx > x1 { x1 = sx }
+        if sy > y1 { y1 = sy }
+    } } }
+    if behind == 8 { return }
+    if behind > 0 { x0 = 0.0; y0 = 0.0; x1 = 1.0; y1 = 1.0 }
+    x0 = core.clampf(x0 - 0.03, 0.0, 1.0)
+    y0 = core.clampf(y0 - 0.03, 0.0, 1.0)
+    x1 = core.clampf(x1 + 0.03, 0.0, 1.0)
+    y1 = core.clampf(y1 + 0.03, 0.0, 1.0)
+    if x1 - x0 < 0.002 || y1 - y0 < 0.002 { return }
+    u.afford()
+    let there = cam.clone()
+    there.eye = way.carry(cam.eye)
+    there.yaw += core.yaw_of(way.turn)
+    there.hand = false
+    there.radius = if held { if cam.radius < VISTA { cam.radius } else { VISTA } } else { cam.radius }
+    let n = core.v3(0.0, 0.0, -1.0).quarter((if s.along_z { if cam.eye.x < way.from.x { 1 } else { 3 } } else if cam.eye.z < way.from.z { 2 } else { 0 }) + way.turn)
+    u.far.plane = n
+    u.far.spot = way.to
+    u.far.gate_at = way.from.add(core.v3(0.0, tall * 0.5, 0.0))
+    u.far.on = true
+    u.far.cost = Gl.span(1)
+    Gl.crop(x0, y0, x1, y1)
+    if held { u.turn_over(true) } else { u.lab.trade(mut u.far.out); Gl.bank(1, u.far.home) }
+    u.frame(there_g, there_o, there, mut art, (w.to_f32() * u.far.scale).to_i32(), (h.to_f32() * u.far.scale).to_i32())
+    if held { u.turn_over(false) } else { u.lab.trade(mut u.far.out); Gl.bank(0, u.far.home) }
+    let _ = Gl.span(0)
+    u.far.on = false
+    u.far.seen = true
+}
+
+/// Lowers the view's resolution when it costs too much, and raises it again when there is room.
+fn Gpu.afford(mut u: Gpu) {
+    u.far.calm += 1
+    if u.far.cost < 0.0 || u.far.calm < 12 { return }
+    let was = u.far.scale
+    if u.far.cost > VIEW_COST && was > 0.34 { u.far.scale = if was > 0.9 { 0.66 } else if was > 0.6 { 0.5 } else { 0.33 } }
+    else if u.far.calm > 40 && u.far.cost < VIEW_COST * 0.42 && was < 0.99 { u.far.scale = if was < 0.4 { 0.5 } else if was < 0.6 { 0.66 } else { 1.0 } }
+    if u.far.scale != was { u.far.calm = 0 }
+}
+
+/// Keeps a camera that hangs behind or before the player on the player's side of a gate.
+pub fn Cam.stay_this_side(mut c: Cam, g: core.Game) {
+    if c.sight == 0 { return }
+    let e = g.eye()
+    if g.door_between(e, c.eye) is .Some(at) { let back = e.sub(at); c.eye = at.add(back.mul(0.25 / (back.len() + 0.25))) }
+}
+
+// ---- another server's world ----
+
+/// Takes in what is ready of a world being looked at, around `at`. The first calls make room.
+pub fn Gpu.attend(mut u: Gpu, mut c: core.Client, mut d: core.Desk, w: core.Crew, at: core.V3, until: u64) needs { Gl } {
+    if u.far.held { return }
+    u.far.claimed = true
+    if !u.far.abroad {
+        if u.far.land.patches.len() > 0 { return }
+        u.far.abroad = true
+        u.far.clear = 0.0
+        u.far.land.asked = Map.new()
+        u.far.land.hungry = true
+        u.far.out.holds = Vec.filled<u64>(1024, 0)
+        u.far.out.fresh = true
+    }
+    u.far.at = .Some(at)
+    u.lend(); u.far.land.tidy(c.g.w.seed, c.g.w.epoch, at, VISTA); u.lend()
+    u.remind(mut c.g.w, at)
+    u.far.over = true
+    u.turn_over(false)
+    if d.hands > 0 && u.shown_at(c.g, at, 4) { u.look_far(mut c, mut d, w, core.BEYOND_RING, 0) }
+    if d.hands > 0 { u.take(mut c.g, mut d, until) } else { let _ = u.upload(mut c.g, 2) }
+    u.turn_over(false)
+    u.far.over = false
+}
+
+fn Gpu.shown_at(u: Gpu, g: core.Game, at: core.V3, r: i32) -> bool {
+    let x = at.x.floor().to_i32() >> 4
+    let z = at.z.floor().to_i32() >> 4
+    for dz in -r..=r { for dx in -r..=r { if u.land.find(x + dx, z + dz).is_none() || !g.w.has(x + dx, z + dz) { return false } } }
+    true
+}
+
+/// Nobody looks into another world any more.
+pub fn Gpu.let_go(mut u: Gpu) { if u.far.claimed && !u.far.held { u.far.claimed = false; u.far.abroad = false; u.far.at = .None } }
+
+/// The world looked into and the one underfoot trade places. `held` keeps the old one, in case the
+/// new one turns them away.
+pub fn Gpu.step_over(mut u: Gpu, w: core.World, held: bool) needs { Gl } {
+    u.turn_over(false)
+    u.lab.leap = true
+    u.far.held = held
+    u.far.claimed = held
+    u.far.abroad = false
+    u.far.at = .None
+    u.far.clear = 0.0
+    u.far.land.asked = Map.new()
+    u.land.asked = Map.new()
+    u.land.hungry = true
+    // Rails, machines and ships belong to the world, not the view.
+    while u.yard.rails.len() > 0 { u.yard.lift(u.yard.rails.len() - 1, mut u.land.stock) }
+    while u.shop.stands.len() > 0 { u.shop.clear(u.shop.stands.len() - 1) }
+    for k in 0..u.yard.ships.len() { u.yard.ships[k].cut = 0xffffffff }
+    u.land.stock.recall()
+    u.far.unlaid = [core.chunk_key(q.cx, q.cz) for q in w.slots if q.ready]
+}
+
+/// The old world has been told goodbye: its land may go.
+pub fn Gpu.stepped(mut u: Gpu) { u.far.held = false; u.far.claimed = false }

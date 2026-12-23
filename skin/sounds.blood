@@ -1,0 +1,166 @@
+/// Sounds a pack brings for things our world does too: steps, digging, doors, eating. A pack lists them
+/// by event in `sounds.json`, or simply puts a file where the game looks for one.
+///
+/// Voices of creatures, music, weather and hums stay ours: a pack's belong to creatures we don't have,
+/// and ours are written as they play.
+namespace skin
+
+const MAX_SOUND_FILE: u64 = 2_097_152
+/// Longer than any step or door. What is left over is cut.
+const LONGEST: f32 = 4.0
+const MOST_TAKES: u64 = 6
+/// All sounds of a stack together, in samples.
+const MOST_SAMPLES: u64 = 16_000_000
+
+/// One channel, -1 to 1. Two are mixed down, since every sound here has a place in the world.
+pub struct Clip { pub rate: u32, pub x: Vec<f32> }
+
+/// A file's first `seconds`, or nothing if it isn't sound.
+fn decode_ogg(d: [u8], seconds: f32) -> Option<Clip> {
+    let v = core.Ogg.new()
+    v.feed(d)
+    v.done()
+    let x: Vec<f32> = []
+    // Two channels at the highest rate there is: past this, enough has come.
+    while x.len().to_f32() < seconds * 192000.0 { if !(v.step(mut x) is .Sound) { break } }
+    let c = v.channels
+    if c == 0 || x.len() < c { return .None }
+    let n = (seconds * v.rate.to_f32()).to_u64()
+    if x.len() / c < n { n = x.len() / c }
+    let out: Vec<f32> = Vec.with_capacity(n)
+    for i in 0..n {
+        let sum: f32 = 0.0
+        for k in 0..c { sum += x[i * c + k] }
+        sum /= c.to_f32()
+        out.push(if sum == sum { core.clampf(sum, -1.0, 1.0) } else { 0.0 })
+    }
+    .Some(Clip { rate: v.rate, x: out })
+}
+
+/// One of our sounds, and what a pack has for it: one take or several, each with its loudness.
+pub struct Noise { pub name: str, pub takes: Vec<Clip>, pub loud: Vec<f32> }
+
+/// What our materials are called in packs.
+const STUFFS: str = "stone stone,wood wood,soil gravel,sand sand,glass glass,metal metal,leaves grass,bone bone_block,snow snow,moss moss_carpet moss grass,flesh slime_block"
+
+/// Our sounds: the events they answer to, then `;`, then where files for them lie.
+const NOISES: str = """
+    pain entity.player.hurt;damage/hit
+    eat entity.generic.eat;random/eat
+    drink entity.generic.drink;random/drink
+    pickup entity.item.pickup;random/pop
+    door_open block.wooden_door.open;block/wooden_door/open,random/door_open
+    door_close block.wooden_door.close;block/wooden_door/close,random/door_close
+    lever_on block.lever.click;random/click
+    lever_off block.lever.click;random/click
+    blast entity.generic.explode;random/explode
+    fuse entity.tnt.primed;random/fuse
+    bow entity.arrow.shoot;random/bow
+    anvil block.anvil.use;random/anvil_use
+    tool_break entity.item.break;random/break
+    splash_in entity.generic.splash;liquid/splash
+    swim entity.generic.swim;liquid/swim
+    chime entity.experience_orb.pickup;random/orb
+    ui_click ui.button.click;random/click
+    """
+
+/// Every sound we ask packs for, with its events and its files.
+fn noises() -> Vec<(str, Vec<str>, Vec<str>)> {
+    let out: Vec<(str, Vec<str>, Vec<str>)> = []
+    for l in NOISES.lines() {
+        let t = l.trim().split(" ")
+        if t.len() != 2 { continue }
+        let half = t[1].split(";")
+        out.push((t[0].clone(), half[0].split(","), half[1].split(",")))
+    }
+    for row in STUFFS.split(",") {
+        let t = row.split(" ")
+        for (ours, deed, old) in [("break", "break", "dig"), ("place", "place", "dig"), ("step", "step", "step"), ("tap", "hit", "step")] {
+            let events: Vec<str> = []
+            let files: Vec<str> = []
+            for m in t[1..t.len()] { events.push("block.$m.$deed"); files.push("block/$m/$deed"); files.push("$old/$m") }
+            if t[0] == "glass" && old == "dig" { files.push("random/glass") }
+            out.push(("${ours}_${t[0]}", events, files))
+        }
+    }
+    out
+}
+
+/// The files an event names, with their loudness. Those the pack doesn't have are left out.
+fn Source.event(s: Source, c: std.json.Cursor, name: str, deep: u32) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = []
+    let .Ok(e) = (try c.field(name)) else { return out }
+    let .Ok(all) = (try e.field("sounds")) else { return out }
+    for k in 0..32u64 {
+        let .Ok(q) = (try all.index(k)) else { break }
+        let bare: Option<str> = (try q.as_str()).ok()
+        let file = bare ?? (try q.str_or("name", "")).ok() ?? ""
+        let loud: f32 = if (try q.field("volume")) is .Ok(v) { core.clampf(((try v.as_f64()).ok() ?? 1.0).to_f32(), 0.0, 1.0) } else { 1.0 }
+        if ((try q.str_or("type", "file")).ok() ?? "file") == "event" { if deep < 4 { for x in s.event(c, split_name(file).1, deep + 1) { out.push((x.0, x.1 * loud)) } }; continue }
+        let (space, path) = split_name(file)
+        if !plain_path(path) || !plain_path(space) { continue }
+        if s.find("assets/$space/sounds/$path.ogg") is .Some(i) { out.push((i, loud)) }
+    }
+    out
+}
+
+/// What each pack has for our sounds. The first pack that knows a sound settles it.
+pub fn listen(packs: Vec<Source>) -> Vec<Noise> needs { std.sys.Fs, std.tasks.Tasks } {
+    let picks: Vec<(str, u64, Vec<(u64, f32)>)> = []
+    let had: Map<str, bool> = Map.new()
+    for p in 0..packs.len() {
+        let s = packs[p]
+        // Most packs have none, and then there is nothing to look for.
+        if !s.entries.any({ e => e.path.ends_with(".ogg") }) { continue }
+        let text = if s.find("assets/minecraft/sounds.json") is .Some(i) { s.text(i) } else { "{}" }
+        let c = std.json.Cursor.new(text)
+        for (name, events, files) in noises() {
+            if had.contains(name) { continue }
+            let got: Vec<(u64, f32)> = []
+            for f in ["$name"] { for k in 0..MOST_TAKES + 1 { if s.find("assets/bloodcraft/sounds/$f${if k == 0 { "" } else { "$k" }}.ogg") is .Some(i) { got.push((i, 1.0)) } } }
+            for e in events { if got.len() == 0 { got = s.event(c, e, 0) } }
+            for f in files { if got.len() == 0 { for k in 0..MOST_TAKES + 1 { if s.find("assets/minecraft/sounds/$f${if k == 0 { "" } else { "$k" }}.ogg") is .Some(i) { got.push((i, 1.0)) } } } }
+            if got.len() > MOST_TAKES { got.truncate(MOST_TAKES) }
+            if got.len() > 0 { had.insert(name.clone(), true); picks.push((name.clone(), p, got.clone())) }
+        }
+    }
+    // One file often serves several sounds, and is read once.
+    let jobs: Vec<(u64, u64)> = []
+    for q in picks { for f in q.2 { if !jobs.contains((q.1, f.0)) { jobs.push((q.1, f.0)) } } }
+    let clips = std.tasks.for_n_bounded(jobs.len(), WORKERS, { k => decode_ogg(packs[jobs[k].0].read(jobs[k].1, MAX_SOUND_FILE), LONGEST) })
+    let out: Vec<Noise> = []
+    let room = MOST_SAMPLES
+    for q in picks {
+        let n = Noise { name: q.0.clone(), takes: [], loud: [] }
+        for f in q.2 {
+            let .Some(k) = jobs.find_index({ j => j == (q.1, f.0) }) else { continue }
+            if clips[k] is .Some(c) { if c.x.len() > room { continue }; room -= c.x.len(); n.takes.push(Clip { rate: c.rate, x: c.x.clone() }); n.loud.push(f.1) }
+        }
+        if n.takes.len() > 0 { out.push(move n) }
+    }
+    out
+}
+
+/// A clip at the rate the game plays, without the silence at its front, and with its end faded. How loud
+/// it should be is for the game to say. Empty if there is next to nothing to hear.
+pub fn Clip.ready(c: Clip, rate: f32) -> Vec<f32> {
+    let top: f32 = 0.0
+    for v in c.x { if v.abs() > top { top = v.abs() } }
+    if top < 0.002 { return [] }
+    let from: u64 = 0
+    while from + 1 < c.x.len() && c.x[from].abs() < top * 0.01 { from += 1 }
+    let step = c.rate.to_f64() / rate.to_f64()
+    let n = ((c.x.len() - from).to_f64() / step).to_u64()
+    let out: Vec<f32> = Vec.with_capacity(n)
+    let fade: u64 = 220
+    for k in 0..n {
+        let p = from.to_f64() + k.to_f64() * step
+        let i = p.to_u64()
+        let f = (p - i.to_f64()).to_f32()
+        let a = if i < c.x.len() { c.x[i] } else { 0.0 }
+        let b = if i + 1 < c.x.len() { c.x[i + 1] } else { 0.0 }
+        let end: f32 = if n - k < fade { (n - k).to_f32() / fade.to_f32() } else { 1.0 }
+        out.push((a + (b - a) * f) * end)
+    }
+    out
+}

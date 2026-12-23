@@ -1,0 +1,329 @@
+/// Going to another server and back, in one process and one window. A gate only offers; the person
+/// says yes, and the world they are in goes on around them until the other one has let them in. If it
+/// won't, they are still standing at the gate, with the reason.
+///
+/// Nothing carries over: every world keeps its own satchel, health and operators.
+namespace game
+
+/// A world someone can be in, seen from this machine.
+@derive(Eq) pub enum Port {
+    /// The one this program runs.
+    Home
+    Far(core.Destination)
+}
+
+/// Somewhere to go back to. The password stays in memory, for this one purpose.
+struct Stop { at: Port, title: str, word: str = "" }
+
+@derive(Copy, Eq) pub enum Voyaging { Idle, Asking, Going }
+
+pub struct Voyage {
+    pub state: Voyaging = .Idle
+    /// Where we are, and the way back, latest last.
+    here: Stop
+    trail: Vec<Stop> = []
+    /// Where we are asked to go, or are going.
+    to: core.Destination
+    name: str = ""
+    pub ask: Prompt
+    back: bool = false
+    /// The land there was made ready while looking in, so what is on the GPU for it stays.
+    pub kept: bool = false
+    word: str = ""
+    /// One or none: a join under way.
+    joins: Vec<Join> = []
+    t: f32 = 0.0
+    /// Gates the player said to always trust: where the gate is and where it leads, as prints.
+    trusted: Vec<str> = []
+    file: str
+    /// How this world was started, to start it again.
+    port: u32 = 0
+    /// Refusals wait a moment before the same server may ask again, longer each time.
+    deaf: f32 = 0.0
+    noes: u32 = 0
+    /// Seconds since we last arrived anywhere.
+    since: f32 = 1000.0
+    /// The gate ahead, and what is ready behind it.
+    pub scout: Scout
+}
+
+const TRAIL_MOST: u64 = 16
+/// Seconds a far machine gets to answer at all.
+const DIAL_SECS: f32 = 10.0
+/// Trusted gates ask again this soon after an arrival, so two of them can't throw anyone back and forth.
+const SETTLE_SECS: f32 = 15.0
+/// Longest a server that was told no goes unheard.
+const DEAF_MOST: f32 = 60.0
+
+pub fn Voyage.new(root: str, here: Port, title: str, word: str) -> Voyage needs { std.sys.Fs } {
+    let raw: str = (try std.sys.Fs.read_text("$root/trusted-gates")).ok() ?? ""
+    Voyage {
+        scout: Scout.new(),
+        here: Stop { at: here.clone(), title: title.clone(), word: word.clone() }, to: .Code(""), ask: Prompt { title: "" }, file: "$root/trusted-gates",
+        trusted: [l.trim().clone() for l in raw.lines() if l.trim().len() == 129],
+    }
+}
+
+/// What trusting a gate is remembered by. The world it stands in counts, so no other server can use it.
+fn Voyage.bond(v: Voyage, h: Hall) -> str {
+    let from = match v.here.at { .Home => core.home_print(h.save_path), .Far(d) => d.print() }
+    "$from ${v.to.print()}"
+}
+
+fn Voyage.trust(mut v: Voyage, h: Hall) needs { std.sys.Fs } {
+    let b = v.bond(h)
+    if v.trusted.contains(b) { return }
+    if v.trusted.len() >= 500 { v.trusted.drop_front(1) }
+    v.trusted.push(b)
+    let _ = try { std.sys.write_text("${v.file}.new", std.text.join(v.trusted, "\n"))?; std.sys.Fs.rename("${v.file}.new", v.file)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether an address on this machine is the world this program runs.
+fn Voyage.is_home(v: Voyage, d: core.Destination) -> bool needs { Net } {
+    let .Direct(a) = d else { return false }
+    if v.port == 0 || a.port != v.port { return false }
+    if core.near_here(a.host) { return true }
+    my_addresses().contains(a.host)
+}
+
+/// People in this world besides us.
+fn guests(h: Hall, l: Line) -> u64 { let n = h.s.crowd(); if l.peer != 0 && n > 0 { n - 1 } else { n } }
+
+/// What leaving does to the world we are in, for the prompt.
+fn Voyage.parting(v: Voyage, h: Hall, l: Line) -> str {
+    let s = "Nothing you carry goes with you, and every server keeps its own you."
+    if l.peer == 0 { return s }
+    let n = guests(h, l)
+    if n > 0 { s.push(" Your world keeps running for the ${if n == 1 { "guest" } else { "$n guests" }} in it, and Return brings you straight back.") } else { s.push(" Nobody else is here, so your world is saved and closed until you return.") }
+    if h.helpers.len() > 0 { s.push(" Your companion stays behind.") }
+    s
+}
+
+/// Takes up an offer the server made. Nothing happens until the player says so, now or earlier.
+pub fn Voyage.hear(mut v: Voyage, mut c: core.Client, mut l: Line, mut h: Hall, me: Me) needs { Net, std.sys.Fs } {
+    let .Some(o) = c.offer.clone() else { return }
+    // Straight back in after saying no: the question waits a moment, as long as they stay in the veil.
+    if v.state == .Idle && v.deaf > 0.0 && v.deaf <= 2.0 && c.g.in_veil(c.g.p.body.p, c.g.p.body.tall).is_some() { return }
+    c.offer = .None
+    if v.state != .Idle || c.ended.len() > 0 { return }
+    if v.deaf > 0.0 { if v.deaf > 2.0 { c.g.say("You chose to stay. This world can ask again in ${v.deaf.ceil().to_i32()} seconds.") }; return }
+    // They said yes on the way here.
+    let agreed = v.scout.said == .Yes && v.to == o.to
+    if !agreed { v.lose_sight() }
+    v.to = o.to.clone()
+    v.name = o.name.clone()
+    v.back = false
+    v.word = ""
+    let what = v.to.label()
+    let where = match v.to { .Direct(a) => if core.near_here(a.host) { " That is on this computer." } else if core.on_own_net(a.host) { " That is on your own network." } else { "" }, .Code(_) => "" }
+    let far = match v.to { .Code(k) => by_code(k), .Direct(_) => "${if v.name.len() > 0 { "${v.name}, at $what." } else { "A server at $what." }}$where" }
+    if v.to is .Code(_) && v.name.len() > 0 { far = "${v.name}. $far" }
+    v.ask = Prompt { title: "Travel there?", body: "$far ${v.parting(h, l)}", tick_label: "Always trust this gate", yes: "Travel", no: "Stay" }
+    if agreed { v.set_out(mut h, me); return }
+    v.state = .Asking
+    if v.trusted.contains(v.bond(h)) { v.ask.tick = true; if v.since > SETTLE_SECS { v.go(mut h, me, "") } }
+}
+
+/// What going by invite code means, said before the yes: until then nothing outside hears of it.
+fn by_code(code: str) -> str {
+    let relay = if core.far_code(code) is .Some(k) { k.relay.clone() } else { "" }
+    "It is reached by invite code. Going there starts tailcat, which first meets that world through ${if relay.len() > 0 { "a relay of its own, $relay" } else { "Tailscale's free relays" }}. Players who are then connected directly can see each other's internet address."
+}
+
+/// Yes: starts joining. The old world goes on meanwhile.
+pub fn Voyage.go(mut v: Voyage, mut h: Hall, me: Me, word: str) needs { Net, std.sys.Fs } {
+    if v.state != .Asking { return }
+    if v.ask.tick && !v.back { v.trust(h) }
+    v.word = word.clone()
+    v.ask.secret = ""
+    v.t = 0.0
+    v.state = .Going
+    if v.is_home(v.to) && v.here.at != .Home { return }
+    let place: Place = match v.to { .Direct(a) => .At(a.host.clone(), a.port), .Code(k) => .Code(k.clone()) }
+    let j = Join.start(place, me, word)
+    j.c.came_from(v.origins(h))
+    v.drop_join()
+    v.joins.push(move j)
+}
+
+/// How others would reach the world we are in. It stays on this machine: see `put_trail`.
+fn Voyage.origins(v: Voyage, h: Hall) -> Vec<core.Destination> needs { Net } {
+    match v.here.at {
+        .Far(d) => [d.clone()]
+        .Home => {
+            let .Some(p) = h.hosting() else { return [] }
+            let out: Vec<core.Destination> = [.Direct(core.Address { host: "127.0.0.1", port: p })]
+            for a in my_addresses() { out.push(.Direct(core.Address { host: a.clone(), port: p })) }
+            out
+        }
+    }
+}
+
+fn Voyage.drop_join(mut v: Voyage) needs { Net } { v.scout.drawn = false; for i in 0..v.joins.len() { v.joins[i].cancel() }; v.joins.clear() }
+
+/// No, or not any more.
+pub fn Voyage.stay(mut v: Voyage) needs { Net } {
+    v.drop_join()
+    v.state = .Idle
+    v.lose_sight()
+    v.word = ""
+    v.ask.secret = ""
+    v.noes += 1
+    v.deaf = 1.5
+    for _n in 2..v.noes { if v.deaf < DEAF_MOST { v.deaf = core.clampf(v.deaf * 2.0, 0.0, DEAF_MOST) } }
+}
+
+/// The whole session ends, wherever it has got to: nothing stays connected.
+pub fn Voyage.close(mut v: Voyage, mut h: Hall) needs { Net } {
+    v.drop_join()
+    for i in 0..v.scout.past.len() { v.scout.past[i].l.leave(mut v.scout.past[i].c, mut h) }
+    v.scout.past.clear()
+    v.state = .Idle
+    v.lose_sight()
+}
+
+/// Where Return leads, if anywhere.
+pub fn Voyage.way_back(v: Voyage) -> Option<str> { if v.trail.len() == 0 { return .None }; .Some(v.trail[v.trail.len() - 1].title.clone()) }
+
+/// Sets off for the world we came from.
+pub fn Voyage.go_back(mut v: Voyage, mut h: Hall, me: Me) needs { Net, std.sys.Fs } {
+    if v.state != .Idle || v.trail.len() == 0 { return }
+    let k = v.trail.len() - 1
+    v.name = v.trail[k].title.clone()
+    let word = v.trail[k].word.clone()
+    v.back = true
+    v.ask = Prompt { title: "Return to ${v.name}?", yes: "Return", no: "Stay" }
+    match v.trail[k].at { .Far(d) => { v.to = d.clone() }, .Home => { v.to = .Direct(core.Address { host: "127.0.0.1", port: v.port }); v.t = 0.0; v.state = .Going; return } }
+    v.state = .Asking
+    v.go(mut h, me, word)
+}
+
+/// How to find the world we are in again, should the line to it drop.
+pub fn Voyage.again(v: Voyage) -> Again {
+    match v.here.at { .Home => Again {}, .Far(.Direct(a)) => Again.to(.At(a.host.clone(), a.port), v.here.word), .Far(.Code(k)) => Again.to(.Code(k.clone()), v.here.word) }
+}
+
+/// Where the map of the world we are in is kept. `home` is the folder of this machine's own.
+pub fn Voyage.map_folder(v: Voyage, home: str) -> str {
+    match v.here.at { .Home => home.clone(), .Far(d) => if d is .Direct(a) { world_folder(a.host, a.port) } else { world_folder(d.print(), 0) } }
+}
+
+/// What to show while going.
+pub fn Voyage.progress(v: Voyage) -> str {
+    if v.joins.len() == 0 { return "Opening your world" }
+    match v.joins[0].state { .Finding => v.joins[0].progress(), .Dialling => "Calling", .Knocking => "Knocking", _ => "Waiting for the ground there" }
+}
+
+/// Moves a journey along. True on the frame the player is somewhere else: `c` and `l` are new then,
+/// and nothing drawn for the old world is any use.
+pub fn Voyage.tick(mut v: Voyage, mut c: core.Client, mut l: Line, mut h: Hall, me: Me, dt: f32) -> bool needs { Net, Plug, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    if v.deaf > 0.0 { v.deaf -= dt }
+    v.since += dt
+    if v.state != .Going { return false }
+    v.t += dt
+    v.kept = false
+    if v.joins.len() == 0 {
+        // Home. It can't refuse its own host.
+        l.leave(mut c, mut h)
+        if !h.live { h.reopen(v.port) }
+        let (c2, l2) = enter(mut h, me)
+        c = move c2
+        l = move l2
+        let k = v.trail.find_index { q => q.at == .Home } ?? 0
+        while v.trail.len() > k { v.trail.truncate(v.trail.len() - 1) }
+        v.here = Stop { at: .Home, title: h.s.title.clone() }
+        v.land(mut c)
+        return true
+    }
+    let q = if v.joins[0].c.looking { v.joins[0].state } else { v.joins[0].poll(dt) }
+    if q is .Dialling && v.joins[0].t > DIAL_SECS { v.joins[0].cancel(); return v.fail(mut c, .Unreachable, core.Refusal.Unreachable.text()) }
+    // A server too busy to be looked into may still let people in.
+    if q is .Refused(.Other) && v.joins[0].peek { v.drop_join(); v.state = .Asking; v.go(mut h, me, ""); return false }
+    if q is .Refused(why) { let text = v.joins[0].why(); return v.fail(mut c, why, text) }
+    if v.joins[0].c.looking {
+        // Behind the smoke now: in as soon as there is ground to stand on.
+        if !(q is .Settling) || !v.joins[0].c.porch_known { return false }
+        if !(v.scout.drawn || v.joins[0].c.settled(2) && v.t > 1.5 || v.t > 6.0) { return false }
+        v.joins[0].enter_porch()
+        v.joins[0].t = 0.0
+        v.t = 0.0
+        return false
+    }
+    if v.joins[0].c.refusal is .Some(why) { let text = v.joins[0].c.ended.clone(); return v.fail(mut c, why, text) }
+    if (q is .Settling || q is .Ready) && !v.joins[0].c.answered && v.joins[0].t > DIAL_SECS { return v.fail(mut c, .LostTouch, core.Refusal.LostTouch.text()) }
+    if q != .Ready && !(q is .Settling && v.joins[0].c.answered && v.scout.drawn) { return false }
+    if !v.joins[0].c.answered { return false }
+    v.kept = v.scout.drawn
+    // Let in. Only now does the old world hear that we are going.
+    let title = v.joins[0].c.greeting.title.clone()
+    let (c2, l2) = v.joins[0].take()
+    v.joins.clear()
+    let was_home = l.peer != 0
+    l.leave(mut c, mut h)
+    c = move c2
+    l = move l2
+    if was_home { v.port = h.out.port; if h.s.crowd() == 0 { h.shelve() } }
+    let next = Stop { at: .Far(v.to.clone()), title: if v.name.len() > 0 { v.name.clone() } else { title }, word: v.word.clone() }
+    let old = std.mem.replace(mut v.here, move next)
+    if v.back { v.trail.truncate(v.trail.len() - 1) } else {
+        if v.trail.len() >= TRAIL_MOST { v.trail.drop_front(1) }
+        v.trail.push(move old)
+    }
+    v.land(mut c)
+    true
+}
+
+fn Voyage.land(mut v: Voyage, mut c: core.Client) {
+    v.arrived()
+    c.offer = .None
+    c.g.art_dirty = true
+    c.travel_to(v.here.title)
+}
+
+/// Still at the gate. A password can be put right; anything else is said and that is the end of it.
+fn Voyage.fail(mut v: Voyage, mut c: core.Client, why: core.Refusal, text: str) -> bool needs { Net } {
+    v.drop_join()
+    v.word = ""
+    if why == .PasswordNeeded || why == .PasswordWrong || why == .TooManyTries {
+        v.ask.secret_label = "That world's password"
+        v.ask.trouble = if why == .PasswordNeeded { "" } else { text.clone() }
+        v.ask.begun = false
+        v.state = .Asking
+        return false
+    }
+    v.state = .Idle
+    v.lose_sight()
+    v.deaf = 1.5
+    if !v.back { v.turn_round(mut c) }
+    c.g.say("${if v.name.len() > 0 { v.name.clone() } else { v.to.label() }}: $text")
+    false
+}
+
+// ---- the world left behind ----
+
+/// Saves and closes this world, keeping what it takes to open it again. If it can't be saved it
+/// stays open, so nothing is lost.
+fn Hall.shelve(mut h: Hall) needs { Net, Plug, std.sys.Fs, std.sys.Stdio } {
+    if !h.save() { std.sys.Stdio.eprintln("bloodcraft: could not save ${h.save_path}, so it stays open"); return }
+    let open = h.hosting().is_some()
+    h.close()
+    h.helpers.clear()
+    if !h.save() { std.sys.Stdio.eprintln("bloodcraft: could not save ${h.save_path}") }
+    h.reopen_door = open
+    h.live = false
+}
+
+/// Opens a shelved world where it was left, on the same port if others could join it.
+fn Hall.reopen(mut h: Hall, port: u32) needs { Net, Plug, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let n = Hall.new(h.root, h.save_path, h.sock, h.s.g.w.seed, false, h.s.g.mode)
+    n.s.title = h.s.title.clone()
+    n.out.at = h.out.at.clone()
+    n.out.call_to = h.out.call_to.clone()
+    n.out.call = h.out.call
+    n.out.relay_rate = h.out.relay_rate
+    n.s.most = h.s.most
+    if (try std.sys.Random.bytes(32)).ok() is .Some(luck) { n.s.stir(luck) }
+    let door = h.reopen_door
+    h = move n
+    if door && port != 0 { if h.host(port) is .Err(why) { h.s.g.say("$why Nobody can join this world.") } }
+}

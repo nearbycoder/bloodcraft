@@ -46,6 +46,11 @@ pub struct Peer {
     pub old_token: str = ""
     /// Milliseconds there and back.
     pub ping: u32 = 0
+    /// Seconds since joining, and whether it has said which gate it came by. See hop.blood.
+    stay: f32 = 0.0
+    trailed: bool = false
+    /// What its greeting was salted with, once the hello has used that up.
+    salted: Vec<u8> = []
     steps: Vec<Step> = []
     credit: f32 = 0.0
     seq: u32 = 0
@@ -75,6 +80,9 @@ pub struct Peer {
     skin: str = ""
     wear_left: f32 = WEAR_BURST
     sought: Vec<str> = []
+    /// Here only to look so far, and whether it said so before its hello. See peek.blood.
+    look: Peep = Peep {}
+    shy: bool = false
 }
 
 /// Work for the program around the server. `id` is whose place it is done from. `finish` takes the
@@ -127,6 +135,7 @@ pub struct Server {
     said: Vec<Word> = []
     pub shelf: Shelf = Shelf {}
     pub offers: Offers = Offers {}
+    looks: Vec<Looked> = []
 }
 
 pub fn Server.new(seed: u32) -> Server {
@@ -259,42 +268,57 @@ pub fn Server.summon(mut s: Server, name: str, near: V3) -> u32 {
 fn Server.greet(mut s: Server, i: u64, mut r: std.bytes.Reader) -> Option<()> {
     let (token, name) = match s.read_hello(i, mut r)? { .Ok(q) => q, .Err(why) => { s.bye(i, why, ""); return .Some(()) } }
     if s.peers[i].link >= 0 { if s.unwelcome(i, token, name) is .Some(why) { s.bye(i, why, ""); return .Some(()) } }
+    if s.peers[i].shy { s.let_look(i, token, name); return .Some(()) }
+    if !s.take_seat(i, token, name) { return .Some(()) }
+    let seat = s.seat(s.peers[i].id).to_u64()
+    let b = std.mem.take(mut s.peers[i].out)
+    s.put_welcome(mut b, i, s.g.seats[seat].p.body.p, s.g.seats[seat].p.yaw)
+    s.g.redraw_sketch(s.g.seats[seat].name.clone())
+    s.peers[i].out = move b
+    .Some(())
+}
+
+/// Gives someone a body here, the one they left if there is one. False when they can't come in after all.
+fn Server.take_seat(mut s: Server, i: u64, token: str, name: str) -> bool {
     if s.peers[i].old_token.len() > 0 { let old = s.peers[i].old_token.clone(); s.adopt(old, token) }
+    // Their old line may have ended this very moment, before anyone put their things away.
+    for k in 0..s.peers.len() { if s.peers[k].gone && s.peers[k].joined && s.peers[k].token == token { s.unseat(k) } }
     let twin = s.peers.find_index { q => q.joined && !q.gone && q.token == token }
     if twin is .Some(k) {
         // Back after a drop the server hasn't noticed yet: the old connection makes way. One that is
         // still talking is the same player in another window.
-        if s.peers[k].link < 0 || s.peers[k].quiet < 2.0 { s.bye(i, .AlreadyHere, ""); return .Some(()) }
+        if s.peers[k].link < 0 || s.peers[k].quiet < 2.0 { s.bye(i, .AlreadyHere, ""); return false }
         s.bye(k, .LostTouch, "")
         s.unseat(k)
     }
-    if s.peers[i].link >= 0 && s.crowd() >= s.most { s.bye(i, .Full, ""); return .Some(()) }
+    if s.peers[i].link >= 0 && s.crowd() >= s.most { s.bye(i, .Full, ""); return false }
     s.peers[i].token = token.clone()
     // Whoever's machine a world runs on owns it, and still does when it moves to a server.
     if s.peers[i].link < 0 && s.role_of(token) != .Owner { s.set_role(token, clean_name(name), .Owner) }
     let at = s.vault.find_index { v => v.token == token }
     let p: Player = if at is .Some(k) { (s.vault.remove(k) ?? Saved { token: "", name: "", p: Player {} }).p } else { s.newcomer() }
+    s.settle_veil(mut p)
     s.add_seat(i, name, move p)
-    let id = s.peers[i].id
-    let seat = s.seat(id).to_u64()
-    let b = std.mem.take(mut s.peers[i].out)
-    // Definitions first, so the ids in everything after them mean something.
+    true
+}
+
+/// Definitions first, so the ids in everything after them mean something.
+fn Server.put_welcome(s: Server, mut b: Vec<u8>, i: u64, at: V3, yaw: f32) {
     let w = begin(mut b, WELCOME)
-    b.push_u32_le(id)
+    b.push_u32_le(s.peers[i].id)
     b.push_u32_le(s.g.w.seed)
-    b.push(s.role(id).level())
-    put_v(mut b, s.g.seats[seat].p.body.p)
-    put_f(mut b, s.g.seats[seat].p.yaw)
+    b.push(s.role_of(s.peers[i].token).level())
+    put_v(mut b, at)
+    put_f(mut b, yaw)
     end(mut b, w)
     for d in s.g.r.numbering() { text_frame(mut b, DEFINE, d) }
     for d in s.g.defs { text_frame(mut b, DEFINE, d) }
     put_huds(mut b, s.g.huds)
     put_rules_frame(mut b, s.g)
     put_sky_frame(mut b, s.g.sky)
+    put_gates(mut b, s.g)
+    put_ways(mut b, s.g)
     for q in s.g.signs { put_sign(mut b, q) }
-    s.g.redraw_sketch(s.g.seats[seat].name.clone())
-    s.peers[i].out = move b
-    .Some(())
 }
 
 fn put_sky_frame(mut b: Vec<u8>, s: Sky) { let at = begin(mut b, SKY); put_sky(mut b, s); end(mut b, at) }
@@ -335,7 +359,10 @@ fn Server.take_frame(mut s: Server, i: u64, kind: u8, mut r: std.bytes.Reader) -
     if kind == HELLO { return s.greet(i, mut r) }
     if kind == ASK && s.peers[i].joined { return s.take_ask(i, mut r) }
     if kind == DROP_ASK && s.peers[i].joined { return s.take_drop(i, mut r) }
+    if kind == PEEK && !s.peers[i].joined && !s.is_looking(i) { s.peers[i].shy = true; return .Some(()) }
     if kind == LEAVE { s.peers[i].gone = true; return .Some(()) }
+    if s.is_looking(i) { return s.take_look(i, kind, mut r) }
+    if kind == CAME { return s.take_trail(i, mut r) }
     if !s.peers[i].joined { return .None }
     if kind == ASSET_NEED { return s.take_need(i, mut r) }
     if kind == PLUG_KEY || kind == PLUG_DEED { return s.take_offer(i, kind, mut r) }
@@ -398,6 +425,7 @@ fn Server.take_frame(mut s: Server, i: u64, kind: u8, mut r: std.bytes.Reader) -
             let out = s.command(id, line)
             if out == "host" { for k in n..s.errands.len() { s.errands[k].to = id; s.errands[k].tag = tag } } else { s.answer(id, tag, out) }
         }
+        NAME_GATE => return s.take_gate_name(id, mut r)
         _ => return .None
     }
     .Some(())
@@ -438,7 +466,7 @@ fn Server.run_line(mut s: Server, by: Speaker, id: u32, raw: str) -> str {
     if s.exec_role(by, a) is .Some(r) { return r }
     if s.exec_access(by, id, a, line) is .Some(r) { return r }
     if c == "who" { return "ok ${std.text.join([q.name.clone() for q in s.g.seats], " ")}" }
-    if c == "skin" { return s.exec_skin(by, a) }
+    if c == "skin" { return s.exec_skin(by, a, line) }
     if c == "sign" && !s.allows(by, .World) { return s.pen_sign(id, a) }
     if c == "waypoint" { return s.exec_waypoint(id, a) }
     if c == "marker" { return s.exec_marker(a) }
@@ -498,7 +526,8 @@ pub fn Server.step(mut s: Server) {
         let id = s.peers[i].id
         if s.peers[i].agent { s.move_agent(i); continue }
         s.peers[i].quiet += STEP
-        if s.peers[i].link >= 0 && s.peers[i].quiet > (if s.peers[i].joined { 20.0 } else { 6.0 }) { s.drop_peer(i, "Timed out."); continue }
+        if s.peers[i].joined { s.peers[i].stay += STEP }
+        if s.peers[i].link >= 0 && s.peers[i].quiet > (if s.peers[i].joined || s.is_looking(i) { 20.0 } else { 6.0 }) { s.drop_peer(i, "Timed out."); continue }
         if !s.peers[i].joined { continue }
         // Steps spend credit that only real time earns, so nobody moves faster than the clock.
         s.peers[i].credit = clampf(s.peers[i].credit + 1.0, 0.0, 30.0)
@@ -512,13 +541,15 @@ pub fn Server.step(mut s: Server) {
             used += 1
             s.peers[i].credit -= 1.0
             s.peers[i].seq = st.seq
-            s.g.p.yaw = st.yaw
+            s.g.p.yaw = st.yaw + yaw_of(s.g.p.turns.to_i32() - st.turns.to_i32())
             s.g.p.pitch = st.pitch
             s.g.p.held = st.held.to_u64()
             s.g.p.sneak = st.input.sink
             if st.input.lift && s.g.may_fly() { s.g.p.flying = !s.g.p.flying }
             let moved = if s.peers[i].link >= 0 && s.g.about_to_strike(st.input) { s.rewind(st.seen) } else { [] }
-            s.g.tick_player(st.input, STEP)
+            s.g.portals.smooth = st.smooth
+            s.g.tick_player(if s.g.p.calm > 3.7 { Input {} } else { st.input }, STEP)
+            s.g.portals.smooth = false
             if moved.len() > 0 { s.unwind(moved) }
         }
         s.g.sit(-1)
@@ -526,6 +557,7 @@ pub fn Server.step(mut s: Server) {
         s.hurry(i, q, used)
     }
     let at: Vec<V3> = [q.p for q in s.g.people()]
+    at.append_copy(s.g.warm_points())
     s.load_ground(at)
     s.g.tick_world(STEP)
     s.beat += 1
@@ -534,6 +566,7 @@ pub fn Server.step(mut s: Server) {
     s.g.hear_events()
     s.note_deaths()
     s.tick_door()
+    s.tend_looks()
     s.push_answers()
     s.age_claim(STEP)
     if s.beat % 60 == 0 { s.put_pings() }
@@ -545,7 +578,7 @@ pub fn Server.step(mut s: Server) {
 fn Server.publish_edits(mut s: Server) {
     let edits = blobs_of(std.mem.take(mut s.g.changes))
     for i in 0..s.peers.len() {
-        if !s.peers[i].joined || s.peers[i].agent || s.peers[i].gone { continue }
+        if (!s.peers[i].joined && !s.is_looking(i)) || s.peers[i].agent || s.peers[i].gone { continue }
         let b: Vec<u8> = []
         put_blobs(mut b, edits, s.peers[i].holds)
         if b.len() > 0 { s.send(i, b) }
@@ -568,6 +601,7 @@ fn Server.move_agent(mut s: Server, i: u64) {
 /// Tells every client what changed since last time.
 fn Server.publish(mut s: Server) {
     let shared: Vec<u8> = []
+    let seen = s.for_lookers()
     for d in s.g.defs_new { text_frame(mut shared, DEFINE, d) }
     s.g.defs_new.clear()
     for t in s.g.posts { text_frame(mut shared, TEXT, t) }
@@ -578,6 +612,8 @@ fn Server.publish(mut s: Server) {
     if s.g.rules_new { put_rules_frame(mut shared, s.g); s.g.rules_new = false }
     s.put_wardrobe(mut shared)
     s.put_deeds(mut shared, s.roster_new)
+    if s.g.portals.fresh { put_gates(mut shared, s.g); s.g.portals.fresh = false }
+    if s.g.portals.ways_new { put_ways(mut shared, s.g); s.g.portals.ways_new = false }
     if s.roster_new {
         let at = begin(mut shared, ROSTER)
         shared.push(s.g.seats.len().to_u8())
@@ -596,6 +632,7 @@ fn Server.publish(mut s: Server) {
     let stage = s.stage()
     let turn = s.beat / 2
     for i in 0..s.peers.len() {
+        if s.is_looking(i) && !s.peers[i].gone { let b = seen.clone(); put_blobs(mut b, edits, s.peers[i].holds); s.show_looker(i, b); continue }
         if !s.peers[i].joined || s.peers[i].agent || s.peers[i].gone { continue }
         let k = s.seat(s.peers[i].id).to_u64()
         // What the line hasn't taken yet. When it is behind, whatever will be said again next time
@@ -616,6 +653,7 @@ fn Server.publish(mut s: Server) {
         s.put_fleet(mut b, i, k)
         s.g.put_saddle(mut b, s.g.seats[k].p)
         s.put_stops(mut b, i)
+        s.put_trip(mut b, k, s.may(s.peers[i].id, .Gates))
         s.put_me(mut b, i, k)
         s.lean(mut b, i, lean)
         if s.beat % 20 == 0 { s.g.put_tags(mut b, s.g.seats[k].p.body.p) }
@@ -678,6 +716,7 @@ fn Server.put_me(mut s: Server, mut b: Vec<u8>, i: u64, k: u64) {
     put_v(mut b, s.g.seats[k].p.body.p)
     put_v(mut b, s.g.seats[k].p.body.v)
     b.push((if s.g.seats[k].p.body.grounded { 1u8 } else { 0 }) | (if s.g.seats[k].p.body.wet { 2u8 } else { 0 }) | (if s.g.seats[k].p.flying { 4u8 } else { 0 }) | (if s.g.seats[k].p.mode is .Creative { 8u8 } else { 0 }) | (s.role(s.peers[i].id).level() << 4) | (if s.g.seats[k].p.sat { 64u8 } else { 0 }))
+    b.push(s.g.seats[k].p.turns.to_u8())
     put_stride(mut b, s.g.seats[k].p.foot)
     s.put_ride(mut b, k)
     for v in [s.g.seats[k].p.health, s.g.seats[k].p.food, s.g.seats[k].p.warmth, s.g.seats[k].p.stamina, s.g.seats[k].p.hurt, s.g.seats[k].p.swing, s.g.seats[k].p.mine_t] { put_f(mut b, v) }

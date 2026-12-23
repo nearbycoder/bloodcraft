@@ -139,7 +139,7 @@ def watched(game, _):
         p.log.seek(0)
         print(f"-- {p.name}\n{p.log.read()}", end="")
     if not bad:
-        bad = subprocess.call(["ffmpeg", "-v", "error", "-y", "-i", f"{OUT}/watched-clean.mp4", "-i", f"{OUT}/watched-rough.mp4", "-filter_complex", "vstack", "-c:v", "libx264", "-crf", "33", "-preset", "slow", "-pix_fmt", "yuv420p", "-movflags", "+faststart", f"{OUT}/watched.mp4"])
+        bad = subprocess.call(["ffmpeg", "-v", "error", "-y", "-i", f"{OUT}/watched-clean.mp4", "-i", f"{OUT}/watched-rough.mp4", "-filter_complex", "vstack", "-c:v", "libx264", "-crf", "35", "-preset", "slow", "-pix_fmt", "yuv420p", "-movflags", "+faststart", f"{OUT}/watched.mp4"])
     return bad
 
 

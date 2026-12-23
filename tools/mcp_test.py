@@ -105,6 +105,8 @@ CALLS = {
     'script': [({'source': 'for i = 1 to n\nset {300 + i} 100 0 bonebrick\nend\nprint did {n}', 'values': 'n=4'}, 'did 4'), ({'source': 'set {x} 1 1 bonebrick', 'values': 'x=7', 'dry': True}, 'set 7 1 1 bonebrick'), ({'source': '\nrepeat 3'}, 'line 2'), ({'source': 'pos', 'values': 'x'}, 'NAME=NUMBER')],
     'export_schematic': [({'file': 'hello', 'box': '200 100 250 210 107 250'}, 'Saved hello.schem'), ({'file': 'hello', 'box': '0 0 0 1 1 1'}, 'already exists'), ({'file': '../hello', 'box': '0 0 0 1 1 1'}, 'plain name'), ({'file': 'b', 'box': '0 0 0'}, 'box:')],
     'import_schematic': [({'file': 'hello.schem', 'at': '200 110 250', 'turn': 90}, 'schematic'), ({'file': 'missing', 'at': '0 90 0'}, 'It holds: hello.schem'), ({'file': '/etc/passwd', 'at': '0 90 0'}, 'plain name')],
+    'wear_skin': [({'text': (ROOT / 'skins/mossback.skin').read_text()}, None), ({'text': 'skin x\nfill nowhere red'}, 'line 2'), ({'text': 'hello'}, 'Nothing changed'), ({'text': (ROOT / 'skins/palemoth.skin').read_text(), 'companion': 'ivo'}, None), ({'text': 'skin x', 'companion': '../ivo'}, 'lowercase')],
+    'read_skin': [({}, 'skin mossback'), ({}, '# Skins as text'), ({'companion': 'ivo'}, 'skin palemoth')],
     'draw_picture': [({'at': '230 100 250', 'data': dot(), 'facing': 'south', 'width': 2}, '4 blocks'), ({'at': '230 100 250', 'data': '!!'}, 'base64'), ({'at': '230 100 250'}, 'data or file'), ({'at': '230 100 250', 'file': 'hello.schem'}, "can't read")],
 }
 

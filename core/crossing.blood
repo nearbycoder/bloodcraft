@@ -1,0 +1,250 @@
+/// Walking through a gate as through any doorway. When somebody comes near a gate the server finds
+/// out where it leads and loads the land there; then the step that takes them through the plane of the
+/// veil carries on out of the other gate, at the same pace and stride, looking the same way
+/// relative to the ring. Both ends of the line run `cross_plane`, so prediction agrees. Where
+/// nothing is ready yet, the older way in portal.blood does it, behind a screen.
+namespace core
+
+/// Where a gate leads whoever goes through it one way: the middle of the far opening's sill, and how
+/// many quarter turns to the right that way is from this one.
+@derive(Copy) pub struct Crossway { pub from: V3, pub to: V3, pub turn: i32 = 0 }
+
+fn same_way(a: Option<Crossway>, b: Option<Crossway>) -> bool { if a is .Some(p) { if b is .Some(q) { p.turn == q.turn && p.to.sub(q.to).len() < 0.01 } else { false } } else { b.is_none() } }
+
+/// How near a gate somebody must be for its far side to be made ready.
+pub const HEED: f32 = 22.0
+/// Seconds the far side is kept once nobody is near.
+pub const LINGER: f32 = 20.0
+
+/// `v` after some quarter turns to the right, as a change of yaw turns it.
+pub fn V3.quarter(v: V3, turn: i32) -> V3 { match turn & 3 { 0 => v, 1 => v3(-v.z, v.y, v.x), 2 => v3(-v.x, v.y, -v.z), _ => v3(v.z, v.y, -v.x) } }
+/// Quarter turns as a change of yaw, the short way round.
+pub fn yaw_of(turn: i32) -> f32 { match turn & 3 { 0 => 0.0, 1 => 1.5707964, 2 => 3.1415927, _ => -1.5707964 } }
+
+/// Takes a place on this side to the same place on the other.
+pub fn Crossway.carry(w: Crossway, p: V3) -> V3 { w.to.add(p.sub(w.from).quarter(w.turn)) }
+/// The same way, seen from the other end.
+pub fn Crossway.back(w: Crossway) -> Crossway { Crossway { from: w.to, to: w.from, turn: (4 - w.turn) & 3 } }
+
+/// The middle of the lowest row of an opening.
+pub fn GateSpot.sill(s: GateSpot, f: RingForm) -> V3 { v3(s.x.to_f32() + 0.5, (s.y - f.tall).to_f32(), s.z.to_f32() + 0.5) }
+/// Which way somebody goes who passes a ring toward `side`, in quarter turns from north.
+pub fn GateSpot.heading(s: GateSpot, side: i32) -> i32 { if s.along_z { if side > 0 { 1 } else { 3 } } else if side > 0 { 2 } else { 0 } }
+/// How far in front of the ring's plane a point is.
+pub fn GateSpot.ahead(s: GateSpot, p: V3) -> f32 { if s.along_z { p.x - s.x.to_f32() - 0.5 } else { p.z - s.z.to_f32() - 0.5 } }
+
+fn way_index(side: i32) -> u64 { if side > 0 { 1 } else { 0 } }
+
+/// Whether the land within some chunks of a place is here.
+pub fn Game.land_here(g: Game, p: V3, radius: i32) -> bool {
+    for dz in -radius..=radius { for dx in -radius..=radius { if !g.w.has((fi(p.x) >> 4) + dx, (fi(p.z) >> 4) + dz) { return false } } }
+    true
+}
+
+/// Readies the gates people are near: loads the land beyond, then works out both ways through. A
+/// gate without a far end grows one now, so the first crossing is as smooth as the rest.
+fn Game.tend_ways(mut g: Game, all: Vec<Person>, dt: f32) {
+    let n: u64 = 0
+    while n < g.portals.list.len() {
+        let i = n
+        n += 1
+        if !g.portals.list[i].open || g.portals.list[i].server.is_some() { if g.portals.list[i].ways[0].is_some() || g.portals.list[i].ways[1].is_some() { g.portals.list[i].ways = [.None; 2]; g.portals.ways_new = true }; continue }
+        let mid = g.portals.list[i].at.sill(g.portals.forms[g.portals.list[i].at.form.to_u64()])
+        g.portals.list[i].heed -= dt
+        if !all.any({ q => q.p.sub(mid).len() < HEED }) {
+            if g.portals.list[i].heed < -LINGER && (g.portals.list[i].ways[0].is_some() || g.portals.list[i].ways[1].is_some()) { g.portals.list[i].ways = [.None; 2]; g.portals.ways_new = true }
+            continue
+        }
+        if g.portals.list[i].heed > 0.0 { continue }
+        g.portals.list[i].heed = 0.25
+        let (to, wide) = g.far_target(i)
+        g.warm(to)
+        if !g.land_here(to, wide) {
+            // It led elsewhere before: that way is closed until the new one is known.
+            let gone = false
+            for k in 0..2u64 { if g.portals.list[i].ways[k] is .Some(w) { if v3(w.to.x - to.x, 0.0, w.to.z - to.z).len() > 60.0 { gone = true } } }
+            if gone { g.portals.list[i].ways = [.None; 2]; g.portals.ways_new = true }
+            continue
+        }
+        g.portals.list[i].heed = 1.0
+        let s = g.portals.list[i].at
+        let was = g.portals.list[i].ways
+        let now: [Option<Crossway>; 2] = [.None; 2]
+        for side in [-1i32, 1] {
+            if g.far_side(i, side) is .Some((k, p, _yaw)) {
+                let t = g.portals.list[k].at
+                let out: i32 = if t.ahead(p) > 0.0 { 1 } else { -1 }
+                now[way_index(side)] = .Some(Crossway { from: mid, to: t.sill(g.portals.forms[t.form.to_u64()]), turn: (t.heading(out) - s.heading(side)) & 3 })
+            }
+        }
+        if !same_way(now[0], was[0]) || !same_way(now[1], was[1]) { g.portals.list[i].ways = now; g.portals.ways_new = true }
+    }
+}
+
+/// Where a gate leads, as far as is known without looking, and how many chunks around it are needed to be sure.
+fn Game.far_target(g: Game, i: u64) -> (V3, i32) {
+    let same = g.namesakes(i)
+    let j: Option<u64> = if same.len() > 0 { .Some(same[0]) } else { g.gate_named(g.portals.list[i].link) }
+    if j is .Some(k) { let s = g.portals.list[k].at; return (v3(s.x.to_f32(), s.y.to_f32(), s.z.to_f32()), 1) }
+    let s = g.portals.list[i].at
+    let (x, z) = across(s.x, s.z, other_realm(realm_of(s.x)))
+    (v3(x.to_f32(), 60.0, z.to_f32()), 3)
+}
+
+/// The gate whose plane was crossed inside its opening on the way from `was` to `p`, toward which
+/// side, and where.
+pub fn Game.plane_between(g: Game, was: V3, p: V3) -> Option<(u64, i32, V3)> {
+    let d = p.sub(was)
+    if d.x.abs() + d.z.abs() > 12.0 { return .None }
+    for i in 0..g.portals.list.len() {
+        let s = g.portals.list[i].at
+        if !g.portals.list[i].open || (was.x - s.x.to_f32()).abs() > 16.0 || (was.z - s.z.to_f32()).abs() > 16.0 { continue }
+        let a = s.ahead(was)
+        let b = s.ahead(p)
+        // Standing right in the plane counts as past it, so nobody crosses twice.
+        if (a < 0.0) == (b < 0.0) { continue }
+        let at = was.add(d.mul(a / (a - b)))
+        if g.in_veil(at, g.p.body.tall) is .Some((x, y, z)) { if g.gate_at(x, y, z) == .Some(i) { return .Some((i, if b < 0.0 { -1 } else { 1 }, at)) } }
+    }
+    .None
+}
+
+/// Called after every step on foot. `was` is where it began.
+fn Game.cross_plane(mut g: Game, was: V3) {
+    if g.portals.list.len() == 0 { return }
+    let .Some((i, side, at)) = g.plane_between(was, g.p.body.p) else { return }
+    if g.portals.list[i].server.is_some() { return }
+    let to: Option<(Crossway, V3)> = if g.portals.list[i].ways[way_index(side)] is .Some(w) { g.fit(w) } else { .None }
+    let .Some((w, p)) = to else {
+        // Not ready, or no room: the server sends them the long way, and here they wait for that.
+        if g.replica || !g.go_through(i) { g.p.body.p = v3(was.x, g.p.body.p.y, was.z); g.p.body.v = v3(0.0, g.p.body.v.y, 0.0) }
+        return
+    }
+    if !g.replica {
+        g.pets_along(i, w, g.p.body.p)
+        let who = g.actor()
+        g.events.push("travel $who ${g.portals.list[i].id} ${fi(w.to.x)}")
+        g.p.calm = if g.p.calm > 1.5 { g.p.calm } else { 1.5 }
+        g.p.open = .None
+        g.p.naming = .None
+        g.p.mine_t = 0.0
+    }
+    // Numbers are coarse far from the middle of the world: be plainly past the far plane, not on it.
+    let on = v3(0.0, 0.0, -1.0).quarter(g.portals.list[i].at.heading(side) + w.turn)
+    let past = p.sub(w.to)
+    g.p.body.p = p.add(on.mul(clampf(0.04 - (past.x * on.x + past.z * on.z), 0.0, 0.5)))
+    g.p.body.v = g.p.body.v.quarter(w.turn)
+    g.p.yaw += yaw_of(w.turn)
+    g.p.turns = (g.p.turns + w.turn.to_u32()) & 3
+    g.p.passes += 1
+    g.p.sill = w.carry(at)
+    g.know_back(w)
+}
+
+/// Whoever turns round finds the way they came open, before anybody has had time to look it up.
+fn Game.know_back(mut g: Game, w: Crossway) {
+    for i in 0..g.portals.list.len() {
+        let s = g.portals.list[i].at
+        if !g.portals.list[i].open || s.sill(g.portals.forms[s.form.to_u64()]).sub(w.to).len() > 0.1 { continue }
+        // They came out toward one side, so going back is toward the other.
+        let v = g.p.body.p.sub(w.to)
+        let k = way_index(if (if s.along_z { v.x } else { v.z }) < 0.0 { 1 } else { -1 })
+        if g.portals.list[i].ways[k].is_none() { g.portals.list[i].ways[k] = .Some(w.back()); if !g.replica { g.portals.ways_new = true } }
+    }
+}
+
+/// Where the player comes out, moved a little if a lower lintel or a narrower opening asks for it.
+/// `.None` when there is no room.
+fn Game.fit(g: Game, w: Crossway) -> Option<(Crossway, V3)> {
+    let p = w.carry(g.p.body.p)
+    if !g.w.has(fi(p.x) >> 4, fi(p.z) >> 4) { return if g.replica { .Some((w, p)) } else { .None } }
+    let half = g.p.body.half
+    let tall = g.p.body.tall
+    if !collides(g.w, g.r, p, half, tall) { return .Some((w, p)) }
+    for k in 1..=8i32 { for (lift, pull) in [(0.125f32, 0.0f32), (0.0, 0.125), (0.125, 0.125)] {
+        let y = if p.y > w.to.y + 0.5 { p.y - lift * k.to_f32() } else { p.y + lift * k.to_f32() }
+        let q = v3(p.x + (w.to.x - p.x) * pull * k.to_f32(), y, p.z + (w.to.z - p.z) * pull * k.to_f32())
+        if !collides(g.w, g.r, q, half, tall) { return .Some((w, q)) }
+    } }
+    .None
+}
+
+/// Tamed creatures keep close to whoever they follow.
+fn Game.pets_along(mut g: Game, i: u64, w: Crossway, from: V3) {
+    let to: u32 = 0
+    for q in g.portals.list { if q.at.sill(g.portals.forms[q.at.form.to_u64()]).sub(w.to).len() < 0.1 { to = q.id } }
+    if to == 0 { return }
+    let _ = i
+    let n: u64 = 0
+    while n < g.mobs.len() {
+        let m = g.mobs[n]
+        if m.tame && m.body.p.sub(from).len() < 7.0 { let _ = g.mobs.swap_remove(n) ?? m; g.portals.passages.push(GatePass { to, at: w.to, mob: .Some(m) }) } else { n += 1 }
+    }
+}
+
+// ---- on the line ----
+
+fn put_ways(mut b: Vec<u8>, g: Game) {
+    let at = begin(mut b, LEADS)
+    for q in g.portals.list {
+        if !q.open || (q.ways[0].is_none() && q.ways[1].is_none()) { continue }
+        put_i(mut b, q.at.x)
+        put_i(mut b, q.at.y)
+        put_i(mut b, q.at.z)
+        for k in 0..2u64 { if q.ways[k] is .Some(w) { b.push(w.turn.to_u8() + 1); put_v(mut b, w.to) } else { b.push(0) } }
+    }
+    end(mut b, at)
+}
+
+fn Client.take_ways(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    for i in 0..c.g.portals.list.len() { c.g.portals.list[i].ways = [.None; 2] }
+    while !r.is_empty() {
+        let x = get_i(mut r)?
+        let y = get_i(mut r)?
+        let z = get_i(mut r)?
+        let ways: [Option<Crossway>; 2] = [.None; 2]
+        for k in 0..2u64 {
+            let t = r.u8()?
+            if t == 0 { continue }
+            if t > 4 { return .None }
+            let to = get_v(mut r)?
+            if !(to.x.abs() < 8000000.0 && to.z.abs() < 8000000.0 && to.y >= 0.0 && to.y < CH.to_f32()) { return .None }
+            ways[k] = .Some(Crossway { from: V3 {}, to, turn: t.to_i32() - 1 })
+        }
+        for i in 0..c.g.portals.list.len() {
+            let s = c.g.portals.list[i].at
+            if s.x != x || s.y != y || s.z != z { continue }
+            let from = s.sill(c.g.portals.forms[s.form.to_u64()])
+            for k in 0..2u64 { if ways[k] is .Some(w) { c.g.portals.list[i].ways[k] = .Some(Crossway { from, ..w }) } }
+        }
+    }
+    .Some(())
+}
+
+/// The way through the gate the player is likeliest to take, if one is near and leads somewhere:
+/// the nearest, from the side they are on.
+pub fn Client.way_ahead(c: Client, eye: V3) -> Option<(u64, Crossway)> {
+    let best: Option<(u64, Crossway)> = .None
+    let least = HEED + 6.0
+    for i in 0..c.g.portals.list.len() {
+        let s = c.g.portals.list[i].at
+        let f = s.sill(c.g.portals.forms[s.form.to_u64()]).sub(eye).len()
+        if f < least && c.g.portals.list[i].ways[way_index(if s.ahead(eye) < 0.0 { 1 } else { -1 })] is .Some(w) { least = f; best = .Some((i, w)) }
+    }
+    best
+}
+
+/// Chooses which far side to hold land for. After a crossing that is where they came from.
+fn Client.look_beyond(mut c: Client, dt: f32) {
+    c.beyond_t -= dt
+    if c.way_ahead(c.g.p.body.p) is .Some((_i, w)) { c.beyond = .Some(w.to); c.beyond_t = LINGER } else if c.beyond_t < 0.0 { c.beyond = .None }
+}
+
+/// The places land is held around: here, and beyond a gate.
+pub fn Client.places(c: Client) -> Vec<V3> { let out = [c.g.p.body.p]; if c.beyond is .Some(p) { out.push(p) }; out }
+
+/// How far around a far side land is held.
+pub const BEYOND_RING: i32 = 7
+
+/// Where a line from `a` to `b` goes through a gate's veil, if it does.
+pub fn Game.door_between(g: Game, a: V3, b: V3) -> Option<V3> { if g.plane_between(a, b) is .Some((_i, _side, at)) { .Some(at) } else { .None } }

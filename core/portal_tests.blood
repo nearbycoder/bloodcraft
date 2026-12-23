@@ -1,0 +1,283 @@
+namespace core
+
+/// Builds a ring by hand, block by block, with its opening's lowest cell at (x, y, z).
+fn rib_ring(mut s: Server, x: i32, y: i32, z: i32, form: u64) {
+    let at = GateSpot { x, y: y + s.g.portals.forms[form].tall, z, form: form.to_u8() }
+    for (u, v) in s.g.portals.forms[form].ribs { let (a, b, c) = at.cell(u, v); assert s.command(0, "set $a $b $c gaterib").starts_with("ok") }
+    assert s.command(0, "set ${at.x} ${at.y} ${at.z} gate_socket").starts_with("ok")
+}
+
+/// Runs both ends until the first client has crossed and its land has arrived.
+fn through_gate(mut s: Server, mut cs: Vec<Client>, ids: [u32]) -> bool {
+    let left = false
+    for _i in 0..900u32 {
+        for k in 0..cs.len() { cs[k].step(Input {}); let _ = cs[k].stream(5, 12); cs[k].animate(STEP) }
+        exchange(mut s, mut cs, ids)
+        s.step()
+        exchange(mut s, mut cs, ids)
+        if cs[0].travelling() { left = true } else if left { return true }
+    }
+    false
+}
+
+/// Walks the first client through the nearest gate, from `side` of it, and on until the land there has come.
+fn walk_gate(mut s: Server, mut cs: Vec<Client>, ids: [u32], side: i32) -> bool {
+    let p = s.g.seats[0].p.body.p
+    let n: u64 = 0
+    for i in 0..s.g.portals.list.len() { let a = s.g.portals.list[i].at; let b = s.g.portals.list[n].at; if v3(a.x.to_f32(), a.y.to_f32(), a.z.to_f32()).sub(p).len() < v3(b.x.to_f32(), b.y.to_f32(), b.z.to_f32()).sub(p).len() { n = i } }
+    let g = s.g.portals.list[n].at
+    let d = if g.along_z { v3(side.to_f32(), 0.0, 0.0) } else { v3(0.0, 0.0, side.to_f32()) }
+    let from = g.sill(s.g.portals.forms[g.form.to_u64()]).add(d.mul(1.7))
+    if !s.command(ids[0], "tp ${from.x} ${from.y + 0.02} ${from.z}").starts_with("ok") { return false }
+    // Long enough for what lies beyond to be made ready.
+    for i in 0..500u32 { amble(mut s, mut cs, ids, Input {}); if i > 60 && cs[0].way_ahead(cs[0].g.p.body.p).is_some() { break } }
+    let was = s.g.seats[0].p.passes
+    for _i in 0..180u32 {
+        cs[0].g.p.yaw = if s.g.seats[0].p.passes == was { (-d.x).atan2(d.z) } else { cs[0].g.p.yaw }
+        amble(mut s, mut cs, ids, Input { fwd: 1.0 })
+        if s.g.seats[0].p.passes != was { break }
+    }
+    if s.g.seats[0].p.passes == was { return false }
+    for _i in 0..400u32 { amble(mut s, mut cs, ids, Input {}); if !cs[0].travelling() && cs[0].settled(3) { return true } }
+    false
+}
+
+fn amble(mut s: Server, mut cs: Vec<Client>, ids: [u32], input: Input) {
+    for k in 0..cs.len() { cs[k].step(if k == 0 { input } else { Input {} }); let _ = cs[k].stream(5, 12); cs[k].animate(STEP) }
+    exchange(mut s, mut cs, ids)
+    s.step()
+    exchange(mut s, mut cs, ids)
+}
+
+/// Where a player may end up: standing on something, in the clear, on both sides of the wire.
+fn gates_sound(s: Server, c: Client) -> bool {
+    let p = c.g.p.body.p
+    let x = p.x.floor().to_i32()
+    let y = (p.y + 0.05).floor().to_i32()
+    let z = p.z.floor().to_i32()
+    s.g.stands(x, y, z) && c.g.stands(x, y, z) && p.sub(s.g.seats[0].p.body.p).len() < 0.1 && !collides(c.g.w, c.g.r, p, 0.3, 1.75)
+}
+
+test "every form opens with a heart, closes when a rib goes and opens again" {
+    let s = Server.new(7)
+    s.g = arena()
+    s.g.serving = true
+    for k in 0..s.g.portals.forms.len() {
+        let z = k.to_i32() * 6 - 12
+        rib_ring(mut s, 0, 41, z, k)
+        s.g.tick_world(STEP)
+        assert s.g.w.get(0, 42, z) == AIR
+        let top = 41 + s.g.portals.forms[k].tall
+        assert s.command(0, "set 0 $top $z gate_heart").starts_with("ok")
+        s.g.tick_world(STEP)
+        for (u, v) in s.g.portals.forms[k].holes { assert s.g.w.get(u, top + v, z) == GATE_VEIL }
+        let (u, v) = s.g.portals.forms[k].ribs[3]
+        assert s.command(0, "set $u ${top + v} $z air").starts_with("ok")
+        s.g.tick_world(STEP)
+        assert s.g.w.get(0, 42, z) == AIR && !s.g.portals.list[k].open
+        assert s.command(0, "set $u ${top + v} $z gaterib").starts_with("ok")
+        s.g.tick_world(STEP)
+        assert s.g.w.get(0, 42, z) == GATE_VEIL
+    }
+    // Taking the heart ends a gate for good, and a loose veil fades.
+    assert s.command(0, "set 0 ${41 + s.g.portals.forms[0].tall} -12 gate_socket").starts_with("ok")
+    assert s.command(0, "set 9 45 9 gate_veil").starts_with("ok")
+    s.g.tick_world(STEP)
+    s.g.tick_world(STEP)
+    assert s.g.portals.list.len() == s.g.portals.forms.len() - 1
+    assert s.g.w.get(0, 42, -12) == AIR && s.g.w.get(9, 45, 9) == AIR
+}
+
+test "a heart is set by hand, taken back by hand, and the crown asks for a name" {
+    let g = arena()
+    g.serving = true
+    let _ = g.w.set(0, 42, -3, GATE_SOCKET)
+    let _ = g.give(WAYHEART, 1)
+    g.p.pitch = -0.1
+    g.tick_player(Input { place: true }, STEP)
+    assert g.w.get(0, 42, -3) == GATE_HEART && g.count(WAYHEART) == 0
+    g.tick_player(Input { place: true }, STEP)
+    assert g.p.naming == .Some((0, 42, -3))
+    g.p.pitch = 0.1
+    g.tick_player(Input { place: true, sink: true }, STEP)
+    assert g.w.get(0, 42, -3) == GATE_SOCKET && g.drops.len() == 1
+}
+
+test "a round trip through a gate, seen from both ends" {
+    let (s, cs, ids) = party(2)
+    let p = s.g.seats[0].p.body.p
+    let x = p.x.floor().to_i32()
+    let y = p.y.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    // Newcomers arrive side by side, so the other one steps away from where the veil will be.
+    let aside = s.g.open_ground(p.add(v3(9.0, 0.0, 9.0)), 6)
+    s.g.seats[1].p.body.p = aside
+    turns(mut s, mut cs, ids, 5, Input {})
+    assert s.command(ids[0], "gate $x $y $z eye").starts_with("ok")
+    assert walk_gate(mut s, mut cs, ids, 1)
+    let there = cs[0].g.p.body.p
+    assert realm_of(there.x.floor().to_i32()) == 1
+    assert (there.x - realm_x(1).to_f32() - p.x / 8.0).abs() < 32.0 && (there.z - p.z / 8.0).abs() < 32.0
+    assert gates_sound(s, cs[0])
+    assert s.g.portals.list.len() == 2 && s.g.portals.list[1].link == s.g.portals.list[0].id
+    assert cs[0].g.portals.list.len() == 2
+    // The other player saw them go and is still where they were.
+    assert realm_of(s.g.seats[1].p.body.p.x.floor().to_i32()) == 0 && s.g.seats[1].p.trip.is_none()
+    // Back into the veil: it leads home, to the same gate, and builds nothing.
+    assert walk_gate(mut s, mut cs, ids, 1)
+    let home = cs[0].g.p.body.p
+    assert realm_of(home.x.floor().to_i32()) == 0 && home.sub(p).len() < 6.0
+    assert gates_sound(s, cs[0]) && s.g.portals.list.len() == 2
+}
+
+test "a gate whose far side is walled in grows another, and never leaves anyone in rock" {
+    let (s, cs, ids) = party(1)
+    assert s.command(ids[0], "gate ~ ~ ~ needle").starts_with("ok")
+    let near = s.g.portals.list[0].at
+    assert walk_gate(mut s, mut cs, ids, 1)
+    let far = s.g.portals.list[1].at
+    assert s.command(ids[0], "tp ${near.x} ${near.y - 1} ${near.z + 3}") == "ok"
+    for _i in 0..300u32 { turns(mut s, mut cs, ids, 1, Input {}); cs[0].animate(STEP) }
+    for d in [-1i32, 1] { assert s.command(0, "fill ${far.x - 5} ${far.y - 7} ${far.z + d} ${far.x + 5} ${far.y + 3} ${far.z + d * 3} bonebrick").starts_with("ok") }
+    assert s.command(ids[0], "tp ${near.x} ${near.y - 1} ${near.z + 3}") == "ok"
+    assert walk_gate(mut s, mut cs, ids, 1)
+    assert realm_of(cs[0].g.p.body.p.x.floor().to_i32()) == 1
+    assert gates_sound(s, cs[0]) && s.g.portals.list.len() == 3
+    // Bricks somebody laid are still there.
+    assert s.g.w.get(far.x, far.y - 3, far.z + 1) == BONEBRICK
+}
+
+test "arrivals in deep liquid or solid rock get a dry room of their own" {
+    for what in ["ichor", "marrow"] {
+        let g = arena()
+        g.serving = true
+        g.p.body.p = v3(8.5, 41.0, 8.5)
+        for x in -3..=2i32 { let _ = g.exec("fill ${x * 16} 1 -48 ${x * 16 + 15} 100 47 $what") }
+        let (x, y, z) = g.find_room(8, 8, 2, 4, false)
+        g.clear_room(x, y, z, 2, 4, false)
+        assert g.stands(x, y, z)
+        for d in -2..=2i32 { for u in -2..=2i32 { for h in 0..=4i32 { assert g.clear_at(x + u, y + h, z + d) }; assert solid_at(g.w, g.r, x + u, y - 1, z + d) } }
+        // Nothing touching the room is liquid.
+        for u in -3..=3i32 { for h in -1..=4i32 { assert !g.wet_cell(x + u, y + h, z + 3) && !g.wet_cell(x + u, y + h, z - 3) } }
+    }
+}
+
+test "gates that share a name lead to each other in one realm, three in a ring" {
+    let (s, cs, ids) = party(1)
+    let p = s.g.seats[0].p.body.p
+    let x = p.x.floor().to_i32()
+    let y = p.y.floor().to_i32() + 30
+    let z = p.z.floor().to_i32()
+    for k in 0..3i32 { assert s.command(0, "gate ${x + k * 14} $y $z needle ${["Old Road", "old road", "OLD ROAD"][k.to_u64()]}").starts_with("ok") }
+    assert s.command(ids[0], "tp $x $y ${z + 2}") == "ok"
+    for k in 0..4i32 {
+        assert walk_gate(mut s, mut cs, ids, 1)
+        let q = s.g.seats[0].p.body.p
+        assert (q.x.floor().to_i32() - (x + (k + 1) % 3 * 14)).abs() <= 1 && q.y >= y.to_f32() - 0.1
+        // Straight on, not turned about.
+        assert q.z < z.to_f32() + 0.5
+    }
+    assert s.g.portals.list.len() == 3
+}
+
+test "a player names a gate they can reach and no other" {
+    let (s, cs, ids) = party(2)
+    let p = s.g.seats[1].p.body.p
+    let x = p.x.floor().to_i32()
+    let y = p.y.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    assert s.command(0, "gate $x $y ${z + 4} needle").starts_with("ok")
+    assert s.command(0, "gate ${x + 40} ${y + 20} $z needle").starts_with("ok")
+    for i in 0..2u64 { let g = s.g.portals.list[i].at; cs[1].naming = .Some((g.x, g.y, g.z)); cs[1].name_gate("  Marrow  Hall\n", "") }
+    turns(mut s, mut cs, ids, 4, Input {})
+    assert s.g.portals.list[0].name == "Marrow  Hall" && s.g.portals.list[1].name == ""
+    assert cs[0].g.portals.list[0].name == "Marrow  Hall"
+}
+
+test "things and creatures cross, and wait until somebody is near" {
+    let (s, cs, ids) = party(1)
+    assert s.command(ids[0], "gate ~6 ~ ~ eye").starts_with("ok")
+    let g = s.g.portals.list[0].at
+    s.g.drops.push(Drop { body: Body { p: v3(g.x.to_f32() + 0.5, g.y.to_f32() - 2.5, g.z.to_f32() + 0.5), half: 0.12, tall: 0.24 }, s: Stack { item: COAL, n: 7 } })
+    assert s.command(0, "spawn loper ${g.x} ${g.y - 3} ${g.z}").starts_with("ok")
+    for _i in 0..90u32 { s.step() }
+    assert s.g.drops.len() == 0 && s.g.mobs.len() == 0 && s.g.portals.passages.len() == 2
+    // A save in between keeps them.
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    assert t.g.portals.passages.len() == 2 && t.g.portals.list.len() == 2 && t.g.portals.list[0].link == t.g.portals.list[1].id && t.g.portals.list[1].open
+    assert walk_gate(mut s, mut cs, ids, 1)
+    turns(mut s, mut cs, ids, 5, Input {})
+    assert s.g.portals.passages.len() == 0 && s.g.mobs.len() == 1
+    assert s.g.count_coal() == 7
+}
+
+fn Game.count_coal(g: Game) -> u32 { let n: u32 = 0; for d in g.drops { if d.s.item == COAL { n += d.s.n } }; for q in g.seats { for b in q.p.bag { if b.item == COAL { n += b.n } } }; n }
+
+test "the edge of a realm turns back walkers and fliers, on both ends" {
+    let (s, cs, ids) = party(1)
+    s.g.seats[0].p.mode = .Creative
+    for (x, z, yaw) in [(EDGE - 12, 0i32, 1.5707964f32), (REALM_WIDTH - EDGE + 12, 40, -1.5707964), (100, EDGE - 12, 3.1415927)] {
+        s.g.seats[0].p.flying = true
+        assert s.command(ids[0], "tp $x 120 $z") == "ok"
+        assert through_gate(mut s, mut cs, ids)
+        // The land there may be solid this high up, so there is a tunnel to the very edge.
+        if realm_of(x) == 1 { for q in (x - 16)..=(x + 2) { for y in 119..124i32 { for w in (z - 1)..=(z + 1) { let _ = s.g.w.set(q, y, w, AIR) } } } }
+        for _i in 0..400u32 {
+            cs[0].g.p.yaw = yaw
+            turns(mut s, mut cs, ids, 1, Input { fwd: 1.0, sprint: true })
+            let p = s.g.seats[0].p.body.p
+            let (a, b) = edge_room(p.x, p.z)
+            assert a >= -0.01 && b >= -0.01
+        }
+        assert cs[0].g.p.body.p.sub(s.g.seats[0].p.body.p).len() < 0.3
+        let (a, b) = edge_room(cs[0].g.p.body.p.x, cs[0].g.p.body.p.z)
+        assert (if a < b { a } else { b }) < 6.0
+    }
+}
+
+test "the realm command goes to the matching place and back" {
+    let (s, cs, ids) = party(1)
+    assert s.command(ids[0], "tp 800 90 -1600") == "ok"
+    assert s.command(ids[0], "realm") == "ok surface; realms: surface underworld"
+    assert s.command(ids[0], "realm underworld").starts_with("ok")
+    assert through_gate(mut s, mut cs, ids)
+    let p = cs[0].g.p.body.p
+    assert (p.x - realm_x(1).to_f32() - 100.0).abs() < 24.0 && (p.z + 200.0).abs() < 24.0 && gates_sound(s, cs[0])
+    assert s.command(ids[0], "realm surface").starts_with("ok")
+    assert through_gate(mut s, mut cs, ids)
+    assert (cs[0].g.p.body.p.x - 800.0).abs() < 200.0 && gates_sound(s, cs[0])
+    assert s.command(ids[0], "realm nowhere").starts_with("error")
+    for (x, z) in [(EDGE, EDGE), (-EDGE, 5), (realm_x(1) + EDGE, -EDGE)] { let (a, b) = across(x, z, other_realm(realm_of(x))); assert !past_edge(a.to_f32(), b.to_f32()) && realm_of(a) != realm_of(x) }
+}
+
+test "a veil stays ready however long nobody uses it" {
+    let g = arena()
+    g.p.body.p = v3(8.5, 41.0, 8.5)
+    for v in [0.0f32, 0.6, -1.0] { g.p.veil = v; for i in 0..90u32 { g.tick_veil(STEP); if i > 40 { assert g.p.veil == 0.0 } } }
+}
+
+test "a vehicle turns back at the realm's edge with whoever drives it" {
+    let g = arena()
+    g.serving = true
+    let m = Motion { body: Body { p: v3(EDGE.to_f32() - 0.4, 60.0, 8.5), half: 0.6, tall: 1.0, v: v3(14.0, 0.0, 0.0) } }
+    for _i in 0..240u32 { fence(mut m.body); m.body.p = m.body.p.add(m.body.v.mul(STEP)); assert !past_edge(m.body.p.x - 0.6, m.body.p.z) }
+    assert m.body.v.x < 0.0 && m.body.p.x < EDGE.to_f32()
+}
+
+test "walking, running or flying straight at a gate of any form goes through it" {
+    for k in 0..arena().portals.forms.len() { for way in 0..3u32 {
+        let g = arena()
+        if way == 2 { g.p.mode = .Creative; g.p.flying = true }
+        let _ = g.raise_gate(0, 41, -6, false, k.to_u8(), "")
+        g.portals.list[0].server = .Some(.Direct(Address { host: "10.0.0.5", port: 9001 }))
+        g.p.body.p = v3(0.5, 41.01, -1.5)
+        g.p.yaw = 0.0
+        g.p.pitch = 0.0
+        for _i in 0..300u32 { g.tick_player(Input { fwd: 1.0, sprint: way > 0 }, STEP); if g.p.hail.is_some() { break } }
+        assert (if g.p.hail.is_some() { "" } else { "$k $way ${g.p.body.p.x} ${g.p.body.p.y} ${g.p.body.p.z} ${g.p.veil} ${g.portals.list[0].open}" }) == ""
+        // And on out of the far side, without it firing again.
+        g.p.hail = .None
+        for _i in 0..240u32 { g.tick_player(Input { fwd: 1.0 }, STEP) }
+        assert g.p.hail.is_none() && g.p.body.p.z < -6.5
+    } }
+}

@@ -1,0 +1,239 @@
+/// Gates that lead to other servers. A server can only offer: it names a host and a port, and the
+/// person decides. Nothing else about the far server crosses, and nothing they carry goes with them.
+namespace core
+
+/// Somewhere to connect to. `host` has passed `clean_host`.
+@derive(Eq) pub struct Address { pub host: str, pub port: u32 }
+
+pub fn Address.text(a: Address) -> str { if a.host.contains(":") { "[${a.host}]:${a.port}" } else { "${a.host}:${a.port}" } }
+
+/// Where a gate to another server leads: an address, or an invite code for a server without one.
+/// Anyone holding a code can connect with it, so it goes only to operators changing the gate and to
+/// a traveller standing in the veil. Everyone else gets it with the code left empty.
+@derive(Eq) pub enum Destination { Direct(Address), Code(str) }
+
+/// Room for an invite code. They run to about 140 characters, and to 1200 with a relay of their own.
+pub const CODE_MAX: u64 = 1200
+
+/// What an operator types to get this destination.
+pub fn Destination.text(d: Destination) -> str { match d { .Direct(a) => a.text(), .Code(c) => c.clone() } }
+/// What anyone may read.
+pub fn Destination.label(d: Destination) -> str { match d { .Direct(a) => a.text(), .Code(_) => "an invite code" } }
+pub fn Destination.hidden(d: Destination) -> Destination { match d { .Direct(a) => .Direct(a.clone()), .Code(_) => .Code("") } }
+
+/// Reads an address or an invite code. A gate takes just what joining takes: see farcode.blood.
+pub fn read_destination(raw: str) -> Option<Destination> {
+    if far_looks(raw) { return .Some(.Code(clean_code(raw)?)) }
+    .Some(.Direct(read_address(raw)?))
+}
+
+fn clean_code(s: str) -> Option<str> { .Some(far_code(s)?.text) }
+
+fn put_destination(mut b: Vec<u8>, d: Option<Destination>) {
+    match d {
+        .None => b.push(0),
+        .Some(.Direct(a)) => { b.push(1); put_s(mut b, a.host); b.push_u16_le(a.port.to_u16()) },
+        .Some(.Code(c)) => { b.push(2); put_s(mut b, c) },
+    }
+}
+
+/// The outer `.None` is a broken frame; the inner one is no destination, or one that isn't sound.
+fn get_destination(mut r: std.bytes.Reader) -> Option<Option<Destination>> {
+    let k = r.u8()?
+    if k == 0 { return .Some(.None) }
+    let s = get_s(mut r)?
+    if k == 2 { return .Some(if s.len() == 0 { .Some(.Code("")) } else if clean_code(s) is .Some(c) { .Some(.Code(c)) } else { .None }) }
+    if k != 1 { return .None }
+    let port = r.u16_le()?.to_u32()
+    if port == 0 { return .Some(.None) }
+    .Some(if clean_host(s) is .Some(host) { .Some(.Direct(Address { host, port })) } else { .None })
+}
+
+/// A server's offer to a player standing in a veil.
+pub struct Offer { pub name: str, pub to: Destination, pub at: V3 }
+
+/// Reads HOST, HOST:PORT or [IPV6]:PORT. `.None` for anything that is not plainly an address: no
+/// spaces, schemes, paths, user names or odd letters.
+pub fn read_address(raw: str) -> Option<Address> {
+    let s = std.text.ascii_lower_str(raw.trim())
+    if s.len() == 0 || s.len() > 262 { return .None }
+    let host = s.clone()
+    let port = ""
+    let has_port = false
+    if s.starts_with("[") {
+        let k = (try s.find("]")).ok()?
+        host = s[1..k].clone()
+        if !host.contains(":") { return .None }
+        if k + 1 < s.len() { if s.byte(k + 1) != ':' { return .None }; port = s[k + 2..s.len()].clone(); has_port = true }
+    } else if (try s.find(":")).ok() is .Some(k) {
+        // A second colon without brackets could be either; ask for brackets.
+        host = s[0..k].clone()
+        port = s[k + 1..s.len()].clone()
+        has_port = true
+    }
+    let n: u32 = PORT
+    if has_port { n = read_port(port)? }
+    .Some(Address { host: clean_host(host)?, port: n })
+}
+
+pub fn read_port(s: str) -> Option<u32> {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 5 { return .None }
+    let n: u32 = 0
+    for c in b { if c < '0' || c > '9' { return .None }; n = n * 10 + (c - '0').to_u32() }
+    if n == 0 || n > 65535 { .None } else { .Some(n) }
+}
+
+/// A host name, an IPv4 address in four plain numbers, or an IPv6 address, and nothing else.
+fn clean_host(h: str) -> Option<str> {
+    let b: [u8] = h
+    if b.len() == 0 || b.len() > 253 { return .None }
+    if h.contains(":") {
+        if b.len() < 2 || b.len() > 45 { return .None }
+        for c in b { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == ':' || c == '.') { return .None } }
+        return .Some(h.clone())
+    }
+    let parts = h.split(".")
+    let digits = true
+    for p in parts {
+        let q: [u8] = p
+        if q.len() == 0 || q.len() > 63 || q[0] == '-' || q[q.len() - 1] == '-' { return .None }
+        for c in q { if c >= '0' && c <= '9' { continue }; digits = false; if !((c >= 'a' && c <= 'z') || c == '-') { return .None } }
+    }
+    // Resolvers read "0x7f.1" or "2130706433" as addresses too. A person reading the prompt would not.
+    let last: [u8] = parts[parts.len() - 1]
+    if last[0] >= '0' && last[0] <= '9' {
+        if !digits || parts.len() != 4 { return .None }
+        for p in parts { let q: [u8] = p; if q.len() > 3 || (q.len() > 1 && q[0] == '0') || (read_port("1$p") ?? 9999) > 1255 && q.len() == 3 { return .None } }
+    }
+    .Some(h.clone())
+}
+
+/// Two ways of writing this computer are the same place.
+pub fn near_here(h: str) -> bool { h == "localhost" || h == "127.0.0.1" || h == "::1" }
+
+/// Whether an address belongs to this computer or the network it is on, so no stranger's server is there.
+pub fn on_own_net(h: str) -> bool {
+    if near_here(h) || h.ends_with(".local") { return true }
+    if h.contains(":") { return h.starts_with("fc") || h.starts_with("fd") || h.starts_with("fe8") || h.starts_with("fe9") || h.starts_with("fea") || h.starts_with("feb") || (h.starts_with("::ffff:") && on_own_net(h[7..h.len()])) }
+    let q = h.split(".")
+    if q.len() != 4 { return false }
+    let a = std.num.parse_u64(q[0]) ?? 0
+    let b = std.num.parse_u64(q[1]) ?? 0
+    a == 10 || a == 127 || (a == 192 && b == 168) || (a == 172 && b >= 16 && b < 32) || (a == 169 && b == 254) || (a == 100 && b >= 64 && b < 128)
+}
+fn same_place(a: Address, b: Address) -> bool {
+    a.port == b.port && (a.host == b.host || (near_here(a.host) && near_here(b.host)))
+}
+
+// ---- where a traveller came from ----
+
+/// One place, one text: names for this computer count as the same.
+fn Destination.plain(d: Destination) -> str { match d { .Direct(a) => if near_here(a.host) { "127.0.0.1:${a.port}" } else { a.text() }, .Code(c) => c.clone() } }
+
+pub fn Destination.same(a: Destination, b: Destination) -> bool { a.plain() == b.plain() }
+
+/// Proof of knowing an invite code, good for one connection. Only codes are sent like this: they are
+/// too long to guess, where an address could be found again from its hash in seconds.
+fn trace_of(nonce: [u8], code: str) -> [u8; 32] { let m: Vec<u8> = []; m.push_str("bloodcraft came from"); m.push_bytes(nonce); m.push_str(code); std.crypto.sha256(m) }
+
+/// A name for a destination in files on this machine, so no invite code is ever written down.
+pub fn Destination.print(d: Destination) -> str { let m: Vec<u8> = []; m.push_str("bloodcraft gate"); m.push_str(d.plain()); hex_of(std.crypto.sha256(m)) }
+
+/// The same for a world on this machine, by its save file.
+pub fn home_print(path: str) -> str { let m: Vec<u8> = []; m.push_str("bloodcraft home"); m.push_str(path); hex_of(std.crypto.sha256(m)) }
+
+/// Seconds after joining in which a player can still say which gate they came out of.
+const TRAIL_SECS: f32 = 10.0
+/// Most gates one claim is compared with.
+const MOST_TRACES: u32 = 48
+
+/// Sets where we are coming from, as others would reach it. Call it after `hello`. None of it is
+/// sent: the server lists its gates, and we answer with the one that leads back, if any does.
+pub fn Client.came_from(mut c: Client, from: Vec<Destination>) { c.me.from = [d.clone() for d in from] }
+
+/// Says which of the gates just listed leads back where we came from, the nearest to us, once.
+fn Client.put_trail(mut c: Client) {
+    let from = std.mem.take(mut c.me.from)
+    let best: Option<GateSpot> = .None
+    let near: f32 = 1.0e18
+    for q in c.g.portals.list {
+        if !(q.server is .Some(.Direct(_))) { continue }
+        let far = c.g.p.body.p.sub(v3(q.at.x.to_f32(), q.at.y.to_f32(), q.at.z.to_f32())).len()
+        if far < near && from.any({ d => q.server is .Some(e) && d.same(e) }) { near = far; best = .Some(q.at) }
+    }
+    if best is .Some(a) {
+        let at = begin(mut c.out, CAME)
+        c.out.push(0)
+        put_i(mut c.out, a.x)
+        put_i(mut c.out, a.y)
+        put_i(mut c.out, a.z)
+        end(mut c.out, at)
+        return
+    }
+    // Where a gate has a code, all we are told is that it has one.
+    for d in from { if d is .Code(k) && c.g.portals.list.any({ q => q.server is .Some(.Code(_)) }) {
+        let at = begin(mut c.out, CAME)
+        c.out.push(1)
+        c.out.push_bytes(trace_of(c.greeting.nonce, k))
+        end(mut c.out, at)
+        return
+    } }
+    // No gate here leads back, so there is no answer to wait for.
+    c.porch_known = true
+}
+
+/// The gate to another server someone says they came by, if it is one.
+fn Server.claimed_gate(s: Server, i: u64, mut r: std.bytes.Reader) -> Option<Option<u64>> {
+    let gate: Option<u64> = .None
+    if r.u8()? == 0 {
+        let x = get_i(mut r)?
+        let y = get_i(mut r)?
+        let z = get_i(mut r)?
+        gate = s.g.gate_at(x, y, z)
+    } else {
+        let said: Vec<u8> = []
+        said.push_bytes(r.take(32)?)
+        let n: u32 = 0
+        for k in 0..s.g.portals.list.len() {
+            let .Some(.Code(code)) = s.g.portals.list[k].server else { continue }
+            if n == MOST_TRACES { break }
+            n += 1
+            if std.crypto.ct_eq(said, trace_of(s.peers[i].salted, code)) { gate = .Some(k); break }
+        }
+    }
+    if gate is .Some(k) { if !s.g.portals.list[k].open || s.g.portals.list[k].server.is_none() { gate = .None } }
+    .Some(gate)
+}
+
+/// A claim nobody can check, so all it does is choose among this world's own gates to other
+/// servers, once, just after joining.
+fn Server.take_trail(mut s: Server, i: u64, mut r: std.bytes.Reader) -> Option<()> {
+    if !s.peers[i].joined || s.peers[i].trailed { return .None }
+    s.peers[i].trailed = true
+    let gate = s.claimed_gate(i, mut r)?
+    if s.peers[i].stay > TRAIL_SECS { return .Some(()) }
+    let .Some(k) = gate else { return .Some(()) }
+    let id = s.g.portals.list[k].id
+    let label = s.g.portals.list[k].name.clone()
+    if s.g.usable(id, 1) is .Some((_, at, yaw)) {
+        s.g.sit(s.seat(s.peers[i].id))
+        s.g.come_out(at, yaw, label)
+        s.g.sit(-1)
+    }
+    .Some(())
+}
+
+/// Whoever left while standing in a veil is standing in it still, and must step out before it fires.
+fn Server.settle_veil(mut s: Server, mut p: Player) {
+    let _ = s.g.w.stream(s.g.r, p.body.p, 1, 9)
+    p.veil = if s.g.in_veil(p.body.p, p.body.tall).is_some() { -1.0 } else { 0.0 }
+}
+
+/// How many of an item everyone here carries, by name.
+pub fn Game.count_all(g: Game, name: str) -> u32 {
+    let .Some(it) = g.r.find_item(name) else { return 0 }
+    let n: u32 = 0
+    for q in g.seats { for b in q.p.bag { if b.item == it { n += b.n } } }
+    n
+}

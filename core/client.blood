@@ -104,6 +104,28 @@ pub struct Client {
     pub closet: Closet = Closet {}
     /// What everyone was last seen doing. See deeds.blood.
     deeds: Vec<(u32, u32)> = []
+    /// Seconds since setting off somewhere far, or below zero when not travelling. See gate_wire.blood.
+    pub trip_t: f32 = -1.0
+    pub trip_to: str = ""
+    /// Whether the land around the player is on the screen, not only in memory.
+    pub seen_land: bool = true
+    /// The far side of a gate nearby, whose land is held as well, and for how much longer. See crossing.blood.
+    pub beyond: Option<V3> = .None
+    beyond_t: f32 = 0.0
+    /// Only looking in so far, whether the server has said where we would come out, and that. See peek.blood.
+    pub looking: bool = false
+    /// Whether the server has said where we are, which it does only once we are really there.
+    pub answered: bool = false
+    pub porch_known: bool = false
+    pub porch: Option<Porch> = .None
+    /// The gate whose name the server asked for, and what it is called now.
+    pub naming: Option<(i32, i32, i32)> = .None
+    pub naming_was: str = ""
+    pub naming_server: Option<Destination> = .None
+    /// Whether we may say where that gate leads.
+    pub naming_op: bool = false
+    /// Another server a gate leads to, for the person to decide about. See voyage.blood.
+    pub offer: Option<Offer> = .None
 }
 
 pub fn Client.new() -> Client {
@@ -125,10 +147,12 @@ pub fn Client.ask(mut c: Client, line: str) -> u32 {
 }
 
 /// Applies one step of controls here at once and sends it on.
-pub fn Client.step(mut c: Client, input: Input) {
-    if !c.joined { return }
+pub fn Client.step(mut c: Client, controls: Input) {
+    if !c.joined || c.looking { return }
+    // Nobody walks blind: controls wait until the land around a new place is here.
+    let input = if c.travelling() { Input {} } else { controls }
     c.seq += 1
-    let s = Step { seq: c.seq, input, yaw: c.g.p.yaw, pitch: c.g.p.pitch, held: c.g.p.held.to_u8(), seen: c.aimed_at() }
+    let s = Step { seq: c.seq, input, yaw: c.g.p.yaw, pitch: c.g.p.pitch, held: c.g.p.held.to_u8(), seen: c.aimed_at(), turns: c.g.p.turns, smooth: c.g.portals.smooth }
     put_step(mut c.out, s)
     let base = c.base()
     let rode = c.g.p.perch.on
@@ -136,8 +160,11 @@ pub fn Client.step(mut c: Client, input: Input) {
     if c.driven() is .Some(i) { c.wake.before = c.g.fleet.list[i].m.body.p; c.wake.yaw = c.g.fleet.list[i].m.yaw }
     c.send_asks()
     let dodge = c.g.p.fight.dodge
+    let gone = c.g.p.passes
+    let was = c.g.p.body.p
     c.predict(s)
     c.act_early(s, dodge)
+    if c.g.p.passes != gone { c.before = c.g.p.sill; c.slip = V3 {}; c.beyond = .Some(was); c.beyond_t = LINGER; if !c.g.land_here(c.g.p.body.p, 1) { c.trip_to = ""; c.set_off() } }
     if c.g.p.perch.on != rode { c.before = c.before.add(base).sub(c.base()) }
     c.guess_hands(s)
     if c.driven() is .Some(i) { if c.g.fleet.craft_of(i).drive is .Skiff | .Cart && c.g.fleet.list[i].train == 0 { c.g.p.yaw += c.g.fleet.list[i].m.yaw - c.wake.yaw } }
@@ -148,11 +175,15 @@ pub fn Client.step(mut c: Client, input: Input) {
 fn Client.predict(mut c: Client, s: Step) {
     let yaw = c.g.p.yaw
     let pitch = c.g.p.pitch
-    c.g.p.yaw = s.yaw
+    let turns = c.g.p.turns.to_i32()
+    c.g.p.yaw = s.yaw + yaw_of(turns - s.turns.to_i32())
     c.g.p.pitch = s.pitch
     if s.input.lift && c.g.may_fly() { c.g.p.flying = !c.g.p.flying }
+    let smooth = c.g.portals.smooth
+    c.g.portals.smooth = s.smooth
     c.g.move_player(s.input, STEP)
-    c.g.p.yaw = yaw
+    c.g.portals.smooth = smooth
+    c.g.p.yaw = yaw + yaw_of(c.g.p.turns.to_i32() - turns)
     c.g.p.pitch = pitch
 }
 
@@ -175,11 +206,17 @@ pub const ANSWERED: f32 = 1000000000.0
 
 /// Asks for missing chunks, nearest first, until `most` questions are waiting for an answer.
 pub fn Client.seek(mut c: Client, radius: i32, most: u32) {
-    if !c.joined { return }
-    let px = c.g.p.body.p.x.floor().to_i32() >> 4
-    let pz = c.g.p.body.p.z.floor().to_i32() >> 4
+    // While looking in, the land that matters is around a gate the server hasn't named yet.
+    if !c.joined || (c.looking && !c.porch_known) { return }
     let open: u32 = 0
     for k in 0..c.asked.len() { if (c.clock - c.asked.values_view()[k]).abs() < 5.0 { open += 1 } }
+    c.seek_at(c.g.p.body.p, radius, most, mut open)
+    if c.beyond is .Some(p) { c.seek_at(p, if radius < BEYOND_RING { radius } else { BEYOND_RING }, most, mut open) }
+}
+
+fn Client.seek_at(mut c: Client, p: V3, radius: i32, most: u32, mut open: u32) {
+    let px = p.x.floor().to_i32() >> 4
+    let pz = p.z.floor().to_i32() >> 4
     for q in 0..=radius { for dz in -q..=q { for dx in -q..=q {
         if (dx.abs() != q && dz.abs() != q) || dx * dx + dz * dz > radius * radius + 2 { continue }
         let x = px + dx
@@ -346,6 +383,12 @@ fn Client.take_frame(mut c: Client, kind: u8, mut r: std.bytes.Reader) -> Option
         MARKS => return c.take_marks(mut r)
         DOTS => return c.take_dots(mut r)
         JOURNAL => return c.take_journal(mut r)
+        GATES => return c.take_gates(mut r)
+        TRIP => return c.take_trip(mut r)
+        NAMING => return c.take_naming(mut r)
+        OFFER => return c.take_offer(mut r)
+        LEADS => return c.take_ways(mut r)
+        PORCH => return c.take_porch(mut r)
         RULES => return c.g.get_rules(mut r)
         SKY => return c.g.sky.get(mut r)
         LOOKS => return c.take_looks(mut r)
@@ -378,6 +421,7 @@ fn Client.take_frame(mut c: Client, kind: u8, mut r: std.bytes.Reader) -> Option
 
 fn Client.take_me(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
     let ack = r.u32_le()?
+    c.answered = true
     let acts = r.u16_le()?.to_u32()
     c.look_on()
     c.beat = r.u16_le()?
@@ -396,6 +440,10 @@ fn Client.take_me(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
     c.role = rank_of((k >> 4) & 3)
     c.op = c.role != .Guest
     c.g.p.sat = k & 64 != 0
+    // A gate may have turned them round there and not here, or the other way about.
+    let turns = r.u8()?.to_u32() & 3
+    c.g.p.yaw += yaw_of(turns.to_i32() - c.g.p.turns.to_i32())
+    c.g.p.turns = turns
     c.g.p.foot = get_stride(mut r)?
     c.take_ride(mut r)?
     c.g.p.body.tall = if c.g.p.foot.low { TALL_LOW } else { TALL }
@@ -417,7 +465,11 @@ fn Client.take_me(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
     c.settle_guesses(ack, acts)
     c.steps.retain { s => s.seq > ack }
     let todo = c.steps.clone()
+    // Going through a gate again in a replay isn't going through again.
+    let passes = c.g.p.passes
     for s in todo { c.predict(s) }
+    c.g.p.passes = passes
     c.settle_ride(was, rode, drove)
+    c.noticed_leap(was.sub(c.g.p.body.p).len())
     .Some(())
 }

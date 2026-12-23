@@ -21,6 +21,9 @@ for f in sorted(glob.glob("game/*.blood")):
                 used[str(i + 1)].append(f"{f}:{n}")
 # Those a player can change are rows of BINDS, by the key they start on.
 binds = {m[1]: int(m[2]) for m in re.finditer(r'\("(\w+)", "[^"]*", (\d+)\)', open("game/prefs.blood").read())}
+code = "\n".join(l.split("//")[0] for f in glob.glob("game/*.blood") for l in open(f))
+bad += [f"`{NAMES.get(k, k)}` ({name}) can be set in Settings but nothing reads it" for name, k in binds.items()
+        if NAMES.get(k, str(k)) not in used and not re.search(rf'\b(?:hit|held|key)\((?:\w+, )?"{name}"', code)]
 for name, k in binds.items():
     used[NAMES.get(k, str(k))].append(f"BINDS {name}")
 text = open("docs/CONTROLS.md").read()

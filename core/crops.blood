@@ -13,7 +13,7 @@
 /// A plugin does the same with `defcrop NAME way=row like=sinewheat ...`, which clients replay like any
 /// other definition, so players without the plugin see it grow. `exec_defcrop` below lists the options.
 ///
-/// THE FOUR WAYS
+/// THE WAYS
 ///   Row    in a furrow. With `tall: 2` or more it stands several blocks high from stage `rise` on, and
 ///          is one plant: pick or break any part of it.
 ///   Climb  sown at the foot of a pole that stands in a furrow. It climbs pole by pole up to `tall`, and
@@ -21,11 +21,14 @@
 ///   Bush   in a furrow or any soil. Picking takes it back to stage `keeps`, never to the start.
 ///   Pool   on the surface of still liquid one block deep, over solid ground. Its stem shows below.
 ///
+///   Tree   a pit in any soil, then a sapling, then a small tree whose fruit is the crop. See orchard.blood.
+///   Hang   from the underside of a roof of rock.
+///
 /// THE CELL: ten bits of block id, then stage (3 bits), wild (1), and how far up the plant it is (2).
 /// Pictures lie one after another from the block's first texture: `Breed.picture` turns a cell into one.
 namespace core
 
-@derive(Copy, Eq) pub enum CropWay { Row, Climb, Bush, Pool }
+@derive(Copy, Eq) pub enum CropWay { Row, Climb, Bush, Pool, Tree, Hang }
 /// Where wild ones stand: on open ground, on shallow liquid, on the floors of caves, or nowhere.
 @derive(Copy, Eq) pub enum Wild { Ground, Water, Cave, Nowhere }
 
@@ -66,6 +69,12 @@ namespace core
     /// Liquids a Pool crop stands in. All 0 is any.
     pub sea: [u32; 3] = [0, 0, 0]
     pub glow: u8 = 0
+    /// The leaf a Tree's fruit hangs under, or one more block a Bush can stand on.
+    pub bed: u32 = 0
+    /// A Pool crop with a leaf lying flat on the liquid.
+    pub pad: bool = false
+    /// Something its last stage waits for. See orchard.blood.
+    pub quirk: Quirk = .None
     /// Textures set aside for it.
     room: u32 = 0
 }
@@ -85,6 +94,8 @@ pub const CROP_FORM: u32 = 1000
 pub const CROP_EXTRA: u32 = 8
 /// And this one is its yield as an item. See `Registry.produce`.
 pub const CROP_ITEM: u32 = 24
+/// Set, with the stage, for the leaf that floats.
+pub const CROP_PAD: u32 = 16
 /// The first eight crops, which others may look like, come after everyone else's looks.
 pub const FIRST_LOOKS: u32 = 200
 /// The bare pole is look 0.
@@ -98,7 +109,8 @@ pub const POLE: u32 = CROP_BLOCKS
 pub fn Breed.ripe(q: Breed) -> u32 { q.stages - 1 }
 fn Breed.grows_up(q: Breed) -> bool { q.tall > 1 && !(q.way is .Climb) }
 fn Breed.has_extra(q: Breed) -> bool { q.way is .Climb | .Pool }
-fn Breed.pictures(q: Breed) -> u32 { q.stages + (if q.grows_up() { (q.tall - 1) * (q.stages - q.rise) } else { 0 }) + (if q.has_extra() { 1 } else { 0 }) }
+fn Breed.stands(q: Breed) -> bool { !(q.way is .Tree | .Hang) }
+fn Breed.pictures(q: Breed) -> u32 { q.stages + (if q.grows_up() { (q.tall - 1) * (q.stages - q.rise) } else { 0 }) + (if q.has_extra() { 1 } else { 0 }) + (if q.pad { q.stages } else { 0 }) }
 /// Which of its pictures a cell shows, counted from the first. Never more than it has.
 pub fn Breed.picture(q: Breed, s: Sprout) -> u32 {
     if s.wild && q.way is .Climb { return q.pictures() - 1 }
@@ -112,6 +124,7 @@ fn Breed.poses(q: Breed) -> Vec<u32> {
     let out: Vec<u32> = [s for s in 0..q.stages]
     if q.grows_up() { for up in 1..q.tall { for s in q.rise..q.stages { out.push(s | (up << 4)) } } }
     if q.has_extra() { out.push(CROP_EXTRA) }
+    if q.pad { for s in 0..q.stages { out.push(CROP_PAD | s) } }
     out
 }
 
@@ -137,7 +150,7 @@ pub fn Registry.breed(mut r: Registry, name: str, made: Breed, home: str) -> Opt
         first = r.blocks[old.block.to_u64()].side
     }
     if was.is_none() || q.room < poses.len().to_u32() {
-        if r.texs.len() + poses.len() > 1000 || (was.is_none() && r.blocks.len() >= 960) { return .None }
+        if r.texs.len() + poses.len() > PIC_OWN || (was.is_none() && r.blocks.len() >= BLOCK_MOST) { return .None }
         first = r.texs.len().to_u32()
         q.room = poses.len().to_u32()
         for _p in poses { let _ = r.tex(.Farm, q.leaf, q.fruit, "", false) }
@@ -220,7 +233,7 @@ fn home_words(home: u64) -> str {
     for k in 0..4u32 { if home >> k & 1 == 1 { out.push(HOME_WORDS[k.to_u64()].clone()) } }
     for k in 0..BIOME_COUNT { if home >> (4 + k).to_u32() & 1 == 1 { out.push(BIOME_NAMES[k].clone()) } }
     for k in 1..16u32 { if home >> (48 + k) & 1 == 1 { out.push(if k == 1 { "the underworld" } else { "realm $k" }) } }
-    std.text.join(out, " and ")
+    std.text.join(out, ", ")
 }
 
 // ---- growing
@@ -232,7 +245,9 @@ fn Game.crop_holds(g: Game, q: Breed, up: u32, x: i32, y: i32, z: i32) -> bool {
     let b = below & ID
     match q.way {
         .Row | .Climb => is_furrow(b),
-        .Bush => is_furrow(b) || g.r.is_soil(b),
+        .Bush => is_furrow(b) || g.r.is_soil(b) || (q.bed != 0 && b == q.bed),
+        .Tree => g.w.get(x, y + 1, z) == q.bed,
+        .Hang => { let up = g.r.blocks[g.w.get(x, y + 1, z).to_u64()]; up.shape is .Cube && up.opaque },
         .Pool => q.stands_in(g.r, below) && g.r.blocks[g.w.get(x, y - 2, z).to_u64()].shape is .Cube,
     }
 }
@@ -259,7 +274,7 @@ pub fn Game.crop_wants(g: Game, q: Breed, x: i32, y: i32, z: i32) -> str {
 /// Chance for it to move on a stage when it is seen, before asking about light and thirst. `y` is its foot.
 fn Game.breed_pace(g: Game, q: Breed, x: i32, y: i32, z: i32) -> f32 {
     let soil = g.w.get(x, y - 1, z)
-    let ground: f32 = if q.way is .Pool { 1.0 } else if soil == RICH_FURROW { 1.7 } else if soil == WET_FURROW { if q.arid { 0.5 } else { 1.0 } } else if soil == FURROW { if q.arid { 1.0 } else { 0.4 } } else if g.liquid_near(x, y - 1, z, 4) { 0.8 } else { 0.5 }
+    let ground: f32 = if q.way is .Pool | .Tree | .Hang { 1.0 } else if q.bed != 0 && soil == q.bed { 1.0 } else if soil == RICH_FURROW { 1.7 } else if soil == WET_FURROW { if q.arid { 0.5 } else { 1.0 } } else if soil == FURROW { if q.arid { 1.0 } else { 0.4 } } else if g.liquid_near(x, y - 1, z, 4) { 0.8 } else { 0.5 }
     let here = land_bits(g.w.seed, x, z)
     let clime: f32 = if here & q.home != 0 { 1.3 } else if here & 8 != 0 { 0.5 } else if here & 4 != 0 && q.thirsty { 0.7 } else { 1.0 }
     q.pace * ground * clime * g.grow_rate(x, y, z)
@@ -273,10 +288,12 @@ fn Game.crop_tick(mut g: Game, x: i32, y: i32, z: i32, b: u32) -> bool {
     if !g.crop_holds(q, s.up, x, y, z) { let _ = g.w.set(x, y, z, if q.way is .Climb { POLE } else { AIR }); return true }
     if s.up > 0 && !(q.way is .Climb) { return true }
     let foot = y - s.up.to_i32()
+    // By day an open bell shuts again.
+    if q.quirk is .Night && s.stage == q.ripe() { if !g.dark_out(x) { g.set_stage(q, x, foot, z, 0, s.stage - 1) }; return true }
     let climbs = q.way is .Climb && s.stage + 2 >= q.stages && s.up + 1 < q.tall && s.up + 1 < TALLEST && g.w.get(x, y + 1, z) == POLE
     if s.stage >= q.ripe() && !climbs { return true }
     // The dice come first: looking for light is the costly part, and most looks come to nothing.
-    if g.rounds.rng.f() >= g.breed_pace(q, x, foot, z) || g.crop_wants(q, x, foot, z).len() > 0 { return true }
+    if g.rounds.rng.f() >= g.breed_pace(q, x, foot, z) || g.waits_for(q, s.stage, x, foot, z).len() > 0 { return true }
     if climbs { let _ = g.w.set(x, y + 1, z, crop_cell(b, 0, s.up + 1)) }
     if s.stage < q.ripe() { g.set_stage(q, x, y, z, s.up, s.stage + 1) }
     true
@@ -304,6 +321,8 @@ fn Game.use_crop(mut g: Game, t: Hit) -> bool {
         let s = sprout_of(g.w.cell(t.x, t.y, t.z))
         if h.n > 0 && h.item == POLE && q.way is .Climb { return g.raise_pole(t) }
         if s.wild { return false }
+        if g.use_quirk(q, s, t) { return true }
+        s = sprout_of(g.w.cell(t.x, t.y, t.z))
         let y = if q.way is .Climb { t.y } else { t.y - s.up.to_i32() }
         if s.stage < q.ripe() {
             if h.n == 0 || h.item != MARROWMEAL { return false }
@@ -313,7 +332,7 @@ fn Game.use_crop(mut g: Game, t: Hit) -> bool {
             return true
         }
         g.act_out(DEED_USE)
-        if q.keeps < 0 { g.break_block(t.x, y, t.z, 0, true); return true }
+        if q.keeps < 0 { g.break_block(t.x, y, t.z, 0, true); g.note(1, 0.5); return true }
         g.set_stage(q, t.x, y, t.z, if q.way is .Climb { s.up } else { 0 }, q.keeps.to_u32())
         g.pay_crop(q, t.x, t.y, t.z, y - (if q.way is .Climb { s.up.to_i32() } else { 0 }), false)
         g.sound_at("break_leaves", v3(t.x.to_f32() + 0.5, y.to_f32() + 0.5, t.z.to_f32() + 0.5), 0.8, 1.1)
@@ -352,11 +371,13 @@ fn Game.sow(mut g: Game, q: Breed, t: Hit, b: u32) -> bool {
             x = lx; foot = ly + 1; z = lz
             if g.w.get(x, foot, z) != AIR || !g.crop_holds(q, 0, x, foot, z) { why = "This one stands in still liquid, one block deep." }
         }
+        .Tree => { if (!is_furrow(b) && !g.r.is_soil(b)) || g.w.get(x, foot, z) != AIR { why = "A pit needs open soil, with room above it for a tree." } }
+        .Hang => { foot = y - 1; if t.ny != -1 || foot < 1 || g.w.get(x, foot, z) != AIR || !g.crop_holds(q, 0, x, foot, z) { why = "This one hangs. Press it to the underside of a roof of stone." } }
         .Row => { if !is_furrow(b) { why = "Seeds need open ground. Turn it with a tiller first." } else if g.w.get(x, foot, z) != AIR { return false } }
-        .Bush => { if !is_furrow(b) && !g.r.is_soil(b) { why = "This needs earth to stand in." } else if g.w.get(x, foot, z) != AIR { return false } }
+        .Bush => { if !is_furrow(b) && !g.r.is_soil(b) && !(q.bed != 0 && b == q.bed) { why = if q.bed != 0 { "This needs earth to stand in, or ${label_of(g.r.blocks[q.bed.to_u64()].name)}." } else { "This needs earth to stand in." } } else if g.w.get(x, foot, z) != AIR { return false } }
     }
     if why.len() > 0 { return g.balk(why) }
-    let _ = g.w.set(x, foot, z, crop_cell(q.block, 0, 0))
+    if q.way is .Tree { if !g.sow_tree(q, x, foot, z) { return false } } else { let _ = g.w.set(x, foot, z, crop_cell(q.block, 0, 0)) }
     g.spend(Hit { x, y: foot - 1, z, ..t }, 0x5b3a3c)
     let who = g.actor()
     g.events.push("place ${g.r.breed_name(q.block)} $x $foot $z $who")
@@ -377,7 +398,7 @@ fn Game.pay_crop(mut g: Game, q: Breed, x: i32, y: i32, z: i32, foot: i32, whole
     let who = g.actor()
     g.events.push("harvest ${g.r.breed_name(q.block)} $x $y $z $who")
     let at = v3(x.to_f32() + 0.5, y.to_f32() + 0.4, z.to_f32() + 0.5)
-    let rich = g.w.get(x, foot - 1, z) == RICH_FURROW
+    let rich = q.stands() && g.w.get(x, foot - 1, z) == RICH_FURROW
     g.toss(at, Stack { item: q.gives, n: 1 + g.rounds.rng.next() % q.most + (if rich { 1 } else { 0 }) })
     // A root that is its own seed has been counted.
     let seeds = if q.seed == q.gives { if whole { 1 } else { 0u32 } } else { (if whole { 1 } else { 0u32 }) + g.rounds.rng.next() % 2 }
@@ -404,6 +425,8 @@ fn Game.reap_crop(mut g: Game, cell: u32, x: i32, y: i32, z: i32) -> bool {
         if s.stage >= q.ripe() { g.pay_crop(q, x, y, z, y - s.up.to_i32(), s.up == 0) } else if s.up == 0 { g.toss(at, Stack { item: q.seed, n: 1 }) }
         return true
     }
+    // Fruit knocked off a tree before its time is no pit, or a tree would be worth more broken than grown.
+    if q.way is .Tree { if s.stage >= q.ripe() { g.pay_crop(q, x, y, z, y, false) }; return true }
     // The foot answers for the whole plant.
     if s.up > 0 { return true }
     if s.stage >= q.ripe() { g.pay_crop(q, x, y, z, y, true) } else { g.toss(at, Stack { item: q.seed, n: 1 }) }
@@ -412,6 +435,7 @@ fn Game.reap_crop(mut g: Game, cell: u32, x: i32, y: i32, z: i32) -> bool {
 
 /// After any part of a plant of several blocks was broken, the rest goes with it.
 fn Game.crop_broken(mut g: Game, cell: u32, x: i32, y: i32, z: i32, drop: bool) {
+    if g.r.hung(g.w.get(x, y - 1, z)) { g.break_block(x, y - 1, z, 0, drop) }
     let .Some(q) = g.r.breed_of(cell & ID) else { return }
     let s = sprout_of(cell)
     if s.up == 0 || q.way is .Climb && !s.wild { return }
@@ -429,7 +453,7 @@ fn Registry.wild_crops(r: Registry, mut c: [u32], seed: u32, cx: i32, cz: i32) {
     for w in 0..3u64 {
         let kind = kinds[w]
         let h = hash3(seed ^ 0x5eed5, cx, w.to_i32() + 7, cz)
-        if h % (if kind is .Ground { 6 } else { 4 }) != 0 { continue }
+        if h % 4 != 0 { continue }
         let mx = 3 + ((h >> 8) % 10).to_i32()
         let mz = 3 + ((h >> 12) % 10).to_i32()
         let here = land_bits(seed, cx * 16 + mx, cz * 16 + mz)
@@ -440,11 +464,23 @@ fn Registry.wild_crops(r: Registry, mut c: [u32], seed: u32, cx: i32, cz: i32) {
         for q in r.breeds {
             if q.wild != kind || q.home & here == 0 { continue }
             if pick > 0 { pick -= 1; continue }
+            if q.way is .Tree {
+                let bare = Breed { way: .Bush, ..q }
+                let x = if mx > 12 { 12 } else { mx }
+                let z = if mz > 12 { 12 } else { mz }
+                if r.wild_spot(c, bare, x, CH - 2, z) is .Some(y) { wild_orchard(mut c, q, x, y, z, cx, cz, hash3(h, 9, 1, 0)) }
+                break
+            }
+            // Down here most places are rock, so a patch looks about for a hollow first, and one on a lake for the lake.
+            let low = LAKE_LEVEL + 1
+            if kind is .Cave && !(q.way is .Pool) { for t in 0..8i32 { low = 10 + (hash3(h, t, 2, 0) % 40).to_i32(); if makes_way(c, mx, low, mz) { break } } }
             for k in 0..8i32 {
                 let w = hash3(h, k, 1, 0)
                 let x = mx + (w % 7).to_i32() - 3
                 let z = mz + ((w >> 4) % 7).to_i32() - 3
-                let start = if kind is .Cave { 10 + ((h >> 5) % 40).to_i32() } else { CH - 1 - TALLEST.to_i32() }
+                let start = if kind is .Cave { low } else { CH - 1 - TALLEST.to_i32() }
+                // Cave lakes are deep: what floats there has a stone to root on.
+                if kind is .Cave && q.way is .Pool && x >= 0 && z >= 0 && x < 16 && z < 16 && q.stands_in(r, c[cell_at(x, start - 1, z)]) && q.stands_in(r, c[cell_at(x, start - 2, z)]) { c[cell_at(x, start - 2, z)] = BONESTONE }
                 if r.wild_spot(c, q, x, start, z) is .Some(y) {
                     for up in 0..(if q.grows_up() { q.tall } else { 1 }) { c[cell_at(x, y + up.to_i32(), z)] = wild_cell(q.block, q.ripe(), up) }
                 }
@@ -462,11 +498,22 @@ fn Registry.wild_spot(r: Registry, c: [u32], q: Breed, x: i32, start: i32, z: i3
     let y = start
     let tall: i32 = if q.grows_up() { q.tall.to_i32() } else { 1 }
     if x < 0 || z < 0 || x > 15 || z > 15 || y + tall >= CH || !makes_way(c, x, y, z) { return .None }
+    if q.way is .Hang {
+        while y + 2 < CH && makes_way(c, x, y + 1, z) { y += 1 }
+        return if c[cell_at(x, y, z)] == AIR && deep_rock(c[cell_at(x, y + 1, z)] & ID) { .Some(y) } else { .None }
+    }
+    // A cave has a roof of rock, or it is just a valley. A tree's crown is no roof: that takes four blocks on end.
+    if q.wild is .Cave && q.home >> 48 == 0 {
+        let k = y
+        let solid: u32 = 0
+        while k < CH && solid < 4 { if r.blocks[(c[cell_at(x, k, z)] & ID).to_u64()].opaque { solid += 1 } else { solid = 0 }; k += 1 }
+        if solid < 4 { return .None }
+    }
     while y > 2 && makes_way(c, x, y - 1, z) { y -= 1 }
     if y <= 2 { return .None }
     for k in 0..tall { if c[cell_at(x, y + k, z)] & ID != AIR && (k > 0 || !is_sprig(c[cell_at(x, y, z)] & ID)) { return .None } }
     let on = c[cell_at(x, y - 1, z)]
-    if q.wild is .Water { return if q.stands_in(r, on) && r.blocks[(c[cell_at(x, y - 2, z)] & ID).to_u64()].shape is .Cube { .Some(y) } else { .None } }
+    if q.wild is .Water || q.way is .Pool { return if q.stands_in(r, on) && r.blocks[(c[cell_at(x, y - 2, z)] & ID).to_u64()].shape is .Cube { .Some(y) } else { .None } }
     let b = r.blocks[(on & ID).to_u64()]
     if !(b.shape is .Cube) || !b.opaque { return .None }
     if q.wild is .Cave || r.is_soil(on & ID) { .Some(y) } else { .None }
@@ -483,7 +530,7 @@ pub fn Game.crop_note(g: Game) -> str {
     let name = label_of(g.r.breed_name(b))
     if s.wild { return "wild $name" }
     if s.stage >= q.ripe() { return if q.keeps < 0 { "$name, ripe: pull it up" } else { "$name, ripe" } }
-    let why = g.crop_wants(q, t.x, t.y - s.up.to_i32(), t.z)
+    let why = g.waits_for(q, s.stage, t.x, t.y - s.up.to_i32(), t.z)
     "$name, ${if s.stage == 0 { "just sown" } else { "growing" }}${if why.len() > 0 { ", $why" } else { "" }}"
 }
 
@@ -493,17 +540,18 @@ fn Game.crop_sources(g: Game, mut out: Vec<Source>) {
         let q = g.r.breeds[i]
         let name = label_of(g.r.breed_names[i])
         let need: Vec<Part> = [single(q.seed)]
-        if !(q.way is .Bush | .Pool) { need.push(single(RIB_TILLER)) }
+        if q.way is .Row | .Climb { need.push(single(RIB_TILLER)) }
         if q.way is .Climb { need.push(single(POLE)) }
-        let how = match q.way { .Row => "grow $name on tilled ground", .Climb => "grow $name up a pole in tilled ground", .Bush => "grow $name in any soil", .Pool => "grow $name in still liquid one block deep" }
+        let how = g.r.how_grown(q, name)
         out.push(Source { out: Part { item: q.gives, n: q.most }, need: need.clone(), how: how.clone(), wild: true })
+        if q.way is .Tree { out.push(Source { out: single(q.bed), need: need.clone(), how: "cut from a $name tree", wild: true }) }
         if q.bonus.n > 0 { out.push(Source { out: q.bonus, need: need.clone(), how: "sometimes comes with $name", wild: true, rare: true }) }
         if q.wild is .Nowhere || q.home == 0 { continue }
         for item in [q.gives, q.seed] { out.push(Source { out: single(item), how: "wild $name grows in ${home_words(q.home)}", wild: true }) }
     }
 }
 
-const DEFCROP: str = "error: defcrop NAME [way=row|climb|bush|pool] [like=CROP] [leaf=RRGGBB] [fruit=RRGGBB] [picture=PLUGIN/NAME] [stages=2..8] [tall=1..4] [rise=STAGE] [pace=0..1] [light=0..15] [glare=0..15] [thirsty=yes] [home=moor,goldwood,ash,rime] [wild=ground|water|cave|no] [in=LIQUID,..] [seed=ITEM] [gives=ITEM] [yield=1..9] [food=N] [bonus=ITEM:N:ODDS] [keeps=STAGE|no] [glow=0..15] [feeds=KIND,..]"
+const DEFCROP: str = "error: defcrop NAME [way=row|climb|bush|pool] [like=CROP] [leaf=RRGGBB] [fruit=RRGGBB] [picture=PLUGIN/NAME] [stages=2..8] [tall=1..4] [rise=STAGE] [pace=0..1] [light=0..15] [glare=0..15] [thirsty=yes] [home=moor,goldwood,ash,rime,storm_highlands,..] [wild=ground|water|cave|no] [in=LIQUID,..] [seed=ITEM] [gives=ITEM] [yield=1..9] [food=N] [bonus=ITEM:N:ODDS] [keeps=STAGE|no] [glow=0..15] [feeds=KIND,..]"
 
 /// `defcrop`: a crop of a plugin's own. Without `seed=` and `gives=` it makes the items NAME_seed and NAME.
 /// `picture=me/oat` shows me/oat_0, me/oat_1 and so on instead of a drawing.

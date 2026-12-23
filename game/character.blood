@@ -1,15 +1,328 @@
-/// The Character screen: how the player looks to everyone. For now it only knows their name.
+/// The Character screen: a mirror, and every way to change what is in it. Reached from both menus.
+///
+/// It only draws and collects wishes. `Skins.attend` hands it what the wardrobe holds, and carries out
+/// what the player pressed, so this file needs no way to files or programs.
 namespace game
 
-pub struct Character { note: str = "" }
+pub const MIRROR: u32 = 2
+pub const CARDS: u32 = 3
+/// Cards there is room for.
+const CARDS_MOST: u64 = 60
+const TABS: [str; 5] = ["Describe", "Ready-made", "Colors", "Shape", "Files"]
+
+pub struct Character {
+    note: str = ""
+    tab: u64 = 0
+    words: str = ""
+    file: str = ""
+    keep: str = ""
+    /// How the figure stands: turned by hand, or slowly by itself, and walking or not.
+    pub yaw: f32 = 24.0
+    pub walk: bool = true
+    pub held: core.Stack = core.Stack {}
+    spin: bool = true
+    grip: f32 = 0.0
+    chosen: str = ""
+    /// Drawn this frame, and the cards too.
+    pub shown: bool = false
+    pub cards: bool = false
+    /// `skin` lines to carry out, and a changed text: tried on while a slider moves, kept once it is let go.
+    pub orders: Vec<str> = []
+    pub tried: str = ""
+    pub done: bool = false
+    // What the wardrobe says.
+    pub key: str = ""
+    pub text: str = ""
+    pub title: str = ""
+    pub about: str = ""
+    pub doing: str = ""
+    pub said: str = ""
+    pub wrong: str = ""
+    pub names: Vec<str> = []
+    pub drawn: u64 = 0
+    pub build: core.Figure = core.Figure {}
+    pub colors: Vec<(str, u32)> = []
+    pub boxes: Vec<(str, bool)> = []
+}
 
 pub fn Character.new() -> Character { Character {} }
 
 pub fn Character.draw(mut q: Character, mut u: Ui, mut d: Desk, mut set: Settings, root: str, r: Body) needs { Win, std.sys.Fs } {
     let s = u.s
-    heading(mut u, r.x, r.y, "Name")
+    q.shown = true
+    let mw = core.clampf(r.w * 0.36, 170.0 * s, 290.0 * s)
+    let mh = r.h - 86.0 * s
+    q.mirror(mut u, mut d, r.x, r.y, mw, mh)
+    let bw = (mw - 8.0 * s) * 0.5
+    let by = r.y + mh + 10.0 * s
+    if u.button(mut d, "character/undo", r.x, by, bw, 32.0 * s, "Undo", .Plain) { q.orders.push("skin undo") }
+    if u.button(mut d, "character/random", r.x + bw + 8.0 * s, by, bw, 32.0 * s, "Surprise me", .Plain) { q.orders.push("skin random") }
+    let _ = u.tick(mut d, "character/walk", r.x, by + 42.0 * s, "Walking", mut q.walk)
+
+    let x = r.x + mw + 30.0 * s
+    let w = r.x + r.w - x
+    if u.tabs(mut d, "character/tabs", x, r.y, TABS, mut q.tab) { q.said = "" }
+    let y = r.y + 48.0 * s
+    let h = r.y + r.h - y
+    if q.tab == 0 { q.describe(mut u, mut d, mut set, root, x, y, w) }
+    else if q.tab == 1 { q.ready(mut u, mut d, x, y, w, h) }
+    else if q.tab == 2 { q.palette(mut u, mut d, x, y, w, h) }
+    else if q.tab == 3 { q.shape(mut u, mut d, x, y, w, h) }
+    else { q.files(mut u, mut d, x, y, w) }
+    if q.tried.len() > 0 && !d.down { q.done = true }
+}
+
+/// The figure, on its own light. Dragging turns it.
+fn Character.mirror(mut q: Character, mut u: Ui, mut d: Desk, x: f32, y: f32, w: f32, h: f32) {
+    let s = u.s
+    u.leaf(x, y, w, h, 16.0 * s, 5.0 * s, BONE, 0.06)
+    let (on, _hit) = u.sense(mut d, "character/mirror", x, y, w, h)
+    if d.down && d.held == "character/mirror" { q.spin = false; q.yaw += (d.mx - q.grip) * 0.7 / s } else if q.spin { q.yaw += d.dt * 24.0 }
+    q.grip = d.mx
+    if q.yaw.abs() > 3600.0 { q.yaw = 0.0 }
+    let low = y + h - 52.0 * s
+    // The picture is square with the figure in the middle, so only its middle is shown.
+    let tall = low - y - 6.0 * s
+    let part = core.clampf(w / tall, 0.2, 1.0)
+    let pw = tall * part
+    let px = x + (w - pw) * 0.5
+    let l = P_MIRROR
+    let u0 = 0.5 - part * 0.5
+    for (a, b, tu, tv) in [(px, y + 6.0 * s, u0, 0.0f32), (px + pw, y + 6.0 * s, 1.0 - u0, 0.0), (px + pw, low, 1.0 - u0, 1.0), (px, low, u0, 1.0)] { u.vert(a, b, tu, tv, 0xffffff, 1.0, l) }
+    u.middle(x + w * 0.5, low + 4.0 * s, u.fit(q.title, 11.0, w - 20.0 * s), 11.0, BONE, 1.0)
+    u.middle(x + w * 0.5, low + 24.0 * s, u.fit(if on && q.spin { "drag to turn" } else { q.about }, 8.0, w - 20.0 * s), 8.0, ASH, 1.0)
+}
+
+fn Character.describe(mut q: Character, mut u: Ui, mut d: Desk, mut set: Settings, root: str, x: f32, y: f32, w: f32) needs { Win, std.sys.Fs } {
+    let s = u.s
+    heading(mut u, x, y, "Tell your agent who you want to be, or what to change")
+    let go = u.field(mut d, "character/words", x, y + 16.0 * s, w, 40.0 * s, "a rusty knight with moss growing on one shoulder", 600, mut q.words)
+    let at = y + 66.0 * s
+    if q.doing.len() > 0 {
+        if u.button(mut d, "character/stop", x, at, 130.0 * s, 36.0 * s, "Stop", .Plain) { q.orders.push("skin stop") }
+        let dots = ["", ".", "..", "..."]
+        u.text(x + 146.0 * s, at + 12.0 * s, "Your agent is ${q.doing}${dots[((d.clock * 3.0).to_u32() % 4).to_u64()]}", 9.5, TEAL, 1.0)
+    } else if (u.button(mut d, "character/ask", x, at, 130.0 * s, 36.0 * s, "Change me", .Ember) || go) && q.words.trim().len() > 0 {
+        q.orders.push("skin ${q.words.trim()}")
+        q.words = ""
+        q.said = ""
+    }
+    let yy = q.answer(mut u, x, at + 54.0 * s, w)
+    if q.said.len() == 0 { yy = q.lines(mut u, x, at + 54.0 * s, w, "It starts from the character in the mirror, so you can go on: more moss, and make the eyes glow. Undo goes back.", ASH) }
+    yy = if yy > at + 120.0 * s { yy + 16.0 * s } else { at + 136.0 * s }
+    heading(mut u, x, yy, "What others call you")
     let was = set.name.clone()
-    let _ = u.field(mut d, "character/name", r.x, r.y + 14.0 * s, 300.0 * s, 36.0 * s, "player", 16, mut set.name)
+    let _ = u.field(mut d, "character/name", x, yy + 16.0 * s, 260.0 * s, 36.0 * s, "player", 16, mut set.name)
     if was != set.name { q.note = if set.save(root) { "" } else { "Couldn't write it down for next time." } }
-    u.text(r.x, r.y + 64.0 * s, if q.note.len() > 0 { q.note.clone() } else { "Worlds use it from the next time you enter one." }, 8.5, ASH, 1.0)
+    u.text(x, yy + 62.0 * s, if q.note.len() > 0 { q.note.clone() } else { "Worlds use it from the next time you enter one." }, 8.5, ASH, 1.0)
+}
+
+/// What the wardrobe last said, and what is wrong with the file. Answers where the text ends.
+fn Character.answer(q: Character, mut u: Ui, x: f32, y: f32, w: f32) -> f32 {
+    let yy = y
+    if q.said.len() > 0 { yy = q.lines(mut u, x, yy, w, q.said, BONE) }
+    if q.wrong.len() > 0 { yy = q.lines(mut u, x, yy + 4.0 * u.s, w, "skins/me.skin: ${q.wrong}", ROSE) }
+    yy
+}
+
+fn Character.lines(q: Character, mut u: Ui, x: f32, y: f32, w: f32, t: str, c: u32) -> f32 {
+    let yy = y
+    let n: u32 = 0
+    for p in t.lines() { for l in u.wrap(p, 9.0, w) { if n < 12 { u.text(x, yy, l, 9.0, c, 1.0); yy += 16.0 * u.s; n += 1 } } }
+    yy
+}
+
+/// A wall of characters to put on.
+fn Character.ready(mut q: Character, mut u: Ui, mut d: Desk, x: f32, y: f32, w: f32, h: f32) {
+    let s = u.s
+    q.cards = true
+    let across = core.clampf((w / (112.0 * s)).floor(), 2.0, 8.0).to_u64()
+    let cw = w / across.to_f32()
+    let ch = 142.0 * s
+    let rows = (q.names.len() + across - 1) / across
+    let up = u.scroll(mut d, "character/cards", x, y, w, h, rows.to_f32() * ch)
+    for i in 0..q.names.len() {
+        let cx = x + (i % across).to_f32() * cw
+        let cy = y + (i / across).to_f32() * ch - up
+        if cy > y + h || cy + ch < y { continue }
+        let n = q.names[i].clone()
+        if u.row(mut d, "character/card/$n", cx + 2.0 * s, cy + 2.0 * s, cw - 8.0 * s, ch - 8.0 * s, n == q.key) { q.orders.push("skin wear $n") }
+        let side = 108.0 * s
+        if i < q.drawn { u.photo(CARDS, i.to_u32(), cx + (cw - 4.0 * s - side) * 0.5, cy + 6.0 * s, side, side, 0xffffff, 1.0) }
+        u.middle(cx + (cw - 4.0 * s) * 0.5, cy + 115.0 * s, u.fit(looks.named_of(n), 8.5, cw - 14.0 * s), 8.5, BONE, 1.0)
+    }
+    u.scroll_end(mut d)
+}
+
+fn Character.palette(mut q: Character, mut u: Ui, mut d: Desk, x: f32, y: f32, w: f32, h: f32) {
+    let s = u.s
+    if q.colors.len() == 0 { let _ = q.lines(mut u, x, y, w, "This character's colors have no names. One brought in from a picture is painted in the picture itself.", ASH); return }
+    if q.colors.find_index({ c => c.0 == q.chosen }).is_none() { q.chosen = q.colors[0].0.clone() }
+    let at = q.colors.find_index({ c => c.0 == q.chosen }) ?? 0
+    let (hue, sat, val) = hsv_of(q.colors[at].1)
+    let was = (hue, sat, val)
+    u.leaf(x, y, 74.0 * s, 74.0 * s, 14.0 * s, 4.0 * s, q.colors[at].1, 1.0)
+    let sx = x + 92.0 * s
+    let sw = w - 92.0 * s
+    let a = u.slider(mut d, "character/hue", sx, y - 6.0 * s, sw, "Hue", "${(hue * 360.0).round().to_i32()}°", mut hue)
+    let b = u.slider(mut d, "character/sat", sx, y + 30.0 * s, sw, "Strength", "${(sat * 100.0).round().to_i32()}%", mut sat)
+    let c = u.slider(mut d, "character/val", sx, y + 66.0 * s, sw, "Brightness", "${(val * 100.0).round().to_i32()}%", mut val)
+    if (a || b || c) && was != (hue, sat, val) {
+        let rgb = rgb_of(hue, sat, val)
+        q.colors[at].1 = rgb
+        q.tried = looks.with_color(q.text, q.chosen, rgb)
+    }
+    let top = y + 114.0 * s
+    let across = core.clampf((w / (140.0 * s)).floor(), 1.0, 5.0).to_u64()
+    let cw = w / across.to_f32()
+    let rows = (q.colors.len() + across - 1) / across
+    let up = u.scroll(mut d, "character/colors", x, top, w, y + h - top, rows.to_f32() * 38.0 * s)
+    for i in 0..q.colors.len() {
+        let cx = x + (i % across).to_f32() * cw
+        let cy = top + (i / across).to_f32() * 38.0 * s - up
+        if u.row(mut d, "character/color/$i", cx, cy, cw - 6.0 * s, 34.0 * s, i == at) { q.chosen = q.colors[i].0.clone() }
+        u.leaf(cx + 7.0 * s, cy + 7.0 * s, 20.0 * s, 20.0 * s, 6.0 * s, 2.0 * s, q.colors[i].1, 1.0)
+        u.text(cx + 36.0 * s, cy + 11.5 * s, u.fit(if q.colors[i].0.len() > 1 { looks.named_of(q.colors[i].0) } else { looks.named_of(color_word(q.colors[i].1)) }, 9.0, cw - 48.0 * s), 9.0, BONE, 1.0)
+    }
+    u.scroll_end(mut d)
+}
+
+fn Character.shape(mut q: Character, mut u: Ui, mut d: Desk, x: f32, y: f32, w: f32, h: f32) {
+    let s = u.s
+    let now = [q.build.height, q.build.shoulders, q.build.hips, q.build.limbs, q.build.head]
+    let next = now
+    for i in 0..5u64 {
+        let lo = core.FIGURE_LOW[i].to_f32()
+        let span = core.FIGURE_HIGH[i].to_f32() - lo
+        let v = (now[i].to_f32() - lo) / span
+        let half = (w - 24.0 * s) * 0.5
+        if u.slider(mut d, "character/build/$i", x + (i % 2).to_f32() * (half + 24.0 * s), y - 6.0 * s + (i / 2).to_f32() * 38.0 * s, half, looks.named_of(core.FIGURE_NAMES[i]), "${now[i]}%", mut v) { next[i] = (lo + v * span).round().to_u8() }
+    }
+    if next != now {
+        q.build = core.Figure { height: next[0], shoulders: next[1], hips: next[2], limbs: next[3], head: next[4] }
+        q.tried = looks.with_build(q.text, q.build)
+    }
+    let top = y + 120.0 * s
+    heading(mut u, x, top, if q.boxes.len() == 0 { "This character has no horns, hats or packs" } else { "Worn on the body. What hangs from something goes with it." })
+    let yy = top + 20.0 * s
+    let across = core.clampf((w / (150.0 * s)).floor(), 1.0, 4.0).to_u64()
+    let cw = w / across.to_f32()
+    let up = u.scroll(mut d, "character/boxes", x, yy, w, y + h - yy, ((q.boxes.len() + across - 1) / across).to_f32() * 30.0 * s)
+    for i in 0..q.boxes.len() {
+        let on = q.boxes[i].1
+        let n = q.boxes[i].0.clone()
+        if u.tick(mut d, "character/box/$i", x + (i % across).to_f32() * cw, yy + (i / across).to_f32() * 30.0 * s - up, u.fit(looks.named_of(n), 9.0, cw - 40.0 * s), mut on) { q.tried = looks.with_box(q.text, n, on); q.done = true }
+    }
+    u.scroll_end(mut d)
+}
+
+fn Character.files(mut q: Character, mut u: Ui, mut d: Desk, x: f32, y: f32, w: f32) needs { Win } {
+    let s = u.s
+    let fw = w - 118.0 * s
+    heading(mut u, x, y, "Keep this look under a name")
+    if (u.field(mut d, "character/keep", x, y + 16.0 * s, fw, 36.0 * s, "my_moth", 30, mut q.keep) || u.button(mut d, "character/save", x + fw + 10.0 * s, y + 16.0 * s, 108.0 * s, 36.0 * s, "Save", .Plain)) && q.keep.trim().len() > 0 { q.orders.push("skin save ${q.keep.trim()}"); q.keep = "" }
+    heading(mut u, x, y + 72.0 * s, "Bring in a skin picture of your own, 64x64 or 128x128")
+    if (u.field(mut d, "character/file", x, y + 88.0 * s, fw, 36.0 * s, "~/pictures/me.png", 400, mut q.file) || u.button(mut d, "character/import", x + fw + 10.0 * s, y + 88.0 * s, 108.0 * s, 36.0 * s, "Bring in", .Plain)) && q.file.trim().len() > 0 { q.orders.push("skin import ${q.file.trim()}") }
+    let yy = q.answer(mut u, x, y + 144.0 * s, w)
+    yy = if yy > y + 176.0 * s { yy + 14.0 * s } else { y + 190.0 * s }
+    let _ = q.lines(mut u, x, yy, w, "You are the file skins/me.skin. Open it in any editor, or hand it to any agent, and save: the character changes at once, even while you play. docs/SKINS.md explains it on one page.", ASH)
+}
+
+/// A color in plain words, for palettes that only have letters.
+fn color_word(c: u32) -> str {
+    let (h, s, v) = hsv_of(c)
+    if v < 0.16 { return "black" }
+    if s < 0.13 { return if v > 0.82 { "white" } else if v > 0.5 { "pale grey" } else { "dark grey" } }
+    let d = h * 360.0
+    let warm = d >= 14.0 && d < 48.0
+    let name = if warm && s < 0.5 && v > 0.55 { return "bone" } else if warm && v < 0.62 { "brown" } else if d < 14.0 || d >= 345.0 { "red" } else if d < 40.0 { "orange" } else if d < 68.0 { "yellow" } else if d < 160.0 { "green" } else if d < 200.0 { "teal" } else if d < 255.0 { "blue" } else if d < 300.0 { "violet" } else { "pink" }
+    if v < 0.42 { "dark $name" } else if s < 0.4 && v > 0.6 { "pale $name" } else { name.clone() }
+}
+
+fn hsv_of(c: u32) -> (f32, f32, f32) {
+    let r = ((c >> 16) & 255).to_f32() / 255.0
+    let g = ((c >> 8) & 255).to_f32() / 255.0
+    let b = (c & 255).to_f32() / 255.0
+    let hi = std.f32.max(r, std.f32.max(g, b))
+    let d = hi - std.f32.min(r, std.f32.min(g, b))
+    if d < 0.001 { return (0.0, 0.0, hi) }
+    let h = if hi == r { (g - b) / d } else if hi == g { 2.0 + (b - r) / d } else { 4.0 + (r - g) / d }
+    ((if h < 0.0 { h + 6.0 } else { h }) / 6.0, d / hi, hi)
+}
+
+fn rgb_of(h: f32, s: f32, v: f32) -> u32 {
+    let out: u32 = 0
+    for k in [5.0f32, 3.0, 1.0] {
+        let q = (k + h * 6.0) % 6.0
+        let t = v - v * s * core.clampf(std.f32.min(q, 4.0 - q), 0.0, 1.0)
+        out = out * 256 + (core.clampf(t, 0.0, 1.0) * 255.0).round().to_u32()
+    }
+    out
+}
+
+/// Hands the screen what the wardrobe holds and carries out what was pressed on it. Call it after the
+/// menus are drawn; the mirror is painted here, for the next frame.
+pub fn Skins.attend(mut q: Skins, mut c: core.Client, mut h: Character, dt: f32) needs { Pics, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Process } {
+    if !std.mem.take(mut h.shown) { h.key = ""; h.drawn = 0; return }
+    for line in std.mem.take(mut h.orders) {
+        let r = q.typed(mut c, line)
+        h.said = tell_it(r)
+        h.key = ""
+    }
+    let t = std.mem.take(mut h.tried)
+    let done = std.mem.take(mut h.done)
+    if t.len() > 0 {
+        let why = if done { q.mine.change(t) } else { q.mine.try_on(t) }
+        if why is .Some(w) { h.said = w; h.key = "" } else if done { h.key = "" } else { h.text = t; h.tried = h.text.clone() }
+    }
+    if q.last.len() > 0 { h.said = std.mem.take(mut q.last) }
+    h.doing = q.mine.doing.clone()
+    h.wrong = q.mine.wrong.clone()
+    if h.key != q.mine.name || h.text != q.mine.text {
+        h.key = q.mine.name.clone()
+        h.title = looks.named_of(q.mine.name)
+        h.about = q.mine.about.clone()
+        h.text = q.mine.text.clone()
+        h.build = q.mine.skin.build
+        h.colors = looks.colors_in(h.text)
+        h.boxes = looks.boxes_in(h.text)
+        let all = q.mine.list()
+        if all != h.names { h.names = all; h.drawn = 0 }
+    }
+    // A card a frame, so opening the screen never makes the game stutter.
+    if std.mem.take(mut h.cards) && h.drawn < h.names.len() && h.drawn < CARDS_MOST {
+        if h.drawn == 0 { q.wall.clear() }
+        let s = match q.mine.look_at(h.names[h.drawn]) { .Some(k) => k, .None => core.default_skin() }
+        let p = core.Canvas.new(256, 256, 0)
+        p.skin(s, s.build.striding(0.6, 0.22), 0.0, 1.0, core.Angle { yaw: 24.0, cx: 128.0, cy: 128.0, scale: 100.0, at: 1.03 })
+        p.cut_out()
+        for b in p.px { q.wall.push(b) }
+        h.drawn += 1
+        Pics.send(CARDS.to_i32(), 256, h.drawn.to_i32(), q.wall)
+    }
+    q.phase += dt * 6.5
+    if q.phase > 6283.0 { q.phase = 0.0 }
+    q.painted = !q.painted
+    if !q.painted { return }
+    let p = reflect(q.mine.skin, if h.walk { "walk" } else { "stand" }, h.held, q.phase, h.yaw)
+    Pics.send(MIRROR.to_i32(), 512, 1, p.px)
+}
+
+/// The figure in the mirror. `pose` is "walk" or "stand"; `held` is what is in the right hand, which this
+/// painter doesn't draw yet.
+fn reflect(s: core.Skin, pose: str, held: core.Stack, phase: f32, yaw: f32) -> core.Canvas {
+    let _ = held
+    let go: f32 = if pose == "walk" { 0.8 } else { 0.0 }
+    let p = core.Canvas.new(512, 512, 0)
+    p.skin(s, s.build.striding(phase, go), go, phase / 6.5, core.Angle { yaw, pitch: 6.0, cx: 256.0, cy: 256.0, scale: 206.0, at: 1.04 })
+    p.cut_out()
+    p
+}
+
+/// An answer without the word that says how it went.
+fn tell_it(r: str) -> str {
+    let t = if r.starts_with("error: ") { r[7..r.len()].clone() } else if r.starts_with("ok ") { r[3..r.len()].clone() } else { "" }
+    if t.len() == 0 { return "" }
+    let first = looks.named_of(t[0..1])
+    "$first${t[1..t.len()]}"
 }

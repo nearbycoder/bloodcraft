@@ -1,0 +1,187 @@
+namespace core
+
+/// A world with a gate back to 10.0.0.5:9001 and someone looking in through it.
+fn looking_in() -> (Server, Client, u32) {
+    let (s, c, id) = two_worlds([.Direct(Address { host: "10.0.0.5", port: 9001 })], "10.0.0.5:9001")
+    c.only_look()
+    c.out.clear()
+    c.greeting = Greeting {}
+    c.hello([9u8; 16], "ruth", "")
+    c.came_from([.Direct(Address { host: "10.0.0.5", port: 9001 })])
+    (move s, move c, id)
+}
+
+fn is_out(s: Server, id: u32) -> bool { if s.peer(id) is .Some(i) { s.peers[i].gone } else { true } }
+
+/// Another person's line, from `from`.
+fn knock(mut s: Server, from: str, k: u8) -> (Client, u32) {
+    let c = Client.new()
+    c.only_look()
+    c.hello([k; 16], "kay$k", "")
+    let id = s.open(6)
+    if s.peer(id) is .Some(i) { s.peers[i].from = from.clone() }
+    (move c, id)
+}
+
+test "nobody in the far world can tell that someone looks in" {
+    let (s, c, id) = looking_in()
+    let host = s.open(-1)
+    let h = Client.new()
+    h.hello([1u8; 16], "host", "")
+    arrive_in(mut s, mut h, host, 10)
+    assert s.g.seats.len() == 1
+    let events = s.g.events.len()
+    let line = Vec<u8>.new()
+    for _i in 0..60u32 {
+        c.step(Input {})
+        let _ = c.stream(3, 4)
+        for _k in 0..2u32 {
+            if s.peer(id) is .Some(i) { s.peers[i].inb.append_copy(c.out); c.out.clear(); c.inb.append_copy(s.peers[i].out); line.append_copy(s.peers[i].out); s.peers[i].out.clear() }
+            assert c.receive()
+            if _k == 0 { s.step() }
+        }
+    }
+    assert c.joined && c.looking && c.porch.is_some()
+    assert s.crowd() == 1 && s.g.seats.len() == 1 && s.g.events.len() == events
+    assert c.settled(2)
+    // What they are told is land and how things are, never who is there or what is said.
+    for kind in [ROSTER, ME, BAG, TEXT, EFFECTS] { assert !holds_frame(line, kind) }
+    // Looking may not talk, move or touch anything.
+    if s.peer(id) is .Some(i) { let at = begin(mut s.peers[i].inb, ASK); end(mut s.peers[i].inb, at) }
+    s.step()
+    assert is_out(s, id)
+}
+
+test "stepping in puts them in the opening, as fast as they came, looking the same way" {
+    let (s, c, id) = looking_in()
+    arrive_in(mut s, mut c, id, 60)
+    let .Some(q) = c.porch else { assert false; return }
+    let out = v3(0.0, 0.0, -1.0).quarter(q.heading)
+    let at = q.sill.add(out.mul(0.2)).add(out.quarter(1).mul(0.3))
+    c.step_in(at, out.mul(4.3), 0.7, 0.2)
+    if s.peer(id) is .Some(i) { s.peers[i].inb.append_copy(c.out); c.out.clear() }
+    s.step()
+    assert s.crowd() == 1 && s.g.seats.len() == 1
+    let p = s.g.seats[0].p
+    assert p.body.p.sub(at).len() < 0.15
+    assert (p.yaw - 0.7).abs() < 0.001 && (p.pitch - 0.2).abs() < 0.001
+    assert p.body.v.x * out.x + p.body.v.z * out.z > 2.0
+    arrive_in(mut s, mut c, id, 30)
+    assert c.joined && !c.looking && c.g.p.trip.is_none()
+    assert c.g.p.body.p.sub(s.g.seats[0].p.body.p).len() < 0.2
+}
+
+test "a lie about where someone steps in gets them no further than the gate" {
+    for (u, y, d, v) in [(900.0f32, 0.0f32, 0.5f32, 4.0f32), (0.0, 500.0, 0.5, 4.0), (0.0, 0.0, -80.0, 9000.0), (0.0, 0.0, 700.0, -9000.0)] {
+        let (s, c, id) = looking_in()
+        arrive_in(mut s, mut c, id, 40)
+        let .Some(q) = c.porch else { assert false; return }
+        let at = begin(mut c.out, STEP_IN)
+        for x in [u, y, d] { put_f(mut c.out, x) }
+        put_v(mut c.out, v3(v, v, v))
+        put_f(mut c.out, 0.0)
+        put_f(mut c.out, 0.0)
+        end(mut c.out, at)
+        if s.peer(id) is .Some(i) { s.peers[i].inb.append_copy(c.out); c.out.clear() }
+        s.step()
+        assert s.g.seats.len() == 1
+        assert s.g.seats[0].p.body.p.sub(q.sill).len() < 6.0 && s.g.seats[0].p.body.v.len() < 15.0
+    }
+}
+
+test "someone banned, or without room, while they looked in is told so at the step" {
+    let (s, c, id) = looking_in()
+    arrive_in(mut s, mut c, id, 40)
+    assert c.joined
+    s.most = 0
+    let p = c.g.p.body.p
+    c.step_in(p, V3 {}, 0.0, 0.0)
+    if s.peer(id) is .Some(i) { s.peers[i].inb.append_copy(c.out); c.out.clear() }
+    s.receive(0)
+    if s.peer(id) is .Some(i) { c.inb.append_copy(s.peers[i].out) }
+    let _ = c.receive()
+    assert s.g.seats.len() == 0 && s.crowd() == 0
+    assert c.refusal.is_some()
+}
+
+test "looking in has caps: at once, from one place, how often, how far and how long" {
+    let s = Server.new(11)
+    s.g.spawn_t = 1000000.0
+    let let_in: u32 = 0
+    for k in 0..12u8 {
+        let (c, id) = knock(mut s, "10.0.0.${k / 3}", k + 1)
+        for _i in 0..6u32 {
+            c.step(Input {})
+            if s.peer(id) is .Some(i) { s.peers[i].inb.append_copy(c.out); c.out.clear(); c.inb.append_copy(s.peers[i].out); s.peers[i].out.clear() }
+            let _ = c.receive()
+            s.step()
+        }
+        if c.joined { let_in += 1 }
+    }
+    assert "$let_in" == "6"
+    assert s.crowd() == 0 && s.g.seats.len() == 0
+    // They all stop talking, so once twenty seconds are up every place is free.
+    for _i in 0..1260u32 { s.step() }
+    assert !s.peers.any { q => q.look.on && !q.gone }
+    // Coming back again and again is refused after a while.
+    let n: u32 = 0
+    for k in 0..14u8 {
+        let (c, id) = knock(mut s, "10.0.9.9", k + 40)
+        for _i in 0..4u32 {
+            c.step(Input {})
+            if s.peer(id) is .Some(i) { s.peers[i].inb.append_copy(c.out); c.out.clear(); c.inb.append_copy(s.peers[i].out); s.peers[i].out.clear() }
+            let _ = c.receive()
+            s.step()
+        }
+        if c.joined { n += 1 }
+        if s.peer(id) is .Some(i) { s.peers[i].gone = true }
+        s.step()
+    }
+    assert "$n" == "10"
+}
+
+test "a look ends on its own, and land far from the gate stays unseen" {
+    let (s, c, id) = looking_in()
+    arrive_in(mut s, mut c, id, 30)
+    let .Some(i) = s.peer(id) else { assert false; return }
+    let held = s.peers[i].holds.len()
+    let at = begin(mut s.peers[i].inb, WANT)
+    put_i(mut s.peers[i].inb, 4000)
+    put_i(mut s.peers[i].inb, 4000)
+    end(mut s.peers[i].inb, at)
+    s.step()
+    s.step()
+    assert s.peers[i].holds.len() == held && !s.peers[i].gone
+    s.peers[i].look.t = LOOK_SECS
+    s.step()
+    assert is_out(s, id)
+}
+
+test "someone looking in may see all the way to the edge, and asking too often costs them nothing but answers" {
+    let (s, c, id) = looking_in()
+    arrive_in(mut s, mut c, id, 30)
+    let .Some(i) = s.peer(id) else { assert false; return }
+    let at = s.peers[i].look.at
+    let (x, z) = (at.x.floor().to_i32() >> 4, at.z.floor().to_i32() >> 4)
+    for turn in 0..3i32 {
+        for dz in -LOOK_RING..=LOOK_RING {
+            for dx in -LOOK_RING..=LOOK_RING { let b = begin(mut s.peers[i].inb, WANT); put_i(mut s.peers[i].inb, x + dx); put_i(mut s.peers[i].inb, z + dz); end(mut s.peers[i].inb, b) }
+            s.step()
+            s.peers[i].out.clear()
+        }
+        if turn == 0 { for _k in 0..60u32 { s.step(); s.peers[i].out.clear() }; assert s.peers[i].holds.len() >= ((LOOK_RING * 2 + 1) * (LOOK_RING * 2 + 1)).to_u64() }
+    }
+    assert !s.peers[i].gone && s.peers[i].look.on
+}
+
+test "someone looking in on a slow machine isn't taken for gone" {
+    let (s, c, id) = looking_in()
+    arrive_in(mut s, mut c, id, 30)
+    let .Some(i) = s.peer(id) else { assert false; return }
+    s.peers[i].quiet = 8.0
+    s.step()
+    assert !is_out(s, id)
+    s.peers[i].quiet = 20.5
+    s.step()
+    assert is_out(s, id)
+}

@@ -17,9 +17,10 @@ Bloodcraft ships no such pack and none of Mojang's art. Never add either, not ev
 - The sun, the moon in its eight phases (in place of our great one), and the cracks in a block being dug.
 - Belt, slots, item pictures, `pack.png` and the description. Overlay folders in `pack.mcmeta`.
 - Anything from 8 to 512 pixels. Bigger pictures are averaged down. A stack may take 384 MB; past that everything shrinks.
+- Sounds: steps, digging, placing, doors, levers, eating, blasts and a few more, from `sounds.json` or the usual file names. Ogg Vorbis, the first 4 seconds. The list is in [skin/sounds.blood](../skin/sounds.blood). `pack sounds own` keeps ours, and recordings you bring yourself come first.
 - Liquids keep our look in the pack's color. `pack liquids pack`, or the switch on the P screen, shows the pack's own picture instead.
 
-Ignored without harm: `ctm` rules that depend on a biome or height, `overlay` rules and the combined ones (`horizontal+vertical`), other mods' folders, custom sky, custom model shapes, creatures, sounds, fonts, text, clouds and the height in LabPBR maps.
+Ignored without harm: `ctm` rules that depend on a biome or height, `overlay` rules and the combined ones (`horizontal+vertical`), other mods' folders, custom sky, custom model shapes, creatures, music, fonts, text, clouds and the height in LabPBR maps.
 
 A pack made for Bloodcraft can name things outright: `assets/bloodcraft/textures/block/veinmoss.png`, `veinmoss_top.png`, `item/hemite.png`.
 
@@ -27,7 +28,7 @@ A pack made for Bloodcraft can name things outright: `assets/bloodcraft/textures
 
 A creature's picture in a pack is a flat cut-out of one Minecraft animal: this patch is the pig's snout, that one its left hind leg. It fits only that animal's boxes. Our creatures are other animals, grown from a body plan and a few numbers (`Build` in [core/kinds.blood](../core/kinds.blood)), round where those are square, and their vertices carry a color and no place in a picture. Wrapping a pig's skin around a wader would put the snout on its knee. What could work is taking only colors, or fur and scales as a repeating pattern, from a pack; that needs texture coordinates on bodies first, and is a feature of its own.
 
-A pack's block model is a list of boxes in sixteenths of a block, each side showing its own rectangle of a texture, sometimes tilted. The blocks they are for (stairs, lanterns, flower pots) are Minecraft's, and a changed shape would no longer match what our players bump into. Once blocks of ours can have shapes made of boxes, the plain part of such a model could become one: its untilted boxes. Two things would still be missing: a rectangle of the picture per side, and tilt. The outline for collisions should stay ours either way.
+A pack's block model is a list of boxes in sixteenths of a block, each side showing its own rectangle of a texture, sometimes tilted. The blocks they are for (stairs, lanterns, flower pots) are Minecraft's, and a changed shape would no longer match what our players bump into. Our own shapes are lists of boxes in sixteenths too ([core/models.blood](../core/models.blood)), so the plain part of such a model could become one: its untilted boxes. Two things would still be missing: a rectangle of the picture per side, and tilt. The outline for collisions should stay ours either way.
 
 ## Adding a block
 

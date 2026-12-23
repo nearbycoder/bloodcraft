@@ -202,6 +202,7 @@ PARTS = {'ask': (errors, answers, building, watching, worlds), 'templates': (tem
 def main():
     t0 = time.time()
     names = [a for a in sys.argv[1:] if a in PARTS] or list(PARTS)
+    skins = subprocess.Popen(['bash', str(ROOT / 'tools/skins.sh')]) if 'book' in names else None    # beside the rest
     home = Path(tempfile.mkdtemp(prefix='cli.', dir=ROOT / '.build'))
     for d in ('plugins', 'worlds'): (home / d).mkdir()
     for d in ('sdk', 'docs'): (home / d).symlink_to(ROOT / d)
@@ -229,7 +230,7 @@ def main():
         subprocess.run(['pkill', '-INT', '-P', str(game.pid)])
         try: expect('the game exits cleanly, and `play` with it', game.wait(10) == 0, (home / 'log').read_text()[-400:])
         except subprocess.TimeoutExpired: subprocess.run(['pkill', '-KILL', '-P', str(game.pid)]); game.kill(); expect('the game exits', False)
-    expect('every skin paints', subprocess.run(['bash', str(ROOT / 'tools/skins.sh')]).returncode == 0)
+    if skins: expect('skins paint and can be put on', skins.wait() == 0)
     if not bad: shutil.rmtree(home, ignore_errors=True)    # a compiler may still be writing there
     print(f'{"ok  " if not bad else "FAIL"} cli {" ".join(names)}: {good} checks passed, {len(bad)} failed, {time.time() - t0:.1f} s')
     return 1 if bad else 0
