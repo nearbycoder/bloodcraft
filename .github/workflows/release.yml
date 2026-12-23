@@ -1,6 +1,7 @@
 # A tag such as v0.2.0 is all it takes: this builds and tries every download, seals the Mac app, has Apple look it over, proves
 # that on a computer that never saw it, and leaves a draft release. A person reads it and publishes it. A tag with a dash,
-# such as v0.2.0-rc.1, goes the same way and is marked as a prerelease.
+# such as v0.2.0-rc.1, is a trial: it goes the same way and is marked as a prerelease, and if one of the many checks fails, the
+# Mac app is signed and the draft made all the same, with a warning on top. A release needs every check.
 name: Release
 on:
   push:
@@ -40,7 +41,7 @@ jobs:
   sign:
     name: Sign the Mac app
     needs: build
-    if: github.repository == 'nearbycoder/bloodcraft' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: ${{ !cancelled() && (needs.build.result == 'success' || needs.build.result == 'failure' && contains(github.ref_name, '-')) && github.repository == 'nearbycoder/bloodcraft' && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: macos-15
     timeout-minutes: 100
     environment: release
@@ -86,6 +87,7 @@ jobs:
   prove:
     name: Try the signed Mac app
     needs: sign
+    if: ${{ !cancelled() && needs.sign.result == 'success' }}
     runs-on: macos-15
     timeout-minutes: 60
     steps:
@@ -107,6 +109,7 @@ jobs:
   draft:
     name: Draft the release
     needs: [build, sign, prove]
+    if: ${{ !cancelled() && needs.sign.result == 'success' && (needs.build.result == 'success' && needs.prove.result == 'success' || contains(github.ref_name, '-')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -135,7 +138,12 @@ jobs:
           test "$(ls | wc -l)" = "$(wc -w <<< "$want")"
           sha256sum * | tee ../SHA256SUMS.txt; mv ../SHA256SUMS.txt .
       - name: Make the draft
-        env: { GH_TOKEN: "${{ github.token }}", TAG: "${{ github.ref_name }}", REPO: "${{ github.repository }}" }
+        env: { GH_TOKEN: "${{ github.token }}", TAG: "${{ github.ref_name }}", REPO: "${{ github.repository }}", CHECKS: "${{ needs.build.result }}", MAC: "${{ needs.prove.result }}", RUN: "${{ github.run_id }}" }
         run: |
           case $TAG in *-*) early=--prerelease;; *) early=;; esac; n=${TAG#v}
-          gh release create "$TAG" --repo "$REPO" --verify-tag --draft $early --title "Bloodcraft $TAG" --notes-file "docs/release-notes/${n%%-*}.md" --generate-notes files/*
+          notes=docs/release-notes/${n%%-*}.md; title="Bloodcraft $TAG"
+          if [ "$CHECKS $MAC" != "success success" ]; then
+            title="$title (not every check passed)"
+            { printf '**Only a trial: not every check passed** (all of them: %s, the signed Mac app: %s). See https://github.com/%s/actions/runs/%s\n\n' "$CHECKS" "$MAC" "$REPO" "$RUN"; cat "$notes"; } > trial.md; notes=trial.md
+          fi
+          gh release create "$TAG" --repo "$REPO" --verify-tag --draft $early --title "$title" --notes-file "$notes" --generate-notes files/*
