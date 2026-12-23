@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# ios-check Bloodcraft.app   Looks, on a Mac, for what Apple refuses in an app for real phones, before anyone waits for Apple to say so.
+set -eu; app=$1; game=$app/Bloodcraft; bad=0
+say() { if [ "$2" = ok ]; then echo "ok    $1"; else echo "FAIL  $1: $2"; bad=1; fi; }
+key() { /usr/libexec/PlistBuddy -c "Print :$1" "$app/Info.plist" 2> /dev/null || true; }
+[ "$(lipo -archs "$game")" = arm64 ] && r=ok || r=$(lipo -archs "$game"); say "made for arm64" "$r"
+sdk=$(key DTSDKName); case $sdk in iphoneos2[6-9].* | iphoneos[3-9][0-9].*) r=ok;; *) r="$sdk, and Apple wants 26 or newer";; esac; say "built with $sdk" "$r"
+[ "$(key CFBundleIdentifier)" = app.bloodcraft.game ] && r=ok || r=$(key CFBundleIdentifier); say "its name for Apple" "$r"
+[ -s "$app/Assets.car" ] && [ "$(key CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName)" = AppIcon ] && r=ok || r="no Assets.car, or Info.plist doesn't name it"; say "an icon" "$r"
+echo "      version $(key CFBundleShortVersionString), build $(key CFBundleVersion), from iOS $(key MinimumOSVersion), $(du -sh "$app" | cut -f1)"
+more=$(find "$app" -type f ! -path "$game" -print0 | xargs -0 file | grep Mach-O || true); [ -z "$more" ] && r=ok || r=$more; say "one program and no more" "$r"
+# Calls Apple asks a reason for, in the words of its own list, against those PrivacyInfo.xcprivacy gives a reason for.
+nm -u "$game" > "${TMPDIR:-/tmp}/calls"; strings -a "$game" >> "${TMPDIR:-/tmp}/calls"
+asks() { # KIND NAMES
+  at=$(grep -xE "$2" "${TMPDIR:-/tmp}/calls" | sort -u | tr '\n' ' ' || true); given=no; ! grep -q "NSPrivacyAccessedAPICategory$1<" "$app/PrivacyInfo.xcprivacy.xml" || given=yes
+  [ -z "$at" ] && now=no || now=yes; [ $now = no ] || [ $given = yes ] && r=ok || r="calls ${at}without a reason"; say "reasons for $1 (used: ${at:-no}; given: $given)" "$r"
+}
+[ -s "$app/PrivacyInfo.xcprivacy" ] && plutil -convert xml1 -o "$app/PrivacyInfo.xcprivacy.xml" "$app/PrivacyInfo.xcprivacy" && r=ok || r="not there"; say "a privacy file" "$r"; touch "$app/PrivacyInfo.xcprivacy.xml"
+asks FileTimestamp '_(stat|fstat|lstat|fstatat|getattrlist|fgetattrlist|getattrlistat|getattrlistbulk)|_NSFile(Creation|Modification)Date|_NSURLContentModificationDateKey|_NSURLCreationDateKey'
+asks SystemBootTime '_mach_absolute_time|systemUptime'
+asks DiskSpace '_(statfs|statvfs|fstatfs|fstatvfs)|_NSFileSystem(FreeSize|Size)|_NSURLVolume(Available|Total)Capacity.*Key'
+asks UserDefaults '_OBJC_CLASS_\$_NSUserDefaults'
+asks ActiveKeyboards 'activeInputModes'
+rm -f "$app/PrivacyInfo.xcprivacy.xml" "${TMPDIR:-/tmp}/calls"
+exit $bad

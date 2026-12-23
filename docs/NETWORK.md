@@ -26,16 +26,6 @@ The same as commands: `host on [PORT]`, `host off`, `port N`, `password WORD|off
 
 `core.Refusal` says why not (`PasswordNeeded`, `Full`, `Banned` ...) and `.text()` puts it in words. `enter(mut hall, me)` steps into this process's own world. `Ear` lists worlds heard on the local network.
 
-## A look without joining
-
-For a list of servers, `game/peek.blood`:
-
-    let k = Peek.at(parse_place(text))      then k.poll(dt) once a frame while k.state == .Asking
-    k.state                                 Here, Foreign (another version), Away
-    k.said, k.ms                            title, creative, locked, players, most; and the delay
-
-It connects, hears the greeting and leaves. The server spends one greeting of about 80 bytes on it, over TCP, so it can't be aimed at anyone else.
-
 ## Who may do what
 
 `core/roles.blood`. Roles are guest, operator, admin and owner, kept by key and saved with the world. Every check asks one function, at the moment it matters:

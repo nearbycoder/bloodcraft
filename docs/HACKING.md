@@ -46,7 +46,6 @@ An original voxel sandbox written in [Blood](https://github.com/anomalyco/blood)
 | `core/aim.blood`, `makings.blood`, `facts.blood`, `figures.blood`, `sleep.blood`, `game/effigies.blood` | What plugins may declare: outlines, ways from item to item, live lines on items, models, and the stand-ins for what a missing plugin made. docs/STREAMING.md says how a client is kept safe from all of it. |
 | `sdk/` | What plugins import. |
 | `tests/play/` | Scripts for the scripted player (docs/PLAYTEST.md). |
-| `server/` | `bloodcraft-server`, the same server as a program with no graphics. `tools/build-server` builds it from this folder, `core/` and the files of `game/` named in `server/files`: when one of those starts using something from another file, add that file there. None of them may use `Win`, `Gl` or `Fast`, and C in them must build against glibc 2.28; a newer system call can be added to `since.h` in `tools/old-libc`. docs/SERVER.md is for the people who run one. |
 | `cli/` | `bcraft`: commands, scripts, schematics, plugin templates, MCP server. See docs/TOOLS.md. |
 | `core/mates.blood`, `crew_*.blood`, `bestow.blood` | Companions: orders, bodies, paced building, duties, jobs with undo and a log (docs/COMPANIONS.md). A mate is a `Seat` with `helper` set. |
 | `agents/`, `game/minds.blood`, `steward.blood` | Who thinks for them. Only `agents/` knows what a Claude or a chat API is; the rest sees one stream of events (docs/AGENTS.md). |
@@ -136,7 +135,6 @@ Gates and realm edges: a membrane 16320 blocks from each realm's middle turns ev
 
     tools/x check | test | build | live | play | crew | agents | all
     tools/crew_test.py [here] [abroad] [own]                         /make and companions with a fake agent; nothing is spent
-    tools/x serverbuild && tools/x server [--only PART]    bloodcraft-server, started, joined, killed and restored
     tools/x shot out.png --creative --run "tp ~ ~30 ~;time 0.2;spawn loper ^ ^ ^" --look YAW,PITCH --size 1280,720 --wait 0.5
     tools/x guard | net | fuzz 0:20    what must not be possible; read docs/SECURITY.md before you add a message or a command
     tools/x bench [--radius N]    frame times, chunk and server costs, memory; compare two builds back to back

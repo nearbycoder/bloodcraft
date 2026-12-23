@@ -30,6 +30,6 @@ kill -0 $V 2>/dev/null && ok "a build can't stop another program" || no "a build
 kill -INT $G 2>/dev/null; wait $G; kill $L $V 2>/dev/null; wait $L $V 2>/dev/null
 # A build that is stopped as it starts really stops, or it would push the next one out.
 S=$(mktemp -d "$R/.build/stop.XXXX"); mkdir -p "$S/.blood/bin"; printf '#!/bin/sh\nexec sleep 20\n' > "$S/.blood/bin/blood"; chmod +x "$S/.blood/bin/blood"
-cc -w -o "$S/t" tools/stop_test.c game/native/confine.c game/native/limits.c -ldl -lm && "$S/t" "$S" && ok "a build stopped as it starts really stops" || no "a stopped build went on"
+cc -w -o "$S/t" tools/stop_test.c game/native/confine.c -ldl -lm && "$S/t" "$S" && ok "a build stopped as it starts really stops" || no "a stopped build went on"
 rm -r "$S"
 [ $bad = 0 ] && rm -r "$T"; exit $bad

@@ -5,8 +5,6 @@
 import concurrent.futures, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
 from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
-# With BLOODCRAFT_SERVER=PROGRAM the server is that one, such as .build/bloodcraft-server.
-WHICH = [str(ROOT / os.environ['BLOODCRAFT_SERVER']), '--mode', 'creative', '--agent', 'on'] if 'BLOODCRAFT_SERVER' in os.environ else [str(ROOT / '.build/bloodcraft'), '--server', '--fresh', '--creative']
 sys.path.insert(0, str(ROOT / 'tools')); sys.dont_write_bytecode = True
 from play import Game
 bad, good, lock = [], 0, threading.Lock()
@@ -78,7 +76,7 @@ class Server:
     def __init__(self, name, port, env=None):
         self.home = ROOT / f'.build/play/{name}'; shutil.rmtree(self.home, ignore_errors=True); (self.home / 'plugins').mkdir(parents=True); self.sock = f'/tmp/bcqa-{os.getpid()}-{name}.sock'
         for d in ('sdk', 'docs'): (self.home / d).symlink_to(ROOT / d)
-        self.p = subprocess.Popen([*WHICH, '--bind', '127.0.0.1', '--port', str(port)], cwd=ROOT, stdout=open(self.home / 'log', 'ab'), stderr=subprocess.STDOUT, env={**os.environ, 'BLOODCRAFT_HOME': str(self.home), 'BLOODCRAFT_SOCKET': self.sock, **(env or {})})
+        self.p = subprocess.Popen([ROOT / '.build/bloodcraft', '--server', '--fresh', '--creative', '--bind', '127.0.0.1', '--port', str(port)], cwd=ROOT, stdout=open(self.home / 'log', 'ab'), stderr=subprocess.STDOUT, env={**os.environ, 'BLOODCRAFT_HOME': str(self.home), 'BLOODCRAFT_SOCKET': self.sock, **(env or {})})
         if not until(lambda: self.cmd('who').startswith('ok'), 40): raise SystemExit(f'the server never answered ({self.cmd("who")}): ' + (self.home / 'log').read_text())
     def cmd(self, line):
         s = socket.socket(socket.AF_UNIX); s.settimeout(60)
@@ -151,7 +149,7 @@ def own():
     """The server's own agent, for admins who have none: only when its owner allows it, and only up to a sum."""
     a = Abroad('own', hers=False, its=True)
     try:
-        srv, ada = a.srv, a.at['ada']; srv.cmd('rule serveragent off')
+        srv, ada = a.srv, a.at['ada']
         say(ada, '/make a house in front of me'); expect('without an agent it says how to get one', until(lambda: 'Nobody is set up to think for you' in heard(ada), 60), heard(ada))
         expect('an admin can\'t allow it', 'error' in ada.cmd('rule serveragent on') and 'off' in srv.cmd('rule serveragent'), srv.cmd('rule serveragent'))
         srv.cmd('rule serveragent on'); until(lambda: 'on' in ada.cmd('here rule serveragent'), 60); say(ada, '/make a house in front of me')

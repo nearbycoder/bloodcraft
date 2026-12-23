@@ -56,7 +56,6 @@ int port_sleep(const struct timespec *t);
 #define clock_gettime port_clock
 #define nanosleep(t, left) port_sleep(t)
 #define gmtime_r(at, o) (gmtime_s(o, at) ? NULL : (o))
-#define localtime_r(at, o) (localtime_s(o, at) ? NULL : (o))
 #define usleep(us) port_sleep(&(struct timespec){(us) / 1000000, (long)((us) % 1000000) * 1000})
 
 // ---- files ----
@@ -163,7 +162,6 @@ int port_getaddrinfo(const char *host, const char *port, const struct addrinfo *
 #define port_quiet(f) ((void)(f))
 // Who is at the other end of a local socket. Their number is `getuid()` if it is the user who runs this, and another if not.
 int port_peer(int f, pid_t *pid, uid_t *uid);
-uint32_t port_rtt(int f); // microseconds, 0 when Windows can't tell
 #define getuid() 1u
 #define geteuid() 1u
 #define getpid() ((int)GetCurrentProcessId())

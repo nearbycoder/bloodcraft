@@ -1,6 +1,6 @@
 # Writing a plugin
 
-Save a file in `plugins/` and it is live within a second, in the game you are playing. Save again and the new version takes over, keeping what it remembered. A compile error leaves the old one running; `/plugins` shows the message. The Plugins page (main menu, or Escape in a world of your own) shows what each adds and what is wrong with it, and turns one off for every world on this computer; those are listed in `plugins/.hidden`. Its description is `about` in `mod.blood`, or the `///` lines at the top of the file.
+Save a file in `plugins/` and it is live within a second, in the game you are playing. Save again and the new version takes over, keeping what it remembered. A compile error leaves the old one running; `/plugins` shows the message. The Plugins page (main menu, or Escape in a world of your own) shows what each adds and what is wrong with it, and turns one off for every world on this computer; those are listed in `plugins/.off`. Its description is `about` in `mod.blood`, or the `///` lines at the top of the file.
 
     namespace springs                       // the same as the file name
 
@@ -338,7 +338,7 @@ Each answers `false` when something in it doesn't exist. `sdk.strew("starbell", 
         if e.is("dusk") && sdk.setting_on("storms") { sdk.run("say The wind picks up.") }
     }
 
-An option is a name, what it takes (`1..12`, `a|b|c` or `text`), its usual value, and what it does. An admin sets it with `/plugin settings`, a screen for every plugin; with `plugin config tides height 6`; or by hand in `config/tides.conf`, which is read again as soon as it is saved. `sdk.setting(name)` is always a value the option takes, and `config NAME VALUE` tells you when one changed. One that changed before your plugin was running is told right after `load`.
+An option is a name, what it takes (`1..12`, `a|b|c` or `text`), its usual value, and what it does. An admin sets it with `/plugin settings`, a screen for every plugin; with `plugin config tides height 6`; or by hand in `config/tides.conf`, which is read again as soon as it is saved. `sdk.setting(name)` is always a value the option takes, and `config NAME VALUE` tells you when one changed.
 
 ## Remembering
 

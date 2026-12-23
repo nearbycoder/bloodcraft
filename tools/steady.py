@@ -119,8 +119,7 @@ def main():
     for n in games: games[n].wait(90)
     # What went wrong is judged by what happened. How long things took is only told: it depends on who else is at work here.
     for n in games:
-        # A server that has said it is stopping has no loop any more, and waits for its last save.
-        flushed = sorted(set(re.findall(r"main loop flushed (.*)", log(n).split("  Stopping.\n")[0])))
+        flushed = sorted(set(re.findall(r"main loop flushed (.*)", log(n))))
         check(not flushed, f"the main loop of {n} never waited for the disk", flushed)
     turns = [(int(ms), what) for ms, what in re.findall(r"slow server turn: (\d+) ms .*?\): (.*)", log("srv"))]
     check(any("held up" in w for _, w in turns), "the server was held up for longer than anyone waits", turns)

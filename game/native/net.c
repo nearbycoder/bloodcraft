@@ -82,8 +82,6 @@ int32_t hn_open_now(void) { return 0; }
 #endif
 
 // Bytes read, 0 for nothing yet, -1 once closed.
-// There and back in microseconds, as the system measured it while connecting. 0 if it can't say.
-uint32_t hn_delay(int32_t f) { return f < 0 ? 0 : port_rtt(f); }
 int32_t hn_read(int32_t f, uint8_t *b, size_t n) { ssize_t r = recv(f, b, n, 0); return r > 0 ? (int32_t)r : r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1; }
 // In steady.c, which speaks when we can't.
 int line_take(int f); void line_gone(int f);

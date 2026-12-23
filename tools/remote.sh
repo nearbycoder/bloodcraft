@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
 # A server with no window, an admin and a guest who joined it from elsewhere. The admin adds a weapon,
 # changes it while the guest holds it, breaks it, and takes it back; the guest may do none of that.
-# With BLOODCRAFT_SERVER=PROGRAM the server is that one, such as .build/bloodcraft-server.
 cd "$(dirname "$0")/.."; R=$PWD; T=$(mktemp -d "$R/.build/remote.XXXX"); C=$R/.build/bcraft; B=$R/.build/bloodcraft; bad=0; P=$((20000 + RANDOM % 20000)); K=()
 trap 'kill -INT "${K[@]}" 2>/dev/null; wait 2>/dev/null; [ $bad = 0 ] && rm -r "$T"' EXIT
 start() { local n=$1; shift; mkdir -p "$T/$n/plugins"; ln -s "$R/sdk" "$T/$n/sdk"; ln -s "$R/docs" "$T/$n/docs"; ( cd "$T/$n"; BLOODCRAFT_HOME=$T/$n BLOODCRAFT_SOCKET=$T/$n/s exec "$@" > "$T/$n/log" 2>&1 ) & K+=($!); }
@@ -16,9 +15,7 @@ def chunk(k, d): return struct.pack(">I", len(d)) + k + d + struct.pack(">I", zl
 rows = b"".join(b"\0" + bytes(v for x in range(w) for v in ((x * 8) % 256, (y * 8 + seed) % 256, 40, 255)) for y in range(w)) if w < 600 else b""
 open(path, "wb").write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, w, 8, 6, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))' "$@"; }
 has() { local h=$(sha256sum "$W/${3:-textures/ore.png}" | cut -c1-32); local end=$((SECONDS + 45)); while [ $SECONDS -lt $end ]; do [ -f "$T/$1/.build/assets/$h" ] && { echo "ok   $2"; return; }; sleep .05; done; echo "FAIL $2"; bad=1; }
-# One plugin is switched off on the Plugins page; that must not get in the way of `plugin disable`.
-mkdir -p "$T/srv/plugins"; echo 'namespace asleep' > "$T/srv/plugins/asleep.blood"; echo asleep > "$T/srv/plugins/.hidden"
-start srv ${BLOODCRAFT_SERVER:-"$B" --server --fresh} --port $P --world remote
+start srv "$B" --server --fresh --port $P --world remote
 until_ srv "who" ok || { echo "FAIL the server did not start"; cat "$T/srv/log"; bad=1; exit 1; }
 start ada "$B" --join 127.0.0.1:$P --name ada --hidden 230 --size 320,200 --script -
 start bo "$B" --join 127.0.0.1:$P --name bo --hidden 230 --size 640,360 --script -
@@ -58,7 +55,6 @@ want "$(on ada plugin rollback ember 1)" "running, version 4" "an earlier versio
 want "$(blade)" '"power":9' "with its old strength"
 want "$(on ada plugin disable ember)" "ember is off" "it can be switched off"; until_ srv plugins "^ok" ; on srv plugins | grep -q "== ember" && sleep .5
 want "$(on srv plugins | grep -c "== ember")" "^0" "and is gone"
-want "$(on srv plugins | grep -c "== asleep")" "^0" "the one switched off on the Plugins page stays off"
 want "$(on ada plugin enable ember)" "ember is running" "and on again"
 want "$(on ada plugin log ember)" 'rollback to 1' "its history says who did what"
 png 32 0 "$W/textures/ore.png"; has cy "someone who joined later has the pictures too"

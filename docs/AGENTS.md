@@ -126,10 +126,7 @@ An owner can let admins who have no agent of their own use one that runs beside 
     bcraft agent limit day 5           for everybody together, each day; 2 unless you change it
     rule serveragent on                only the owner can say this; it is off until then
 
-On `bloodcraft-server`, `agent = on` in `server.conf` does what the last line does, and without it the server has no agent
-whatever the rule says (docs/SERVER.md).
-
-Only a server without a window does this; a game with a window never lends out its player's agent. Someone who has an agent
+Only `bloodcraft --server` does this; a game with a window never lends out its player's agent. Someone who has an agent
 of their own keeps using that one. What was spent is kept in `.agents/spent.json`, readable by the owner alone. A request
 that is running counts as the most it may cost, and so does one that never says what it cost, unless the model runs on
 the server's own computer. An agent that can't be held to the game's tools (`custom`, Codex, Gemini) works for nobody else.

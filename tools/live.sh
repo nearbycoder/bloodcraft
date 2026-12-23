@@ -48,10 +48,6 @@ mkdir -p "$T/plugins/ya_base"
 echo 'Mod { name: "Base" version: "1.4" about: "has settings" options: ["height 4..40 12 how tall", "fruit on|off on whether it bears"] }' > "$T/plugins/ya_base/mod.blood"
 wrap ya_base 'if e.is("config") && sdk.setting(e.arg(0)) == e.arg(1) && sdk.setting_num("height") == 20.0 { sdk.run("defblock ya_${e.arg(0)}_${e.arg(1)}") }' > "$T/plugins/ya_base/main.blood"
 
-# Its setting is changed before it can run at all, since what it needs comes later: the event waits for it.
-mkdir "$T/plugins/yd_late"; echo 'Mod { needs: ["ye_first"] options: ["depth 1..9 3 how deep"] }' > "$T/plugins/yd_late/mod.blood"
-wrap yd_late 'if e.is("config") { sdk.run("defblock yd_${e.arg(0)}_${e.arg(1)}") }' > "$T/plugins/yd_late/main.blood"
-
 # Says no, or something else, before things happen.
 one yg_gates 'if e.is("load") { sdk.listen("before_hurt before_chat before_explode"); sdk.every(1.5, "go") }
 if e.is("timer") && e.arg(0) == "go" && sdk.everyone().len() > 0 {
@@ -105,8 +101,6 @@ sees drive "ok idle 0 failed" "its panel is on screen"
 sees "plugin config ya_base height" "ok 12" "a setting has its usual value"
 sees "plugin config ya_base height 99" "error: height is a number in 4..40" "a value it doesn't take is refused"
 sees "plugin config ya_base height 20" "ok height = 20" "and another is taken"; sees blocks ya_height_20 "the plugin hears of it"
-sees plugins "yd_late v1: waiting: it needs ye_first" "a plugin waits for another"; sees "plugin config yd_late depth 7" "ok depth = 7" "a setting is taken before its plugin runs"
-one ye_first ''; sees blocks yd_depth_7 "and the plugin hears of it once it does"
 "$C" plugin settings ya_base > /dev/null; "$C" drive "expect see how tall" > /dev/null; "$C" drive "on fruit" > /dev/null; "$C" drive "click left" > /dev/null
 sees blocks ya_fruit_off "its settings screen works"; grep -q "fruit = off" "$T/config/ya_base.conf" || { echo "FAIL settings are written down"; bad=1; }; "$C" drive "on Done" > /dev/null; "$C" drive "click left" > /dev/null
 fi
