@@ -39,7 +39,7 @@ def place(g, shot, when):
 
 def play():
     g = Game("keeps", "--menu", "--name", "keeper", fresh=False)
-    g.do(*press("New world"), *fill("#name", "Kept"), *fill("#seed", "1865094828"), *press("Make it and play"), "until 25 pos = mode=survival", "wait 1")
+    g.do(*press("New world"), *fill("#name", "Kept"), *press("Make it and play"), "until 25 pos = mode=survival", "wait 1")
     x, y, z = g.pos()
     g.do(f"walk {x + 9} {z} 6", "wait 0.3")
     x, y, z = (int(c // 1) for c in g.pos())

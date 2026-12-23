@@ -1,9 +1,7 @@
 // Small pictures for the settings: one of each shader file, and a live copy of the view.
-#define GL_GLEXT_PROTOTYPES
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "gl.h"
 
 extern const int32_t hg_at_shelf, hg_at_live, hg_at_half; // the list of units is in gfx.c
 

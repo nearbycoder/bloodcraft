@@ -1,9 +1,7 @@
 // Pictures from texture packs that aren't blocks. Each sheet has a texture unit of its own.
-#define GL_GLEXT_PROTOTYPES
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "gl.h"
 
 extern const int32_t hg_at_pics0, hg_at_pics1, hg_at_mirror, hg_at_cards; // the list of units is in gfx.c
 
