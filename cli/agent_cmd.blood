@@ -1,0 +1,78 @@
+/// `bcraft agent ...`: choosing and testing who thinks, from outside the game.
+namespace cli
+
+/// The tools someone may use. Reading and writing plugins is part of it: what an agent may really do
+/// is decided by the server for every single command, by what its player may do there. An agent,
+/// which `who` names, reads what others wrote, so it gets no tool that touches a file here.
+fn tools_for(who: str) -> Vec<Tool> {
+    if who.len() == 0 { return tools_all() }
+    let r: Vec<Tool> = []
+    for t in tools_all() {
+        if t.name == "import_schematic" || t.name == "export_schematic" { continue }
+        let k = t.clone()
+        if k.name == "draw_picture" { k.params = [p.clone() for p in t.params if p.name != "file"]; k.note = k.note.replace(" Give data or file.", "") }
+        r.push(k)
+    }
+    r
+}
+
+fn agent(a: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, agents.Procs } {
+    let root = full_home()
+    if a.len() == 3 && a[1] == "run" { return agent_run(a[2]) }
+    if a.len() >= 2 && a[1] == "token" { return agent_token(root, a) }
+    if a.len() >= 2 && a[1] == "ask" { return agent_ask(root, a) }
+    if a.len() >= 2 && a[1] == "test" { return agent_test(root, if a.len() > 2 { a[2].clone() } else { "" }) }
+    // The shell has already split this; quotes keep its words whole when the line is read again.
+    let line = std.text.join([if w.contains(" ") || w.len() == 0 { "\"${w.replace("\\", "\\\\").replace("\"", "\\\"")}\"" } else { w.clone() } for w in a], " ")
+    let r = agents.order(root, a, line)
+    if r.starts_with("error: ") { std.sys.Stdio.eprintln("bcraft: ${r[7..r.len()]}"); return 1 }
+    out("${if r.starts_with("ok") { r[2..r.len()].trim().clone() } else { r.clone() }}\n")
+    0
+}
+
+fn full_home() -> str needs { std.sys.Host } {
+    let h = home()
+    if h.starts_with("/") { return h }
+    (try std.sys.Fs.resolve(h)).ok() ?? h
+}
+
+/// Reads a token from standard input, so it is in no command line and no history.
+fn agent_token(root: str, a: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, agents.Procs } {
+    if a.len() != 3 || !agents.name_ok(a[2]) { std.sys.Stdio.eprintln("bcraft: agent token NAME, with the token on standard input"); return 1 }
+    std.sys.Stdio.eprintln("Paste the token and press Enter:")
+    let all = if (try std.sys.Stdio.read_all_bytes(8192)) is .Ok(b) { std.text.from_utf8_lossy(b) } else { "" }
+    let t = all.trim()
+    if t.len() == 0 || t.contains("\n") || agents.Procs.folder(agents.folder(root)) == 0 || agents.Procs.secret(agents.token_path(root, a[2]), "$t\n") == 0 { std.sys.Stdio.eprintln("bcraft: that token could not be kept"); return 1 }
+    out("kept in ${agents.token_path(root, a[2])}, which only you can read\n")
+    0
+}
+
+/// Runs a harmless job and says how it went.
+fn agent_test(root: str, name: str) -> u8 needs { std.sys.Host, std.os.Libc, agents.Procs } {
+    let b: Vec<u8> = (try std.sys.Random.bytes(16)).ok() ?? Vec.zeroed_u8(16)
+    let j = agents.Job { id: "test", who: "test", asker: "you", ask: agents.TEST_ASK.clone(), prompt: agents.TEST_ASK.clone(), mind: agents.TEST_MIND.clone(), session: agents.uuid(b), sock: socket(), home: root.clone(), agent: name.clone() }
+    let dir = agents.folder(root)
+    if agents.Procs.folder(dir) == 0 || agents.Procs.secret("$dir/test.job", j.text()) == 0 { std.sys.Stdio.eprintln("bcraft: $dir can't be written"); return 1 }
+    agent_run("$dir/test.job")
+}
+
+/// `bcraft agent ask KIND WORDS [--about FILE] [--now FILE] [--mind FILE] [--seconds N]`: one text from
+/// the player's agent, on standard output. The same thing the game does with agents.ask.
+fn agent_ask(root: str, a: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc, agents.Procs } {
+    let q = agents.Question { kind: if a.len() > 2 { a[2].clone() } else { "" }, ask: if a.len() > 3 { a[3].clone() } else { "" }, runner: (try std.sys.Process.self_path()).ok() ?? "" }
+    let ok = a.len() > 3 && a.len() % 2 == 0
+    let i: u64 = 4
+    while ok && i < a.len() {
+        if a[i] == "--seconds" { q.seconds = (std.num.parse_u64(a[i + 1]) ?? 180).to_u32(); i += 2; continue }
+        let .Some(t) = (try std.sys.Fs.read_text(a[i + 1])).ok() else { std.sys.Stdio.eprintln("bcraft: can't read ${a[i + 1]}"); return 1 }
+        if a[i] == "--about" { q.about = t } else if a[i] == "--now" { q.now = t } else if a[i] == "--mind" { q.mind = t } else { ok = false }
+        i += 2
+    }
+    if !ok { std.sys.Stdio.eprintln("bcraft: agent ask KIND WORDS [--about FILE] [--now FILE] [--mind FILE] [--seconds N]"); return 1 }
+    let w = agents.ask(root, q)
+    let doing = ""
+    while !w.step() { if w.doing != doing { doing = w.doing.clone(); std.sys.Stdio.eprintln("$doing...") }; std.sys.Clock.sleep(std.time.millis(30)) }
+    if w.error.len() > 0 { std.sys.Stdio.eprintln("bcraft: ${w.error}"); return 1 }
+    out("${w.answer}\n")
+    0
+}

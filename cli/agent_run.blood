@@ -1,0 +1,395 @@
+/// Does one job with whatever agent the player chose, and reports how it goes as lines the game
+/// reads (agents/events.blood). The game starts `bcraft agent run JOB` and knows nothing more.
+namespace cli
+
+const FLOOD: u64 = 64000000
+const LONGEST_LINE: u64 = 12000000
+const MOST_SAID: u32 = 40
+
+/// A job that only wants one text keeps what is said until the end and hands it over whole.
+struct ReplyKept { want: bool, most: u64, text: str = "" }
+
+fn ReplyKept.finish(h: ReplyKept) -> u8 needs { std.sys.Stdio } {
+    let t = agents.unwrap(h.text)
+    if t.len() == 0 { emit(.Failed("it gave no answer")); return 1 }
+    if t.len() > h.most { emit(.Failed("its answer was far too long")); return 1 }
+    emit(.Answer(t))
+    emit(.Done)
+    0
+}
+
+fn kept_for(j: agents.Job) -> ReplyKept { ReplyKept { want: j.want == "text", most: if j.most > 0 { j.most.to_u64() } else { 200000 } } }
+
+fn emit(e: agents.Event) needs { std.sys.Stdio } { out("${e.line()}\n") }
+
+/// Follows the output of a program, line by line, until it ends or has to be ended.
+struct Follow {
+    pid: i32
+    log: str
+    at: u64 = 0
+    part: Vec<u8> = []
+    long: bool = false
+    lines: Vec<str> = []
+    k: u64 = 0
+    ended: bool = false
+    /// -1 while it runs. A program can only be asked once how it ended.
+    code: i32 = -1
+    until: u64 = 0
+    quiet: u64 = 0
+    heard: u64 = 0
+    /// Why it was stopped, if it was.
+    why: str = ""
+    buf: Vec<u8>
+}
+
+fn now_ms() -> u64 needs { std.sys.Host } { std.perf.now_ns() / 1000000 }
+
+fn Follow.next(mut f: Follow) -> Option<str> needs { std.sys.Host, agents.Procs } {
+    loop {
+        if f.k < f.lines.len() { f.k += 1; return .Some(f.lines[f.k - 1].clone()) }
+        f.lines.clear()
+        f.k = 0
+        if f.ended { return .None }
+        if f.code == -1 { f.code = agents.Procs.done(f.pid) }
+        let got: u64 = 0
+        loop {
+            let n = agents.Procs.tail(f.log, f.at, mut f.buf)
+            if n <= 0 { break }
+            f.at += n.to_u64()
+            got += n.to_u64()
+            for i in 0..n.to_u64() {
+                let c = f.buf[i]
+                if c != '\n' { if f.part.len() < LONGEST_LINE { f.part.push(c) } else { f.long = true }; continue }
+                if !f.long { f.lines.push(std.text.from_utf8_lossy(f.part)) }
+                f.part.clear()
+                f.long = false
+            }
+            if f.lines.len() > 200 || f.at > FLOOD { break }
+        }
+        let now = now_ms()
+        if got > 0 { f.heard = now }
+        if f.at > FLOOD { f.end("it said far too much") }
+        else if now > f.until { f.end("it took too long") }
+        else if now > f.heard + f.quiet { f.end("it went quiet") }
+        else if agents.Procs.alone() != 0 { f.end("the game closed") }
+        else if f.code != -1 && got == 0 { f.ended = true; if f.part.len() > 0 && !f.long { f.lines.push(std.text.from_utf8_lossy(f.part)); f.part.clear() } }
+        else if got == 0 { std.sys.Clock.sleep(std.time.millis(30)) }
+    }
+}
+
+/// Stops the program: politely, then not.
+fn Follow.end(mut f: Follow, why: str) needs { std.sys.Host, agents.Procs } {
+    if f.ended { return }
+    f.ended = true
+    f.why = why.clone()
+    if f.pid <= 0 || f.code != -1 { return }
+    agents.Procs.stop(f.pid, 0, 0)
+    for _i in 0..40u32 { if agents.Procs.done(f.pid) != -1 { return }; std.sys.Clock.sleep(std.time.millis(50)) }
+    agents.Procs.stop(f.pid, 0, 1)
+    for _i in 0..40u32 { if agents.Procs.done(f.pid) != -1 { return }; std.sys.Clock.sleep(std.time.millis(25)) }
+}
+
+fn trail(pid: i32, log: str, c: agents.Conf, until: u64) -> Follow needs { std.sys.Host } { Follow { pid, log: log.clone(), until, quiet: c.quiet.to_u64() * 1000, heard: now_ms(), buf: Vec.zeroed_u8(262144) } }
+
+fn put_file(dir: str, name: str, text: str) -> bool needs { agents.Procs } {
+    let cut = (try name.find("/")).ok()
+    if cut is .Some(k) { if agents.Procs.folder("$dir/${name[0..k]}") == 0 { return false } }
+    agents.Procs.secret("$dir/$name", text) != 0
+}
+
+/// `bcraft agent run FILE`: one job. Always ends with `done` or `failed`.
+fn agent_run(file: str) -> u8 needs { std.sys.Host, std.os.Libc, agents.Procs } {
+    let raw: str = (try std.sys.Fs.read_text(file)).ok() ?? ""
+    let .Some(j) = agents.read_job(raw) else { emit(.Failed("the job could not be read")); return 1 }
+    let c = agents.Conf.load(j.home)
+    let i = if j.agent.len() > 0 { c.find(j.agent) } else { c.pick(j.who) }
+    let .Some(k) = i else { emit(.Failed(agents.welcome(c))); return 1 }
+    let a = c.list[k].clone()
+    let dir = "${agents.folder(j.home)}/run"
+    if agents.Procs.folder(agents.folder(j.home)) == 0 || agents.Procs.folder(dir) == 0 || !agents.name_ok(j.who) || agents.Procs.folder("$dir/${j.who}") == 0 { emit(.Failed("$dir can't be written")); return 1 }
+    dir.push("/${j.who}")
+    let most = c.minutes.to_u64() * 60000
+    let until = now_ms() + (if j.seconds > 0 && j.seconds.to_u64() * 1000 < most { j.seconds.to_u64() * 1000 } else { most })
+    if a.kind == "command" { return run_command(a, c, mut j, dir, until) }
+    if a.kind == "server" { return run_server(a, c, j, dir, until) }
+    if a.kind == "model" { return run_model(a, c, j, dir, until) }
+    emit(.Failed("agents.json says ${a.name} is a ${a.kind}, which is nothing I know"))
+    1
+}
+
+fn picture_of(j: agents.Job) -> str needs { std.sys.Host } {
+    if j.picture.len() == 0 { return "" }
+    let png: Vec<u8> = (try std.sys.Fs.read(j.picture)).ok() ?? []
+    if png.len() == 0 || png.len() > 3600000 { "" } else { std.enc.base64_str(png, .Standard) }
+}
+
+fn run_command(a: agents.Agent, c: agents.Conf, mut j: agents.Job, dir: str, until: u64) -> u8 needs { std.sys.Host, std.os.Libc, agents.Procs } {
+    let me = (try std.sys.Process.self_path()).ok() ?? "bcraft"
+    for attempt in 0..2u32 {
+        let l = a.launch(c, j, dir, me, picture_of(j))
+        for (n, t) in l.files { if !put_file(dir, n, t) { emit(.Failed("$dir can't be written")); return 1 } }
+        if !put_file(dir, "input", l.input) { emit(.Failed("$dir can't be written")); return 1 }
+        if l.args.len() == 0 || l.args.len() > 120 || l.args.any({ x => x.contains(agents.SEP) || x.contains("\u{0}") }) { emit(.Failed("that command can't be started")); return 1 }
+        // The words go to the program as they are; no shell ever reads them.
+        let pid = agents.Procs.start(dir, std.text.join(l.args.clone(), agents.SEP), std.text.join(l.env.clone(), agents.SEP), "$dir/out.log", "$dir/input", 0)
+        if pid <= 0 { emit(.Failed("${l.args[0]} could not be started")); return 1 }
+        let f = trail(pid, "$dir/out.log", c, until)
+        let r = agents.Reading { reads: l.reads.clone(), whole: j.want == "text" }
+        let h = kept_for(j)
+        let said: u32 = 0
+        let last = ""
+        let lost = false
+        while f.next() is .Some(line) {
+            for e in r.read(line) {
+                if e is .Failed(w) { last = w.clone(); if w == "session" { lost = true; continue }; if w == "budget" { emit(.Failed("That's all $$${agents.cents(c.budget)} buys, so I stopped thinking. Ask me to go on, or raise it with: agent limit dollars.")); continue } }
+                if e is .Done && h.want { continue }
+                if e is .Says(_) { said += 1; if said > MOST_SAID { continue } }
+                emit(e)
+            }
+            // After its last word it gets a moment to put things away.
+            if r.over { f.until = now_ms() + 1500; while f.next().is_some() {}; if !f.ended { f.end("") }; break }
+        }
+        if lost && attempt == 0 && j.resume {
+            // An old session can be missing, after a clean-up or on another computer.
+            let b: Vec<u8> = (try std.sys.Random.bytes(16)).ok() ?? Vec.zeroed_u8(16)
+            j.session = agents.uuid(b)
+            j.resume = false
+            continue
+        }
+        if r.over { if lost { emit(.Failed("my memory of this talk is gone; ask me again")) }; if last.len() > 0 { return 1 }; if h.want { h.text = r.answer(); return h.finish() }; return 0 }
+        if f.why.len() > 0 { emit(.Failed("${f.why}, so I stopped it")); return 1 }
+        if f.code == 0 && h.want { h.text = r.answer(); return h.finish() }
+        if f.code == 0 { emit(.Done); return 0 }
+        let words = r.last_words()
+        emit(.Failed(if f.code == 127 { "I can't find `${l.args[0]}` on this computer" } else if words.len() > 0 { words } else { "`${l.args[0]}` stopped with code ${f.code}" }))
+        return 1
+    }
+    1
+}
+
+// ---- over the network ----
+
+/// Sends one thing to an address and follows what comes back. curl does the talking, since it has
+/// certificates and encryption that are looked after; the token reaches it in a private file.
+fn post(a: agents.Agent, home: str, dir: str, name: str, url: str, body: str, secs: u64, mut why: str) -> Option<i32> needs { std.sys.Host, agents.Procs } {
+    let note = ""
+    let .Some(to) = agents.check_url(url, mut note) else { why = note; return .None }
+    let .Some(key) = agents.read_token(home, a.name, mut why) else { return .None }
+    if agents.Procs.have("curl") == 0 { why = "I need the program `curl` to reach ${a.name}"; return .None }
+    if !put_file(dir, "$name.json", body) { why = "$dir can't be written"; return .None }
+    let auth = if key.len() > 0 { "header = \"Authorization: Bearer $key\"\n" } else { "" }
+    // Exactly the machine that was checked, and never on to another one with the token in hand.
+    let home_only = if url.starts_with("http://") { "noproxy = \"*\"\n" } else { "" }
+    let conf = "url = \"$url\"\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\nheader = \"Expect:\"\nuser-agent = \"bloodcraft\"\n${auth}data-binary = \"@$dir/$name.json\"\nno-buffer\nsilent\nshow-error\ngloboff\nproto = \"=http,https\"\nmax-redirs = \"0\"\nresolve = \"$to\"\n${home_only}connect-timeout = 10\nmax-time = $secs\nwrite-out = \"\\n{\\\"http\\\":%{http_code}}\\n\"\n"
+    if !put_file(dir, "$name.curl", conf) { why = "$dir can't be written"; return .None }
+    let pid = agents.Procs.start(dir, std.text.join(["curl", "-q", "-K", "-"], agents.SEP), "CURL_HOME", "$dir/$name.log", "$dir/$name.curl", 0)
+    if pid <= 0 { why = "curl could not be started"; return .None }
+    .Some(pid)
+}
+
+fn forget_file(path: str) needs { std.sys.Host } { let _ = try { std.sys.Fs.remove(path)?; 0u8 } catch { std.sys.IoError { .. } => 1 } }
+
+/// The line curl ends with, which says how the other side answered.
+fn http_code(line: str) -> Option<u64> {
+    if !line.starts_with("{\"http\":") || !line.ends_with("}") { return .None }
+    .Some(std.num.parse_u64(line[8..line.len() - 1]) ?? 0)
+}
+
+fn http_words(code: u64, body: str) -> str {
+    let said = body.trim()
+    let more = if said.len() > 0 { ": ${said[0..said.floor_char_boundary(if said.len() < 300 { said.len() } else { 300 })]}" } else { "" }
+    if code == 401 || code == 403 { "it wants a token I don't have, or another one (put it there with: bcraft agent token NAME)$more" } else if code == 404 { "there is nothing at that address (404)$more" } else if code >= 300 && code < 400 { "it sends me on to another address, which I don't follow" } else if code == 0 { "nobody answered$more" } else { "it answered with error $code$more" }
+}
+
+/// Sends one thing and waits for the whole answer.
+fn post_all(a: agents.Agent, c: agents.Conf, home: str, dir: str, name: str, url: str, body: str, until: u64, mut why: str) -> Option<str> needs { std.sys.Host, agents.Procs } {
+    let now = now_ms()
+    let secs = if until > now { (until - now) / 1000 + 1 } else { 1 }
+    let pid = post(a, home, dir, name, url, body, secs, mut why)?
+    let f = trail(pid, "$dir/$name.log", c, until)
+    let all = ""
+    let code: u64 = 0
+    while f.next() is .Some(l) { if http_code(l) is .Some(n) { code = n } else { all.push(l); all.push("\n") } }
+    forget_file("$dir/$name.curl")
+    if f.why.len() > 0 { why = f.why.clone(); return .None }
+    if code < 200 || code > 299 { why = http_words(code, all); return .None }
+    .Some(all)
+}
+
+/// The tools an agent without MCP is offered, each with a JSON schema for its arguments.
+fn offered(j: agents.Job, sees: bool) -> Vec<Tool> { [t.clone() for t in tools_for(j.who) if sees || (t.name != "screenshot" && t.name != "look_from")] }
+
+fn Tool.schema(t: Tool) -> str {
+    let need = [quote(p.name) for p in t.params if p.need]
+    "{\"type\":\"object\",\"properties\":{${std.text.join([p.json() for p in t.params], ",")}},\"required\":[${std.text.join(need, ",")}],\"additionalProperties\":false}"
+}
+
+/// Uses one of the game's tools. Returns the content as a JSON array, and whether it went wrong.
+fn use_tool(name: str, raw: str, who: str) -> (str, bool) needs { std.sys.Host, std.os.Libc } {
+    let bad = ""
+    for t in tools_for(who) {
+        if t.name != name { continue }
+        let a = Args { all: [] }
+        let wrong = try { let c = std.json.Cursor.new(if raw.trim().len() > 0 { raw } else { "{}" }); if c.kind()? == .Object { t.read(c, mut a)? } else { "arguments must be a JSON object" } } catch { std.json.Bad { .. } => "the arguments are not valid JSON" }
+        if wrong.len() > 0 { bad = "$name: $wrong"; break }
+        let r = "{${call_any(name, a, who)}}"
+        return try {
+            let c = std.json.Cursor.new(r)
+            let failed = if c.get_field("isError")? is .Some(v) { v.as_bool()? } else { false }
+            (std.text.from_utf8_lossy(c.field("content")?.raw()?), failed)
+        } catch { std.json.Bad { .. } => ("[]", true) }
+    }
+    if bad.len() == 0 { bad = "there is no tool called $name; the tools are ${std.text.join([t.name.clone() for t in tools_for(who)], ", ")}" }
+    ("[{\"type\":\"text\",\"text\":${quote(bad)}}]", true)
+}
+
+/// Whether the game itself is gone or no longer lets this player do such things.
+fn shut_out(content: str) -> bool { content.contains("No Bloodcraft game is running") || content.contains("error: only an owner or admin") || content.contains("error: only admins can") || content.contains("error: only operators can") || content.contains("told you to stop") }
+
+/// A job for an agent at an address (docs/AGENTS.md): it streams events back, and asks for tools in
+/// the same stream. Every connection is ours, so its machine needs no way into the game.
+fn run_server(a: agents.Agent, c: agents.Conf, j: agents.Job, dir: str, until: u64) -> u8 needs { std.sys.Host, std.os.Libc, agents.Procs } {
+    let tools = ["{\"name\":${quote(t.name)},\"description\":${quote(t.note)},\"input_schema\":${t.schema()}}" for t in offered(j, true) if j.want != "text"]
+    let h = kept_for(j)
+    let body = "{\"v\":1,\"type\":\"job\",\"job\":${quote(j.id)},\"who\":${quote(j.who)},\"asker\":${quote(j.asker)},\"ask\":${quote(j.ask)},\"prompt\":${quote(j.prompt)},\"mind\":${quote(j.mind)},\"place\":${j.place},\"session\":${quote(j.session)},\"resume\":${j.resume},\"picture\":\"${picture_of(j)}\",\"model\":${quote(a.model)},\"want\":${quote(if h.want { "text" } else { "play" })},\"limits\":{\"steps\":${c.steps},\"seconds\":${c.minutes * 60}},\"tools\":[${std.text.join(tools, ",")}]}"
+    let why = ""
+    let .Some(pid) = post(a, j.home, dir, "job", a.url, body, c.minutes.to_u64() * 60 + 5, mut why) else { emit(.Failed(why)); return 1 }
+    let f = trail(pid, "$dir/job.log", c, until)
+    let steps: u32 = 0
+    let odd: u32 = 0
+    let said: u32 = 0
+    let plain = ""
+    let code: u64 = 0
+    let over = false
+    let bad = false
+    while f.next() is .Some(raw) {
+        let line = (if raw.starts_with("data:") { raw[5..raw.len()] } else { raw[0..raw.len()] }).trim().clone()
+        if http_code(line) is .Some(n) { code = n; continue }
+        if line.len() == 0 || over { continue }
+        if !line.starts_with("{") { if plain.len() < 300 && !line.starts_with(":") && !line.starts_with("event:") { plain.push(line); plain.push(" ") }; continue }
+        if asks_tool(line) is .Some((id, name, args)) {
+            if h.want { emit(.Failed("it asked for a tool, and there are none for a job like this")); bad = true; over = true; f.end(""); continue }
+            steps += 1
+            if steps > c.steps + 3 { emit(.Failed("it used all ${c.steps} steps of this request, so I stopped it")); bad = true; over = true; f.end(""); continue }
+            emit(.Working(name.clone()))
+            let (content, failed) = if steps > c.steps { ("[{\"type\":\"text\",\"text\":\"That was the last step of this request. Finish now.\"}]", true) } else { use_tool(name, args, j.who) }
+            if failed { odd += 1 } else { odd = 0 }
+            if shut_out(content) { emit(.Failed("the game no longer answers it")); bad = true; over = true; f.end(""); continue }
+            if odd >= 10 { emit(.Failed("it kept asking for things that don't exist, so I stopped it")); bad = true; over = true; f.end(""); continue }
+            let back = "{\"v\":1,\"type\":\"result\",\"job\":${quote(j.id)},\"id\":${quote(id)},\"ok\":${!failed},\"content\":$content}"
+            if post_all(a, c, j.home, dir, "result", a.url, back, now_ms() + 30000, mut why).is_none() { emit(.Failed("it did not take the answer to its question: $why")); bad = true; over = true; f.end("") }
+            f.heard = now_ms()
+            continue
+        }
+        let .Some(e) = agents.read_event(line) else { continue }
+        if h.want {
+            if e.words() is .Some(t) { h.text = t; if h.text.len() > h.most * 2 { emit(.Failed("its answer was far too long")); bad = true; over = true; f.end("") } else { emit(.Says("")) }; continue }
+            if e is .Done { over = true; bad = h.finish() != 0; f.end(""); continue }
+        }
+        if e is .Says(_) { said += 1; if said > MOST_SAID { continue } }
+        if e is .Done | .Failed(_) { over = true; bad = e is .Failed(_) }
+        emit(e)
+        if over { f.end("") }
+    }
+    forget_file("$dir/job.curl")
+    if over { if bad { let _ = post_all(a, c, j.home, dir, "cancel", a.url, "{\"v\":1,\"type\":\"cancel\",\"job\":${quote(j.id)}}", now_ms() + 3000, mut why); return 1 }; return 0 }
+    if f.why.len() > 0 { let _ = post_all(a, c, j.home, dir, "cancel", a.url, "{\"v\":1,\"type\":\"cancel\",\"job\":${quote(j.id)}}", now_ms() + 3000, mut why); emit(.Failed("${f.why}, so I stopped it")); return 1 }
+    emit(.Failed(if code >= 200 && code < 300 { "it hung up before it was done" } else { http_words(code, plain) }))
+    1
+}
+
+fn asks_tool(line: str) -> Option<(str, str, str)> {
+    try {
+        let c = std.json.Cursor.new(line)
+        if c.str_or("event", "")? != "tool" { return .None }
+        let args = if c.get_field("args")? is .Some(v) { std.text.from_utf8_lossy(v.raw()?) } else { "{}" }
+        .Some((c.str_or("id", "")?, c.str_or("name", "")?, args))
+    } catch { std.json.Bad { .. } => .None }
+}
+
+// ---- a chat API ----
+
+/// A model behind an OpenAI-style chat API, with a small loop of ours: ask, use the tools it asks
+/// for, and ask again until it has nothing more to do.
+fn run_model(a: agents.Agent, c: agents.Conf, j: agents.Job, dir: str, until: u64) -> u8 needs { std.sys.Host, std.os.Libc, agents.Procs } {
+    let url = if a.url.ends_with("/chat/completions") { a.url.clone() } else if a.url.ends_with("/") { "${a.url}chat/completions" } else { "${a.url}/chat/completions" }
+    let tools = std.text.join(["{\"type\":\"function\",\"function\":{\"name\":${quote(t.name)},\"description\":${quote(t.note)},\"parameters\":${t.schema()}}}" for t in offered(j, a.sees)], ",")
+    let h = kept_for(j)
+    let past: str = if j.resume { (try std.sys.Fs.read_text("$dir/talk.jsonl")).ok() ?? "" } else { "" }
+    let old: Vec<str> = [l.clone() for l in past.lines() if l.starts_with("{")]
+    let talk: Vec<str> = ["{\"role\":\"system\",\"content\":${quote(j.mind)}}"]
+    for l in old { talk.push(l.clone()) }
+    let pic = if a.sees { picture_of(j) } else { "" }
+    talk.push(if pic.len() > 0 { "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${quote(j.prompt)}},{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,$pic\"}}]}" } else { "{\"role\":\"user\",\"content\":${quote(j.prompt)}}" })
+    let used: u64 = 0
+    let steps: u32 = 0
+    let odd: u32 = 0
+    let last = ""
+    emit(.Ready(""))
+    loop {
+        emit(.Thinking)
+        let why = ""
+        let .Some(r) = post_all(a, c, j.home, dir, "chat", url, "{\"model\":${quote(a.model)},\"stream\":false,\"messages\":[${std.text.join(talk.clone(), ",")}]${if h.want { "" } else { ",\"tools\":[$tools]" }}}", until, mut why) else { emit(.Failed(why)); return 1 }
+        let m: Option<Reply> = (try read_reply(r)).ok()
+        let .Some(p) = m else { emit(.Failed("its answer was not what a chat API says")); return 1 }
+        used += if p.tokens > 0 { p.tokens } else { r.len() / 4 }
+        if h.want { if p.calls.len() > 0 { emit(.Failed("it asked for a tool, and there are none for a job like this")); return 1 }; h.text = p.words.clone(); return h.finish() }
+        if p.words.len() > 0 { emit(.Says(p.words.clone())); last = p.words.clone() }
+        if p.calls.len() == 0 { break }
+        talk.push(p.raw.clone())
+        for (id, name, args) in p.calls {
+            steps += 1
+            if steps > c.steps { emit(.Failed("it used all ${c.steps} steps of this request, so I stopped it")); return 1 }
+            emit(.Working(name.clone()))
+            let (content, failed) = use_tool(name, args, j.who)
+            if failed { odd += 1 } else { odd = 0 }
+            if shut_out(content) { emit(.Failed("the game no longer answers it")); return 1 }
+            if odd >= 10 { emit(.Failed("it kept asking for things that don't exist, so I stopped it")); return 1 }
+            talk.push("{\"role\":\"tool\",\"tool_call_id\":${quote(id)},\"content\":${quote(plain_words(content))}}")
+        }
+        if used > c.tokens.to_u64() { emit(.Failed("it used all ${c.tokens} tokens of this request, so I stopped it")); return 1 }
+    }
+    // What was asked and answered, without everything in between, so the next request can refer to it.
+    old.push("{\"role\":\"user\",\"content\":${quote(j.ask)}}")
+    old.push("{\"role\":\"assistant\",\"content\":${quote(if last.len() > 0 { last } else { "Done." })}}")
+    while old.len() > 20 { old.drop_front(2) }
+    let _ = put_file(dir, "talk.jsonl", "${std.text.join(old, "\n")}\n")
+    emit(.Done)
+    0
+}
+
+struct Reply { words: str, calls: Vec<(str, str, str)>, raw: str, tokens: u64 }
+
+fn read_reply(r: str) -> Reply fails { std.json.Bad } {
+    let c = std.json.Cursor.new(r.trim())
+    let list = c.field("choices")?
+    let p = Reply { words: "", calls: [], raw: "", tokens: 0 }
+    if list.next_elem()? is .Some(first) {
+        let m = first.field("message")?
+        p.raw = std.text.from_utf8_lossy(m.raw()?)
+        if m.get_field("content")? is .Some(v) { if v.kind()? == .Str { p.words = v.as_str()?.trim().clone() } }
+        if m.get_field("tool_calls")? is .Some(v) { if v.kind()? == .Array {
+            let l = v
+            while l.next_elem()? is .Some(q) {
+                let f = q.field("function")?
+                let args = "{}"
+                // Text by the book; some servers send the object itself.
+                if f.get_field("arguments")? is .Some(x) { args = if x.kind()? == .Str { x.as_str()? } else { std.text.from_utf8_lossy(x.raw()?) } }
+                p.calls.push((q.str_or("id", "")?, f.str_or("name", "")?, args))
+            }
+        } }
+    }
+    if c.get_field("usage")? is .Some(u) { if u.kind()? == .Object { if u.get_field("total_tokens")? is .Some(n) { p.tokens = n.as_u64()? } } }
+    p
+}
+
+fn plain_words(content: str) -> str {
+    let out = ""
+    let _ = try {
+        let l = std.json.Cursor.new(content)
+        while l.next_elem()? is .Some(q) { if q.str_or("type", "")? == "text" { out.push(q.str_or("text", "")?); out.push("\n") } else { out.push("(a picture)\n") } }
+        0u8
+    } catch { std.json.Bad { .. } => 1 }
+    let t = out.trim()
+    if t.len() > 16000 { "${t[0..t.floor_char_boundary(16000)]}\n(cut short; ask for less at a time)" } else { t.clone() }
+}

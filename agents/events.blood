@@ -1,0 +1,213 @@
+/// What agents report, in one language. Every kind and every program is turned into these, and the
+/// game knows nothing else about who is thinking.
+namespace agents
+
+pub enum Event {
+    /// The agent answered. Its session, if it chose one itself.
+    Ready(str)
+    Thinking
+    Says(str)
+    /// A tool it is using, by the game's own name for it.
+    Working(str)
+    /// Dollars spent since the last time.
+    Cost(f32)
+    /// What the whole conversation has cost so far, which an agent that carries one on says instead.
+    Total(f32)
+    /// The one text a job for text was after. See asking.blood.
+    Answer(str)
+    Done
+    Failed(str)
+}
+
+/// One event as the line the game reads. See docs/AGENTS.md.
+pub fn Event.line(e: Event) -> str {
+    match e {
+        .Ready(s) => "{\"event\":\"ready\",\"session\":${js(s)}}"
+        .Thinking => "{\"event\":\"thinking\"}"
+        .Says(t) => "{\"event\":\"says\",\"text\":${js(t)}}"
+        .Working(t) => "{\"event\":\"working\",\"on\":${js(t)}}"
+        .Cost(v) => "{\"event\":\"cost\",\"dollars\":$v}"
+        .Total(v) => "{\"event\":\"cost\",\"total\":$v}"
+        .Answer(t) => "{\"event\":\"answer\",\"text\":${js(t)}}"
+        .Done => "{\"event\":\"done\"}"
+        .Failed(w) => "{\"event\":\"failed\",\"why\":${js(w)}}"
+    }
+}
+
+/// What it said, if it said something.
+pub fn Event.words(e: Event) -> Option<str> { match e { .Says(t) => .Some(t.clone()), .Answer(t) => .Some(t.clone()), _ => .None } }
+
+/// Reads our own lines, from the runner or from an agent that speaks them itself.
+pub fn read_event(line: str) -> Option<Event> { (try own_event(line)).ok() ?? .None }
+
+fn own_event(line: str) -> Option<Event> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(line)
+    let k = c.str_or("event", "")?
+    if k == "ready" { return .Some(.Ready(c.str_or("session", "")?)) }
+    if k == "thinking" { return .Some(.Thinking) }
+    if k == "says" { return .Some(.Says(c.str_or("text", "")?)) }
+    if k == "working" { return .Some(.Working(c.str_or("on", "")?)) }
+    if k == "cost" { if c.get_field("total")? is .Some(v) { let d: f64 = v.as_f64()?; return .Some(.Total(d.to_f32())) } }
+    if k == "cost" { if c.get_field("dollars")? is .Some(v) { let d: f64 = v.as_f64()?; return .Some(.Cost(d.to_f32())) } }
+    if k == "answer" { return .Some(.Answer(c.str_or("text", "")?)) }
+    if k == "done" { return .Some(.Done) }
+    if k == "failed" { return .Some(.Failed(c.str_or("why", "")?)) }
+    .None
+}
+
+/// What reading a program's output has to remember from line to line.
+pub struct Reading {
+    pub reads: str
+    /// Words that arrive in pieces.
+    part: str = ""
+    /// The last plain words of a program that speaks JSON.
+    plain: str = ""
+    said: str = ""
+    lines: u32 = 0
+    pub over: bool = false
+    /// For a job that wants one text: no tools are expected, and the last thing said is kept whole.
+    pub whole: bool = false
+}
+
+const MOST_LINES: u32 = 12
+/// How each program calls the game's tools.
+const TOOL_FRONTS: [str; 4] = ["mcp__bloodcraft__", "mcp_bloodcraft_", "bloodcraft__", "bloodcraft_"]
+
+fn tool_name(t: str) -> Option<str> { for f in TOOL_FRONTS { if t.starts_with(f) { return .Some(t[f.len()..t.len()].clone()) } }; .None }
+
+fn Reading.say(mut r: Reading, t: str, mut out: Vec<Event>) { let s = t.trim(); if r.whole { if s.len() > 0 { r.said = s.clone(); out.push(.Says("")) }; return }; if s.len() > 0 && s != r.said { r.said = s.clone(); out.push(.Says(s.clone())) } }
+
+/// A tool that isn't the game's. An agent should never have one, so its job ends there.
+fn Reading.stray(mut r: Reading, t: str, mut out: Vec<Event>) { r.over = true; out.push(.Failed("it reached for `$t`, which isn't one of the game's tools, so I stopped it")) }
+
+/// Turns one line of a program's output into events. A line that makes no sense says nothing.
+pub fn Reading.read(mut r: Reading, raw: str) -> Vec<Event> {
+    let out: Vec<Event> = []
+    if r.over { return out }
+    if r.reads == "text" && r.whole { r.said.push(raw); r.said.push("\n"); return out }
+    if r.reads == "text" { if raw.trim().len() > 0 { r.lines += 1; if r.lines <= MOST_LINES { r.say(raw, mut out) } }; return out }
+    let line = raw.trim().clone()
+    if line.len() == 0 { return out }
+    if !line.starts_with("{") {
+        // Programs that speak JSON only write plain words when something is wrong, and the last say what.
+        if r.reads != "lines" { r.plain = line[0..line.floor_char_boundary(300)].clone() }
+        return out
+    }
+    let ok = try { r.structured(line, mut out)?; true } catch { std.json.Bad { .. } => false }
+    let _ = ok
+    out
+}
+
+/// What a job for text was after.
+pub fn Reading.answer(r: Reading) -> str { r.said.clone() }
+
+/// The last plain words of a program that should have spoken JSON: usually why it failed.
+pub fn Reading.last_words(r: Reading) -> str { if r.reads == "text" { let s = r.said.trim(); if s.len() > 300 { s[s.floor_char_boundary(s.len() - 300)..s.len()].clone() } else { s.clone() } } else { r.plain.clone() } }
+
+fn Reading.structured(mut r: Reading, line: str, mut out: Vec<Event>) fails { std.json.Bad } {
+    if r.reads == "lines" { if own_event(line)? is .Some(e) { if r.whole { if e.words() is .Some(t) { r.said = t; out.push(.Says("")); return } }; if e is .Done | .Failed(_) { r.over = true }; out.push(e) }; return }
+    let c = std.json.Cursor.new(line)
+    let kind = c.str_or("type", "")?
+    if r.reads == "claude" { r.claude(c, kind, line, mut out)?; return }
+    if r.reads == "codex" { r.codex(c, kind, mut out)?; return }
+    if r.reads == "pi" { r.pi(c, kind, mut out)?; return }
+    if r.reads == "opencode" { r.opencode(c, kind, mut out)?; return }
+    if r.reads == "gemini" { r.gemini(c, kind, mut out)?; return }
+}
+
+fn Reading.claude(mut r: Reading, c: std.json.Cursor, kind: str, line: str, mut out: Vec<Event>) fails { std.json.Bad } {
+    if kind == "system" {
+        if c.str_or("subtype", "")? != "init" { return }
+        let own = false
+        if c.get_field("tools")? is .Some(list) {
+            let l = list
+            while l.next_elem()? is .Some(t) { let n = t.as_str()?; if tool_name(n).is_some() && !r.whole { own = true } else { r.stray(n, mut out); return } }
+        }
+        if !own && !r.whole { r.over = true; out.push(.Failed("it could not reach the game's tools; is .build/bcraft built?")); return }
+        out.push(.Ready(c.str_or("session_id", "")?))
+        return
+    }
+    if kind == "assistant" {
+        let .Some(m) = c.get_field("message")? else { return }
+        let .Some(list) = m.get_field("content")? else { return }
+        let l = list
+        while l.next_elem()? is .Some(b) {
+            let what = b.str_or("type", "")?
+            if what == "text" { r.say(b.str_or("text", "")?, mut out) }
+            if what == "thinking" { out.push(.Thinking) }
+            if what == "tool_use" { let n = b.str_or("name", "")?; if tool_name(n) is .Some(t) { out.push(.Working(t)) } else { r.stray(n, mut out); return } }
+        }
+        return
+    }
+    if kind == "user" { out.push(.Thinking); return }
+    if kind != "result" { return }
+    r.over = true
+    if c.get_field("total_cost_usd")? is .Some(v) { let d: f64 = v.as_f64()?; out.push(.Total(d.to_f32())) }
+    let sub = c.str_or("subtype", "")?
+    if sub == "error_max_budget_usd" { out.push(.Failed("budget")); return }
+    let bad = sub.starts_with("error")
+    if c.get_field("is_error")? is .Some(v) { bad = bad || v.as_bool()? }
+    let words = c.str_or("result", "")?
+    if bad { out.push(.Failed(if line.contains("No conversation found") { "session" } else if words.len() > 0 { words } else { "something went wrong while it was thinking" })); return }
+    // The last words of an answer usually came by already.
+    if r.whole { r.said = words.clone() } else if r.said.len() == 0 { r.say(words, mut out) }
+    out.push(.Done)
+}
+
+fn Reading.codex(mut r: Reading, c: std.json.Cursor, kind: str, mut out: Vec<Event>) fails { std.json.Bad } {
+    if kind == "thread.started" { out.push(.Ready(c.str_or("thread_id", "")?)); return }
+    if kind == "turn.started" { out.push(.Thinking); return }
+    if kind == "turn.completed" { r.over = true; out.push(.Done); return }
+    if kind == "turn.failed" { r.over = true; let why = "something went wrong while it was thinking"; if c.get_field("error")? is .Some(e) { why = e.str_or("message", why)? }; out.push(.Failed(why)); return }
+    if kind != "item.started" && kind != "item.completed" { return }
+    let .Some(i) = c.get_field("item")? else { return }
+    let what = i.str_or("type", "")?
+    if what == "command_execution" || what == "file_change" || what == "web_search" { r.stray(what, mut out); return }
+    if what == "mcp_tool_call" {
+        if i.str_or("server", "bloodcraft")? != "bloodcraft" { r.stray(i.str_or("tool", "a tool")?, mut out); return }
+        out.push(if kind == "item.started" { .Working(i.str_or("tool", "")?) } else { .Thinking })
+        return
+    }
+    if what == "agent_message" && kind == "item.completed" { r.say(i.str_or("text", "")?, mut out) }
+}
+
+fn Reading.pi(mut r: Reading, c: std.json.Cursor, kind: str, mut out: Vec<Event>) fails { std.json.Bad } {
+    if kind == "session" { out.push(.Ready(c.str_or("id", "")?)); return }
+    if kind == "turn_start" { out.push(.Thinking); return }
+    if kind == "tool_execution_start" { let n = c.str_or("toolName", "")?; if tool_name(n) is .Some(t) { out.push(.Working(t)) } else { r.stray(n, mut out) }; return }
+    if kind == "agent_settled" { r.over = true; out.push(.Done); return }
+    if kind != "message_end" { return }
+    let .Some(m) = c.get_field("message")? else { return }
+    if m.str_or("role", "")? != "assistant" { return }
+    if m.str_or("stopReason", "")? == "error" { r.over = true; out.push(.Failed(m.str_or("errorMessage", "something went wrong while it was thinking")?)); return }
+    let .Some(list) = m.get_field("content")? else { return }
+    let l = list
+    while l.next_elem()? is .Some(b) { if b.str_or("type", "")? == "text" { r.say(b.str_or("text", "")?, mut out) } }
+}
+
+fn Reading.opencode(mut r: Reading, c: std.json.Cursor, kind: str, mut out: Vec<Event>) fails { std.json.Bad } {
+    let id = c.str_or("sessionID", "")?
+    if r.lines == 0 && id.len() > 0 { r.lines = 1; out.push(.Ready(id)) }
+    if kind == "error" { r.over = true; let why = "something went wrong while it was thinking"; if c.get_field("error")? is .Some(e) { if e.get_field("data")? is .Some(d) { why = d.str_or("message", why)? } else { why = e.str_or("message", e.str_or("name", why)?)? } }; out.push(.Failed(why)); return }
+    let .Some(p) = c.get_field("part")? else { return }
+    if kind == "text" { r.say(p.str_or("text", "")?, mut out); return }
+    if kind == "tool_use" { let n = p.str_or("tool", "")?; if tool_name(n) is .Some(t) { out.push(.Working(t)) } else { r.stray(n, mut out) }; return }
+    if kind == "step_start" { out.push(.Thinking); return }
+    if kind == "step_finish" { if p.get_field("cost")? is .Some(v) { let d: f64 = v.as_f64()?; if d > 0.0 { out.push(.Cost(d.to_f32())) } } }
+}
+
+fn Reading.gemini(mut r: Reading, c: std.json.Cursor, kind: str, mut out: Vec<Event>) fails { std.json.Bad } {
+    if kind == "init" { out.push(.Ready(c.str_or("session_id", "")?)); return }
+    if kind == "message" { if c.str_or("role", "")? == "assistant" { r.part.push(c.str_or("content", "")?) }; return }
+    let t = std.mem.take(mut r.part)
+    r.say(t, mut out)
+    if kind == "tool_use" { let n = c.str_or("tool_name", "")?; if tool_name(n) is .Some(k) { out.push(.Working(k)) } else { r.stray(n, mut out) }; return }
+    if kind == "tool_result" { out.push(.Thinking); return }
+    if kind == "result" {
+        r.over = true
+        if c.str_or("status", "success")? == "success" { out.push(.Done); return }
+        let why = "something went wrong while it was thinking"
+        if c.get_field("error")? is .Some(e) { why = e.str_or("message", why)? }
+        out.push(.Failed(why))
+    }
+}

@@ -1,0 +1,178 @@
+/// Companions on the wire and in the save file.
+namespace core
+
+const CREW: u8 = 177
+
+/// A companion as a player's screen knows it.
+pub struct Fellow {
+    pub id: u32
+    pub name: str = ""
+    pub robe: u32 = 0
+    pub trim: u32 = 0
+    pub hat: u8 = 0
+    pub mood: Mood = .Idle
+    pub duty: u8 = 0
+    pub mortal: bool = false
+    pub paused: bool = false
+    pub halted: bool = false
+    pub bubble: str = ""
+    pub said: u32 = 0
+    /// Seconds since it last spoke.
+    pub age: f32 = 100.0
+    pub status: str = ""
+    pub left: u32 = 0
+    pub total: u32 = 0
+    pub lo: V3 = V3 {}
+    pub hi: V3 = V3 {}
+}
+
+fn duty_code(d: MateDuty) -> u8 { match d { .Stay => 0, .Follow => 1, .Guard => 2, .Fight => 3, .Gather => 4, .Farm => 5, .Come => 6 } }
+fn duty_from(c: u8) -> MateDuty { match c { 1 => .Follow, 2 => .Guard, 3 => .Fight, 4 => .Gather, 5 => .Farm, _ => .Stay } }
+
+/// What everyone's screen should know about companions. Sent when it changes, a few times a second.
+/// Who is here, for a program that looks after minds beside the server.
+pub fn Server.fellows(s: Server) -> Vec<Fellow> { [Fellow { id: q.id, name: q.name.clone(), halted: q.halted } for q in s.crew] }
+
+fn Server.put_crew(s: Server, mut b: Vec<u8>) {
+    let at = begin(mut b, CREW)
+    b.push(s.crew.len().to_u8())
+    for w in 0..s.crew.len() {
+        let i = s.seat(s.crew[w].id)
+        let mortal = i >= 0 && s.g.seats[i.to_u64()].p.mode is .Survival
+        b.push_u32_le(s.crew[w].id)
+        put_s(mut b, s.crew[w].name)
+        b.push_u32_le(s.crew[w].robe)
+        b.push_u32_le(s.crew[w].trim)
+        b.push(s.crew[w].hat)
+        b.push(match s.crew[w].mood { .Idle => 0, .Thinking => 1, .Acting => 2 })
+        b.push(duty_code(s.crew[w].duty))
+        b.push((if mortal { 1u8 } else { 0 }) | (if s.crew[w].paused { 2u8 } else { 0 }) | (if s.crew[w].halted { 4u8 } else { 0 }))
+        put_s(mut b, s.crew[w].bubble)
+        b.push_u32_le(s.crew[w].said)
+        let st = s.crew[w].status.clone()
+        if s.crew[w].duty is .Gather && s.crew[w].plans.len() == 0 { st = "${s.crew[w].prey.replace("_", " ")} ${s.crew[w].got} of ${s.crew[w].want}" }
+        if s.crew[w].lack.len() > 0 { st = "needs ${s.crew[w].lack.replace("_", " ")}" }
+        put_s(mut b, st)
+        b.push_u32_le(s.crew[w].left().to_u32())
+        b.push_u32_le(s.crew[w].total)
+        let (lo, hi) = s.crew[w].span()
+        put_v(mut b, lo)
+        put_v(mut b, hi)
+    }
+    end(mut b, at)
+}
+
+fn Client.take_crew(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let old = std.mem.take(mut c.crew)
+    for _i in 0..r.u8()? {
+        let q = Fellow { id: r.u32_le()? }
+        q.name = get_s(mut r)?
+        q.robe = r.u32_le()? & 0xffffff
+        q.trim = r.u32_le()? & 0xffffff
+        q.hat = r.u8()? & 3
+        q.mood = match r.u8()? { 1 => .Thinking, 2 => .Acting, _ => .Idle }
+        q.duty = r.u8()?
+        let k = r.u8()?
+        q.mortal = k & 1 != 0
+        q.paused = k & 2 != 0
+        q.halted = k & 4 != 0
+        q.bubble = get_s(mut r)?
+        q.said = r.u32_le()?
+        q.status = get_s(mut r)?
+        q.left = r.u32_le()?
+        q.total = r.u32_le()?
+        q.lo = get_v(mut r)?
+        q.hi = get_v(mut r)?
+        if old.find_index({ o => o.id == q.id }) is .Some(i) { q.age = if old[i].said == q.said { old[i].age } else { 0.0 } } else if q.said > 0 { q.age = 0.0 }
+        c.crew.push(move q)
+    }
+    .Some(())
+}
+
+pub fn Client.fellow(c: Client, id: u32) -> Option<u64> { c.crew.find_index { q => q.id == id } }
+
+// ---- saving ----
+
+/// A companion waiting for someone to come back to.
+/// `owner` is the key of the player it answers to, empty for this machine's own.
+pub struct MateAsleep { pub m: Mate, pub p: Player, pub owner: str }
+
+fn Server.save_crew(s: Server) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push(2)
+    b.push(if s.crew_mortal { 1 } else { 0 })
+    let here = [w for w in 0..s.crew.len() if s.seat(s.crew[w].id) >= 0 && !s.crew[w].brief]
+    b.push((here.len() + s.asleep.len()).to_u8())
+    for w in here { put_mate(mut b, s.g.r, s.crew[w], s.g.seats[s.seat(s.crew[w].id).to_u64()].p); put_s(mut b, if s.peer(s.crew[w].id) is .Some(i) { s.peers[i].boss.clone() } else { "" }) }
+    for i in 0..s.asleep.len() { put_mate(mut b, s.g.r, s.asleep[i].m, s.asleep[i].p); put_s(mut b, s.asleep[i].owner) }
+    b
+}
+
+fn put_mate(mut b: Vec<u8>, r: Registry, m: Mate, p: Player) {
+    put_s(mut b, m.name)
+    b.push_u32_le(m.robe)
+    b.push_u32_le(m.trim)
+    b.push(m.hat)
+    put_s(mut b, m.temper)
+    // A gatherer or a messenger comes back as a follower: the errand is over.
+    b.push(duty_code(if m.duty is .Gather | .Come { .Follow } else { m.duty }))
+    put_v(mut b, m.post)
+    b.push(if m.home.is_some() { 1 } else { 0 })
+    put_v(mut b, m.home ?? V3 {})
+    let q = p.clone()
+    if q.bag[SHOW_SLOT].n == SHOW { q.bag[SHOW_SLOT] = Stack {} }
+    save_player(mut b, r, q)
+}
+
+fn Server.load_crew(mut s: Server, mut r: std.bytes.Reader) -> Option<()> {
+    if r.u8()? != 2 { return .Some(()) }
+    s.crew_mortal = r.u8()? != 0
+    for _i in 0..r.u8()? {
+        let m = Mate { id: 0, name: get_s(mut r)?, ahead: Map.new() }
+        m.robe = r.u32_le()?
+        m.trim = r.u32_le()?
+        m.hat = r.u8()? & 3
+        m.temper = get_s(mut r)?
+        m.duty = duty_from(r.u8()?)
+        m.post = get_v(mut r)?
+        let housed = r.u8()? != 0
+        let h = get_v(mut r)?
+        if housed { m.home = .Some(h) }
+        let p = load_player(mut r, s.g.r, false)?
+        let owner = get_s(mut r)?
+        if s.asleep.len() < 32 { s.asleep.push(MateAsleep { m, p, owner }) }
+    }
+    .Some(())
+}
+
+/// A companion wakes when the player it answers to is here, and only if they may still have one.
+fn Server.wake_crew(mut s: Server) {
+    if s.asleep.len() == 0 { return }
+    let all = std.mem.take(mut s.asleep)
+    for q in all {
+        let who = s.peers.find_index { x => x.joined && !x.gone && !x.agent && (if q.owner.len() == 0 { x.link < 0 } else { x.token == q.owner }) }
+        let boss = if who is .Some(i) { s.peers[i].id } else { 0 }
+        if boss == 0 || !s.may(boss, .Companions) || s.g.seats.any({ x => x.name == q.m.name }) { s.asleep.push(q.clone()); continue }
+        let id = s.summon(q.m.name, q.p.body.p)
+        s.rouse(id, q)
+        if s.mate_of(id) is .Some(w) { let _ = s.claim(w, boss) }
+        s.woken.push(id)
+    }
+}
+
+/// Gives a companion that was just called the body and nature it had.
+fn Server.rouse(mut s: Server, id: u32, q: MateAsleep) {
+    let k = s.seat(id)
+    let .Some(w) = s.mate_of(id) else { return }
+    if k < 0 { return }
+    s.g.seats[k.to_u64()].p = q.p.clone()
+    s.crew[w].robe = q.m.robe
+    s.crew[w].trim = q.m.trim
+    s.crew[w].hat = q.m.hat
+    s.crew[w].temper = q.m.temper.clone()
+    s.crew[w].duty = q.m.duty
+    s.crew[w].post = q.m.post
+    s.crew[w].home = q.m.home
+    s.crew[w].goal = q.p.body.p
+    s.crew[w].deeds = q.m.deeds.clone()
+}

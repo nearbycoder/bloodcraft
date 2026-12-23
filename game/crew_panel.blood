@@ -1,0 +1,296 @@
+/// The companion screen, opened by holding C: ask for something, direct whoever is here, and choose
+/// who thinks. Everything it does is a line the player could have typed (`@ivo ...`, `make ...`,
+/// `agent ...`), handed back in `face.asked`; so it can do nothing the console can't.
+namespace game
+
+pub struct CrewPanel {
+    desk: Desk
+    pub prompts: Prompts
+    root: str
+    tab: u64 = 0
+    /// Read again when it opens and after a change.
+    conf: agents.Conf
+    ready: bool = false
+    /// Known programs that are installed but not set up.
+    spare: Vec<agents.Preset> = []
+    missing: Vec<str> = []
+    /// C is still down since opening, so letters are not for a field yet.
+    held: bool = true
+    who: u64 = 0
+    words: str = ""
+    see: bool = false
+    /// The saved prompt being changed: its place, or -1 for a new one, and -2 for none.
+    at: i64 = -2
+    edit: Saved = Saved {}
+    listens: bool = false
+    fresh: str = ""
+    kind: u64 = 0
+    name: str = ""
+    place: str = ""
+    model: str = ""
+    token: str = ""
+    shown: bool = false
+    dollars: f32 = 0.5
+    note: str = ""
+    wait: u32 = 0
+}
+
+pub fn CrewPanel.new(root: str) -> CrewPanel needs { std.sys.Fs } {
+    let full = agents.full_path(root)
+    CrewPanel { desk: Desk.new(), prompts: Prompts.load(full), root: full.clone(), conf: agents.Conf {} }
+}
+
+/// Called as it opens.
+pub fn CrewPanel.open(mut k: CrewPanel) { k.ready = false; k.held = true; k.at = -2; k.note = ""; k.listens = false }
+
+/// Remembers a line that was sent, wherever it was typed.
+pub fn CrewPanel.used(mut k: CrewPanel, l: str) needs { agents.Procs } { if k.prompts.used(l) { let _ = k.prompts.save(k.root) } }
+
+fn CrewPanel.look(mut k: CrewPanel) needs { std.sys.Fs, agents.Procs } {
+    k.ready = true
+    k.conf = agents.Conf.load(k.root)
+    k.spare = [p.clone() for p in agents.presets() if p.program.len() > 0 && k.conf.find(p.name).is_none() && agents.Procs.have(p.program) != 0]
+    k.missing = [p.title.clone() for p in agents.presets() if p.program.len() > 0 && agents.Procs.have(p.program) == 0]
+    k.dollars = core.clampf(k.conf.budget / 5.0, 0.0, 1.0)
+}
+
+/// Whom the line goes to: a maker for one job, or a companion.
+fn whom(c: core.Client) -> Vec<str> {
+    let r: Vec<str> = ["just once"]
+    for q in c.crew { if r.len() < 6 && !q.name.starts_with(HANDY) { r.push(q.name.clone()) } }
+    if r.len() == 1 { r.push("ivo") }
+    if r.len() > 2 { r.push("everyone") }
+    r
+}
+
+/// The whole line for words that may or may not say already whom they are for.
+fn CrewPanel.line_for(k: CrewPanel, names: Vec<str>, words: str) -> str {
+    let w = words.trim()
+    if for_minds(w) { return w.clone() }
+    if k.who == 0 || k.who >= names.len() { return "make $w" }
+    "@${if names[k.who] == "everyone" { "all" } else { names[k.who].clone() }} ${if k.see { "+see " } else { "" }}$w"
+}
+
+/// Draws the screen and does what was pressed. True when the player is done with it.
+pub fn CrewPanel.show(mut k: CrewPanel, mut u: Ui, c: core.Client, mut f: Face, holding: bool) -> bool needs { std.sys.Fs, agents.Procs } {
+    if !k.ready { k.look() }
+    // What an order just sent changed is there a moment later.
+    if k.wait > 0 { k.wait -= 1; if k.wait == 0 { k.look(); k.note = f.told.clone() } }
+    if k.held && !holding { k.held = false; if k.tab == 0 { k.desk.give_focus("ask") } }
+    if k.held { k.desk.typed = "" }
+    let s = u.s
+    let w = 780.0 * s
+    let h = 610.0 * s
+    let x = ((u.w - w) * 0.5).round()
+    let y = ((u.h - h) * 0.5).round()
+    let ix = x + 28.0 * s
+    let iw = w - 56.0 * s
+    u.veil(0.35)
+    u.sheet(x, y, w, h)
+    u.title(ix, y + 24.0 * s, "Companions", 22.0)
+    let tab = k.tab
+    if u.tabs(mut k.desk, "crew/tab", ix, y + 58.0 * s, ["Ask", "Who is here", "Who thinks"], mut tab) { k.tab = tab; k.at = -2; k.note = ""; k.listens = false }
+    let top = y + 100.0 * s
+    let foot = y + h - 58.0 * s
+    let ask = if k.at > -2 { k.edit_page(mut u, ix, top, iw) } else if k.tab == 0 { k.ask_page(mut u, c, ix, top, iw, foot - top - 8.0 * s) } else if k.tab == 1 { k.here_page(mut u, c, ix, top, iw, foot - top - 8.0 * s) } else { k.mind_page(mut u, c, ix, top, iw, foot - top - 8.0 * s) }
+    if ask.len() > 0 { f.asked = ask.clone(); f.told = ""; k.wait = 3 }
+    // What came of it, or a word of help.
+    let said = plain_reply(k.note)
+    let bad = k.note.starts_with("error")
+    let help = if k.tab == 0 { "Tap C for just a line. Say where: \"here\" is what you point at." } else if k.tab == 1 { "They carry on while you play. Talk to them with @name." } else { "Kept on this computer only. No server can see or change it." }
+    let ls = u.wrap(if said.len() > 0 { said } else { help }, 8.0, iw - 120.0 * s)
+    for i in 0..ls.len() { if i < 3 { u.text(ix, foot + (i.to_f32() * 14.0 - (if ls.len() > 2 { 6.0 } else { 0.0 }) + 6.0) * s, ls[i], 8.0, if bad { EMBER } else { ASH }, 1.0) } }
+    let done = u.button(mut k.desk, "crew/done", x + w - 128.0 * s, foot, 100.0 * s, 32.0 * s, "Done", .Plain)
+    if k.desk.hits[KEY_ESC] == 1 && !k.listens { if k.at > -2 { k.at = -2; return false }; return true }
+    // A job that begins is worth watching.
+    done || (ask.len() > 0 && k.tab == 0)
+}
+
+fn plain_reply(r: str) -> str { let t = r.trim(); if t == "ok" { "" } else if t.starts_with("ok ") { t[3..t.len()].trim().clone() } else if t.starts_with("error: ") { t[7..t.len()].clone() } else { t.clone() } }
+
+fn small_heading(mut u: Ui, x: f32, y: f32, t: str) { u.text(x, y, t, 8.5, EMBER, 1.0) }
+
+fn CrewPanel.ask_page(mut k: CrewPanel, mut u: Ui, c: core.Client, x: f32, y: f32, w: f32, h: f32) -> str {
+    let s = u.s
+    let names = whom(c)
+    if k.who >= names.len() { k.who = 0 }
+    let out = ""
+    let cw = 96.0 * s * names.len().to_f32()
+    let who = k.who
+    if u.choice(mut k.desk, "ask/who", x, y, if cw > w { w } else { cw }, 28.0 * s, names, mut who) { k.who = who }
+    let go = u.field(mut k.desk, "ask", x, y + 38.0 * s, w - 92.0 * s, 36.0 * s, if k.who == 0 { "A house in front of me, a new weapon, a creature..." } else { "What should they do?" }, 2000, mut k.words)
+    if (u.button(mut k.desk, "ask/go", x + w - 84.0 * s, y + 38.0 * s, 84.0 * s, 36.0 * s, "Ask", .Ember) || go) && k.words.trim().len() > 0 { out = k.line_for(names, k.words); k.words = "" }
+    if k.who > 0 { let _ = u.tick(mut k.desk, "ask/see", x, y + 80.0 * s, "Send a picture of what I see", mut k.see) }
+    if k.words.trim().len() > 0 && u.button(mut k.desk, "ask/keep", x + w - 170.0 * s, y + 80.0 * s, 170.0 * s, 24.0 * s, "Save this prompt", .Quiet) { k.at = -1; k.edit = Saved { words: k.line_for(names, k.words) } }
+    let top = y + 112.0 * s
+    let row = 44.0 * s
+    let n = k.prompts.saved.len()
+    let m = k.prompts.recent.len()
+    let full = 24.0 * s + row * n.to_f32() + (if m > 0 { 30.0 * s + row * m.to_f32() } else { 0.0 })
+    let at = u.scroll(mut k.desk, "asks", x, top, w, y + h - top, full)
+    let cy = top - at
+    small_heading(mut u, x, cy + 4.0 * s, "Saved")
+    cy += 24.0 * s
+    let rw = w - 14.0 * s
+    for i in 0..n {
+        let e = k.prompts.saved[i].clone()
+        let ry = cy + row * i.to_f32()
+        if ry > y + h || ry + row < top { continue }
+        if u.button(mut k.desk, "saved/$i/go", x + rw - 60.0 * s, ry + 7.0 * s, 52.0 * s, 26.0 * s, "Go", .Plain) { out = k.line_for(names, e.words); break }
+        if u.button(mut k.desk, "saved/$i/edit", x + rw - 118.0 * s, ry + 7.0 * s, 52.0 * s, 26.0 * s, "Edit", .Quiet) { k.at = i.to_i64(); k.edit = e.clone(); break }
+        if u.row(mut k.desk, "saved/$i", x, ry, rw - 124.0 * s, 40.0 * s, false) { k.words = e.words.clone(); k.desk.give_focus("ask") }
+        let room = rw - 160.0 * s - (if e.key.len() > 0 { 44.0 * s } else { 0.0 })
+        u.text(x + 14.0 * s, ry + 8.0 * s, u.fit(if e.name.len() > 0 { e.name.clone() } else { e.words.clone() }, 9.5, room), 9.5, BONE, 1.0)
+        u.text(x + 14.0 * s, ry + 24.0 * s, u.fit(e.words, 7.5, room), 7.5, ASH, 0.9)
+        if e.key.len() > 0 { let bx = x + rw - 166.0 * s; u.edge(bx, ry + 9.0 * s, 32.0 * s, 22.0 * s, 5.0 * s, 5.0 * s, 1.0 * s, BONE, 0.5); u.middle(bx + 16.0 * s, ry + 15.5 * s, e.key.upper(), 8.5, BONE, 1.0) }
+    }
+    if m > 0 {
+        cy += row * n.to_f32() + 8.0 * s
+        small_heading(mut u, x, cy + 4.0 * s, "Asked before")
+        cy += 22.0 * s
+        for i in 0..m {
+            let e = k.prompts.recent[i].clone()
+            let ry = cy + row * i.to_f32()
+            if ry > y + h || ry + row < top { continue }
+            if u.button(mut k.desk, "old/$i/go", x + rw - 60.0 * s, ry + 7.0 * s, 52.0 * s, 26.0 * s, "Go", .Plain) { out = e.clone(); break }
+            if u.button(mut k.desk, "old/$i/keep", x + rw - 118.0 * s, ry + 7.0 * s, 52.0 * s, 26.0 * s, "Save", .Quiet) { k.at = -1; k.edit = Saved { words: e.clone() }; break }
+            if u.row(mut k.desk, "old/$i", x, ry, rw - 124.0 * s, 40.0 * s, false) { k.words = e.clone(); k.desk.give_focus("ask") }
+            u.text(x + 14.0 * s, ry + 15.5 * s, u.fit(e, 9.0, rw - 156.0 * s), 9.0, BONE, 1.0)
+        }
+    }
+    u.scroll_end(mut k.desk)
+    out
+}
+
+/// Naming a prompt, changing it and giving it a key.
+fn CrewPanel.edit_page(mut k: CrewPanel, mut u: Ui, x: f32, y: f32, w: f32) -> str needs { agents.Procs } {
+    let s = u.s
+    small_heading(mut u, x, y, if k.at < 0 { "A new prompt" } else { "Change this prompt" })
+    u.text(x, y + 26.0 * s, "Name", 8.0, ASH, 1.0)
+    let _ = u.field(mut k.desk, "edit/name", x, y + 40.0 * s, w, 34.0 * s, "What to call it", 60, mut k.edit.name)
+    u.text(x, y + 88.0 * s, "What to ask, starting with make or @name", 8.0, ASH, 1.0)
+    let _ = u.field(mut k.desk, "edit/words", x, y + 102.0 * s, w, 34.0 * s, "make a small bridge here", 2000, mut k.edit.words)
+    u.text(x, y + 152.0 * s, "Key", 8.0, ASH, 1.0)
+    if k.listens {
+        let q = free_key(k.desk.hits)
+        if q.len() > 0 { k.edit.key = q; k.listens = false } else if k.desk.hits[KEY_ESC] == 1 { k.listens = false; k.desk.hits[KEY_ESC] = 0 }
+    }
+    let on = if k.listens { "Press a free key" } else if k.edit.key.len() > 0 { "Key ${k.edit.key.upper()}" } else { "No key" }
+    if u.button(mut k.desk, "edit/key", x, y + 166.0 * s, 180.0 * s, 32.0 * s, on, if k.listens { .Ember } else { .Plain }) { k.listens = !k.listens; k.desk.focus = "" }
+    if k.edit.key.len() > 0 && !k.listens && u.button(mut k.desk, "edit/nokey", x + 190.0 * s, y + 166.0 * s, 90.0 * s, 32.0 * s, "No key", .Quiet) { k.edit.key = "" }
+    u.text(x, y + 208.0 * s, u.fit("Free keys: ${std.text.join([q.upper() for q in FREE_KEYS], " ")}", 7.5, w), 7.5, ASH, 0.9)
+    let by = y + 250.0 * s
+    if k.edit.words.trim().len() > 0 && u.button(mut k.desk, "edit/save", x, by, 130.0 * s, 34.0 * s, "Save", .Ember) {
+        let e = k.edit.clone()
+        if !for_minds(e.words) { e.words = "make ${e.words.trim()}" }
+        k.note = if !k.prompts.put(k.at, e) { "error: $SAVED_MOST saved prompts is the most" } else if !k.prompts.save(k.root) { "error: could not write the file they are kept in" } else { "" }
+        k.at = -2
+        k.listens = false
+    }
+    if u.button(mut k.desk, "edit/back", x + 140.0 * s, by, 110.0 * s, 34.0 * s, "Back", .Plain) { k.at = -2; k.listens = false }
+    if k.at >= 0 && u.button(mut k.desk, "edit/drop", x + w - 120.0 * s, by, 120.0 * s, 34.0 * s, "Delete", .Danger) {
+        let _ = k.prompts.saved.remove(k.at.to_u64()) ?? Saved {}
+        let _ = k.prompts.save(k.root)
+        k.at = -2
+        k.listens = false
+    }
+    ""
+}
+
+fn CrewPanel.here_page(mut k: CrewPanel, mut u: Ui, c: core.Client, x: f32, y: f32, w: f32, h: f32) -> str {
+    let s = u.s
+    let out = ""
+    let row = 78.0 * s
+    let tall = h - 46.0 * s
+    if c.crew.len() == 0 { let ls = u.wrap("Nobody is here yet. Call someone below by any name you like: they get a look and a temper of their own, and stay in this world until you send them away.", 9.5, w); for i in 0..ls.len() { u.text(x, y + (8.0 + i.to_f32() * 18.0) * s, ls[i], 9.5, ASH, 1.0) } }
+    let at = u.scroll(mut k.desk, "crew", x, y, w, tall, row * c.crew.len().to_f32())
+    let rw = w - 14.0 * s
+    for i in 0..c.crew.len() {
+        let q = c.crew[i].clone()
+        let ry = y + row * i.to_f32() - at
+        if ry > y + tall || ry + row < y { continue }
+        u.leaf(x, ry, rw, 72.0 * s, 10.0 * s, 3.0 * s, BONE, 0.05)
+        u.disc(x + 26.0 * s, ry + 24.0 * s, 11.0 * s, q.robe, 1.0)
+        u.ring(x + 26.0 * s, ry + 24.0 * s, 14.0 * s, 2.0 * s, if q.total > 0 && q.left > 0 { 1.0 - q.left.to_f32() / q.total.to_f32() } else { 1.0 }, q.trim, 1.0)
+        u.text(x + 50.0 * s, ry + 10.0 * s, q.name, 11.0, BONE, 1.0)
+        u.text(x + 50.0 * s, ry + 28.0 * s, u.fit(doing_now(q), 8.0, rw - 230.0 * s), 8.0, ASH, 1.0)
+        // Who thinks for it, one after another with each press.
+        if k.conf.list.len() > 1 && !q.name.starts_with(HANDY) {
+            let own = k.conf.each.find_index { e => e.who == q.name }
+            let now = if own is .Some(j) { k.conf.each[j].agent.clone() } else { "default" }
+            if u.button(mut k.desk, "crew/$i/mind", x + rw - 170.0 * s, ry + 8.0 * s, 162.0 * s, 24.0 * s, "mind: $now", .Quiet) {
+                let all: Vec<str> = ["default"]
+                for a in k.conf.list { all.push(a.name.clone()) }
+                let j = all.find_index({ a => a == now }) ?? 0
+                out = "agent use ${all[(j + 1) % all.len()]} for ${q.name}"
+            }
+        }
+        let bx = x + 48.0 * s
+        for (word, order) in [("Come", "come"), ("Follow", "follow"), ("Stay", "stay"), ("Guard", "guard"), ("Fight", "fight"), ("Stop", "stop"), ("Undo", "undo"), ("Goodbye", "leave")] {
+            let bw = u.text_width(word, 9.5) + 24.0 * s
+            if u.button(mut k.desk, "crew/$i/$order", bx, ry + 42.0 * s, bw, 24.0 * s, word, if order == "stop" && (q.left > 0 || q.mood != .Idle) { .Ember } else { .Plain }) { out = if q.name.starts_with(HANDY) { if order == "undo" || order == "stop" { "make $order" } else { "" } } else { "@${q.name} $order" } }
+            bx += bw + 6.0 * s
+        }
+    }
+    u.scroll_end(mut k.desk)
+    let by = y + h - 36.0 * s
+    let go = u.field(mut k.desk, "crew/new", x, by, 220.0 * s, 32.0 * s, "A name, such as sana", 14, mut k.fresh)
+    if (u.button(mut k.desk, "crew/call", x + 230.0 * s, by, 110.0 * s, 32.0 * s, "Call them", .Ember) || go) && k.fresh.trim().len() > 0 { out = "@${k.fresh.trim().lower()}"; k.fresh = "" }
+    out
+}
+
+fn CrewPanel.mind_page(mut k: CrewPanel, mut u: Ui, c: core.Client, x: f32, y: f32, w: f32, h: f32) -> str needs { agents.Procs } {
+    let s = u.s
+    let out = ""
+    let row = 40.0 * s
+    let list = k.conf.list.clone()
+    let n = list.len() + k.spare.len()
+    let tall = h - 188.0 * s
+    if n == 0 { let ls = u.wrap("Nobody can think for your companions yet. Install an agent such as Claude Code, or give the address of a model or an agent below. Plain orders such as follow, guard and gather work without one.", 9.5, w); for i in 0..ls.len() { u.text(x, y + (8.0 + i.to_f32() * 18.0) * s, ls[i], 9.5, ASH, 1.0) } }
+    let at = u.scroll(mut k.desk, "minds", x, y, w, tall, row * n.to_f32())
+    let rw = w - 14.0 * s
+    for i in 0..n {
+        let ry = y + row * i.to_f32() - at
+        if ry > y + tall || ry + row < y { continue }
+        if i < list.len() {
+            let a = list[i].clone()
+            let first = k.conf.first == a.name
+            if u.button(mut k.desk, "mind/$i/test", x + rw - 70.0 * s, ry + 5.0 * s, 62.0 * s, 26.0 * s, "Test", .Plain) { out = "agent test ${a.name}" }
+            if u.button(mut k.desk, "mind/$i/drop", x + rw - 150.0 * s, ry + 5.0 * s, 74.0 * s, 26.0 * s, "Remove", .Quiet) { out = "agent remove ${a.name}" }
+            if u.row(mut k.desk, "mind/$i", x, ry, rw - 156.0 * s, 36.0 * s, first) && !first { out = "agent use ${a.name}" }
+            u.text(x + 14.0 * s, ry + 7.0 * s, "${a.name}${if first { ", thinks for everyone" } else { "" }}", 9.5, BONE, 1.0)
+            u.text(x + 14.0 * s, ry + 22.0 * s, u.fit(agents.kind_text(a), 7.5, rw - 190.0 * s), 7.5, ASH, 1.0)
+        } else {
+            let p = k.spare[i - list.len()].clone()
+            if u.button(mut k.desk, "spare/$i", x + rw - 70.0 * s, ry + 5.0 * s, 62.0 * s, 26.0 * s, "Add", .Plain) { out = "agent add ${p.name}" }
+            u.text(x + 14.0 * s, ry + 7.0 * s, p.title, 9.5, ASH, 1.0)
+            u.text(x + 14.0 * s, ry + 22.0 * s, "Installed, not set up", 7.5, ASH, 0.8)
+        }
+    }
+    u.scroll_end(mut k.desk)
+    let fy = y + tall + 10.0 * s
+    if u.slider(mut k.desk, "mind/most", x + w - 230.0 * s, fy - 4.0 * s, 230.0 * s, "Most for one request", "$$${agents.cents(money(k.dollars))}", mut k.dollars) { k.note = "" }
+    if k.desk.up && (k.conf.budget - money(k.dollars)).abs() > 0.004 { out = "agent limit dollars ${agents.cents(money(k.dollars))}" }
+    small_heading(mut u, x, fy, "Set up another")
+    let kind = k.kind
+    if u.choice(mut k.desk, "mind/kind", x, fy + 18.0 * s, 330.0 * s, 26.0 * s, ["A program", "An agent server", "A model"], mut kind) { k.kind = kind }
+    let ly = fy + 54.0 * s
+    let _ = u.field(mut k.desk, "mind/name", x, ly, 130.0 * s, 32.0 * s, "Name", 24, mut k.name)
+    let hint = if k.kind == 0 { "my-agent --say {prompt}" } else if k.kind == 1 { "https://my.server/job" } else { "http://127.0.0.1:11434/v1" }
+    let _ = u.field(mut k.desk, "mind/place", x + 138.0 * s, ly, w - 138.0 * s - (if k.kind == 2 { 178.0 * s } else { 0.0 }), 32.0 * s, hint, 500, mut k.place)
+    if k.kind == 2 { let _ = u.field(mut k.desk, "mind/model", x + w - 170.0 * s, ly, 170.0 * s, 32.0 * s, "Model's name", 80, mut k.model) }
+    if k.kind > 0 { let _ = u.secret(mut k.desk, "mind/token", x, ly + 40.0 * s, w - 120.0 * s, 32.0 * s, "Token, if it needs one", 2000, mut k.shown, mut k.token) }
+    else { u.text(x, ly + 50.0 * s, "{prompt} {mind} {mcp} {session} and {name} stand for what they say.", 7.5, ASH, 0.9) }
+    let whole = k.name.trim().len() > 0 && k.place.trim().len() > 0 && (k.kind != 2 || k.model.trim().len() > 0)
+    if whole && u.button(mut k.desk, "mind/add", x + w - 110.0 * s, ly + 40.0 * s, 110.0 * s, 32.0 * s, "Add", .Ember) {
+        let nm = k.name.trim().lower()
+        let ok = agents.name_ok(nm)
+        if ok && k.kind > 0 && k.token.trim().len() > 0 && (agents.Procs.folder(agents.folder(k.root)) == 0 || agents.Procs.secret(agents.token_path(k.root, nm), "${k.token.trim()}\n") == 0) { k.note = "error: that token could not be kept" }
+        else { out = "agent add $nm ${["command", "server", "model"][k.kind]} ${k.place.trim()}${if k.kind == 2 { " ${k.model.trim()}" } else { "" }}"; k.token = ""; if ok { k.name = ""; k.place = ""; k.model = "" } }
+    }
+    // The answer to a test comes later, in the messages.
+    for i in 0..c.g.msgs.len() { let m = c.g.msgs[c.g.msgs.len() - 1 - i]; if m.text.starts_with("Your agent") && m.age < 60.0 { if k.wait == 0 { k.note = m.text.clone() }; break } }
+    out
+}
+
+fn money(v: f32) -> f32 { let m = (v * 100.0).round() * 0.05; if m < 0.05 { 0.05 } else { m } }

@@ -44,6 +44,8 @@ An original voxel sandbox written in [Blood](https://github.com/anomalyco/blood)
 | `sdk/` | What plugins import. |
 | `tests/play/` | Scripts for the scripted player (docs/PLAYTEST.md). |
 | `cli/` | `bcraft`: commands, scripts, schematics, plugin templates, MCP server. See docs/TOOLS.md. |
+| `core/mates.blood`, `crew_*.blood`, `bestow.blood` | Companions: orders, bodies, paced building, duties, jobs with undo and a log (docs/COMPANIONS.md). A mate is a `Seat` with `helper` set. |
+| `agents/`, `game/minds.blood`, `steward.blood` | Who thinks for them. Only `agents/` knows what a Claude or a chat API is; the rest sees one stream of events (docs/AGENTS.md). |
 | `plugins/` | Live plugins, a `.blood` file or a folder each. `game/plugins.blood` builds them, `plug_talk.blood` runs them. |
 
 There is always a server. Alone, it runs in your process with no network door. Rules live on the server; the client only guesses at movement, digging, placing and the satchel (`replica = true`, `hunch.blood`) and draws. Change `Game.dig` or `Game.would_place` and both sides follow. State a player must see has to be sent: see *Adding to the wire* below. State a world must keep goes in a named part (`parts.blood`, below); state each player must keep goes in one too, through `player_parts` and `Player.read_part` in `save.blood`. Neither needs a new save version.
@@ -126,7 +128,8 @@ Gates and realm edges: a membrane 16320 blocks from each realm's middle turns ev
 
 ## Daily use
 
-    tools/x check | test | build | live | play | all
+    tools/x check | test | build | live | play | crew | agents | all
+    tools/crew_test.py [here] [abroad] [own]                         /make and companions with a fake agent; nothing is spent
     tools/x shot out.png --creative --run "tp ~ ~30 ~;time 0.2;spawn loper ^ ^ ^" --look YAW,PITCH --size 1280,720 --wait 0.5
     tools/x bench [--radius N]    frame times, chunk and server costs, memory; compare two builds back to back
     .build/bloodcraft --netbench  32 players and 200 creatures: server step and KB/s for each

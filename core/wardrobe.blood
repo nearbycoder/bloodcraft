@@ -181,6 +181,13 @@ pub struct Closet {
     /// The skins it has been given, by name.
     pub have: Map<str, Skin> = Map.new()
     asked: Vec<str> = []
+    /// The player's own skin, packed, as last sent; empty for the ordinary look.
+    mine: Vec<u8> = []
+    /// Just come from another world: until this moment on the client's clock, their skin is taken to be
+    /// on its way to the server rather than refused by it.
+    hope: f32 = -1.0
+    /// Goes up whenever somebody's look may have changed.
+    pub news: u32 = 0
     /// Whether others' own skins are hidden, all of them or by player's name.
     pub hidden: bool = false
     pub hiding: Vec<str> = []
@@ -189,6 +196,7 @@ pub struct Closet {
 /// Sends a skin to wear, already packed, or nothing for the ordinary look. `whom` is a companion's
 /// name, or empty for the player.
 pub fn Client.wear(mut c: Client, whom: str, b: Vec<u8>) {
+    if whom.len() == 0 { c.closet.mine = b.clone() }
     let at = begin(mut c.out, WEAR)
     put_s(mut c.out, whom)
     c.out.append_copy(b)
@@ -198,6 +206,7 @@ pub fn Client.wear(mut c: Client, whom: str, b: Vec<u8>) {
 /// Reads DRESSED and SKIN.
 fn Client.take_dressed(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
     c.closet.worn.clear()
+    c.closet.news += 1
     for _i in 0..r.u8()? { let id = r.u32_le()?; let n = get_s(mut r)?; if n.len() != 32 { return .None }; c.closet.worn.insert(id, n) }
     c.seek_skins()
     .Some(())
@@ -212,6 +221,7 @@ fn Client.take_skin(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
     let s = unpack_skin(b)?
     if c.closet.have.len() >= SKINS_KEPT { c.closet.prune() }
     c.closet.have.insert(n, move s)
+    c.closet.news += 1
     .Some(())
 }
 
@@ -239,7 +249,47 @@ pub fn Client.seek_skins(mut c: Client) {
 pub fn Client.look_of(c: Client, id: u32) -> Option<str> {
     // Hiding is for other people's.
     if c.closet.hidden && id != c.id { return .None }
+    if id == c.id && c.clock < c.closet.hope && c.closet.mine.len() > 0 && !c.closet.worn.contains(id) { return .Some(skin_name(c.closet.mine)) }
     let n = c.closet.worn.lookup(id)?
     if c.names.lookup(id) is .Some(who) { if c.closet.hiding.contains(who) { return .None } }
     if c.closet.have.contains(n) { .Some(n) } else { .None }
+}
+
+/// Whether somebody wears a skin that is still on its way here. Better not to draw them for a moment
+/// than to draw them as someone else.
+pub fn Client.awaits_look(c: Client, id: u32) -> bool {
+    if c.closet.hidden && id != c.id { return false }
+    let .Some(n) = c.closet.worn.lookup(id) else { return false }
+    if c.names.lookup(id) is .Some(who) { if c.closet.hiding.contains(who) { return false } }
+    !c.closet.have.contains(n)
+}
+
+/// Seconds a server is given to say that it has the skin someone came with.
+const HOPE_SECS: f32 = 5.0
+
+/// Someone goes from one world to another and stays who they are: their name, their skin, and whose
+/// skins they would rather not see.
+pub fn Client.bring_looks(mut c: Client, from: Client) {
+    c.closet.hidden = from.closet.hidden
+    c.closet.hiding = from.closet.hiding.clone()
+    if from.names.lookup(from.id) is .Some(n) { c.names.insert(c.id, n) }
+    c.closet.mine = from.closet.mine.clone()
+    c.closet.news += 1
+    if c.closet.mine.len() == 0 { return }
+    let n = skin_name(c.closet.mine)
+    if !c.closet.have.contains(n) {
+        if from.closet.have.lookup(n) is .Some(s) { c.closet.have.insert(n, s) }
+        else if unpack_skin(c.closet.mine) is .Some(s) { c.closet.have.insert(n, move s) }
+        else { return }
+    }
+    c.closet.hope = c.clock + HOPE_SECS
+}
+
+/// Which of `n` ordinary looks goes with a name. It hangs on the name and not on the number a server
+/// gives out, so a traveller looks the same in every world.
+pub fn plain_look(name: str, n: u32) -> u32 {
+    let h: u32 = 2166136261
+    let b: [u8] = name
+    for c in b { h = (h ^ c.to_u32()).wrapping_mul(16777619) }
+    (h >> 7) % n
 }

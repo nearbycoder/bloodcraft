@@ -66,20 +66,20 @@ films it as a strip of moments (several in one run: `--strip tussock+hark,8,0.1,
 
 | Animal | Where, when | Known for | What it is to you |
 | --- | --- | --- | --- |
-| muffle | rime, tundra, blue shelf; day | the herd rings round its young, shoulder to shoulder, against hunters and cold nights | kept (frostbean, drumroot): combed for down, the warmest clothes; sit beside one and you don't freeze |
+| muffle | rime, tundra, blue shelf; day | the herd rings round its young, shoulder to shoulder, against hunters and cold nights | kept (frostbean, drumroot, snugpod): combed for down, the warmest clothes; sit beside one and you don't freeze |
 | sneap | the same | lies in the snow with only its ears out, creeps, leaps nose first | takes small prey, never the last one; arches and hisses if you crowd its meal |
 | hark | the same and high, wild places, rare; dusk | everything else makes way for it | opens a burning fan and roars; back off, or stand by a lamp, and it lets you; its quills make darts |
-| glean | rime, ash, cones; dusk | sits in a ring round any fight and eats what is left | seeing one tells you of trouble, or that you look like it; kept (raw haunch), it fetches what you drop |
-| dowse | caves | eyeless; feels steps, taps the rock and listens | creep and it never knows; kept (gloamcap, candleroot), it points at hunters through walls and says which way |
+| glean | rime, ash, cones; dusk | sits in a ring round any fight and eats what is left | seeing one tells you of trouble, or that you look like it; kept (raw haunch, gourdflesh), it fetches what you drop |
+| dowse | caves | eyeless; feels steps, taps the rock and listens | creep and it never knows; kept (gloamcap, candleroot, peepcap), it points at hunters through walls and says which way |
 | pendle | cave roofs | hand over hand along the roof, a lamp in its chest | light, and a warning: it goes dark when something is near |
 | grist | deep caves | licks ore, and its crystals take that color | its color says what is in the rock; kept (coal), feed it an ore and it finds more; five eaten, two gristglass |
-| galloon | underworld shores | a raft of crust with fire in the seams | kept (cinderpod, oilseed), it carries you over any liquid, dry and fast |
+| galloon | underworld shores | a raft of crust with fire in the seams | kept (cinderpod, oilseed, slagnut), it carries you over any liquid, dry and fast |
 | trine | far realms 1, 3, 5 | three legs, three eyes, a ring of stones | stand quietly by it and it mends you |
-| wend | far realms 2, 4 | a face and nine hoops; plays round you, then leads | it always goes ahead toward your bed; kept (lampbean, glassgrape), it never stops |
+| wend | far realms 2, 4 | a face and nine hoops; plays round you, then leads | it always goes ahead toward your bed; kept (lampbean, glassgrape, belldew), it never stops |
 
 ## Food, and those who come for it uninvited
 
 - A kind can like several things: its `likes` in the `Keep`, and any crop that names it, `r.fodder("sallow", PAGECOLE)` or `feeds=sallow` in `defcrop`. Ask `g.eats(kind, item)`, never `likes` alone, and look there first in a `*_use` of your own, or your animal will do its trick when it is offered dinner. `g.tastes(kind)` is the list in words, as the screen shows it.
 - A wild one that nobody has hurt doesn't fear a person who holds out what it likes. Those of the land and the first sixteen walk up to it (`tempted` in herd.blood).
-- Scrumps raid at dusk, by rules a player can learn: they sit up by the field and chitter for five seconds before going in, take at most three plants each, all of one kind, and only food; plants are picked, not dug out; fewer than four ripe plants together are left alone. A fence keeps them out. So do someone standing close, a land claim, and any kept guard within 13 blocks, asleep or not.
+- Scrumps raid at dusk, by rules a player can learn: they sit up by the field and chitter for five seconds before going in, take at most three plants each, all of one kind, and only food; plants are picked, not dug out; fewer than four ripe plants together are left alone. They never touch what grows on a tree, from a roof, in liquid or only in the dark, nor a gnashgourd, which has teeth. A fence keeps them out. So do someone standing close, a land claim, and any kept guard within 13 blocks, asleep or not.
 - `tests/play/feeding.py [ANIMAL...]` feeds every crop to its animals in a running game, by mouse.

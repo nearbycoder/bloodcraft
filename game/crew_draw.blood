@@ -1,0 +1,125 @@
+/// Companions as others see them: what they say in bubbles, that they are thinking, how far a build
+/// is, and the outline of what will stand there.
+namespace game
+
+/// Seconds a bubble stays, longer for longer words.
+fn stays(words: str) -> f32 { core.clampf(3.0 + words.len().to_f32() * 0.05, 4.0, 12.0) }
+
+/// Where a point in the world is on screen: x, y and how far ahead, or nothing behind the eye.
+fn onto(u: Ui, vp: [f32; 16], p: core.V3) -> Option<(f32, f32, f32)> {
+    let w = ahead(vp, p)
+    if w < 0.1 { return .None }
+    .Some((((vp[0] * p.x + vp[4] * p.y + vp[8] * p.z + vp[12]) / w * 0.5 + 0.5) * u.w, (0.5 - (vp[1] * p.x + vp[5] * p.y + vp[9] * p.z + vp[13]) / w * 0.5) * u.h, w))
+}
+
+fn ahead(vp: [f32; 16], p: core.V3) -> f32 { vp[3] * p.x + vp[7] * p.y + vp[11] * p.z + vp[15] }
+
+/// A line in the world, cut where it passes behind the eye.
+fn line_in(mut u: Ui, vp: [f32; 16], a: core.V3, b: core.V3, c: u32, alpha: f32) {
+    let (da, db) = (ahead(vp, a), ahead(vp, b))
+    if da < 0.2 && db < 0.2 { return }
+    let p = if da < 0.2 { a.add(b.sub(a).mul((0.2 - da) / (db - da))) } else { a }
+    let q = if db < 0.2 { b.add(a.sub(b).mul((0.2 - db) / (da - db))) } else { b }
+    let .Some((x0, y0, _)) = onto(u, vp, p) else { return }
+    let .Some((x1, y1, _)) = onto(u, vp, q) else { return }
+    let far = 8000.0
+    if x0.abs() > far || y0.abs() > far || x1.abs() > far || y1.abs() > far { return }
+    u.stroke(x0, y0, x1, y1, 0.9 * u.s, c, alpha)
+}
+
+fn box_corner(lo: core.V3, hi: core.V3, k: u32) -> core.V3 { core.V3 { x: if k & 1 == 0 { lo.x } else { hi.x }, y: if k & 2 == 0 { lo.y } else { hi.y }, z: if k & 4 == 0 { lo.z } else { hi.z } } }
+
+/// The box a build will fill: its corners drawn strongly, the long edges faint.
+fn plan_lines(mut u: Ui, vp: [f32; 16], lo: core.V3, hi: core.V3, c: u32) {
+    for k in 0..8u32 {
+        for bit in [1u32, 2, 4] {
+            let a = box_corner(lo, hi, k)
+            let b = box_corner(lo, hi, k ^ bit)
+            let part = b.sub(a).mul(0.22)
+            line_in(mut u, vp, a, a.add(part), c, 0.85)
+            if k & bit == 0 { line_in(mut u, vp, a.add(part), b.sub(part), c, 0.22) }
+        }
+    }
+}
+
+/// Three dots that swell in turn.
+fn dots(mut u: Ui, x: f32, y: f32, clock: f32, c: u32) {
+    for i in 0..3u32 {
+        let k = (clock * 5.0 - i.to_f32() * 0.8).sin() * 0.5 + 0.5
+        u.disc(x + i.to_f32() * 10.0 * u.s, y - k * 2.0 * u.s, (2.0 + k * 1.4) * u.s, c, 0.55 + k * 0.45)
+    }
+}
+
+/// What a companion is up to, in a few words.
+fn doing_now(q: core.Fellow) -> str {
+    if q.left > 0 && q.total > 0 { return "${if q.paused { "paused at" } else { "building" }} ${q.total - q.left} of ${q.total}" }
+    if q.status.len() > 0 { return q.status.clone() }
+    if q.mood is .Thinking { return "thinking" }
+    if q.mood is .Acting { return "working" }
+    match q.duty { 1 => "following", 2 => "on guard", 3 => "fighting", 4 => "gathering", 5 => "farming", _ => "waiting" }
+}
+
+/// Over the world: outlines, bubbles, dots and progress.
+fn draw_crew(mut u: Ui, c: core.Client, vp: [f32; 16], clock: f32) {
+    let s = u.s
+    for q in c.crew { if q.left > 0 && q.hi.sub(q.lo).len() > 0.5 { plan_lines(mut u, vp, q.lo, q.hi, blend(q.trim, TEAL, 0.5)) } }
+    for q in c.crew {
+        let .Some(i) = c.others.find_index({ o => o.id == q.id }) else { continue }
+        let p = c.others[i].p
+        let far = p.sub(c.g.p.body.p).len()
+        if far > 48.0 { continue }
+        let .Some((x, y, _)) = onto(u, vp, core.V3 { x: p.x, y: p.y + 2.05, z: p.z }) else { continue }
+        let base = y - 12.0 * s
+        let talks = q.bubble.len() > 0 && q.age < stays(q.bubble)
+        if talks {
+            let size = core.clampf(60.0 / (far + 3.0), 7.5, 10.5)
+            let rows = u.wrap(q.bubble, size, 270.0 * s)
+            // A long speech is in the chat; the bubble has its beginning.
+            let more = rows.len() > 4
+            let n: u64 = if more { 4 } else { rows.len() }
+            let wide: f32 = 0.0
+            for k in 0..n { let w = u.text_width(rows[k], size); if w > wide { wide = w } }
+            let step = (size + 5.0) * s
+            let bw = wide + 24.0 * s
+            let bh = step * n.to_f32() + 14.0 * s
+            let a = core.clampf((stays(q.bubble) - q.age) * 2.0, 0.0, 1.0) * core.clampf(q.age * 8.0, 0.0, 1.0)
+            let bx = core.clampf(x - bw * 0.4, 6.0 * s, u.w - bw - 6.0 * s)
+            let by = base - bh - 6.0 * s
+            u.glow(bx, by, bw, bh, 7.0 * s, INK, 0.35 * a)
+            u.leaf(bx, by, bw, bh, 10.0 * s, 3.0 * s, BONE, 0.96 * a)
+            for k in 0..5u32 { let t = k.to_f32(); u.rect(x - (4.0 - t) * s, by + bh + (t - 0.4) * s, (8.0 - t * 2.0) * s, 1.1 * s, BONE, 0.96 * a) }
+            for k in 0..n { let line = if more && k == n - 1 { "${rows[k]} ..." } else { rows[k].clone() }; u.text(bx + 12.0 * s, by + 8.0 * s + step * k.to_f32(), line, size, INK, a) }
+        } else if q.mood is .Thinking {
+            u.leaf(x - 20.0 * s, base - 22.0 * s, 40.0 * s, 18.0 * s, 9.0 * s, 9.0 * s, INK, 0.8)
+            dots(mut u, x - 10.0 * s, base - 12.0 * s, clock, TEAL)
+        }
+        if q.left > 0 && q.total > 0 {
+            let done = 1.0 - q.left.to_f32() / q.total.to_f32()
+            let w = 54.0 * s
+            u.rect(x - w * 0.5, y + 14.0 * s, w, 3.0 * s, INK, 0.75)
+            u.rect(x - w * 0.5, y + 14.0 * s, w * done, 3.0 * s, EMBER, 1.0)
+        }
+    }
+}
+
+/// At the edge of the screen: who is busy and with what, even out of sight. Returns how tall it is.
+fn crew_list(mut u: Ui, c: core.Client, y0: f32, clock: f32) -> f32 {
+    let s = u.s
+    let y = y0
+    let busy: u32 = 0
+    for q in c.crew {
+        if q.mood is .Idle && q.left == 0 { continue }
+        busy += 1
+        if busy > 6 { continue }
+        let words = u.fit(doing_now(q), 7.5, 190.0 * s)
+        let w = u.text_width(q.name, 8.5) + u.text_width(words, 7.5) + 48.0 * s
+        u.panel(14.0 * s, y, w, 20.0 * s, INK, 0.6)
+        u.disc(25.0 * s, y + 10.0 * s, 4.5 * s, q.robe, 1.0)
+        u.ring(25.0 * s, y + 10.0 * s, 6.5 * s, 1.6 * s, if q.total > 0 && q.left > 0 { 1.0 - q.left.to_f32() / q.total.to_f32() } else { 0.3 + 0.2 * (clock * 3.0).sin() }, if q.left > 0 { EMBER } else { TEAL }, 1.0)
+        u.text(38.0 * s, y + 5.5 * s, q.name, 8.5, BONE, 1.0)
+        u.text(46.0 * s + u.text_width(q.name, 8.5), y + 6.2 * s, words, 7.5, ASH, 1.0)
+        y += 23.0 * s
+    }
+    if busy > 6 { u.shadow_text(20.0 * s, y, "and ${busy - 6} more", 7.5, ASH, 1.0); y += 16.0 * s }
+    y - y0
+}

@@ -1,0 +1,93 @@
+/// One job being done: the program that does it, and what it has reported so far.
+namespace agents
+
+pub struct Run {
+    pid: i32
+    log: str
+    at: u64 = 0
+    part: Vec<u8> = []
+    /// When it was told to stop, and whether it was made to.
+    pub told: u64 = 0
+    forced: bool = false
+    pub gone: bool = false
+}
+
+fn clock() -> u64 needs { std.sys.Clock } { std.perf.now_ns() / 1000000 }
+
+/// The game's command line, which runs agents: beside this program, or where it is built.
+pub fn runner(root: str) -> str needs { std.sys.Process, Procs } {
+    let me = (try std.sys.Process.self_path()).ok() ?? ""
+    let cut: u64 = 0
+    let raw: [u8] = me
+    for i in 0..raw.len() { if raw[i] == '/' { cut = i } }
+    let near = "${me[0..cut]}/bcraft"
+    if cut > 0 && Procs.have(near) != 0 { near } else { "$root/.build/bcraft" }
+}
+
+/// The game's folder as a full path, which programs in other folders need.
+pub fn full_path(root: str) -> str needs { std.sys.Fs } { if root.starts_with("/") { root.clone() } else { (try std.sys.Fs.resolve(root)).ok() ?? root } }
+
+/// At most the first letters of a name nobody checked, for a message.
+fn plain(n: str) -> str { let v: Vec<u8> = []; let raw: [u8] = n; for c in raw { if v.len() < 24 { v.push(if c > ' ' && c < 127 { c } else { '?' }) } }; std.text.from_utf8_lossy(v) }
+
+/// Text from elsewhere, between two lines that carry a word nobody but this computer knows, so
+/// nothing inside can pretend the text has ended.
+pub fn fenced(title: str, text: str, word: str, most: u64) -> str {
+    let cut = if text.len() > most { "${text[0..text.floor_char_boundary(most)]}\n(cut short)" } else { text.clone() }
+    "===== $title [$word] =====\n$cut\n===== END [$word] =====\n"
+}
+
+/// A word for `fenced`: new each time.
+pub fn secret_word() -> str needs { std.sys.Random } {
+    let b: Vec<u8> = (try std.sys.Random.bytes(16)).ok() ?? Vec.zeroed_u8(16)
+    let w = uuid(b)
+    w[24..36].clone()
+}
+
+const LONGEST: u64 = 1048576
+
+/// Starts a job, or says why it can't be. `j.home` is the game's folder as a full path.
+pub fn begin(j: Job, program: str) -> Result<Run, str> needs { std.sys.Fs, std.sys.Process, Procs } {
+    // The name becomes part of file names, and a server may have had a say in it.
+    if !name_ok(j.who) { return .Err("\"${plain(j.who)}\" is not a name it can work under") }
+    let run = if program.len() > 0 { program.clone() } else { runner(j.home) }
+    if Procs.have(run) == 0 { return .Err("$run is missing; build it with: tools/x build") }
+    let dir = folder(j.home)
+    let file = "$dir/${j.who}.job"
+    let log = "$dir/${j.who}.out"
+    if Procs.folder(dir) == 0 || Procs.secret(file, j.text()) == 0 { return .Err("$dir can't be written") }
+    // The leader of a group of its own, so stopping it stops everything it started.
+    let pid = Procs.start(dir, std.text.join([run, "agent", "run", file], SEP), "", log, "", 1)
+    if pid <= 0 { return .Err("your agent could not be started") }
+    .Ok(Run { pid, log })
+}
+
+/// What it has reported since last time. Never waits. Once `gone` is set there is no more.
+pub fn Run.hear(mut r: Run) -> Vec<Event> needs { std.sys.Clock, Procs } {
+    let out: Vec<Event> = []
+    if r.gone { return out }
+    let over = Procs.done(r.pid) != -1
+    let buf: Vec<u8> = Vec.zeroed_u8(65536)
+    // A little at a time while it runs; everything that is left once it has gone.
+    for _i in 0..(if over { 4000u32 } else { 4 }) {
+        let n = Procs.tail(r.log, r.at, mut buf)
+        if n <= 0 { break }
+        r.at += n.to_u64()
+        for k in 0..n.to_u64() {
+            if buf[k] != '\n' { if r.part.len() < LONGEST { r.part.push(buf[k]) }; continue }
+            let line = std.text.from_utf8_lossy(r.part)
+            r.part.clear()
+            if read_event(line) is .Some(e) { out.push(e) }
+        }
+    }
+    if r.told > 0 && !over && !r.forced && clock() > r.told + 2000 { Procs.stop(r.pid, 1, 1); r.forced = true }
+    r.gone = over
+    out
+}
+
+/// Tells it to stop. Keep calling `hear`: it is over when the program has really gone.
+pub fn Run.stop(mut r: Run) needs { std.sys.Clock, Procs } {
+    if r.gone || r.told > 0 { return }
+    r.told = clock()
+    Procs.stop(r.pid, 1, 0)
+}

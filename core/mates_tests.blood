@@ -1,0 +1,251 @@
+namespace core
+
+/// One player on a flat stone floor (top at y=41) with a companion called ivo.
+fn green() -> (Server, Vec<Client>, Vec<u32>) {
+    let (s, cs, ids) = party(1)
+    let seats = std.mem.take(mut s.g.seats)
+    s.g = arena()
+    s.g.serving = true
+    s.g.seats = move seats
+    s.g.seats[0].p.body = Body { p: v3(0.5, 41.0, 0.5) }
+    s.g.seats[0].p.mode = .Creative
+    let _ = s.summon("ivo", v3(3.0, 41.0, 3.0))
+    s.begin_task("ivo", ids[0], "a test")
+    (move s, move cs, move ids)
+}
+
+fn mates_live(mut s: Server, secs: f32) { for _i in 0..(secs * 60.0).to_u32() { s.peers[0].quiet = 0.0; s.step(); s.peers[0].out.clear() } }
+
+fn blocks_in(g: Game, b: u32, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32) -> u32 {
+    let n: u32 = 0
+    for y in y0..=y1 { for z in z0..=z1 { for x in x0..=x1 { if g.w.get(x, y, z) == b { n += 1 } } } }
+    n
+}
+
+test "a companion builds block by block, and undo takes one request back as one step" {
+    let (s, cs, ids) = green()
+    assert s.command(0, "as ivo hollow 6 41 6 11 44 11 bonebrick") == "ok 112 planned"
+    assert blocks_in(s.g, BONEBRICK, 6, 41, 6, 11, 44, 11) == 0
+    // A question sees the house as it will be.
+    assert s.command(0, "as ivo get 6 41 6").starts_with("ok bonebrick")
+    assert s.command(0, "as ivo set 8 41 6 air") == "ok 1 planned"
+    mates_live(mut s, 5.0)
+    let part = blocks_in(s.g, BONEBRICK, 6, 41, 6, 11, 44, 11)
+    assert part > 5 && part < 111
+    // Bottom up.
+    assert s.g.w.get(6, 44, 6) == AIR && blocks_in(s.g, BONEBRICK, 6, 41, 6, 11, 41, 11) > 0
+    mates_live(mut s, 25.0)
+    assert blocks_in(s.g, BONEBRICK, 6, 41, 6, 11, 44, 11) == 111
+    assert s.g.w.get(8, 41, 6) == AIR
+    assert s.crew[0].left() == 0 && s.crew[0].ahead.len() == 0
+    // Another request, then someone changes a block of it.
+    s.begin_task("ivo", ids[0], "a lamp")
+    assert s.command(0, "as ivo fill 6 45 6 7 45 6 emberlamp") == "ok 2 planned"
+    mates_live(mut s, 5.0)
+    assert blocks_in(s.g, EMBERLAMP, 6, 45, 6, 7, 45, 6) == 2
+    let _ = s.g.w.set(7, 45, 6, BLACKGLASS)
+    assert s.command(0, "companion ivo undo").starts_with("ok taking back 1")
+    mates_live(mut s, 3.0)
+    assert s.g.w.get(6, 45, 6) == AIR && s.g.w.get(7, 45, 6) == BLACKGLASS
+    assert blocks_in(s.g, BONEBRICK, 6, 41, 6, 11, 44, 11) == 111
+    let _ = s.command(0, "companion ivo undo")
+    mates_live(mut s, 8.0)
+    assert blocks_in(s.g, BONEBRICK, 6, 41, 6, 11, 44, 11) == 0
+}
+
+test "coordinates stay where the player was when they asked, and nobody is buried" {
+    let (s, cs, ids) = green()
+    s.g.seats[0].p.body.p = v3(9.5, 41.0, 9.5)
+    assert s.command(0, "as ivo fill ~1 ~ ~ ~3 ~ ~ ribplank") == "ok 3 planned"
+    mates_live(mut s, 6.0)
+    assert blocks_in(s.g, RIBPLANK, 1, 41, 0, 3, 41, 0) == 3
+    let _ = s.command(0, "as ivo fill 8 41 8 10 43 10 bonestone")
+    mates_live(mut s, 12.0)
+    assert s.g.w.get(9, 41, 9) == AIR && s.g.w.get(9, 42, 9) == AIR
+    assert blocks_in(s.g, BONESTONE, 8, 41, 8, 10, 43, 10) == 25
+}
+
+test "a building can be called off, and what stands stays" {
+    let (s, cs, ids) = green()
+    let _ = s.command(0, "as ivo fill 6 41 6 12 41 12 bonebrick")
+    mates_live(mut s, 4.0)
+    let r = s.command(0, "companion ivo cancel")
+    assert r.starts_with("ok") && !r.contains(" 0 ")
+    let n = blocks_in(s.g, BONEBRICK, 6, 41, 6, 12, 41, 12)
+    mates_live(mut s, 4.0)
+    assert n > 0 && n < 49 && blocks_in(s.g, BONEBRICK, 6, 41, 6, 12, 41, 12) == n
+}
+
+test "a companion's mind can't reach past its own body" {
+    let (s, cs, ids) = green()
+    let _ = s.summon("sana", v3(3.0, 41.0, 3.0))
+    for l in ["@sana build", "op ivo", "kick player", "as player give coal", "companion sana stay", "companion model big", "companion budget 100", "companion mode creative", "save"] { let r = s.command(0, "as ivo $l"); assert r.starts_with("error") }
+    assert s.errands.len() == 0
+    assert s.command(0, "as ivo companion ivo stay") == "ok"
+}
+
+test "it walks to its boss, up steps and around walls" {
+    let (s, cs, ids) = green()
+    let _ = s.g.exec("fill 6 41 -8 6 44 8 bonestone")
+    let _ = s.g.exec("fill 10 41 0 14 41 4 bonestone")
+    let _ = s.g.exec("fill 12 42 0 14 42 4 bonestone")
+    s.g.seats[0].p.body.p = v3(13.5, 43.0, 2.5)
+    let (way, whole) = mate_way(s.g.w, s.g.r, v3(3.5, 41.0, 3.5), v3(13.5, 43.0, 2.5), 1.5)
+    assert whole && way.len() > 14
+    let _ = s.command(0, "companion mode survival")
+    let _ = s.command(0, "companion ivo follow")
+    mates_live(mut s, 14.0)
+    assert !s.g.seats[1].p.flying
+    assert s.g.seats[1].p.body.p.sub(v3(13.5, 43.0, 2.5)).len() < 5.0
+}
+
+test "plain orders need no mind, and anything more goes to one" {
+    let g = arena()
+    for (ask, want) in [("follow me", "follow"), ("stay here please", "stay"), ("Guard this!", "guard"), ("protect me", "fight"), ("gather 20 ribwood", "gather ribwood 20"), ("mine some hemite ore", "mine hemite_ore 0"),
+        ("undo that", "undo"), ("come here", "come"), ("this is your home", "sethome"), ("go home", "home"), ("stop", "stop")] {
+        let r = g.plain_order(ask)
+        assert std.text.join(r ?? [], " ") == want
+    }
+    for ask in ["build a tower", "dig a cellar under my house", "stay here and build a wall", "follow the river and tell me what you find", "gather everyone for a feast", "home"] { assert ask == "home" || g.plain_order(ask).is_none() }
+}
+
+test "a survival companion gathers real blocks, brings them, and builds only with what it has" {
+    let (s, cs, ids) = green()
+    s.g.seats[0].p.mode = .Survival
+    let _ = s.command(0, "companion mode survival")
+    // Trees the world grew, not something a person placed.
+    for y in 41..46i32 { for (x, z) in [(8i32, 8i32), (-6, 9)] { let i = s.g.w.base(s.g.w.find(x >> 4, z >> 4)) + cell_at(x & 15, y, z & 15); s.g.w.cells[i] = RIBWOOD } }
+    let _ = s.g.exec("fill 2 41 6 2 43 6 ribwood")
+    assert s.command(0, "companion ivo gather wood 6").starts_with("ok")
+    mates_live(mut s, 45.0)
+    assert blocks_in(s.g, RIBWOOD, 2, 41, 6, 2, 43, 6) == 3
+    s.g.sit(0)
+    let have = s.g.count(RIBWOOD)
+    s.g.sit(-1)
+    assert have == 6
+    // Eight planks need two of the wood; the third plank row runs out.
+    assert s.command(0, "companion ivo give ribwood 2") == "ok 2 ribwood"
+    s.begin_task("ivo", ids[0], "a floor")
+    let _ = s.command(0, "as ivo fill 4 41 -6 13 41 -6 ribplank")
+    assert s.command(0, "companion ivo").contains("still needs 10 ribplank")
+    mates_live(mut s, 14.0)
+    assert blocks_in(s.g, RIBPLANK, 4, 41, -6, 13, 41, -6) == 8
+    assert s.crew[0].lack == "ribplank"
+    assert s.command(0, "companion ivo give ribwood 1") == "ok 1 ribwood"
+    mates_live(mut s, 8.0)
+    assert blocks_in(s.g, RIBPLANK, 4, 41, -6, 13, 41, -6) == 10
+    assert s.command(0, "as ivo give coal 5").starts_with("error")
+}
+
+test "a guard goes for hunters and leaves the peaceful alone" {
+    let (s, cs, ids) = green()
+    let _ = s.command(0, "companion ivo guard")
+    let clot = s.g.find_kind("clot") ?? 0
+    let loper = s.g.find_kind("loper") ?? 0
+    let _ = s.g.spawn(clot, v3(6.5, 41.1, 0.5), 0.6)
+    let _ = s.g.spawn(loper, v3(-6.5, 41.1, 0.5), 1.0)
+    mates_live(mut s, 25.0)
+    assert !s.g.mobs.any({ m => m.kind == clot })
+    assert s.g.mobs.any({ m => m.kind == loper })
+}
+
+test "clients see looks, words and progress; a save brings companions back" {
+    let (s, cs, ids) = green()
+    let _ = s.command(0, "companion ivo look 102030 405060 horns")
+    let _ = s.command(0, "companion ivo sethome")
+    s.mate_says(0, "Starting on the wall.")
+    let _ = s.command(0, "as ivo fill 6 41 6 12 41 12 bonebrick")
+    for _i in 0..60u32 { exchange(mut s, mut cs, ids); s.step() }
+    exchange(mut s, mut cs, ids)
+    assert cs[0].crew.len() == 1 && cs[0].crew[0].robe == 0x102030 && cs[0].crew[0].hat == 3
+    assert cs[0].crew[0].bubble == "Starting on the wall." && cs[0].crew[0].age < 2.0
+    assert cs[0].crew[0].total == 49 && cs[0].crew[0].left > 0 && cs[0].crew[0].hi.x == 12.0
+    let raw = s.save()
+    let .Some(t) = Server.load(raw) else { assert false; return }
+    assert t.asleep.len() == 1 && t.crew.len() == 0
+    // A stranger's arrival doesn't wake it; its own player's does.
+    assert visit(mut t, 5, "10.0.0.5", 9, "gwen", "").joined
+    for _i in 0..5u32 { t.step() }
+    assert t.crew.len() == 0
+    assert visit(mut t, -1, "", 1, "Player", "").joined
+    for _i in 0..5u32 { t.step() }
+    assert t.crew.len() == 1 && t.crew[0].name == "ivo" && t.crew[0].robe == 0x102030 && t.crew[0].home.is_some()
+    assert t.woken.len() == 1
+}
+
+test "a region reads as layers, and flat ground is found" {
+    let (s, cs, ids) = green()
+    let _ = s.command(0, "as ivo hollow 6 41 6 8 43 8 bonebrick")
+    let r = s.command(0, "as ivo region 6 40 6 8 43 8")
+    assert r.contains("# bonestone") && r.contains("o bonebrick")
+    assert r.contains("y=42\nooo\no.o\nooo\n")
+    mates_live(mut s, 1.0)
+    let f = s.command(0, "as ivo flat 7 5 20")
+    assert f.starts_with("ok\n") && f.contains("floor level y=41") && f.contains("varies by 0")
+    let b = s.briefing("ivo")
+    assert b.contains("stands at 0 41 0") && b.contains("bonestone") && b.contains("ivo at")
+}
+
+test "a companion has its caller's rights and answers to nobody lower" {
+    let s = staffed()
+    let ada = id_of(s, "ada")
+    for n in ["gwen", "otto"] { for c in ["companion mode survival", "companion ivo follow"] { assert says(mut s, n, c).contains("only admins") } }
+    let _ = s.summon("ivo", v3(0.0, 80.0, 0.0))
+    s.begin_task("ivo", ada, "a test")
+    assert says(mut s, "ada", "companion ivo stay") == "ok" && says(mut s, "gwen", "companion ivo").starts_with("ok")
+    // Its caller's own game lends it a voice from another machine; nobody else's does.
+    assert says(mut s, "ada", "as ivo give marrow").starts_with("ok") && says(mut s, "ada", "as ivo plugins") == "host"
+    for n in ["gwen", "otto", "abel"] { assert says(mut s, n, "as ivo give marrow").starts_with("error") }
+    assert says(mut s, "abel", "companion ivo follow").contains("works for ada")
+    for c in ["role orla admin", "kick orla", "password x", "host off", "companion mode survival", "as olga kick orla"] { assert says(mut s, "ada", "as ivo $c").starts_with("error") }
+    // The role goes while it works: the very next thing it tries is refused.
+    assert s.command(0, "role ada operator").starts_with("ok")
+    assert says(mut s, "ada", "as ivo give marrow").starts_with("error") && says(mut s, "ada", "companion ivo follow").contains("only admins")
+    assert says(mut s, "olga", "companion ivo follow") == "ok" && says(mut s, "abel", "companion ivo stay").contains("works for olga")
+}
+
+test "a companion called from another machine sleeps when its caller's world does, and wakes with their rights" {
+    let s = staffed()
+    let _ = s.summon("ivo", v3(0.0, 80.0, 0.0))
+    s.begin_task("ivo", id_of(s, "ada"), "a test")
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    assert visit(mut t, 5, "10.0.0.1", 1, "olga", "").joined
+    for _i in 0..5u32 { t.step() }
+    assert t.crew.len() == 0
+    assert visit(mut t, 6, "10.0.0.2", 2, "ada", "").joined
+    for _i in 0..5u32 { t.step() }
+    assert t.crew.len() == 1 && t.role(t.crew[0].id) is .Admin && t.speaker(t.crew[0].id).here == false
+    assert says(mut t, "ada", "as ivo give marrow").starts_with("ok") && says(mut t, "olga", "as ivo give marrow").starts_with("error")
+}
+
+test "a companion goes where it is told, guards a named place, and farms a field" {
+    let (s, _cs, _ids) = green()
+    assert s.command(0, "companion ivo call").starts_with("ok")
+    let w: u64 = 0
+    let id = s.crew[w].id
+    assert s.command(0, "companion ivo go ~8 ~ ~6").starts_with("ok, on the way")
+    mates_live(mut s, 6.0)
+    let k = s.seat(id).to_u64()
+    let me = s.g.seats[k].p.body.p
+    let boss = s.g.seats[0].p.body.p
+    assert (me.x - boss.x - 8.0).abs() < 1.6 && (me.z - boss.z - 6.0).abs() < 1.6
+    assert s.command(0, "companion ivo guard up there").starts_with("error: guard X Y Z")
+    assert s.command(0, "companion ivo guard ~-6 ~ ~2").starts_with("ok") && s.crew[w].duty is .Guard
+    mates_live(mut s, 5.0)
+    assert (s.g.seats[k].p.body.p.x - boss.x + 6.0).abs() < 2.5
+    // A row of three: two ripe, one bare.
+    let x = fi(boss.x)
+    let y = fi(boss.y)
+    let z = fi(boss.z) + 5
+    for i in 0..3i32 { let _ = s.g.w.set(x + i, y - 1, z, WET_FURROW); let _ = s.g.w.set(x + i, y, z, if i < 2 { CROPS + 3 } else { AIR }) }
+    assert s.command(0, "companion ivo farm") == "ok"
+    mates_live(mut s, 14.0)
+    for i in 0..3i32 { assert crop_of(s.g.w.get(x + i, y, z)) is .Some((0, _)) }
+    assert s.g.w.get(x, y, z) != CROPS + 3 && s.crew[w].bubble.contains("3 plants")
+    // One of the newer crops, which are data.
+    let q = s.g.r.breeds[(s.g.r.breeds.find_index({ e => e.way is .Row && e.keeps >= 0 && e.tall == 1 }) ?? 0)]
+    let _ = s.g.w.set(x, y, z, crop_cell(q.block, q.ripe(), 0))
+    let _ = s.g.w.set(x + 1, y, z, AIR)
+    mates_live(mut s, 14.0)
+    assert s.g.w.get(x, y, z) == q.block && !s.g.r.pickable(s.g.w.cell(x, y, z)) && s.g.w.get(x + 1, y, z) != AIR
+}

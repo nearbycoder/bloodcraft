@@ -1,0 +1,567 @@
+/// AI companions: who they are, what they are told to do and how that is remembered. A companion is a
+/// peer with a body and no screen. Its mind (game/crew.blood) sends the same commands anyone can;
+/// here those become work it does by hand, block by block, and standing orders it follows by itself.
+///
+/// crew_build.blood lays blocks, crew_body.blood moves and acts, crew_wire.blood sends and saves.
+namespace core
+
+/// Standing orders. They cost nothing: no model is asked while a companion follows one.
+@derive(Copy, Eq) pub enum MateDuty { Stay, Follow, Guard, Fight, Gather, Farm, Come }
+
+/// What its mind is doing, as told by whatever runs it.
+@derive(Copy, Eq) pub enum Mood { Idle, Thinking, Acting }
+
+pub struct Mate {
+    /// Its peer and seat.
+    pub id: u32
+    pub name: str
+    pub robe: u32 = 0xe8dcc8
+    pub trim: u32 = 0x5ff0dc
+    /// 0 hood, 1 brim, 2 crest, 3 horns.
+    pub hat: u8 = 0
+    pub temper: str = ""
+    pub duty: MateDuty = .Follow
+    pub post: V3 = V3 {}
+    pub home: Option<V3> = .None
+    pub mood: Mood = .Idle
+    /// The last thing it said. The count tells clients when it is new.
+    pub bubble: str = ""
+    pub said: u32 = 0
+    /// A few words on what it is up to.
+    pub status: str = ""
+    pub pace: f32 = 1.0
+    pub paused: bool = false
+    /// Leaves when its work is done, and has been idle for so long.
+    pub brief: bool = false
+    idle_t: f32 = 0.0
+    /// Its mind is through, but someone still has to hear that the work stands.
+    owes: bool = false
+    /// Told to stop: its mind is refused until it begins something new.
+    pub halted: bool = false
+    /// Who it works for, and where they stood and looked when they last asked for something.
+    pub boss: u32 = 0
+    pub ask: Option<Sighting> = .None
+
+    // Building.
+    pub plans: Vec<Laying> = []
+    pub deeds: Vec<Feat> = []
+    pub task: u32 = 0
+    pub what: str = ""
+    /// Blocks planned but not laid yet, so later plans and questions see the world as it will be.
+    pub ahead: Map<u64, u32>
+    pub total: u32 = 0
+    due: f32 = 0.0
+    wait: f32 = 0.0
+    lack: str = ""
+
+    // Gathering.
+    pub prey: str = ""
+    pub want: u32 = 0
+    pub got: u32 = 0
+    /// Brings what it gathered to its boss instead of keeping it.
+    pub bring: bool = false
+    spot: Option<(i32, i32, i32)> = .None
+    bad: Vec<(i32, i32, i32)> = []
+    dig: f32 = 0.0
+    look_t: f32 = 0.0
+
+    // Moving.
+    goal: V3 = V3 {}
+    near: f32 = 0.5
+    gaze: Option<V3> = .None
+    haste: f32 = 5.0
+    route: Vec<(i32, i32, i32)> = []
+    route_t: f32 = 0.0
+    stuck: f32 = 0.0
+    last: V3 = V3 {}
+    fled: f32 = 0.0
+}
+
+/// A person's view, frozen when they asked, so `~` and `^` don't drift while they walk about.
+@derive(Copy) pub struct Sighting { pub p: V3, pub yaw: f32, pub pitch: f32 }
+
+/// A box a player marked for companions to work in.
+@derive(Copy) pub struct Zone { pub lo: V3, pub hi: V3 }
+
+/// The names people get without asking for one, each with a look and a way of being.
+pub const CREW_NAMES: [str; 4] = ["ivo", "sana", "brakk", "luma"]
+
+/// Default look and personality. Other names get a color of their own.
+fn dress(mut m: Mate) {
+    if m.name == "ivo" { m.temper = "A calm, exact mason. Few words, dry humor. Likes symmetry, thick walls and honest stone."; return }
+    if m.name == "sana" { m.robe = 0x4f7a4a; m.trim = 0xffd36a; m.hat = 1; m.temper = "A warm, curious gardener. Notices plants and creatures. Likes curves, wood, paths and growing things."; return }
+    if m.name == "brakk" { m.robe = 0x7a3b2c; m.trim = 0xff9040; m.hat = 3; m.temper = "A blunt, cheerful smith and miner. Short sentences. Likes sturdy, useful things: forges, bridges, stores."; return }
+    if m.name == "luma" { m.robe = 0x3f3a78; m.trim = 0xff9ad0; m.hat = 2; m.temper = "A dreamy lamplighter with a sense of drama. Likes light, glass, height and small secrets."; return }
+    let h = hash3(0x51ed, m.name.len().to_i32(), m.name.byte(0).to_i32(), m.name.byte(m.name.len() - 1).to_i32())
+    let robes = [0x2f5a6bu32, 0x8a5a3a, 0x6b2f4f, 0x5b6b2f, 0x35354a, 0xb8a27a]
+    let trims = [0x7fe8ffu32, 0xffc070, 0xff80a0, 0xc8ff80, 0xb0a0ff, 0x5ff0dc]
+    m.robe = robes[(h % 6).to_u64()]
+    m.trim = trims[((h >> 8) % 6).to_u64()]
+    m.hat = ((h >> 16) % 4).to_u8()
+}
+
+fn Server.mate(s: Server, name: str) -> Option<u64> { s.crew.find_index { q => q.name == name } }
+fn Server.mate_of(s: Server, id: u32) -> Option<u64> { s.crew.find_index { q => q.id == id } }
+
+/// Gives a peer that just joined a companion's inner life.
+fn Server.enlist(mut s: Server, id: u32, name: str, at: V3) {
+    let m = Mate { id, name: name.clone(), ahead: Map.new(), post: at, goal: at, last: at }
+    dress(mut m)
+    s.crew.push(move m)
+    s.crew_new = true
+}
+
+/// The seat of someone who is really playing, for tools that have no player of their own.
+pub fn Server.lead(s: Server) -> i32 {
+    for i in 0..s.g.seats.len() { if !s.seat_is_agent(i) { return i.to_i32() } }
+    -1
+}
+
+/// The seat of whoever a companion works for.
+fn Server.boss_seat(s: Server, w: u64) -> i32 {
+    let i = s.seat(s.crew[w].boss)
+    if i >= 0 && !s.seat_is_agent(i.to_u64()) { i } else { s.lead() }
+}
+
+/// Whether a companion answers to a player: they called it, or it is this machine's and so are they.
+fn Server.answers_to(s: Server, i: u64, id: u32) -> bool {
+    if !s.may(id, .Companions) { return false }
+    if s.peers[i].boss.len() == 0 { return s.at_home(id) }
+    if s.peer(id) is .Some(k) { s.peers[k].token == s.peers[i].boss } else { false }
+}
+
+/// Makes someone the one a companion works for. While whoever it works for is here, only someone
+/// above them can take it away. Returns why not.
+fn Server.claim(mut s: Server, w: u64, id: u32) -> Option<str> {
+    if !s.may(id, .Companions) { return .Some("error: only admins can direct a companion") }
+    let .Some(i) = s.peer(s.crew[w].id) else { return .Some("error: ${s.crew[w].name} is gone") }
+    if id == 0 || s.answers_to(i, id) { if id != 0 { s.crew[w].boss = id }; return .None }
+    let now = s.crew[w].boss
+    if now != 0 && now != id && s.seat(now) >= 0 && s.role(id).level() <= s.role(now).level() { return .Some("error: ${s.crew[w].name} works for ${s.name_of(now)}; call one of your own with another name") }
+    s.peers[i].boss = if s.at_home(id) { "" } else if s.peer(id) is .Some(k) { s.peers[k].token.clone() } else { "" }
+    s.crew[w].boss = id
+    .None
+}
+
+/// Says something in chat and in a bubble over its head.
+pub fn Server.mate_says(mut s: Server, w: u64, text: str) {
+    let t = text.trim()
+    if t.len() == 0 { return }
+    let n = s.crew[w].name.clone()
+    // What a maker says is for the one who asked, whose own game puts it in their chat.
+    if !s.crew[w].brief { s.g.say("$n: $t") }
+    s.crew[w].bubble = t[0..t.floor_char_boundary(if t.len() < 240 { t.len() } else { 240 })].clone()
+    s.crew[w].said += 1
+    s.crew_new = true
+}
+
+fn Server.set_status(mut s: Server, w: u64, t: str) { if s.crew[w].status != t { s.crew[w].status = t.clone(); s.crew_new = true } }
+
+pub fn Server.set_mood(mut s: Server, name: str, m: Mood, status: str) {
+    let .Some(w) = s.mate(name) else { return }
+    if s.crew[w].mood != m { s.crew[w].mood = m; s.crew_new = true }
+    s.set_status(w, status)
+}
+
+/// Starts a new piece of work: everything laid from now on is undone together.
+pub fn Server.begin_task(mut s: Server, name: str, boss: u32, what: str) {
+    let .Some(w) = s.mate(name) else { return }
+    s.tasks += 1
+    s.crew[w].task = s.tasks
+    s.crew[w].what = what.clone()
+    let _ = s.claim(w, boss)
+    s.crew[w].paused = false
+    let b = s.boss_seat(w)
+    if b >= 0 { let k = b.to_u64(); s.crew[w].ask = .Some(Sighting { p: s.g.seats[k].p.body.p, yaw: s.g.seats[k].p.yaw, pitch: s.g.seats[k].p.pitch }) }
+}
+
+const FILLER: str = " please me now the a an some for that this it here my your you with of go to then and until i more blocks block "
+
+/// Plain orders that need no thought: "follow me", "gather 20 ribwood", "undo that". Returns the
+/// order as words, or nothing when the sentence says more than an order would.
+pub fn Game.plain_order(g: Game, ask: str) -> Option<Vec<str>> {
+    let low: Vec<u8> = []
+    let raw: [u8] = ask
+    for c in raw { low.push(if c >= 'A' && c <= 'Z' { c + 32 } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' { c } else { ' ' }) }
+    let all = words(std.text.from_utf8_lossy(low))
+    let a: Vec<str> = [w.clone() for w in all if !FILLER.contains(" $w ")]
+    if a.len() == 0 || a.len() > 4 || all.len() > 9 { return .None }
+    let c = a[0].clone()
+    let about_me = all.contains("me")
+    if all.contains("home") && (c == "set" || all.contains("your") || c == "sethome") && a.len() <= 3 { return .Some(["sethome"]) }
+    if a.len() == 1 {
+        if c == "follow" || (c == "come" && all.contains("with")) { return .Some(["follow"]) }
+        if c == "come" { return .Some(["come"]) }
+        if c == "stay" || c == "wait" || c == "hold" { return .Some(["stay"]) }
+        if c == "guard" || c == "protect" || c == "defend" { return .Some([if about_me { "fight" } else { "guard" }]) }
+        if c == "fight" || c == "home" || c == "stop" || c == "undo" || c == "pause" || c == "leave" || c == "sethome" || c == "resume" { return .Some([c]) }
+        if c == "farm" || c == "harvest" { return .Some(["farm"]) }
+        if c == "cancel" || c == "halt" { return .Some(["stop"]) }
+    }
+    if c == "undo" && a.len() == 2 && (a[1] == "last" || a[1] == "all" || a[1] == "everything") { return .Some(["undo"]) }
+    if c == "gather" || c == "collect" || c == "mine" || c == "chop" || c == "fetch" || c == "dig" {
+        let n: u32 = 0
+        let what: Vec<str> = []
+        for k in 1..a.len() { if num(a[k]) is .Some(v) { n = clampf(v, 1.0, 2000.0).to_u32() } else { what.push(a[k].clone()) } }
+        if what.len() == 0 { return .None }
+        let name = std.text.join(what, "_")
+        // "Dig a cellar" is a job for its head, not its hands.
+        if g.quarry(name).len() == 0 { return .None }
+        return .Some([if c == "mine" || c == "dig" { "mine" } else { "gather" }, name, "$n"])
+    }
+    .None
+}
+
+/// Every block a plain word means: `wood`, `ore`, `stone`, or a block's own name.
+pub fn Game.quarry(g: Game, raw: str) -> Vec<u32> {
+    let word = if raw.ends_with("s") && !raw.ends_with("ss") && g.r.find_block(raw).is_none() { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+    if g.r.find_block(word) is .Some(b) { return if b == AIR { [] } else { [b] } }
+    let out: Vec<u32> = []
+    for i in 1..g.r.blocks.len() {
+        let q = g.r.texs[g.r.blocks[i].side.to_u64()].paint
+        let cube = g.r.blocks[i].shape is .Cube
+        let yes = if word == "wood" || word == "log" || word == "tree" || word == "timber" { cube && q is .Bark }
+            else if word == "ore" || word == "metal" { cube && q is .Ore }
+            else if word == "leave" || word == "leaf" { cube && q is .Leaf }
+            else if word == "plant" || word == "flower" { g.r.blocks[i].shape is .Plant }
+            else if word == "stone" || word == "rock" { i == BONESTONE.to_u64() }
+            else if word == "dirt" || word == "soil" || word == "earth" { i == LOAM.to_u64() || i == VEINMOSS.to_u64() }
+            else if word == "sand" { i == ASHSAND.to_u64() }
+            else if word == "coal" { i == COALCLOT.to_u64() }
+            else { word.len() > 3 && g.r.blocks[i].name.contains(word) && cube }
+        if yes { out.push(i.to_u32()) }
+    }
+    out
+}
+
+/// Carries out a standing order. `a` is the order's own words. Nothing means it isn't one.
+fn Server.order(mut s: Server, w: u64, a: Vec<str>) -> Option<str> {
+    let c = a[0].clone()
+    let k = s.seat(s.crew[w].id)
+    if k < 0 { return .Some("error: ${s.crew[w].name} is gone") }
+    let here = s.g.seats[k.to_u64()].p.body.p
+    let b = s.boss_seat(w)
+    let boss: V3 = if b >= 0 { s.g.seats[b.to_u64()].p.body.p } else { here }
+    // Some orders may name a place: `guard 10 57 29`. `go` is staying somewhere else.
+    let named = (c == "stay" || c == "guard" || c == "farm" || c == "go") && a.len() > 1
+    let place: Option<V3> = .None
+    if named || c == "go" {
+        if b >= 0 { s.g.sit(b) }
+        if a.len() == 4 { place = s.g.point(a, 1) }
+        if b >= 0 { s.g.sit(-1) }
+        let Some(p) = place else { return .Some("error: $c X Y Z") }
+        if p.sub(boss).len() > 400.0 { return .Some("error: that is too far to go alone") }
+        place = .Some(v3(p.x.floor() + 0.5, p.y.floor(), p.z.floor() + 0.5))
+    }
+    let set: Option<MateDuty> = if c == "follow" { .Some(.Follow) } else if c == "stay" || c == "go" { .Some(.Stay) } else if c == "guard" { .Some(.Guard) } else if c == "fight" { .Some(.Fight) } else if c == "come" { .Some(.Come) } else if c == "farm" { .Some(.Farm) } else { .None }
+    if set is .Some(d) {
+        s.crew[w].duty = d
+        s.crew[w].post = if place is .Some(p) { p } else if d is .Guard | .Farm && b >= 0 { boss } else { here }
+        s.crew[w].got = 0
+        s.idle_hands(w)
+        return .Some("ok${if place is .Some(p) { ", on the way to ${spot_text(p)}" } else { "" }}")
+    }
+    if c == "home" {
+        let .Some(h) = s.crew[w].home else { return .Some("error: ${s.crew[w].name} has no home yet; stand where it should be and say: this is your home") }
+        s.crew[w].duty = .Stay
+        s.crew[w].post = h
+        s.idle_hands(w)
+        return .Some("ok")
+    }
+    if c == "sethome" { s.crew[w].home = .Some(boss); return .Some("ok home is ${fi(boss.x)} ${fi(boss.y)} ${fi(boss.z)}") }
+    if c == "gather" || c == "mine" {
+        if a.len() < 2 { return .Some("error: $c BLOCK [COUNT] [keep]") }
+        if s.g.quarry(a[1]).len() == 0 { return .Some("error: no block called ${a[1]}; try `blocks`") }
+        let n = if a.len() > 2 { num(a[2]) ?? 0.0 } else { 0.0 }
+        s.crew[w].duty = .Gather
+        s.idle_hands(w)
+        s.crew[w].prey = a[1].clone()
+        s.crew[w].want = if n < 1.0 { 16 } else { clampf(n, 1.0, 2000.0).to_u32() }
+        s.crew[w].got = 0
+        s.crew[w].bring = !(a.contains("keep"))
+        return .Some("ok gathering ${s.crew[w].want} ${a[1]}")
+    }
+    if c == "pause" { s.crew[w].paused = true; s.crew_new = true; return .Some("ok") }
+    if c == "resume" { s.crew[w].paused = false; s.crew[w].lack = ""; s.crew_new = true; return .Some("ok") }
+    if c == "cancel" { let n = s.crew[w].left(); s.drop_plans(w); return .Some("ok $n blocks will not be laid") }
+    if c == "undo" { return .Some(s.undo(w)) }
+    .None
+}
+
+/// Forgets whatever a standing order was in the middle of.
+fn Server.idle_hands(mut s: Server, w: u64) {
+    s.crew[w].spot = .None
+    s.crew[w].bad.clear()
+    s.crew[w].dig = 0.0
+    s.crew[w].look_t = 0.0
+    s.crew[w].route.clear()
+    s.crew[w].route_t = 0.0
+    s.crew[w].stuck = 0.0
+    s.crew_new = true
+}
+
+const CREW_USAGE: str = "error: companion [NAME [follow|go X Y Z|stay [X Y Z]|guard [X Y Z]|fight|come|home|sethome|gather BLOCK N|mine BLOCK N|farm|undo|cancel|pause|resume|speed 0.25..50|mode survival|creative|look RRGGBB RRGGBB [hood|brim|crest|horns]|temper WORDS|give ITEM N|note WORDS|notes|forget WORDS|call|stop|leave]], companion undo, or companion mode survival|creative"
+
+fn duty_name(d: MateDuty) -> str { match d { .Stay => "staying put", .Follow => "following", .Guard => "guarding", .Fight => "fighting beside you", .Gather => "gathering", .Farm => "farming", .Come => "coming" } }
+
+/// One line on a companion for lists, for its own mind and for the others.
+fn Server.mate_line(s: Server, w: u64) -> str {
+    let i = s.seat(s.crew[w].id)
+    if i < 0 { return s.crew[w].name.clone() }
+    let k = i.to_u64()
+    let p = s.g.seats[k].p.body.p
+    let out = "${s.crew[w].name} at ${fi(p.x)} ${fi(p.y)} ${fi(p.z)}, ${if s.g.seats[k].p.mode is .Creative { "creative" } else { "survival" }}, ${duty_name(s.crew[w].duty)}"
+    if s.crew[w].duty is .Gather { out.push(" ${s.crew[w].prey} ${s.crew[w].got}/${s.crew[w].want}") }
+    let n = s.crew[w].left()
+    if n > 0 {
+        let (lo, hi) = s.crew[w].span()
+        out.push(", building ${s.crew[w].what}: $n blocks left between ${fi(lo.x)} ${fi(lo.y)} ${fi(lo.z)} and ${fi(hi.x)} ${fi(hi.y)} ${fi(hi.z)}${if s.crew[w].paused { ", paused" } else { "" }}")
+    }
+    if n == 0 && s.crew[w].mood != .Idle && s.crew[w].what.len() > 0 { out.push(", busy with ${s.crew[w].what}") }
+    if s.crew[w].lack.len() > 0 { out.push(", needs ${s.crew[w].lack}") }
+    if s.crew[w].status.len() > 0 { out.push(", ${s.crew[w].status}") }
+    out
+}
+
+fn bag_line(r: Registry, p: Player) -> str {
+    let all: Vec<(u32, u32)> = []
+    for q in p.bag { if q.n > 0 { if all.find_index({ e => e.0 == q.item }) is .Some(i) { all[i].1 += q.n } else { all.push((q.item, q.n)) } } }
+    std.text.join(["${n} ${r.item_name(it)}" for (it, n) in all], ", ")
+}
+
+/// `companion ...`. `id` is who asks; companions may only direct themselves.
+fn Server.crew_command(mut s: Server, id: u32, a: Vec<str>) -> str {
+    if a.len() == 1 {
+        if s.crew.len() == 0 { return "ok nobody; call one with @ivo" }
+        return "ok\n${std.text.join([s.mate_line(w) for w in 0..s.crew.len()], "\n")}"
+    }
+    let own = s.mate_of(id)
+    if s.job_command(id, a) is .Some(r) { return r }
+    if a[1] == "mode" {
+        if own.is_some() { return "error: only the player chooses that" }
+        if a.len() < 3 { return "ok ${if s.crew_mortal { "survival" } else { "creative" }}" }
+        if a[2] != "survival" && a[2] != "creative" { return "error: companion mode survival|creative" }
+        s.crew_mortal = a[2] == "survival"
+        for w in 0..s.crew.len() { s.set_mate_mode(w, s.crew_mortal) }
+        return "ok companions are in ${a[2]}"
+    }
+    let .Some(w) = s.mate(a[1]) else { return "error: nobody here is called ${a[1]}" }
+    if a.len() == 2 {
+        let k = s.seat(s.crew[w].id)
+        let bag = if k >= 0 { bag_line(s.g.r, s.g.seats[k.to_u64()].p) } else { "" }
+        let need = s.needs(w)
+        return "ok ${s.mate_line(w)}${if bag.len() > 0 { "\ncarries $bag" } else { "" }}${if need.len() > 0 { "\nstill needs $need" } else { "" }}"
+    }
+    if own is .Some(o) { if o != w { return "error: you can only direct yourself" } }
+    let c = a[2].clone()
+    if own.is_none() { if s.claim(w, id) is .Some(no) { return no } }
+    let rest: Vec<str> = [a[k].clone() for k in 2..a.len()]
+    if s.order(w, rest) is .Some(r) { return r }
+    if c == "speed" {
+        let v = if a.len() > 3 { num(a[3]) ?? 0.0 } else { 0.0 }
+        if v < 0.25 || v > 50.0 { return "error: speed is 0.25 to 50; 1 is the usual pace" }
+        s.crew[w].pace = v
+        return "ok"
+    }
+    if c == "mode" && a.len() > 3 && own.is_none() {
+        if a[3] != "survival" && a[3] != "creative" { return "error: mode survival|creative" }
+        s.set_mate_mode(w, a[3] == "survival")
+        return "ok"
+    }
+    if c == "look" {
+        if a.len() < 5 { return "error: companion NAME look RRGGBB RRGGBB [hood|brim|crest|horns]" }
+        let .Some(robe) = hex(a[3]) else { return "error: ${a[3]} is not a color" }
+        let .Some(trim) = hex(a[4]) else { return "error: ${a[4]} is not a color" }
+        s.crew[w].robe = robe
+        s.crew[w].trim = trim
+        if a.len() > 5 { let h = a[5].clone(); s.crew[w].hat = if h == "brim" { 1 } else if h == "crest" { 2 } else if h == "horns" { 3 } else { 0 } }
+        s.crew_new = true
+        return "ok"
+    }
+    if c == "temper" { let t = std.text.join([a[k].clone() for k in 3..a.len()], " "); s.crew[w].temper = t[0..t.floor_char_boundary(if t.len() < 400 { t.len() } else { 400 })].clone(); return "ok" }
+    if c == "give" { return s.hand_over(w, a, own.is_some()) }
+    CREW_USAGE
+}
+
+fn Server.set_mate_mode(mut s: Server, w: u64, mortal: bool) {
+    let i = s.seat(s.crew[w].id)
+    if i < 0 { return }
+    let k = i.to_u64()
+    s.g.seats[k].p.mode = if mortal { .Survival } else { .Creative }
+    if mortal { s.g.seats[k].p.flying = false; s.g.seats[k].p.body.v = V3 {} }
+    s.crew[w].route_t = 0.0
+    // The block a creative companion holds is only for show.
+    if mortal { for q in 0..s.g.seats[k].p.bag.len() { if s.g.seats[k].p.bag[q].n == SHOW { s.g.seats[k].p.bag[q] = Stack {} } } }
+    s.crew_new = true
+}
+
+/// `companion NAME give ITEM N`: from the player to the companion, or back when it is the one asking.
+fn Server.hand_over(mut s: Server, w: u64, a: Vec<str>, back: bool) -> str {
+    if a.len() < 4 { return "error: companion NAME give ITEM [COUNT]" }
+    let .Some(item) = s.g.r.find_item(a[3]) else { return "error: no item named ${a[3]}" }
+    let n = if a.len() > 4 { clampf(num(a[4]) ?? 1.0, 1.0, 3000.0).to_u32() } else { 99 }
+    let me = s.seat(s.crew[w].id)
+    let you = s.boss_seat(w)
+    if me < 0 || you < 0 { return "error: nobody to trade with" }
+    let moved = s.pass(if back { me } else { you }, if back { you } else { me }, item, n)
+    if moved == 0 { "error: there is no ${a[3]} to hand over" } else { "ok $moved ${a[3]}" }
+}
+
+/// Moves items from one bag to another, keeping their wear. What doesn't fit stays.
+fn Server.pass(mut s: Server, from: i32, to: i32, item: u32, n: u32) -> u32 {
+    let left = n
+    for i in 0..s.g.seats[from.to_u64()].p.bag.len() {
+        let q = s.g.seats[from.to_u64()].p.bag[i]
+        if left == 0 || q.n == 0 || q.item != item || q.n == SHOW { continue }
+        let part = split(mut q, left)
+        let took = part.n
+        s.g.seats[from.to_u64()].p.bag[i] = q
+        s.g.sit(to)
+        s.g.stash(mut part)
+        s.g.sit(-1)
+        left -= took - part.n
+        if part.n > 0 {
+            s.g.sit(from)
+            s.g.stash(mut part)
+            s.g.sit(-1)
+            break
+        }
+    }
+    n - left
+}
+
+/// `zone X Y Z X Y Z` marks a box, `zone clear` forgets it.
+fn Server.exec_zone(mut s: Server, id: u32, a: Vec<str>) -> str {
+    let seat = if id == 0 { s.lead() } else { s.seat(id) }
+    if seat < 0 { return "error: nobody is playing" }
+    let .Some(i) = s.peer(s.g.seats[seat.to_u64()].id) else { return "error: nobody is playing" }
+    if a.len() == 2 && a[1] == "clear" { s.peers[i].zone = .None; return "ok" }
+    if a.len() == 1 { return if s.peers[i].zone is .Some(z) { "ok ${spot_text(z.lo)} to ${spot_text(z.hi)}" } else { "ok nothing is marked" } }
+    s.g.sit(seat)
+    let p = s.g.point(a, 1)
+    let q = s.g.point(a, 4)
+    s.g.sit(-1)
+    let .Some(from) = p else { return "error: zone X Y Z X Y Z, or zone clear" }
+    let .Some(to) = q else { return "error: zone X Y Z X Y Z, or zone clear" }
+    s.peers[i].zone = .Some(Zone { lo: low(from, to), hi: high(from, to) })
+    "ok"
+}
+
+/// `region X Y Z X Y Z` draws a box as layers; `flat WIDE DEEP [REACH]` finds ground to build on.
+fn Server.exec_survey(mut s: Server, id: u32, a: Vec<str>) -> str {
+    let seat = if id == 0 { s.lead() } else { s.seat(id) }
+    if seat < 0 { return "error: nobody is playing" }
+    s.g.sit(seat)
+    let p: Option<V3> = if a.len() >= 7 { s.g.point(a, 1) } else { .None }
+    let q: Option<V3> = if a.len() >= 7 { s.g.point(a, 4) } else { .None }
+    let out = if a[0] == "flat" { s.flat_from(a) } else if p is .Some(from) && q is .Some(to) { s.region_text(.None, from, to) } else { "error: region X Y Z X Y Z" }
+    s.g.sit(-1)
+    out
+}
+
+fn spot_text(p: V3) -> str { "${fi(p.x)} ${fi(p.y)} ${fi(p.z)}" }
+
+/// Never a companion's to use, whoever it works for: what it reads in the world could talk it into
+/// them. Nor is anything about who may do what, who may come in, or where the game listens.
+const OFF_LIMITS: str = " as save reload pack plugin make "
+/// What a companion living by survival's rules may do: look, and work with its hands.
+const HANDS_ONLY: str = " get look pos blocks items kinds mobs unit who help companion say region flat waypoint shot plugins rule "
+
+/// A command from a companion's mind. Building is planned and laid by hand; the rest runs with its
+/// boss's place in the world, as it was when they asked.
+fn Server.act_as_agent(mut s: Server, i: u64, line: str) -> str {
+    let id = s.peers[i].id
+    let .Some(w) = s.mate_of(id) else { return "error: the companion is gone" }
+    let seat = s.seat(id)
+    if seat < 0 { return "error: the companion is gone" }
+    if s.crew[w].halted { return "error: the player told you to stop, so stop now" }
+    let a = words(line)
+    if a.len() == 0 { return "ok" }
+    let c = a[0].clone()
+    if c == "say" { let t = line.trim(); if t.len() > 4 { s.mate_says(w, t[4..t.len()]) }; return "ok" }
+    if c.starts_with("@") || OFF_LIMITS.contains(" $c ") || power_of(a) is .Appoint | .Moderate | .Host { return "error: companions can't use $c" }
+    if c == "companion" || c == "companions" { return s.crew_command(id, a) }
+    let mortal = s.g.seats[seat.to_u64()].p.mode is .Survival
+    if mortal && !is_building(c) && !HANDS_ONLY.contains(" $c ") { return "error: you live by survival's rules, so $c isn't yours to use. Build with what you carry, gather with `companion ${s.crew[w].name} gather BLOCK N keep`, or ask the player." }
+    // `~` and `^` mean the person it works for, not its own body.
+    let b = s.boss_seat(w)
+    if b < 0 { return "error: nobody is playing" }
+    let k = b.to_u64()
+    if c == "come" { return s.order(w, a) ?? "ok" }
+    let here = Sighting { p: s.g.seats[k].p.body.p, yaw: s.g.seats[k].p.yaw, pitch: s.g.seats[k].p.pitch }
+    let freeze = !(c == "tp" || c == "launch" || c == "pos" || c == "look") && s.crew[w].ask.is_some()
+    if freeze { s.put_view(k, s.crew[w].ask ?? here) }
+    let from: u64 = if c == "spawn" { 2 } else { 1 }
+    s.g.sit(b)
+    let spot: Option<V3> = if a.len() >= from + 3 { s.g.point(a, from) } else { .None }
+    let out = ""
+    if is_building(c) { out = s.plan_command(w, line.trim()) }
+    else if c == "region" {
+        let to: Option<V3> = if a.len() >= 7 { s.g.point(a, 4) } else { .None }
+        out = if spot is .Some(p) && to is .Some(q) { s.region_text(.Some(w), p, q) } else { "error: region X Y Z X Y Z" }
+    }
+    else if c == "flat" { out = s.flat_from(a) }
+    else if c == "get" && spot is .Some(p) {
+        out = if s.crew[w].ahead.lookup(cell_key(fi(p.x), fi(p.y), fi(p.z))) is .Some(v) { "ok ${s.g.r.blocks[(v & ID).to_u64()].name}, planned" } else { s.g.exec(line) }
+    }
+    s.g.sit(-1)
+    if out.len() == 0 {
+        if spot is .Some(q) && c != "tp" { s.crew[w].gaze = .Some(q); s.gesture(seat.to_u64(), DEED_USE); if s.crew[w].plans.len() == 0 { s.crew[w].goal = q } }
+        // Its own voice and its boss's place: it can do what they may do right now, and nothing about people.
+        out = s.run_line(s.speaker(id), s.g.seats[k].id, line)
+    }
+    if freeze && k < s.g.seats.len() { s.put_view(k, here) }
+    out
+}
+
+fn Server.put_view(mut s: Server, k: u64, v: Sighting) { s.g.seats[k].p.body.p = v.p; s.g.seats[k].p.yaw = v.yaw; s.g.seats[k].p.pitch = v.pitch }
+
+fn whole_arg(a: Vec<str>, i: u64, other: f32, most: f32) -> i32 { clampf(if a.len() > i { num(a[i]) ?? -1.0 } else { other }, -1.0, most).to_i32() }
+
+fn Server.flat_from(s: Server, a: Vec<str>) -> str { s.flat_places(s.g.p.body.p, whole_arg(a, 1, 9.0, 99.0), whole_arg(a, 2, 9.0, 99.0), whole_arg(a, 3, 32.0, 48.0)) }
+
+/// What a mind is told with every request: who is asking, where, what they look at, what is around
+/// and what the crew is doing.
+pub fn Server.briefing(mut s: Server, name: str) -> str {
+    let .Some(w) = s.mate(name) else { return "" }
+    let b = s.boss_seat(w)
+    let me = s.seat(s.crew[w].id)
+    if b < 0 || me < 0 { return "" }
+    let k = b.to_u64()
+    let p = s.g.seats[k].p.body.p
+    let d = look_dir(s.g.seats[k].p.yaw, 0.0)
+    let face = if d.z.abs() > d.x.abs() { if d.z < 0.0 { "north (-z)" } else { "south (+z)" } } else if d.x > 0.0 { "east (+x)" } else { "west (-x)" }
+    let out = "The player ${s.g.seats[k].name} stands at ${spot_text(p)} facing $face."
+    s.g.sit(b)
+    let hit = raycast(s.g.w, s.g.r, s.g.eye(), look_dir(s.g.p.yaw, s.g.p.pitch), 90.0)
+    s.g.sit(-1)
+    if hit is .Some(h) { out.push(" They look at ${s.g.r.blocks[s.g.w.get(h.x, h.y, h.z).to_u64()].name} at ${h.x} ${h.y} ${h.z}; the free cell against it is ${h.x + h.nx} ${h.y + h.ny} ${h.z + h.nz}.") } else { out.push(" They look at open sky.") }
+    if s.peer(s.g.seats[k].id) is .Some(q) { if s.peers[q].zone is .Some(z) { out.push(" They marked a box from ${spot_text(z.lo)} to ${spot_text(z.hi)}: work inside it unless they say otherwise.") } }
+    let count: Map<u32, u32> = Map.new()
+    let made: u32 = 0
+    for dy in -4..=6i32 { for dz in -8..=8i32 { for dx in -8..=8i32 {
+        let x = fi(p.x) + dx
+        let y = fi(p.y) + dy
+        let z = fi(p.z) + dz
+        let v = s.g.w.get(x, y, z)
+        if v == AIR { continue }
+        count.insert(v, (count.lookup(v) ?? 0) + 1)
+        if s.g.is_made(x, y, z) { made += 1 }
+    } } }
+    let rows: Vec<(u32, u32)> = [(count.values_view()[i], count.keys_view()[i]) for i in 0..count.len()]
+    rows.sort_by_key({ q => 1000000 - q.0 })
+    out.push("
+Within 8 blocks of them: ${std.text.join(["${rows[i].0} ${s.g.r.blocks[rows[i].1.to_u64()].name}" for i in 0..(if rows.len() < 9 { rows.len() } else { 9 })], ", ")}. ${if made > 0 { "$made of these were placed by someone; keep them unless asked." } else { "Nothing here was built by anyone." }}")
+    let kinds: Map<u32, u32> = Map.new()
+    for m in s.g.mobs { if m.body.p.sub(p).len() < 24.0 { kinds.insert(m.kind, (kinds.lookup(m.kind) ?? 0) + 1) } }
+    if kinds.len() > 0 { out.push(" Creatures near: ${std.text.join(["${kinds.values_view()[i]} ${s.g.kinds[kinds.keys_view()[i].to_u64()].name}" for i in 0..kinds.len()], ", ")}.") }
+    out.push(" It is ${if s.g.daylight() > 0.5 { "day" } else { "dark" }}, day ${s.g.day}.")
+    out.push("
+You: ${s.mate_line(w)}.")
+    if s.g.seats[me.to_u64()].p.mode is .Survival { let bag = bag_line(s.g.r, s.g.seats[me.to_u64()].p); out.push(" You live by survival's rules: you can only place what you carry (parts are made for you when you have the ingredients) and you keep what you dig. You carry: ${if bag.len() > 0 { bag } else { "nothing" }}.") }
+    if s.crew.len() > 1 { out.push("
+Other companions here: ${std.text.join([s.mate_line(o) for o in 0..s.crew.len() if o != w], "; ")}. Don't build where they are building.") }
+    if s.crew[w].deeds.len() > 0 { let l = s.crew[w].deeds.len() - 1; out.push("
+Your last work: ${s.crew[w].deeds[l].what} (${s.crew[w].deeds[l].laid.len()} blocks).") }
+    out
+}

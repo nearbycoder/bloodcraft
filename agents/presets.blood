@@ -1,0 +1,217 @@
+/// Known agent programs and how to start each one so that it holds the game's tools and nothing else.
+/// Flags were taken from each program's own documentation in December 2026.
+namespace agents
+
+pub struct Preset {
+    pub name: str
+    pub title: str
+    pub program: str
+    /// Tested with this game, or only written from its documentation.
+    pub tested: bool = false
+    /// Tried as a program, started our way with a stand-in for its model: what it is offered was seen.
+    pub started: bool = false
+    /// Whether the way we start it is known to leave it no shell and no files.
+    pub tight: bool = false
+    /// What to tell someone who chooses it.
+    pub note: str
+}
+
+const LOOSE: str = "It may use a shell and read your files. What other players write in the world reaches it, so only use it on servers you trust."
+
+pub fn presets() -> Vec<Preset> { [
+    Preset { name: "claude", title: "Claude Code", program: "claude", started: true, tested: true, tight: true, note: "Started with the game's tools only: no shell, no files." },
+    Preset { name: "codex", title: "Codex", program: "codex", started: true, note: "Started with its shell, browser and apps switched off and its sandbox read-only. It can still look at pictures on this computer." },
+    Preset { name: "pi", title: "Pi", program: "pi", tight: true, note: "Started with the game's tools only, without extensions or skills." },
+    Preset { name: "opencode", title: "OpenCode", program: "opencode", started: true, tight: true, note: "Started with every permission denied except the game's tools." },
+    Preset { name: "gemini", title: "Gemini CLI", program: "gemini", note: "Started with its built-in tools left out and everything else refused." },
+    Preset { name: "custom", title: "Custom", program: "", note: LOOSE },
+] }
+
+pub fn preset(name: str) -> Preset { for p in presets() { if p.name == name { return p.clone() } }; Preset { name: "custom", title: "Custom", program: "", note: LOOSE } }
+
+/// What to say once, when an agent is chosen.
+pub fn Agent.warning(a: Agent) -> str {
+    if a.kind == "server" { return "It runs wherever that address is. It gets the game's tools through this game and nothing of this computer." }
+    if a.kind == "model" { return "It gets the game's tools and nothing else." }
+    let p = preset(a.preset)
+    "${p.note}${if p.tested || p.name == "custom" { "" } else if p.started { " ${p.title} was tried with a stand-in for its model, not yet with a real one." } else { " Not yet tried with ${p.title} itself; its flags are from its documentation." }}"
+}
+
+/// Everything about one job that an agent may need.
+pub struct Job {
+    pub id: str = ""
+    pub who: str = ""
+    pub asker: str = ""
+    /// The player's own words, and the whole message with where they are and what is around.
+    pub ask: str = ""
+    pub prompt: str = ""
+    /// Who the agent is and how it should work.
+    pub mind: str = ""
+    /// The place as data: a JSON object.
+    pub place: str = "{}"
+    pub session: str = ""
+    pub resume: bool = false
+    pub picture: str = ""
+    pub sock: str = ""
+    pub home: str = ""
+    /// Overrides who thinks, for a test.
+    pub agent: str = ""
+    /// `text` for a job that only wants one text back and gets no tools (asking.blood).
+    pub want: str = ""
+    /// Its own limits: seconds, and the most bytes of an answer.
+    pub seconds: u32 = 0
+    pub most: u32 = 0
+}
+
+pub fn Job.text(j: Job) -> str { "{\"id\":${js(j.id)},\"who\":${js(j.who)},\"asker\":${js(j.asker)},\"ask\":${js(j.ask)},\"prompt\":${js(j.prompt)},\"mind\":${js(j.mind)},\"place\":${j.place},\"session\":${js(j.session)},\"resume\":${j.resume},\"picture\":${js(j.picture)},\"sock\":${js(j.sock)},\"home\":${js(j.home)},\"agent\":${js(j.agent)},\"want\":${js(j.want)},\"seconds\":${j.seconds},\"most\":${j.most}}\n" }
+
+pub fn read_job(t: str) -> Option<Job> {
+    try {
+        let c = std.json.Cursor.new(t)
+        let j = Job { id: c.str_or("id", "")?, who: c.str_or("who", "")?, asker: c.str_or("asker", "")?, ask: c.str_or("ask", "")?, prompt: c.str_or("prompt", "")?, mind: c.str_or("mind", "")?, session: c.str_or("session", "")?, picture: c.str_or("picture", "")?, sock: c.str_or("sock", "")?, home: c.str_or("home", "")?, agent: c.str_or("agent", "")?, want: c.str_or("want", "")? }
+        if c.get_field("seconds")? is .Some(v) { let n = v.as_u64()?; j.seconds = if n == 0 { 0 } else { most(n, 14400) } }
+        if c.get_field("most")? is .Some(v) { let n = v.as_u64()?; j.most = if n == 0 { 0 } else { most(n, 4000000) } }
+        if c.get_field("resume")? is .Some(v) { j.resume = v.as_bool()? }
+        if c.get_field("place")? is .Some(v) { j.place = std.text.from_utf8_lossy(v.raw()?) }
+        .Some(j)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// A program ready to start: its arguments, what it reads, and files it needs beside it.
+pub struct Launch {
+    pub args: Vec<str> = []
+    pub env: Vec<str> = []
+    pub input: str = ""
+    pub files: Vec<(str, str)> = []
+    /// Which of the ways in events.blood its output is read.
+    pub reads: str = "text"
+}
+
+fn toml(s: str) -> str { js(s) }
+
+/// How to start a command for a job. `dir` is an empty folder of its own, `bcraft` the full path of
+/// the game's command line and `picture` a PNG as base64, or nothing.
+pub fn Agent.launch(a: Agent, c: Conf, j: Job, dir: str, bcraft: str, picture: str) -> Launch {
+    let env_json = "{\"BLOODCRAFT_SOCKET\":${js(j.sock)},\"BLOODCRAFT_HOME\":${js(j.home)}}"
+    // A job for text gets no tools at all, not even the game's.
+    let bare = j.want == "text"
+    let mcp = if bare { "{\"mcpServers\":{}}\n" } else { "{\"mcpServers\":{\"bloodcraft\":{\"type\":\"stdio\",\"command\":${js(bcraft)},\"args\":[\"mcp\",\"--as\",${js(j.who)}],\"env\":$env_json}}}\n" }
+    let l = Launch { files: [("mcp.json", mcp), ("mind.md", j.mind.clone()), ("prompt.md", j.prompt.clone())] }
+    // The game may itself have been started by an agent; its child should not think it is that one.
+    l.env = ["BLOODCRAFT_AS=${j.who}", "BLOODCRAFT_SOCKET=${j.sock}", "BLOODCRAFT_HOME=${j.home}", "BLOODCRAFT_MCP=$dir/mcp.json", "BLOODCRAFT_SESSION=${j.session}", "BLOODCRAFT_RESUME=${if j.resume { "1" } else { "0" }}", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID"]
+    if bare { l.env = ["BLOODCRAFT_MCP=$dir/mcp.json", "BLOODCRAFT_SOCKET", "BLOODCRAFT_AS", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID"] }
+    let model = if word_ok(a.model) { a.model.clone() } else { "" }
+    if a.preset == "claude" {
+        l.reads = "claude"
+        l.args = ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--mcp-config", "$dir/mcp.json", "--strict-mcp-config", "--tools", "", "--restricted", "--setting-sources", "", "--disable-slash-commands", "--no-chrome", "--permission-prompts", "none", "--max-budget-usd", cents(c.budget), "--system-prompt", j.mind.clone(), if j.resume { "--resume" } else { "--session-id" }, j.session.clone()]
+        if bare { l.args.push("--no-session-persistence") } else { l.args.push("--allowedTools"); l.args.push("mcp__bloodcraft") }
+        if model.len() > 0 { l.args.push("--model"); l.args.push(model) }
+        let see = if picture.len() > 0 { ",{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"image/png\",\"data\":\"$picture\"}}" } else { "" }
+        l.input = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${js(j.prompt)}}$see]}}\n"
+        return l
+    }
+    if a.preset == "codex" {
+        l.reads = "codex"
+        l.args = ["codex", "exec"]
+        if j.resume { l.args.push("resume") }
+        if bare { l.args.push("--ephemeral") }
+        for x in ["--json", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check"] { l.args.push(x.clone()) }
+        for f in ["shell_tool", "unified_exec", "apps", "plugins", "hooks", "browser_use", "browser_use_external", "computer_use", "in_app_browser", "image_generation", "multi_agent", "code_mode_host"] { l.args.push("--disable"); l.args.push(f.clone()) }
+        for (k, v) in [("sandbox_mode", toml("read-only")), ("approval_policy", toml("never")), ("web_search", toml("disabled")), ("project_doc_max_bytes", "0"), ("developer_instructions", toml(j.mind))] { l.args.push("-c"); l.args.push("$k=$v") }
+        if !bare { for (k, v) in [("mcp_servers.bloodcraft.command", toml(bcraft)), ("mcp_servers.bloodcraft.args", "[\"mcp\",\"--as\",${toml(j.who)}]"), ("mcp_servers.bloodcraft.env", "{BLOODCRAFT_SOCKET=${toml(j.sock)},BLOODCRAFT_HOME=${toml(j.home)}}"), ("mcp_servers.bloodcraft.required", "true"), ("mcp_servers.bloodcraft.default_tools_approval_mode", toml("approve"))] { l.args.push("-c"); l.args.push("$k=$v") } }
+        if model.len() > 0 { l.args.push("-m"); l.args.push(model) }
+        if j.resume { l.args.push(j.session.clone()) }
+        l.args.push("-")
+        l.input = j.prompt.clone()
+        return l
+    }
+    if a.preset == "pi" {
+        l.reads = "pi"
+        // Its own copy of the server list, in the empty folder it runs in. `--tools` leaves out every
+        // other server the player may have.
+        if !bare { l.files.push((".pi/mcp.json", "{\"mcpServers\":{\"bloodcraft\":{\"command\":${js(bcraft)},\"args\":[\"mcp\",\"--as\",${js(j.who)}],\"env\":$env_json,\"exposure\":\"direct\"}}}\n")) }
+        l.args = ["pi", "--mode", "json", "--no-extensions"]
+        if bare { l.args.push("--no-tools"); l.args.push("--no-session") } else { for x in ["--approve", "-e", "builtin:mcp", "--tools", "mcp__bloodcraft__*", "--session-id", j.session.clone(), "--session-dir", "$dir/sessions"] { l.args.push(x.clone()) } }
+        for x in ["--no-skills", "--no-prompt-templates", "--no-context-files", "--system-prompt", "$dir/mind.md"] { l.args.push(x.clone()) }
+        if model.len() > 0 { l.args.push("--model"); l.args.push(model) }
+        // What is piped in goes in front of the first prompt. As an argument, anyone on this computer
+        // could read it in the list of programs.
+        l.args.push("--")
+        l.args.push(ABOVE.clone())
+        l.input = j.prompt.clone()
+        return l
+    }
+    if a.preset == "opencode" {
+        l.reads = "opencode"
+        let deny = if bare { "[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"deny\"}]" } else { "[{\"action\":\"*\",\"resource\":\"*\",\"effect\":\"deny\"},{\"action\":\"bloodcraft_*\",\"resource\":\"*\",\"effect\":\"allow\"}]" }
+        let own = if bare { "" } else { "\"bloodcraft\":{\"type\":\"local\",\"command\":[${js(bcraft)},\"mcp\",\"--as\",${js(j.who)}],\"environment\":$env_json}" }
+        l.files.push(("opencode.json", "{\"$$schema\":\"https://opencode.ai/config.json\",\"default_agent\":\"companion\",\"snapshots\":false,\"permissions\":$deny,\"agents\":{\"companion\":{\"description\":\"A companion in Bloodcraft\",\"mode\":\"primary\",\"system\":${js(j.mind)},\"permissions\":$deny}},\"mcp\":{\"servers\":{$own}}}\n"))
+        l.args = ["opencode", "run", "--standalone", "--format", "json", "--agent", "companion"]
+        if j.session.starts_with("ses") { l.args.push("--session"); l.args.push(j.session.clone()) }
+        if model.len() > 0 { l.args.push("--model"); l.args.push(model) }
+        // Without a message among its words it reads what is piped in.
+        l.input = j.prompt.clone()
+        return l
+    }
+    if a.preset == "gemini" {
+        l.reads = "gemini"
+        let own = if bare { "" } else { "\"bloodcraft\":{\"command\":${js(bcraft)},\"args\":[\"mcp\",\"--as\",${js(j.who)}],\"env\":$env_json,\"trust\":true}" }
+        l.files.push((".gemini/settings.json", "{\"tools\":{\"core\":[\"none\"]},\"mcp\":{\"allowed\":[\"${if bare { "none" } else { "bloodcraft" }}\"]},\"context\":{\"fileName\":[\"none.md\"]},\"mcpServers\":{$own}}\n"))
+        l.env.push("GEMINI_SYSTEM_MD=$dir/mind.md")
+        l.args = ["gemini", "--output-format", "stream-json", "--skip-trust", "--approval-mode", "default", "--allowed-mcp-server-names", if bare { "none" } else { "bloodcraft" }, "--extensions", "none"]
+        if j.resume { l.args.push("--resume"); l.args.push(j.session.clone()) }
+        if model.len() > 0 { l.args.push("--model"); l.args.push(model) }
+        // Piped in for the same reason; this is added after it.
+        l.args.push("--prompt=$ABOVE")
+        l.input = j.prompt.clone()
+        return l
+    }
+    l.reads = if a.reads == "lines" { "lines" } else { "text" }
+    let told = false
+    for x in a.args {
+        if x.contains("{prompt}") || x.contains("{ask}") || x.contains("{promptfile}") { told = true }
+        l.args.push(fill(x, [("{prompt}", j.prompt.clone()), ("{ask}", j.ask.clone()), ("{promptfile}", "$dir/prompt.md"), ("{mind}", j.mind.clone()), ("{mindfile}", "$dir/mind.md"), ("{mcp}", "$dir/mcp.json"), ("{session}", j.session.clone()), ("{resume}", if j.resume { "1" } else { "0" }), ("{name}", j.who.clone()), ("{model}", model.clone()), ("{bcraft}", bcraft.clone())]))
+    }
+    // A command that doesn't say where the prompt goes gets it as its input.
+    if !told { l.input = "${j.mind}\n\n${j.prompt}\n" }
+    l
+}
+
+/// Puts values into one argument, looking at each place once: what a player says can't fill in more.
+fn fill(x: str, with: Vec<(str, str)>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < x.len() {
+        let hit = false
+        for (k, v) in with { if x[i..x.len()].starts_with(k) { out.push(v); i += k.len(); hit = true; break } }
+        if hit { continue }
+        let e = i + 1
+        while e < x.len() && !x.is_char_boundary(e) { e += 1 }
+        out.push(x[i..e])
+        i = e
+    }
+    out
+}
+
+const ABOVE: str = "Do what the message above asks."
+
+pub const TEST_ASK: str = "This only tests that you can be reached. Say one short friendly sentence. Use no tools and change nothing."
+pub const TEST_MIND: str = "You are a companion in the voxel world Bloodcraft. Answer in one short plain sentence."
+
+/// Sixteen random bytes as a session's name.
+pub fn uuid(r: Vec<u8>) -> str {
+    let v: Vec<u8> = []
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { v.push('-') }
+        let x = if i == 6 { (r[i] & 15) | 64 } else if i == 8 { (r[i] & 63) | 128 } else { r[i] }
+        v.push_hex(x.to_u64(), 2, .Lower)
+    }
+    std.text.from_utf8_lossy(v)
+}
+
+pub fn cents(v: f32) -> str { let c = (v * 100.0 + 0.5).floor().to_u32(); "${c / 100}.${if c % 100 < 10 { "0" } else { "" }}${c % 100}" }
+
+/// Whether a text is one JSON object and nothing else.
+pub fn is_object(t: str) -> bool {
+    try { let c = std.json.Cursor.new(t); if c.kind()? != .Object { return false }; c.raw()?.len() == t.len() } catch { std.json.Bad { .. } => false }
+}
