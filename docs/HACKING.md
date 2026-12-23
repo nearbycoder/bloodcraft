@@ -122,7 +122,7 @@ In a realm without sky, `den_at` in `frame.blood` says what color its air, fill 
     tools/x shot out.png --frames 200 --size 1920,1080               also prints graphics card time per pass
 Sounds are lines of text (docs/SOUND.md). Say `g.sound_at("name", at, volume, pitch)` for something that happened; add its line to `core/sound_bank.blood` or a bank of your own. `g.note` is the old way and still works. A new body plan needs a line in `gait_of` in `game/ears.blood`. Recordings (docs/MUSIC.md) replace a sound by its name, so nothing in code changes for them; `core/vorbis.blood` decodes them and trusts no file. After changing how music is made or kept, run `python3 tools/music_test.py`; it needs a build.
 
-Gates and realm edges: a membrane 16320 blocks from each realm's middle turns everyone back (`realm_edge.blood`, `fence`). To move a player far, use `g.arrive(place, yaw, label)`: it covers the client's screen until the land is there and keeps them safe meanwhile. `find_room` and `clear_room` (`portal_site.blood`) give a safe place to put them.
+Gates and realm edges: a membrane 16320 blocks from each realm's middle turns everyone back (`realm_edge.blood`, `fence`). To move a player far, use `g.arrive(place, yaw, label)`: it covers the client's screen until the land is there and keeps them safe meanwhile. `find_room` and `clear_room` (`portal_site.blood`) give a safe place to put them. `core/ring_plan.blood` works out which ring somebody is building and what it lacks, for the outline (`game/ring_guide.blood`) and the words under the crosshair. docs/GATES.md is for players.
 
 ## Daily use
 

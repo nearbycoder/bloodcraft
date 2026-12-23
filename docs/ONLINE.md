@@ -25,6 +25,8 @@ In the main menu: **Servers**, **Add a server**, and paste the code. Or:
 
 Give the whole code, from `tc` to the end. A world password is still asked for if there is one: `--password WORD`.
 
+A gate in a world can lead to another server too, by address or by code: see [GATES.md](GATES.md).
+
 ## What to know
 
 - **The code works like a password.** Whoever has it can come in, unless the world also has a password. By default it is new each time you open the world. If one gets out, press **New code**.

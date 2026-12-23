@@ -1,0 +1,115 @@
+/// Helps whoever builds a gate by hand: which ring the parts already standing could become, and what it
+/// still lacks. The outline is drawn by game/ring_guide.blood, and words go under the crosshair.
+namespace core
+
+pub struct RingPlan {
+    pub at: GateSpot
+    /// Cells that still want a rib, whatever is in them now.
+    pub ribs: Vec<(i32, i32, i32)> = []
+    /// Cells holding something that must go first.
+    pub dig: Vec<(i32, i32, i32)> = []
+    /// Its crown has a socket or a heart.
+    pub crowned: bool = false
+}
+
+fn Game.gate_part(g: Game, x: i32, y: i32, z: i32) -> bool { let b = g.w.get(x, y, z); b == GATERIB || b == GATE_SOCKET || b == GATE_HEART }
+fn Game.in_the_way(g: Game, x: i32, y: i32, z: i32) -> bool { !(g.r.blocks[g.w.get(x, y, z).to_u64()].shape is .Air | .Plant) }
+
+/// How far along a ring here would be: parts that fit count for it, anything in its way against it.
+fn Game.ring_score(g: Game, s: GateSpot) -> i32 {
+    let k = s.form.to_u64()
+    if s.y >= CH - 1 || s.y - g.portals.forms[k].tall < 2 { return -1000 }
+    let crown = g.w.get(s.x, s.y, s.z)
+    let n: i32 = if crown == GATE_SOCKET || crown == GATE_HEART { 8 } else if g.in_the_way(s.x, s.y, s.z) { -3 } else { 0 }
+    for i in 0..g.portals.forms[k].ribs.len() {
+        let (u, v) = g.portals.forms[k].ribs[i]
+        let (x, y, z) = s.cell(u, v)
+        if g.w.get(x, y, z) == GATERIB { n += 8 } else if g.in_the_way(x, y, z) { n -= 1 }
+    }
+    for i in 0..g.portals.forms[k].holes.len() { let (u, v) = g.portals.forms[k].holes[i]; let (x, y, z) = s.cell(u, v); if g.in_the_way(x, y, z) { n -= 3 } }
+    n
+}
+
+/// The likeliest ring that has this part in it. Smaller rings and those facing `along_z` win a tie,
+/// and a rib is taken for a ring's foot before its side.
+fn Game.ring_through(g: Game, x: i32, y: i32, z: i32, along_z: bool) -> GateSpot {
+    let best = GateSpot { x, y, z, along_z }
+    let most: i32 = -100000
+    let rib = g.w.get(x, y, z) == GATERIB
+    for k in 0..g.portals.forms.len() { for turn in [along_z, !along_z] {
+        let n = if rib { g.portals.forms[k].ribs.len() } else { 1 }
+        for i in 0..n {
+            // Ribs are listed from the crown down.
+            let (u, v) = if rib { g.portals.forms[k].ribs[n - 1 - i] } else { (0i32, 0i32) }
+            let s = GateSpot { x: x - (if turn { 0 } else { u }), y: y - v, z: z - (if turn { u } else { 0 }), along_z: turn, form: k.to_u8() }
+            let q = g.ring_score(s)
+            if q > most { most = q; best = s }
+        }
+    } }
+    best
+}
+
+fn Game.plan_of(g: Game, s: GateSpot) -> RingPlan {
+    let k = s.form.to_u64()
+    let crown = g.w.get(s.x, s.y, s.z)
+    let p = RingPlan { at: s, crowned: crown == GATE_SOCKET || crown == GATE_HEART }
+    if !p.crowned && g.in_the_way(s.x, s.y, s.z) { p.dig.push((s.x, s.y, s.z)) }
+    for i in 0..g.portals.forms[k].ribs.len() {
+        let (u, v) = g.portals.forms[k].ribs[i]
+        let (x, y, z) = s.cell(u, v)
+        if g.w.get(x, y, z) == GATERIB { continue }
+        p.ribs.push((x, y, z))
+        if g.in_the_way(x, y, z) { p.dig.push((x, y, z)) }
+    }
+    if !g.ring_whole(s) { for i in 0..g.portals.forms[k].holes.len() { let (u, v) = g.portals.forms[k].holes[i]; let (x, y, z) = s.cell(u, v); if g.in_the_way(x, y, z) { p.dig.push((x, y, z)) } } }
+    p
+}
+
+/// The ring somebody holding a rib or a socket seems to be building, or could begin on the ground they look at.
+pub fn Game.ring_plan(g: Game) -> Option<RingPlan> {
+    let h = g.held()
+    if h.n == 0 || (h.item != GATERIB && h.item != GATE_SOCKET) { return .None }
+    let t = g.look()?
+    let look = look_dir(g.p.yaw, 0.0)
+    let along_z = look.x.abs() > look.z.abs()
+    // The nearest part that isn't in a finished gate; a crown says more than a rib.
+    let near: Option<(i32, i32, i32)> = .None
+    let least: i32 = 1000
+    for dy in -7..=7i32 { for dz in -4..=4i32 { for dx in -4..=4i32 {
+        let (x, y, z) = (t.x + dx, t.y + dy, t.z + dz)
+        if y < 1 || y >= CH || !g.gate_part(x, y, z) { continue }
+        let d = dx.abs() + dy.abs() + dz.abs() - (if g.w.get(x, y, z) == GATERIB { 0 } else { 6 })
+        if d >= least { continue }
+        if g.gate_at(x, y, z) is .Some(i) { if g.portals.list[i].open { continue } }
+        least = d
+        near = .Some((x, y, z))
+    } } }
+    if near is .Some((x, y, z)) { return .Some(g.plan_of(g.ring_through(x, y, z, along_z))) }
+    // Nothing yet: the narrowest one, its lowest rib sunk into the ground so that people can walk in.
+    if t.ny != 1 || t.y + g.portals.forms[0].tall + 2 >= CH { return .None }
+    .Some(g.plan_of(GateSpot { x: t.x, y: t.y + g.portals.forms[0].tall + 1, z: t.z, along_z }))
+}
+
+/// What to say of a ring: how much of it is left to do.
+fn Game.ring_words(g: Game, p: RingPlan) -> str {
+    let n = p.ribs.len()
+    if n == 0 && p.dig.len() > 0 { return "Something is in the opening" }
+    if n == 0 { return if p.crowned { "The ring is whole: set a wayheart in its socket" } else { "Only the socket is missing, at the top" } }
+    "${capital_of(g.portals.forms[p.at.form.to_u64()].name)} gate: $n ${if n == 1 { "rib" } else { "ribs" }}${if p.crowned { "" } else { " and the socket" }} to go"
+}
+fn capital_of(s: str) -> str {
+    let first = std.text.ascii_upper_str(s[0..1].clone())
+    let rest = s[1..s.len()].clone()
+    "$first$rest"
+}
+
+/// A line for whoever builds a gate or looks at a crown that isn't open. Empty for anything else.
+pub fn Game.ring_note(g: Game) -> str {
+    if g.ring_plan() is .Some(p) { return g.ring_words(p) }
+    let .Some(t) = g.look() else { return "" }
+    let b = g.w.get(t.x, t.y, t.z)
+    if b != GATE_SOCKET && b != GATE_HEART { return "" }
+    if g.gate_at(t.x, t.y, t.z) is .Some(i) { if g.portals.list[i].open { return "" } }
+    let p = g.plan_of(g.ring_through(t.x, t.y, t.z, look_dir(g.p.yaw, 0.0).x.abs() > look_dir(g.p.yaw, 0.0).z.abs()))
+    g.ring_words(p)
+}

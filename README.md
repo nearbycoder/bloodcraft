@@ -39,6 +39,8 @@ You start with nothing, and nights are cold. The corner of the screen says what 
 4. Coal and splinters make emberlamps. Put one down before dusk: light keeps you warm and keeps most creatures from appearing.
 5. If you die, your things wait under a cairn where you fell, and a marker shows the way.
 
+Later on, a gate of bone takes you to another realm, across your world, or to a friend's server: [docs/GATES.md](docs/GATES.md) shows how to build one.
+
 The keys are in [docs/CONTROLS.md](docs/CONTROLS.md), and on the pause screen. What can be set, and the commands for it, in [docs/SETTINGS.md](docs/SETTINGS.md).
 
 ### Texture packs

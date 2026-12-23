@@ -7,7 +7,7 @@ A third part has a friend who lives elsewhere join by invite code, with no netwo
     python3 tests/play/newcomer.py [alone|together|afar]     without a word, all side by side; pictures land in
     .build/play/newcomer, host-by-hand, friend, inviter and farfriend
 """
-import os, shutil, subprocess, sys, time
+import glob, os, shutil, subprocess, sys, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "tools"))
 from play import Game, Lost, ROOT
@@ -33,6 +33,9 @@ def alone(me):
     me.do("until 20 pos = mode=creative", "wait 1", "expect clear", "shot 3-creative")
     me.do("tap escape", "wait 0.4", "expect see Back to the world", "expect clear", "shot 4-pause", *press("Save and leave"))
     me.do("until 15 see Continue", *press("Worlds"), "expect see Creative", "expect see Only you can play here", "expect clear", "shot 5-worlds")
+    for what in ("worlds/*.png", "maps/*/*"):    # where it was left, and what was explored
+        if not glob.glob(f"{me.home}/{what}"):
+            me.failures.append(f"leaving kept no {what}")
 
 
 def together(me, friend):
