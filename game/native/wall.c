@@ -1,4 +1,4 @@
-// Photographs for the menus: a few wide pictures in one array on unit 28, and a small copy of the view.
+// Photographs for the menus: a few wide pictures in one array, and a small copy of the view.
 #define GL_GLEXT_PROTOTYPES
 #include <SDL3/SDL_opengl.h>
 #include <SDL3/SDL_opengl_glext.h>
@@ -6,6 +6,8 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern const int32_t hg_at_wall; // the list of units is in gfx.c
 
 enum { W = 960, H = 540, LAYERS = 12 };
 static GLuint wall;
@@ -24,7 +26,7 @@ int32_t hk_hang(int32_t at, int32_t w, int32_t h, const uint8_t *px, size_t n) {
     }
     px = big;
   }
-  glActiveTexture(GL_TEXTURE28);
+  glActiveTexture(GL_TEXTURE0 + hg_at_wall);
   if (!wall) {
     glGenTextures(1, &wall); glBindTexture(GL_TEXTURE_2D_ARRAY, wall); glTexStorage3D(GL_TEXTURE_2D_ARRAY, 6, GL_RGBA8, W, H, LAYERS);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR); glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -42,7 +44,7 @@ int32_t hk_snap(uint8_t *o, size_t n) {
   int cw = w, ch = w * H / W; if (ch > h) { ch = h; cw = h * W / H; }
   int x = (w - cw) / 2, y = (h - ch) / 2; GLuint t[2] = {0}, f[2] = {0}, src = from; GLint was; glGetIntegerv(GL_ACTIVE_TEXTURE, &was);
   GLboolean cut = glIsEnabled(GL_SCISSOR_TEST); glDisable(GL_SCISSOR_TEST);
-  glGenTextures(2, t); glGenFramebuffers(2, f); glActiveTexture(GL_TEXTURE28); int k = 0, ok = 0;
+  glGenTextures(2, t); glGenFramebuffers(2, f); glActiveTexture(GL_TEXTURE0 + hg_at_wall); int k = 0, ok = 0;
   for (;;) {
     int last = cw <= W * 2, nw = last ? W : cw / 2, nh = last ? H : ch / 2;
     glBindTexture(GL_TEXTURE_2D, t[k]); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, nw, nh, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);

@@ -11,10 +11,12 @@
 #include <string.h>
 #include <unistd.h>
 
-// One byte of distance per texel, kept on unit 16 where nothing else binds.
+extern const int32_t hg_at_type; // the list of units is in gfx.c
+
+// One byte of distance per texel, kept on a unit where nothing else binds.
 void hg_type(int32_t w, int32_t h, const uint8_t *d, size_t n) {
   static GLuint t; if (n < (size_t)w * h) return; if (!t) glGenTextures(1, &t);
-  glActiveTexture(GL_TEXTURE16); glBindTexture(GL_TEXTURE_2D, t); glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+  glActiveTexture(GL_TEXTURE0 + hg_at_type); glBindTexture(GL_TEXTURE_2D, t); glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
   glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, w, h, 0, GL_RED, GL_UNSIGNED_BYTE, d); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 2); glGenerateMipmap(GL_TEXTURE_2D);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);

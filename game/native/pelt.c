@@ -9,7 +9,8 @@
 
 void hg_quads(size_t q); // in host.c: binds the shared index buffer, long enough for q quads
 
-enum { UNIT = 30, ORDER = 5 }; // the unit is the one `herd` has in hg_wire_up
+enum { ORDER = 5 };
+extern const int32_t hg_at_herd; // the list of units is in gfx.c
 static GLuint va, bones, view, lists, orders;
 static uint32_t *held; static size_t many, cap; // the orders themselves, for where the card can't read them
 static PFNGLMULTIDRAWELEMENTSINDIRECTPROC all;
@@ -26,7 +27,7 @@ void hg_herd_lists(const uint32_t *c, size_t n) {
 void hg_herd_begin(uint32_t n) {
   if (!va) return;
   glBindBuffer(GL_TEXTURE_BUFFER, bones); glBufferData(GL_TEXTURE_BUFFER, (GLsizeiptr)(n ? n : 4) * 4, NULL, GL_STREAM_DRAW);
-  glActiveTexture(GL_TEXTURE0 + UNIT); glBindTexture(GL_TEXTURE_BUFFER, view); glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, bones);
+  glActiveTexture(GL_TEXTURE0 + hg_at_herd); glBindTexture(GL_TEXTURE_BUFFER, view); glTexBuffer(GL_TEXTURE_BUFFER, GL_RGBA32F, bones);
 }
 void hg_herd_put(uint32_t at, const float *d, size_t n) { if (va && n) { glBindBuffer(GL_TEXTURE_BUFFER, bones); glBufferSubData(GL_TEXTURE_BUFFER, (GLintptr)at * 4, (GLsizeiptr)(n * 4), d); } }
 void hg_herd_orders(const uint32_t *o, size_t n) {

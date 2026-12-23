@@ -10,7 +10,7 @@ NAMES = {**{4 + i: chr(97 + i) for i in range(26)}, **{30 + i: str(i + 1) for i 
 used, bad = collections.defaultdict(list), []
 CONST = {m[1]: int(m[2]) for f in glob.glob("game/*.blood") for m in re.finditer(r"const (KEY_\w+): u\d+ = (\d+)", open(f).read())}
 for f in sorted(glob.glob("game/*.blood")):
-    if f.endswith("script.blood"):
+    if f.endswith(("script.blood", "_tests.blood")):
         continue
     for n, l in enumerate(open(f), 1):
         code = l.split("//")[0]

@@ -262,7 +262,7 @@ pub fn Voyage.tick(mut v: Voyage, mut c: core.Client, mut l: Line, mut h: Hall, 
     l.leave(mut c, mut h)
     c = move c2
     l = move l2
-    if was_home { v.port = h.out.port; if h.s.crowd() == 0 { h.shelve() } }
+    if was_home { v.port = h.out.port; v.scout.close = 3.0 }
     let next = Stop { at: .Far(v.to.clone()), title: if v.name.len() > 0 { v.name.clone() } else { title }, word: v.word.clone() }
     let old = std.mem.replace(mut v.here, move next)
     if v.back { v.trail.truncate(v.trail.len() - 1) } else {
@@ -302,19 +302,33 @@ fn Voyage.fail(mut v: Voyage, mut c: core.Client, why: core.Refusal, text: str) 
 // ---- the world left behind ----
 
 /// Saves and closes this world, keeping what it takes to open it again. If it can't be saved it
-/// stays open, so nothing is lost.
-fn Hall.shelve(mut h: Hall) needs { Net, Plug, std.sys.Fs, std.sys.Stdio } {
-    if !h.save() { std.sys.Stdio.eprintln("bloodcraft: could not save ${h.save_path}, so it stays open"); return }
+/// stays open, so nothing is lost. Nobody waits for the disk: call it once a frame until it says true.
+fn Hall.shelve(mut h: Hall) -> bool needs { Net, Plug, std.sys.Fs, std.sys.Stdio } {
+    if !h.leaving { h.leaving = true; let _ = h.save_soon(); return false }
+    h.see_save()
+    if h.saving != 0 { return false }
+    h.leaving = false
+    if h.unsaved { std.sys.Stdio.eprintln("bloodcraft: could not save ${h.save_path}, so it stays open"); return true }
     let open = h.hosting().is_some()
     h.close()
     h.helpers.clear()
-    if !h.save() { std.sys.Stdio.eprintln("bloodcraft: could not save ${h.save_path}") }
+    let _ = h.save_soon()
     h.reopen_door = open
     h.live = false
+    true
+}
+
+/// Waits until a closed world is on the disk: before it is read again, and on the way out.
+fn Hall.settled(mut h: Hall) needs { Plug, std.sys.Stdio } {
+    if h.saving == 0 { return }
+    let _ = Plug.kept(h.saving, 1)
+    h.see_save()
+    if h.unsaved { std.sys.Stdio.eprintln("bloodcraft: could not save ${h.save_path}") }
 }
 
 /// Opens a shelved world where it was left, on the same port if others could join it.
 fn Hall.reopen(mut h: Hall, port: u32) needs { Net, Plug, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    h.settled()
     let n = Hall.new(h.root, h.save_path, h.sock, h.s.g.w.seed, false, h.s.g.mode)
     n.s.title = h.s.title.clone()
     n.out.at = h.out.at.clone()
@@ -322,6 +336,7 @@ fn Hall.reopen(mut h: Hall, port: u32) needs { Net, Plug, std.sys.Fs, std.sys.St
     n.out.call = h.out.call
     n.out.relay_rate = h.out.relay_rate
     n.s.most = h.s.most
+    n.savers = std.mem.take(mut h.savers)
     if (try std.sys.Random.bytes(32)).ok() is .Some(luck) { n.s.stir(luck) }
     let door = h.reopen_door
     h = move n

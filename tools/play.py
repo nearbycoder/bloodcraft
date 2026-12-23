@@ -264,7 +264,7 @@ def run_file(path, extra):
         for m in mods:
             one = f"{ROOT}/plugins/{m}"
             shutil.copytree(one, f"{home}/plugins/{m}") if os.path.isdir(one) else shutil.copy(f"{one}.blood", f"{home}/plugins")
-    args = [f"{ROOT}/.build/bloodcraft", "--script", path]
+    args = [GAME, "--script", path]
     if "--menu" not in extra:
         args.append("--fresh")
     if "--size" not in extra:

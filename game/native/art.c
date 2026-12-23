@@ -7,16 +7,16 @@
 #include <stdlib.h>
 #include <string.h>
 
-// Texture units nothing else uses, so these stay bound: relief, item pictures, and one for work.
-enum { RELIEF = 18, ICONS = 19, WORK = 23, BOOK = 24 };
+// Relief, item pictures and the book stay bound; two are for work. The list is in gfx.c.
+extern const int32_t hg_at_relief, hg_at_icons, hg_at_book, hg_at_paint, hg_at_paint2;
 static struct { GLuint tex[2]; int size, layers, levels; } set[2];
 static GLuint fb, photo, blank_va; static GLint port[4]; static int busy;
 static GLint back; static GLboolean srgb;
 
 static void bind_all(void) {
   glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D_ARRAY, set[0].tex[0]);
-  glActiveTexture(GL_TEXTURE0 + RELIEF); glBindTexture(GL_TEXTURE_2D_ARRAY, set[0].tex[1]);
-  glActiveTexture(GL_TEXTURE0 + ICONS); glBindTexture(GL_TEXTURE_2D_ARRAY, set[1].tex[0]);
+  glActiveTexture(GL_TEXTURE0 + hg_at_relief); glBindTexture(GL_TEXTURE_2D_ARRAY, set[0].tex[1]);
+  glActiveTexture(GL_TEXTURE0 + hg_at_icons); glBindTexture(GL_TEXTURE_2D_ARRAY, set[1].tex[0]);
 }
 static void attach(int s, int layer, int level) {
   int w = set[s].size >> level; if (w < 1) w = 1;
@@ -26,7 +26,7 @@ static void attach(int s, int layer, int level) {
 // One array of square textures with all its smaller copies, or 0 when the card refuses.
 static GLuint array_of(int s, int k, int size, int layers, int levels) {
   GLuint t = 0; while (glGetError()) {}
-  glGenTextures(1, &t); glActiveTexture(GL_TEXTURE0 + WORK); glBindTexture(GL_TEXTURE_2D_ARRAY, t);
+  glGenTextures(1, &t); glActiveTexture(GL_TEXTURE0 + hg_at_paint); glBindTexture(GL_TEXTURE_2D_ARRAY, t);
   for (int l = 0; l < levels; l++) { int w = size >> l; glTexImage3D(GL_TEXTURE_2D_ARRAY, l, k ? GL_RGBA8 : GL_SRGB8_ALPHA8, w, w, layers, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL); }
   GLfloat an = 0; glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &an); if (an > 16) an = 16;
   if (an >= 1) glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY_EXT, k ? (an > 4 ? 4 : an) : an);
@@ -73,7 +73,7 @@ int32_t ha_grow(int32_t s, int32_t layers) {
 // The book: for each picture, the layer it lies on. One word each, 256 to a row.
 void ha_book(const uint32_t *d, size_t n) {
   static GLuint t; if (n < 65536) return;
-  glActiveTexture(GL_TEXTURE0 + BOOK);
+  glActiveTexture(GL_TEXTURE0 + hg_at_book);
   if (!t) { glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0); }
   glBindTexture(GL_TEXTURE_2D, t); glTexImage2D(GL_TEXTURE_2D, 0, GL_R32UI, 256, 256, 0, GL_RED_INTEGER, GL_UNSIGNED_INT, d);
 }
@@ -95,7 +95,7 @@ void ha_draw(int32_t s, uint32_t prog, uint32_t fit, int32_t layer, int32_t seed
     if (!wfb) { glGenFramebuffers(1, &wfb); glGenTextures(2, wtex); }
     glBindFramebuffer(GL_FRAMEBUFFER, wfb); wsize = n;
     for (int k = 0; k < 2; k++) {
-      glActiveTexture(GL_TEXTURE0 + WORK - k); glBindTexture(GL_TEXTURE_2D, wtex[k]);
+      glActiveTexture(GL_TEXTURE0 + (k ? hg_at_paint2 : hg_at_paint)); glBindTexture(GL_TEXTURE_2D, wtex[k]);
       glTexImage2D(GL_TEXTURE_2D, 0, k ? GL_RGBA32F : GL_RGBA16F, n, n, 0, GL_RGBA, GL_FLOAT, NULL);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
       glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + k, GL_TEXTURE_2D, wtex[k], 0);
@@ -103,32 +103,32 @@ void ha_draw(int32_t s, uint32_t prog, uint32_t fit, int32_t layer, int32_t seed
     GLenum two[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1}; glDrawBuffers(2, two);
   }
   glBindFramebuffer(GL_FRAMEBUFFER, wfb); glViewport(0, 0, n, n);
-  glActiveTexture(GL_TEXTURE0 + WORK - 1); glBindTexture(GL_TEXTURE_2D, 0); glActiveTexture(GL_TEXTURE0 + WORK); glBindTexture(GL_TEXTURE_2D, photo);
-  glUniform1i(glGetUniformLocation(prog, "photo"), WORK); glUniform1i(glGetUniformLocation(prog, "one"), 1); glUniform3i(glGetUniformLocation(prog, "what"), seed, stand, set[s].size); glDrawArrays(GL_TRIANGLES, 0, 3);
+  glActiveTexture(GL_TEXTURE0 + hg_at_paint2); glBindTexture(GL_TEXTURE_2D, 0); glActiveTexture(GL_TEXTURE0 + hg_at_paint); glBindTexture(GL_TEXTURE_2D, photo);
+  glUniform1i(glGetUniformLocation(prog, "photo"), hg_at_paint); glUniform1i(glGetUniformLocation(prog, "one"), 1); glUniform3i(glGetUniformLocation(prog, "what"), seed, stand, set[s].size); glDrawArrays(GL_TRIANGLES, 0, 3);
   glUseProgram(fit); glBindFramebuffer(GL_FRAMEBUFFER, fb); attach(s, layer, 0);
-  for (int k = 0; k < 2; k++) { glActiveTexture(GL_TEXTURE0 + WORK - k); glBindTexture(GL_TEXTURE_2D, wtex[k]); }
-  glUniform1i(glGetUniformLocation(fit, "color"), WORK); glUniform1i(glGetUniformLocation(fit, "form"), WORK - 1); glDrawArrays(GL_TRIANGLES, 0, 3);
+  for (int k = 0; k < 2; k++) { glActiveTexture(GL_TEXTURE0 + (k ? hg_at_paint2 : hg_at_paint)); glBindTexture(GL_TEXTURE_2D, wtex[k]); }
+  glUniform1i(glGetUniformLocation(fit, "color"), hg_at_paint); glUniform1i(glGetUniformLocation(fit, "form"), hg_at_paint2); glDrawArrays(GL_TRIANGLES, 0, 3);
 }
 // A picture from a texture pack, for the painter's `photo`.
 void ha_photo(int32_t w, int32_t h, const uint8_t *d, size_t n) {
   if (w < 1 || h < 1 || n < (size_t)w * h * 4) return;
   if (!photo) glGenTextures(1, &photo);
-  glActiveTexture(GL_TEXTURE0 + WORK); glBindTexture(GL_TEXTURE_2D, photo); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, d);
+  glActiveTexture(GL_TEXTURE0 + hg_at_paint); glBindTexture(GL_TEXTURE_2D, photo); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, d);
   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 }
 // Relief a texture pack drew itself, in place of what `photo` guessed from light and dark.
 void ha_relief(int32_t layer, const uint8_t *d, size_t n) {
   int w = set[0].size; if (layer < 0 || layer >= set[0].layers || n < (size_t)w * w * 4) return;
-  glActiveTexture(GL_TEXTURE0 + WORK); glBindTexture(GL_TEXTURE_2D_ARRAY, set[0].tex[1]); glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, layer, w, w, 1, GL_RGBA, GL_UNSIGNED_BYTE, d);
+  glActiveTexture(GL_TEXTURE0 + hg_at_paint); glBindTexture(GL_TEXTURE_2D_ARRAY, set[0].tex[1]); glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, layer, w, w, 1, GL_RGBA, GL_UNSIGNED_BYTE, d);
 }
 static void range(int s, int lo, int hi) {
   for (int k = 0; k < 2; k++) if (set[s].tex[k]) {
-    glActiveTexture(GL_TEXTURE0 + WORK - k); glBindTexture(GL_TEXTURE_2D_ARRAY, set[s].tex[k]); glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_BASE_LEVEL, lo); glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, hi);
+    glActiveTexture(GL_TEXTURE0 + (k ? hg_at_paint2 : hg_at_paint)); glBindTexture(GL_TEXTURE_2D_ARRAY, set[s].tex[k]); glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_BASE_LEVEL, lo); glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, hi);
   }
 }
 // Smaller copies of the listed layers, made by the program in use.
 void ha_mips(int32_t s, uint32_t prog, const uint32_t *list, size_t n) {
-  GLint at = glGetUniformLocation(prog, "layer"); glUniform1i(glGetUniformLocation(prog, "above"), WORK); glUniform1i(glGetUniformLocation(prog, "above2"), WORK - 1);
+  GLint at = glGetUniformLocation(prog, "layer"); glUniform1i(glGetUniformLocation(prog, "above"), hg_at_paint); glUniform1i(glGetUniformLocation(prog, "above2"), hg_at_paint2);
   for (int l = 1; l < set[s].levels; l++) { range(s, l - 1, l - 1); for (size_t i = 0; i < n; i++) if ((int)list[i] < set[s].layers) { attach(s, (int)list[i], l); glUniform1i(at, (int)list[i]); glDrawArrays(GL_TRIANGLES, 0, 3); } }
   range(s, 0, set[s].levels - 1);
 }

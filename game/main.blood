@@ -500,7 +500,10 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
         let pumped = Win.pump(mut keys, mut hits, mut m, mut text)
         let typed = robot.play(mut h, line, mut c, mut sh, mut keys, mut hits, mut m, mut text, pumped, dt)
         // A controller left plugged in has no say in a game played by a script.
-        if !hidden { stick.poll(sh.set, if at_menu || face.screen is .Paused { .Choosing } else if face.screen is .Play { .Playing } else { .Pointing }, mut keys, mut hits, mut m, dt) }
+        sh.set.deeds.next()
+        sh.set.deeds.hear(hits, m)
+        if !hidden { stick.poll(mut sh.set, if at_menu || face.screen is .Paused { .Choosing } else if face.screen is .Play { .Playing } else { .Pointing }, m, dt) }
+        let typed = sh.set.deeds.deal(mut keys, mut hits, mut m, mut text, typed, dt)
         if robot.over || m[9] > 0.0 || Net.quitting() != 0 || (o.hidden > 0.0 && (now - start).to_f32() / 1000000000.0 > o.hidden) { break }
         if me.name != sh.set.name { me.name = sh.set.name.clone() }
         let gated = !at_menu && gates.hear(mut c, mut line, mut h, me, face.screen is .Paused || c.ended.len() > 0, face.screen is .Play, sh.set, keys, mut hits, mut m, std.text.from_utf8_lossy(text.view_of()[0..typed.to_u64()]), dt)
@@ -620,7 +623,11 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             face.plugins = h.host.list.len()
             face.thinking = h.thinking()
             bench.edit(mut h.s)
-        } else if !at_menu { relay.turn(mut sh, mut c, mut robot, mut req, dt, line, again) }
+        } else if !at_menu {
+            h.see_save()
+            h.tell_savers()
+            relay.turn(mut sh, mut c, mut robot, mut req, dt, line, again)
+        }
         // The view behind the menu is not for tools, except in a game played for a test.
         if h.live && (!h.quiet || robot.open) { tools(mut h, mut sh, mut c, mut req, mut robot) }
         if !at_menu {
@@ -700,7 +707,6 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             sh.book.tick(mut c, dt)
             sh.skins.step(mut c, dt)
             Plug.lap("map")
-            sh.skins.step(mut c, dt)
             gpu.beams.clear()
             if sh.book.beacons { beams(mut gpu.beams, c, c.g.eye()) }
             bench.lap(8)
@@ -757,6 +763,14 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             c.g.p.yaw = true_look.0
             c.g.p.pitch = true_look.1
             ui.still = sh.set.still
+            // Less movement holds for the controls of every page, not only for what moves by itself.
+            pad.calm = sh.set.still
+            asked.calm = sh.set.still
+            picker.desk.calm = sh.set.still
+            invites.desk.calm = sh.set.still
+            leaves.desk.calm = sh.set.still
+            sh.gallery.desk.calm = sh.set.still
+            sh.book.desk.calm = sh.set.still
             ui.safe = sh.set.safe
             ui.begin(sh.w, sh.h, sh.set.scale)
             face.prefer(sh.set, pause.card.title)
@@ -764,7 +778,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             face.unsaved = h.unsaved
             face.address = if again.place is .Some(p) { p.text() } else { "" }
             // Below the ground there is no day.
-            ui.wear(sh.set.shade.light(at_menu, if den_at(c.g, c.g.eye()).is_some() { 0.0 } else { c.g.daylight() }, Gl.desk_theme(), dt))
+            sh.set.shade.wear(mut ui, at_menu, !(face.screen is .Play), if den_at(c.g, c.g.eye()).is_some() { 0.0 } else { c.g.daylight() }, Gl.desk_theme(), dt)
             ui.solid = sh.set.shade.solid
             if at_menu || face.screen is .Paused { sh.set.dress.see(sh.gfx, sh.look); sh.set.dress.feel = sh.feel; sh.set.tunes.see(sh.maker) }
             sh.set.dress.ears.see(sh.sound, dt)
@@ -808,7 +822,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             smoke.follow(c, gates.v.state is .Going, dt)
             gpu.crossing(smoke, c.cover(), c, cam.clock, sh.w, sh.h)
             if !at_menu { gates.show(mut ui, mut c, mut h, me, sh.set) }
-            if at_menu { sh.skins.attend(mut c, mut front.screens.character, dt) } else { sh.skins.attend(mut c, mut pause.screens.character, dt) }
+            if at_menu { sh.skins.attend(mut c, mut front.screens.character, mut ui, dt) } else { sh.skins.attend(mut c, mut pause.screens.character, mut ui, dt) }
             robot.saw(mut ui)
             // Behind a world at rest hardly anything moves, so its blur is made twice a second and not every frame.
             ui.same = rests && h.alone() && ui.panes && ui.clock - blurred < 0.5 && ui.clock >= blurred
@@ -871,7 +885,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
     sh.book.shut()
     if bench.on && !bench.brief { bench_pieces(o.seed) }
     again.stop()
-    sh.maker.quit()
+    sh.maker.leave()
     if sh.sound.tape is .Some(t) { let _ = put_wav(o.tape, t); std.sys.Stdio.eprintln("tape ${o.tape}: ${sh.sound.bill()}") }
     if h.live && !h.quiet && !o.fresh && !o.bench {
         // The window may have been closed in the middle of play.
@@ -936,8 +950,8 @@ fn serve(mut h: Hall, mut sh: Shell, mut c: core.Client, crew: core.Crew, mut de
 
 /// Turns keys and mouse into controls, and runs whichever screen is open.
 fn steer(mut c: core.Client, mut sh: Shell, mut face: Face, mut pad: Desk, mut input: core.Input, keys: [u8], hits: [u8], m: [f32], mut held_t: f32, mut space_t: f32, mut shut_t: f32, dt: f32, typed: str) needs { Win, Gl, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    // Not for playing: a page takes them as the buttons of a mouse, whatever they are pressed with.
     let click = m[6].to_u32()
-    let down = m[5].to_u32()
     face.mx = m[3]
     face.my = m[4]
     let esc = hits[41] == 1
@@ -952,27 +966,32 @@ fn steer(mut c: core.Client, mut sh: Shell, mut face: Face, mut pad: Desk, mut i
         .Play => {
             let hits = build_keys(mut c, mut face, hits)
             let m2 = m[2]
-            c.g.p.yaw += m[0] * 0.0024 * sh.set.sensitivity
+            let (yaw, pitch) = sh.set.gaze(keys)
+            c.g.p.yaw += m[0] * 0.0024 * sh.set.sensitivity + yaw
             if c.g.p.yaw.abs() > 1000.0 { c.g.p.yaw = 0.0 }
-            c.g.p.pitch = core.clampf(c.g.p.pitch - m[1] * 0.0024 * sh.set.sensitivity * (if sh.set.invert { -1.0 } else { 1.0 }), -1.55, 1.55)
-            input.fwd = (if sh.set.held(keys, "forward") { 1.0 } else { 0.0 }) - (if sh.set.held(keys, "back") { 1.0 } else { 0.0 })
-            input.side = (if sh.set.held(keys, "right") { 1.0 } else { 0.0 }) - (if sh.set.held(keys, "left") { 1.0 } else { 0.0 })
+            c.g.p.pitch = core.clampf(c.g.p.pitch - m[1] * 0.0024 * sh.set.sensitivity * (if sh.set.invert { -1.0 } else { 1.0 }) + pitch, -1.55, 1.55)
+            let (side, fwd) = sh.set.walk(keys)
+            input.fwd = fwd
+            input.side = side
             input.jump = sh.set.held(keys, "jump")
             input.sink = sh.set.held(keys, "sink")
             input.sprint = sh.set.held(keys, "sprint")
-            input.mine = down & 2 != 0
-            input.hold = down & 8 != 0
+            let using = sh.set.held(keys, "use")
+            let use_now = sh.set.hit(hits, "use")
+            let strike_now = sh.set.hit(hits, "strike")
+            input.mine = sh.set.held(keys, "strike")
+            input.hold = using
             // One key: out of a seat when riding, a dodge on foot.
             if sh.set.hit(hits, "alight") { if c.g.p.perch.seat >= 0 && c.g.fleet.find(c.g.p.perch.on).is_some() { c.act(core.ACT_ALIGHT, 0, false) } else { input.dodge = true } }
-            if click & 2 != 0 { input.hit = true }
-            held_t = if down & 8 != 0 { held_t - dt } else { 0.0 }
+            if strike_now { input.hit = true }
+            held_t = if using { held_t - dt } else { 0.0 }
             let waiting = input.place
-            if click & 8 != 0 || (down & 8 != 0 && held_t <= 0.0) { input.place = true; held_t = 0.22 }
-            build_clicks(mut c, mut face, mut pad, mut input, click & 8 != 0, waiting, dt)
+            if use_now || (using && held_t <= 0.0) { input.place = true; held_t = 0.22 }
+            build_clicks(mut c, mut face, mut pad, mut input, use_now, waiting, dt)
             // With rails in hand the right button draws a line; see rail_drag.blood.
             let wheel: i32 = if m[2] > 0.0 { 1 } else if m[2] < 0.0 { -1 } else { 0 }
             let drew = c.g.fleet.track.on
-            let one = c.drag(click & 8 != 0, down & 8 != 0, wheel, esc || click & 2 != 0)
+            let one = c.drag(use_now, using, wheel, esc || strike_now)
             if drew || c.g.fleet.track.on || one { input.place = one; input.hold = false; input.hit = false }
             if drew && c.g.fleet.track.far && wheel != 0 { m2 = 0.0 }
             if hits[29] == 1 && c.g.held().item < core.ITEM_BASE && core.is_rail(c.g.held().item) { c.lay((0, 0, 0), (0, 0, 0), 255) }
@@ -1121,6 +1140,9 @@ fn shoot(mut hall: Hall, mut line: Line, mut c: core.Client, mut sh: Shell, mut 
     }
     let ui = Ui.new(Fonts.new())
     let face = Face { screen: if o.satchel { .Satchel } else if o.title || o.page.len() > 0 { .Paused } else if o.journal { .Journal } else if c.panel.is_some() { .Machine } else { .Play } }
+    // One picture has no time for the curtain over an arriving world to rise.
+    face.moments.ready = true
+    face.moments.cover = 0.0
     ui.icons = sh.wardrobe.icons.clone()
     ui.packed = sh.wardrobe.extras
     ui.flat_rails = c.g.w.flat_rails.clone()

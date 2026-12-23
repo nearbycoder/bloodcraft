@@ -1,0 +1,155 @@
+/// What the player's hands want, whichever device they are on. The game asks for a deed by name and gets an
+/// answer from keys and mouse, a controller or a touchscreen alike. docs/INPUT.md has the whole of it.
+///
+/// A deed is a row of `BINDS` (prefs.blood) or of `DEEDS` below. Each has a place of its own in the `keys` and
+/// `hits` every page is handed, above the real keys, so whoever takes a frame's keys away takes all of it away.
+///
+///     sh.set.hit(hits, "jump")      begun this frame          sh.set.held(keys, "strike")     going on now
+///     sh.set.amount(keys, "use")    how far, 0 to 1           sh.set.walk(keys)               (right, ahead), each -1 to 1
+///
+/// A device tells its news each frame, after `Win.pump` and before `deal`:
+///
+///     i.push("jump", 1.0)    held this frame, this far        i.tap("jump")    pressed and let go already
+///     i.stroll(side, fwd)    walking                          i.turn(yaw, pitch)   looking, in radians
+///     i.point(x, y)          its own pointer, in pixels       i.write("a")         text
+///     i.used(.Touch)         it was this one just now         i.scroll(1.0)    the wheel
+namespace game
+
+/// What was in the player's hands last. Hints show its buttons.
+@derive(Copy, Eq) pub enum Device { Keys, Pad, Touch }
+
+/// Deeds nobody sets a key for. The first row is for playing, the rest for pages.
+pub const DEEDS: [str; 26] = [
+    "walk", "turn", "strike", "use", "next", "prev", "pick", "pause",
+    "confirm", "close", "to_up", "to_down", "to_left", "to_right", "tab_next", "tab_prev", "more",
+    "take", "half", "one", "across", "spread", "sort", "tell", "wipe", "option",
+]
+/// Real keys end well below this.
+const DEED_AT: u64 = 400
+/// Room for the rows of `BINDS` before `DEEDS` begin.
+const BIND_ROOM: u64 = 48
+const DEED_MOST: u64 = 96
+
+/// Pages know these by their keys: an arrow is an arrow, whoever pressed it.
+const AS_KEYS: [(str, u64); 7] = [("confirm", KEY_ENTER), ("close", KEY_ESC), ("to_up", KEY_UP), ("to_down", KEY_DOWN), ("to_left", KEY_LEFT), ("to_right", KEY_RIGHT), ("across", 225)]
+/// These go on by themselves while held: after a moment, then this often.
+const AGAIN: [str; 6] = ["to_up", "to_down", "to_left", "to_right", "tab_next", "tab_prev"]
+const AGAIN_FIRST: f32 = 0.38
+const AGAIN_NEXT: f32 = 0.085
+
+pub struct Deeds {
+    pub device: Device = .Keys
+    /// How far each deed goes this frame, and whether it went on in the last.
+    far: [f32; 96] = [0.0; 96]
+    was: [bool; 96] = [false; 96]
+    tapped: [bool; 96] = [false; 96]
+    /// Until a held deed happens again.
+    wait: [f32; 96] = [0.0; 96]
+    side: f32 = 0.0
+    fwd: f32 = 0.0
+    yaw: f32 = 0.0
+    pitch: f32 = 0.0
+    /// A pointer that isn't the mouse. Below zero when there is none.
+    px: f32 = -1.0
+    py: f32 = -1.0
+    wheel: f32 = 0.0
+    typed: str = ""
+}
+
+/// Where a deed lies among the keys.
+pub fn deed_at(name: str) -> Option<u64> {
+    if bind_at(name) is .Some(i) { return .Some(DEED_AT + i) }
+    let i: u64 = DEED_AT + BIND_ROOM
+    for n in DEEDS { if n == name { return .Some(i) }; i += 1 }
+    .None
+}
+
+pub fn Deeds.push(mut q: Deeds, name: str, far: f32) {
+    let .Some(k) = deed_at(name) else { return }
+    if far > q.far[k - DEED_AT] { q.far[k - DEED_AT] = std.f32.min(far, 1.0) }
+}
+pub fn Deeds.tap(mut q: Deeds, name: str) { if deed_at(name) is .Some(k) { q.tapped[k - DEED_AT] = true } }
+pub fn Deeds.stroll(mut q: Deeds, side: f32, fwd: f32) { q.side = core.clampf(q.side + side, -1.0, 1.0); q.fwd = core.clampf(q.fwd + fwd, -1.0, 1.0); if side != 0.0 || fwd != 0.0 { q.push("walk", 1.0) } }
+pub fn Deeds.turn(mut q: Deeds, yaw: f32, pitch: f32) { q.yaw += yaw; q.pitch += pitch; if yaw != 0.0 || pitch != 0.0 { q.push("turn", 1.0) } }
+pub fn Deeds.point(mut q: Deeds, x: f32, y: f32) { q.px = x; q.py = y }
+/// Turns the wheel by so many notches, up above zero.
+pub fn Deeds.scroll(mut q: Deeds, by: f32) { q.wheel += by }
+pub fn Deeds.write(mut q: Deeds, s: str) { q.typed.push(s) }
+pub fn Deeds.used(mut q: Deeds, d: Device) { q.device = d }
+
+/// Hears the keyboard and mouse: what the mouse does are deeds too, and any of it makes them the last used.
+pub fn Deeds.hear(mut q: Deeds, hits: [u8], m: [f32]) {
+    let any = m[0].abs() + m[1].abs() > 3.0 || m[2] != 0.0 || m[6] > 0.0
+    if !any { for k in 4..DEED_AT { if hits[k] == 1 { any = true; break } } }
+    if any { q.device = .Keys; q.px = -1.0 }
+    let (down, click) = (m[5].to_u32(), m[6].to_u32())
+    for (name, bit) in [("strike", 2u32), ("use", 8), ("pick", 4)] { if down & bit != 0 { q.push(name, 1.0) }; if click & bit != 0 { q.tap(name) } }
+}
+
+/// Puts what every device wanted into this frame's keys and mouse, once all have been heard.
+pub fn Deeds.deal(mut q: Deeds, mut keys: [u8], mut hits: [u8], mut m: [f32], mut text: [u8], typed: i32, dt: f32) -> i32 {
+    if q.device == .Keys { q.px = -1.0 }
+    for i in 0..DEED_MOST {
+        let on = q.far[i] > 0.0
+        keys[DEED_AT + i] = if on || q.tapped[i] { 1 } else { 0 }
+        hits[DEED_AT + i] = if q.tapped[i] || on && !q.was[i] { 1 } else { 0 }
+        q.was[i] = on
+    }
+    for name in AGAIN {
+        let k = deed_at(name) ?? DEED_AT
+        let i = k - DEED_AT
+        if hits[k] == 1 { q.wait[i] = AGAIN_FIRST } else if keys[k] != 0 { q.wait[i] -= dt; if q.wait[i] <= 0.0 { hits[k] = 2; q.wait[i] += AGAIN_NEXT } }
+    }
+    for (name, key) in AS_KEYS { let k = deed_at(name) ?? DEED_AT; if keys[k] != 0 { keys[key] = 1 }; if hits[k] != 0 { hits[key] = hits[k] } }
+    // What still reads the mouse hears these as well.
+    let (down, click) = (m[5].to_u32(), m[6].to_u32())
+    for (name, bit) in [("strike", 2u32), ("use", 8)] { let k = deed_at(name) ?? DEED_AT; if q.far[k - DEED_AT] > 0.0 { down |= bit }; if hits[k] != 0 { click |= bit } }
+    m[5] = down.to_f32()
+    m[6] = click.to_f32()
+    m[2] += q.wheel
+    if fresh_deed(hits, "prev") { m[2] = 1.0 } else if fresh_deed(hits, "next") { m[2] = -1.0 }
+    if fresh_deed(hits, "pause") { hits[KEY_ESC] = 1 }
+    if q.px >= 0.0 { m[3] = core.clampf(q.px, 0.0, std.f32.max(m[7] - 1.0, 0.0)); m[4] = core.clampf(q.py, 0.0, std.f32.max(m[8] - 1.0, 0.0)) }
+    let n = typed
+    let more: [u8] = q.typed
+    if n >= 0 && n.to_u64() + more.len() <= text.len() { for b in more { text[n.to_u64()] = b; n += 1 } }
+    q.typed = ""
+    n
+}
+
+/// Forgets this frame, once it was dealt out and read. What lasts, such as the pointer, stays.
+pub fn Deeds.next(mut q: Deeds) { for i in 0..DEED_MOST { q.far[i] = 0.0; q.tapped[i] = false }; q.side = 0.0; q.fwd = 0.0; q.yaw = 0.0; q.pitch = 0.0; q.wheel = 0.0 }
+
+/// For a page that has only its `hits`: whether this deed began. Repeats don't count.
+pub fn fresh_deed(hits: [u8], name: str) -> bool { if deed_at(name) is .Some(k) { k < hits.len() && hits[k] == 1 } else { false } }
+
+/// How far a deed goes now, 0 to 1. A key is all or nothing.
+pub fn Settings.amount(s: Settings, keys: [u8], name: str) -> f32 {
+    let .Some(k) = deed_at(name) else { return 0.0 }
+    if keys[k] != 0 { return std.f32.max(s.deeds.far[k - DEED_AT], 0.01) }
+    if s.held(keys, name) { 1.0 } else { 0.0 }
+}
+
+/// Where the player wants to go: to the right and ahead, each -1 to 1.
+pub fn Settings.walk(s: Settings, keys: [u8]) -> (f32, f32) {
+    let side: f32 = (if s.held(keys, "right") { 1.0 } else { 0.0 }) - (if s.held(keys, "left") { 1.0 } else { 0.0 })
+    let fwd: f32 = (if s.held(keys, "forward") { 1.0 } else { 0.0 }) - (if s.held(keys, "back") { 1.0 } else { 0.0 })
+    if side != 0.0 || fwd != 0.0 { return (side, fwd) }
+    if deed_at("walk") is .Some(k) { if keys[k] != 0 { return (s.deeds.side, s.deeds.fwd) } }
+    (0.0, 0.0)
+}
+
+/// What a controller or a finger turned the view by, in radians. The mouse is in `m`, as ever.
+pub fn Settings.gaze(s: Settings, keys: [u8]) -> (f32, f32) { if deed_at("turn") is .Some(k) { if keys[k] != 0 { return (s.deeds.yaw, s.deeds.pitch) } }; (0.0, 0.0) }
+
+/// Takes a deed out of this frame, once somebody has acted on it.
+pub fn Settings.spend(s: Settings, mut hits: [u8], name: str) { hits[s.key(name)] = 0; if deed_at(name) is .Some(k) { hits[k] = 0 } }
+
+/// What to press for a deed on the device in hand, for `u.keycap` and `u.hint`. Empty where there is no such button.
+pub fn Settings.cap(s: Settings, name: str) -> str {
+    match s.deeds.device {
+        .Keys => match name { "strike" => "Left mouse", "use" => "Right mouse", "next" | "prev" => "Wheel", "confirm" => "Enter", "close" | "pause" => "Escape", _ => key_label(s.key(name)) }
+        .Pad => pad_cap(name)
+        .Touch => ""
+    }
+}

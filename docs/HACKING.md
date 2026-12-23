@@ -84,7 +84,7 @@ Each list of worlds, picture and copy is a file or two: `worlds_page.blood` is t
 
 A key is a row in `BINDS` (`prefs.blood`), asked about with `sh.set.hit(hits, "satchel")`, and can then be changed in Settings. Never test a key number. `tools/x menus` goes through every menu by hand; `tools/x shot OUT.png --title --page servers` draws a page of the main menu, and `--page players` alone one behind Escape.
 
-A controller (`pad.blood`) fills in the same keys, mouse and pointer, so nothing else needs to know about it. The satchel (`satchel.blood`, with the moves themselves in `core/satchel.blood`) only ever asks: a new way of moving things is one more `ACT_` number there and a case in its conservation test. The console (`console.blood`) reads what may follow a command from `HELP`, so a command written there in the usual form completes itself; a line that holds a secret must be named in `secret`, which keeps it out of the history. News about the player goes to the lower right through `notices.blood`.
+Controllers and touchscreens fill in the same deeds (`input.blood`, `pad.blood`, [INPUT.md](INPUT.md)), so a page needs to know nothing about them; to show what to press, use `set.cap("satchel")` and never `key_label`. The satchel (`satchel.blood`, with the moves themselves in `core/satchel.blood`) only ever asks: a new way of moving things is one more `ACT_` number there and a case in its conservation test. The console (`console.blood`) reads what may follow a command from `HELP`, so a command written there in the usual form completes itself; a line that holds a secret must be named in `secret`, which keeps it out of the history. News about the player goes to the lower right through `notices.blood`.
 
 World settings are rules (`rules.blood`): add a line to `standard_rules`, read it with `g.rule_on("name")` or `g.rule_num("name")`. They are saved, sent to clients and changed with `rule NAME VALUE`. Multiply damage from creatures by `g.peril()` so difficulty applies.
 
@@ -142,7 +142,7 @@ Set `BLOODCRAFT_HOME` and `BLOODCRAFT_SOCKET` (keep the path under 100 bytes) to
 
 ## Blood, as learned the hard way
 
-- `~/.blood/default/share/skill/std.sig` and `pkg.sig` hold every signature. Grep them; don't guess. Sources and docs: `~/.cache/bloodcraft-src/blood`.
+- `~/.blood/default/share/skill/std.sig` and `pkg.sig` hold every signature. Grep them; don't guess. Sources and docs: [github.com/anomalyco/blood](https://github.com/anomalyco/blood).
 - `"""` must be followed by a line break. `$` in strings interpolates; write `$$` for a dollar.
 - No `&`; no `mut` in patterns, so you can't mutate through `if x is .Some(mut y)`; index instead.
 - Closures can only be passed directly to a call, never stored. In a condition, wrap them: `while f({ x => .. })`.

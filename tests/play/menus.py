@@ -759,6 +759,7 @@ def looks():
     """Dark, light and automatic: chosen by hand, by command, and by the sun."""
     with Menu("looks") as g:
         g.press("Settings", "Picture")
+        below = g.words("Field of view")
         g.shot("dark")
         g.clear()
         g.check(g.do("on Light; click left; wait 0.2"), "light is a press away")
@@ -767,6 +768,7 @@ def looks():
         g.press("Automatic")
         g.sees("Light by day and dark by night.")
         g.shot("auto")
+        g.check(below and below == g.words("Field of view"), "what stands below keeps its place")
         g.cmd("appearance dark clear")
         g.do("wait 0.3")
         g.check("appearance dark\n" in g.file("settings"), "a command does the same and is kept")
@@ -981,6 +983,37 @@ def press_last(g, text):
         g.at(x, y)
 
 
+def figure():
+    """The Character page: the figure walks, turns and holds things, by pointer and by keys, and stands still for whoever wants less movement."""
+    with Menu("figure") as g:
+        g.press("Settings", "Comfort", "Reduced motion", "Back")
+        # How many in a hundred numbers of the picture are clearly others.
+        far = lambda a, b: 100 * sum(abs(p - q) > 24 for p, q in zip(a, b)) / len(a)
+
+        def seen(name):
+            g.do("wait 0.35")
+            g.shot(name)
+            return patch(f"{g.home}/shots/{name}.png", 100, 150, 375, 500)
+
+        g.press("Character", "Ready-made", "Mossback")
+        g.do("until 5 see slow, kind")
+        first = seen("figure")
+        g.clear()
+        g.check(far(first, seen("again")) < 0.1, "it stands still when movement is off")
+        x, y = g.words("#hold 2")[0]
+        g.at(x, y)
+        held = seen("holds")
+        g.check(far(first, held) > 0.3, "a blade is in its hand")
+        g.do("tap tab; wait 0.1; tap tab; wait 0.1; tap enter; wait 0.2")
+        g.check(far(held, seen("keys")) > 0.3, "keys change what it holds")
+        g.press("Walking")
+        g.check(far(seen("walks"), seen("walks2")) > 0.3, "it walks when asked to")
+        g.press("Walking")
+        still = seen("stands")
+        g.do(f"point 0.18 0.4; press left; wait 0.05; point 0.23 0.4; wait 0.1; release left")
+        g.check(far(still, seen("turned")) > 0.3, "dragging turns it")
+
+
 def words(g, text):
     before = len(g.file("log"))
     g.do("wait 0.05; words")
@@ -1024,10 +1057,10 @@ for f in (press_last, words, at, row_press, play_row, do_ask, memory):
     setattr(Menu, f.__name__, f)
 Menu.w, Menu.h = 1280, 720
 
-PARTS = {"solo": solo, "friends": friends, "doors": doors, "rounds": rounds, "plugins": plugins, "gifts": gifts, "seeds": seeds, "sown": sown, "keen": keen, "strangers": strangers, "wear": wear, "display": display, "looks": looks, "pictures": pictures, "pictures-light": lambda: pictures("light"), "sound": sound, "tunes": tunes, "comfort": comfort, "look": lambda: look("1280,720", "720"), "look4k": lambda: (setattr(Menu, "w", 3840), setattr(Menu, "h", 2160), look("3840,2160", "4k"))}
+PARTS = {"solo": solo, "friends": friends, "doors": doors, "rounds": rounds, "plugins": plugins, "gifts": gifts, "seeds": seeds, "sown": sown, "keen": keen, "strangers": strangers, "wear": wear, "display": display, "looks": looks, "figure": figure, "pictures": pictures, "pictures-light": lambda: pictures("light"), "sound": sound, "tunes": tunes, "comfort": comfort, "look": lambda: look("1280,720", "720"), "look4k": lambda: (setattr(Menu, "w", 3840), setattr(Menu, "h", 2160), look("3840,2160", "4k"))}
 
 if __name__ == "__main__":
-    todo = sys.argv[1:] or ["solo", "friends", "doors", "rounds", "strangers", "plugins", "gifts", "seeds", "sown", "keen", "wear", "display", "looks", "pictures", "sound", "tunes", "comfort"]
+    todo = sys.argv[1:] or ["solo", "friends", "doors", "rounds", "strangers", "plugins", "gifts", "seeds", "sown", "keen", "wear", "display", "looks", "figure", "pictures", "sound", "tunes", "comfort"]
     if len(todo) > 1:
         runs = [(t, subprocess.Popen([sys.executable, __file__, t], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for t in todo]
         code = 0

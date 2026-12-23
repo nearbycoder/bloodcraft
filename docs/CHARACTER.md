@@ -9,6 +9,8 @@ What you wear is one small text file, `skins/me.skin`. Everything below changes 
 | From a picture | `/skin import FILE.png`: a 64x64 or 64x32 skin of your own, or our 128x128 picture |
 | From a terminal | `bcraft skin ...` takes the same words, whether or not the game is running |
 
+The figure on the page is yours to look at: drag to turn it, or press Enter on it for an eighth of a turn; let it walk or stand; and put something in its hand, from what you carry or a pick, a blade, a bow and a lantern. With *Reduced motion* on it stands still until you ask it to walk.
+
 ## Commands
 
     skin undo | random | list | status

@@ -10,11 +10,13 @@ A sandbox made of blocks, in a world that is alive. You dig, build, farm, fight 
 
 ## Play
 
-Open a terminal in this folder once and run:
+It runs on Linux. To build it you need [Blood](https://github.com/anomalyco/blood) 0.0.19, a C compiler, and SDL3 and OpenGL with their headers. Then, in a terminal, once:
 
+    git clone https://github.com/nearbycoder/bloodcraft
+    cd bloodcraft
     ./play
 
-It builds the game the first time, then opens it. That first time needs the internet, for two small libraries Blood keeps in its own cache. It never installs anything: if something is missing, it tells you what and stops. After that you can start it like any other program:
+It builds the game the first time, which takes some minutes, then opens it. That first time needs the internet, for two small libraries Blood keeps in its own cache. It never installs anything: if something is missing, it tells you what and stops. After that you can start it like any other program:
 
 - `tools/desktop` adds Bloodcraft to your application menu. `tools/desktop --remove` takes it out.
 - `tools/package` makes a folder and a `.tar.gz` that start with a double-click on another Linux computer, with nothing to build.

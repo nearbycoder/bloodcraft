@@ -9,7 +9,25 @@
 #include <string.h>
 #include <time.h>
 
-enum { PLAIN_ONES = 40, SURFACES = PLAIN_ONES * 2, FBOS = 128, WORK = 15 };
+// Every texture unit the game uses, and the one place that says so. The third word is the sampler that reads it: each new
+// program gets those set by name (hg_wire_up), so shaders and Blood code never say a number. C code writes
+// `glActiveTexture(GL_TEXTURE0 + hg_at_wall)` with `extern const int32_t hg_at_wall;`. A number given twice does not
+// compile, and tools/units.py finds units used by number elsewhere. OpenGL 3.3 promises 48. Take the next free one.
+#define UNITS(X) \
+  X(atlas, 0, "atlas") X(shadow, 1, "shadow") X(lightvol, 2, "lightvol") X(skylut, 3, "skylut") X(noise, 4, "noise") X(scene, 5, "scene") \
+  X(depth, 6, "depth") X(near_far, 7, "near_far") X(occl, 8, "occl") X(shafts, 9, "shafts") X(clouds, 10, "clouds") X(shadow_raw, 11, "shadow_raw") \
+  X(past, 12, "past") X(expo, 13, "expo") X(glare, 14, "glare") /* surfaces: hg_tex reaches this far */ \
+  X(work, 15, "") /* whoever makes a surface */ X(type, 16, "type") X(skins, 17, "skins") X(relief, 18, "relief") X(icons, 19, "icons") \
+  X(pics0, 20, "pics0") X(pics1, 21, "pics1") X(veil, 22, "veil") X(paint, 23, "") X(paint2, 25, "") /* art.c, painting blocks */ \
+  X(book, 24, "book") X(tiles, 26, "tiles") X(pic, 27, "pic") X(wall, 28, "wall") X(shelf, 29, "shelf") X(live, 30, "live") X(half, 31, "") /* shelf.c */ \
+  X(mirror, 32, "mirror") X(cards, 33, "cards") /* the Character page */ X(herd, 34, "herd") /* pelt.c */
+#define X(name, unit, sampler) extern const int32_t hg_at_##name; const int32_t hg_at_##name = unit;
+UNITS(X)
+#undef X
+#define X(name, unit, sampler) case unit:
+void hg_units_differ(int32_t u) { switch (u) { UNITS(X) default: break; } }
+#undef X
+enum { PLAIN_ONES = 40, SURFACES = PLAIN_ONES * 2, FBOS = 128 };
 static struct { GLuint tex; int w, h, layers, fmt; } sf[SURFACES];
 static struct { GLuint fb; int c0, c1, d, layer; } fbs[FBOS]; static int nfbs;
 static GLuint raw;
@@ -30,7 +48,7 @@ int32_t hg_surface(int32_t i, int32_t w, int32_t h, int32_t layers, int32_t fmt)
   if (sf[i].tex) { drop_fbos(i); glDeleteTextures(1, &sf[i].tex); }
   static const GLenum in[] = {GL_RGBA16F, GL_RGBA8, GL_R8, GL_R11F_G11F_B10F, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT24, GL_R16F, GL_RG16F, GL_R32F};
   int f = fmt & 15, near = fmt & 32 || f == 4; GLenum t = layers ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D, e = f == 4 || f == 5 ? GL_DEPTH_COMPONENT : GL_RGBA; if (f > 8) f = 0;
-  glGenTextures(1, &sf[i].tex); glActiveTexture(GL_TEXTURE0 + WORK); glBindTexture(t, sf[i].tex);
+  glGenTextures(1, &sf[i].tex); glActiveTexture(GL_TEXTURE0 + hg_at_work); glBindTexture(t, sf[i].tex);
   if (layers) glTexImage3D(t, 0, (GLint)in[f], w, h, layers, 0, e, GL_FLOAT, NULL); else glTexImage2D(t, 0, (GLint)in[f], w, h, 0, e, GL_FLOAT, NULL);
   glTexParameteri(t, GL_TEXTURE_MIN_FILTER, near ? GL_NEAREST : GL_LINEAR); glTexParameteri(t, GL_TEXTURE_MAG_FILTER, near ? GL_NEAREST : GL_LINEAR);
   GLint wrap = fmt & 16 ? GL_REPEAT : GL_CLAMP_TO_EDGE; glTexParameteri(t, GL_TEXTURE_WRAP_S, wrap); glTexParameteri(t, GL_TEXTURE_WRAP_T, wrap);
@@ -61,11 +79,11 @@ void hg_into(int32_t c0, int32_t c1, int32_t d, int32_t layer) {
 // Reads a surface through a texture unit. `plain` reads depth as numbers instead of comparisons.
 void hg_tex(int32_t unit, int32_t i, int32_t plain) {
   i = banked(i);
-  if (i < 0 || i >= SURFACES || unit < 0 || unit > 15) return;
+  if (i < 0 || i >= SURFACES || unit < 0 || unit >= hg_at_work) return;
   if (!raw) { glGenSamplers(1, &raw); glSamplerParameteri(raw, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glSamplerParameteri(raw, GL_TEXTURE_MAG_FILTER, GL_NEAREST); glSamplerParameteri(raw, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glSamplerParameteri(raw, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE); }
   glActiveTexture(GL_TEXTURE0 + unit); glBindTexture(sf[i].layers ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D, sf[i].tex); glBindSampler(unit, plain ? raw : 0);
 }
-void hg_veil(int32_t unit, int32_t i) { if (i < 0 || i >= SURFACES) return; glActiveTexture(GL_TEXTURE0 + unit); glBindTexture(GL_TEXTURE_2D, sf[i].tex); glBindSampler(unit, 0); }
+void hg_veil(int32_t i) { if (i < 0 || i >= SURFACES) return; glActiveTexture(GL_TEXTURE0 + hg_at_veil); glBindTexture(GL_TEXTURE_2D, sf[i].tex); glBindSampler((GLuint)hg_at_veil, 0); }
 // Copies depth between two surfaces of one size.
 void hg_copy_depth(int32_t from, int32_t to) {
   hg_into(-1, -1, to, 0); GLint dst; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dst); hg_into(-1, -1, from, 0);
@@ -85,9 +103,11 @@ void hg_shared(const float *d, size_t n) {
 }
 // Called for each new program, so nobody has to set which unit a texture is on.
 void hg_wire_up(uint32_t p) {
-  static const struct { const char *n; int u; } at[] = {{"atlas", 0}, {"shadow", 1}, {"lightvol", 2}, {"skylut", 3}, {"noise", 4}, {"scene", 5}, {"depth", 6}, {"near_far", 7}, {"occl", 8}, {"shafts", 9}, {"clouds", 10}, {"shadow_raw", 11}, {"past", 12}, {"expo", 13}, {"glare", 14}, {"skins", 17}, {"relief", 18}, {"book", 24}, {"herd", 30}};
+#define X(name, unit, sampler) {sampler, unit},
+  static const struct { const char *n; int u; } at[] = {UNITS(X)};
+#undef X
   GLint was; glGetIntegerv(GL_CURRENT_PROGRAM, &was); glUseProgram(p);
-  for (size_t i = 0; i < sizeof at / sizeof *at; i++) { GLint l = glGetUniformLocation(p, at[i].n); if (l >= 0) glUniform1i(l, at[i].u); }
+  for (size_t i = 0; i < sizeof at / sizeof *at; i++) if (at[i].n[0]) { GLint l = glGetUniformLocation(p, at[i].n); if (l >= 0) glUniform1i(l, at[i].u); }
   GLuint b = glGetUniformBlockIndex(p, "Frame"); if (b != GL_INVALID_INDEX) glUniformBlockBinding(p, b, 0); glUseProgram(glIsProgram((GLuint)was) ? (GLuint)was : 0); // it may have been freed while in use
 }
 extern void hg_forget(void); // in host.c
@@ -114,14 +134,14 @@ int32_t hg_volume(int32_t unit, int32_t w, int32_t h) {
   glBindTexture(GL_TEXTURE_3D, vol); return fresh;
 }
 void hg_volume_put(int32_t cx, int32_t cz, const uint16_t *d, size_t n) {
-  if (!vol || n < (size_t)(256 * vh)) return; int c = vw / 16; glActiveTexture(GL_TEXTURE0 + WORK); glBindTexture(GL_TEXTURE_3D, vol); glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+  if (!vol || n < (size_t)(256 * vh)) return; int c = vw / 16; glActiveTexture(GL_TEXTURE0 + hg_at_work); glBindTexture(GL_TEXTURE_3D, vol); glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
   glTexSubImage3D(GL_TEXTURE_3D, 0, ((cx % c + c) % c) * 16, ((cz % c + c) % c) * 16, 0, 16, 16, vh, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, d); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 }
 
-// Pictures for moving things, 128 by 128, on unit 17. See game/skin.blood.
+// Pictures for moving things, 128 by 128. See game/skin.blood.
 void hg_skin(uint32_t layer, const uint8_t *d, size_t n) {
   enum { S = 128, L = 64 }; static GLuint t; if (layer >= L || (d && n < S * S * 4)) return;
-  glActiveTexture(GL_TEXTURE17);
+  glActiveTexture(GL_TEXTURE0 + hg_at_skins);
   if (!t) {
     glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D_ARRAY, t); glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 3);
     for (int i = 0; i < 4; i++) glTexImage3D(GL_TEXTURE_2D_ARRAY, i, GL_SRGB8_ALPHA8, S >> i, S >> i, L, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);

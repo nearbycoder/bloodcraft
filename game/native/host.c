@@ -21,6 +21,8 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+extern const int32_t hg_at_work; // the list of units is in gfx.c
+
 typedef const uint8_t *B;
 static char *cstr(char *o, size_t cap, B p, size_t n) { if (n >= cap) n = cap - 1; memcpy(o, p, n); o[n] = 0; return o; }
 
@@ -171,7 +173,7 @@ void hg_target(int32_t i, int32_t w, int32_t h) {
   if (i < 0 || i > 4) return;
   if (!tg[i].fb || tg[i].w != w || tg[i].h != h) {
     if (tg[i].fb) { glDeleteFramebuffers(1, &tg[i].fb); glDeleteTextures(1, &tg[i].tex); if (tg[i].depth) glDeleteTextures(1, &tg[i].depth); tg[i].depth = 0; }
-    tg[i].w = w; tg[i].h = h; glGenFramebuffers(1, &tg[i].fb); glBindFramebuffer(GL_FRAMEBUFFER, tg[i].fb); glActiveTexture(GL_TEXTURE15);
+    tg[i].w = w; tg[i].h = h; glGenFramebuffers(1, &tg[i].fb); glBindFramebuffer(GL_FRAMEBUFFER, tg[i].fb); glActiveTexture(GL_TEXTURE0 + hg_at_work);
     glGenTextures(1, &tg[i].tex); glBindTexture(GL_TEXTURE_2D, tg[i].tex);
     GLenum f = i == 0 ? GL_DEPTH_COMPONENT24 : i == 4 ? GL_RGBA8 : GL_RGBA16F;
     glTexImage2D(GL_TEXTURE_2D, 0, f, w, h, 0, i ? GL_RGBA : GL_DEPTH_COMPONENT, GL_FLOAT, NULL);

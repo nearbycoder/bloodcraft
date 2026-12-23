@@ -149,11 +149,15 @@ int32_t hp_drain(uint64_t h, uint8_t *o, size_t n) { struct Plug *p = (void *)h;
 int32_t hp_reason(uint64_t h, uint8_t *o, size_t n) { struct Plug *p = (void *)h; const char *m = p->why ? p->why() : NULL; size_t c = m ? strlen(m) : 0; if (c > n) c = n; if (c) memcpy(o, m, c); return (int32_t)c; }
 void hp_numbers(uint32_t slot, double *v, size_t n, int32_t put) { if (slot < SLOTS && n >= NUMBERS) { if (put) memcpy(mem[slot], v, sizeof mem[slot]); else memcpy(v, mem[slot], sizeof mem[slot]); } }
 
+// A helper and all it starts are one group, so they can be stopped together. The game makes the group as well as the helper:
+// on a busy machine the helper may not have run at all yet when it is told to stop, and the signal would reach nobody.
+static pid_t grouped(pid_t p) { if (p > 0) setpgid(p, p); return p; }
+
 // Runs `blood build` beside the game, so a slow compile never drops a frame. `quick` skips the optimizer.
 int32_t hp_build(B dir, size_t dn, B name, size_t nn, B so, size_t sn, B log, size_t ln, int32_t quick) {
   char d[4096], a[128], o[4096], l[4096], np[8192]; cstr(d, sizeof d, dir, dn); cstr(a, sizeof a, name, nn); cstr(o, sizeof o, so, sn); cstr(l, sizeof l, log, ln);
   const char *home = getenv("HOME"), *path = getenv("PATH"); snprintf(np, sizeof np, "%s/.blood/bin:%s", home ? home : "", path ? path : "");
-  pid_t p = fork(); if (p) return p;
+  pid_t p = fork(); if (p) return grouped(p);
   setpgid(0, 0);
   if (!quick) setpriority(PRIO_PROCESS, 0, 10);
   int fd = open(l, O_CREAT | O_TRUNC | O_WRONLY, 0644); dup2(fd, 1); dup2(fd, 2);
@@ -179,9 +183,12 @@ int32_t hp_run(B dir, size_t dn, B args, size_t an, B env, size_t en, B log, siz
   char *a = malloc(an + 1), *q = malloc(en + 1); memcpy(a, args, an); a[an] = 0; memcpy(q, env, en); q[en] = 0;
   for (char *p = a; p && n < 63;) { v[n++] = p; p = strchr(p, 1); if (p) *p++ = 0; } v[n] = NULL;
   for (char *p = q; p && m < 15;) { e[m++] = p; p = strchr(p, 1); if (p) *p++ = 0; }
-  pid_t p = fork(); if (p) { free(a); free(q); return p; }
+  pid_t p = fork(); if (p) { free(a); free(q); return grouped(p); }
   setpgid(0, 0); int fd = open(l, O_CREAT | O_TRUNC | O_WRONLY, 0600), in = open("/dev/null", O_RDONLY); dup2(in, 0); dup2(fd, 1); dup2(fd, 2);
   for (int i = 0; i < m; i++) if (e[i][0]) putenv(e[i]);
   if (chdir(d)) _exit(126); execvp(v[0], v); dprintf(2, "could not run %s", v[0]); _exit(127);
 }
-void hp_stop(int32_t pid) { if (pid > 0) kill(-pid, SIGTERM); }
+void hp_stop(int32_t pid) { if (pid > 0 && kill(-pid, SIGTERM)) kill(pid, SIGTERM); }
+// For one that was asked to stop and may not have listened. Only before `hp_built` has said that it ended: until then the
+// number can't belong to anybody else.
+void hp_end(int32_t pid) { if (pid > 0) { kill(-pid, SIGKILL); waitpid(pid, NULL, WNOHANG); } }

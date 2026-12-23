@@ -26,6 +26,17 @@ def ask(line):
     return got.decode(errors='replace').strip()
 
 
+def running():
+    return subprocess.run(['pgrep', '-f', f'{home}/maker.py'], capture_output=True, text=True).stdout.split()
+
+
+def gone(secs=20):
+    """Whether the program ends. It takes a while on a busy machine; what counts is that it does."""
+    end = time.time() + secs
+    while running() and time.time() < end: time.sleep(0.2)
+    return not running()
+
+
 def until(want, secs=40):
     end = time.time() + secs
     while time.time() < end:
@@ -42,6 +53,7 @@ if "fail" in w: print("the strings broke"); sys.exit(3)
 if "rubbish" in w: open(q["out"], "wb").write(b"OggS" + bytes(range(256)) * 40); sys.exit(0)
 if "nothing" in w: sys.exit(0)
 if "huge" in w: open(q["out"], "wb").truncate(40000000); sys.exit(0)
+if "stubborn" in w: import signal; signal.signal(signal.SIGTERM, signal.SIG_IGN); open(sys.argv[1] + ".deaf", "w").close()
 if "forever" in w: time.sleep(600)
 shutil.copy(%r, q["out"])
 '''
@@ -49,7 +61,7 @@ shutil.copy(%r, q["out"])
 (home / 'maker.py').write_text(MAKER % str(ROOT / 'tests/audio/tone.ogg'))
 env = dict(os.environ, BLOODCRAFT_HOME=str(home), BLOODCRAFT_SOCKET=str(home / 's'), BLOODCRAFT_MAKER_MB='100')
 log = open(home / 'log', 'w')
-game = subprocess.Popen([str(ROOT / '.build/bloodcraft'), '--solo', '--fresh', '--hidden', '100', '--size', '320,200'], stdout=log, stderr=log, stdin=subprocess.DEVNULL, env=env, cwd=ROOT)
+game = subprocess.Popen([os.environ.get('BLOODCRAFT_GAME') or str(ROOT / '.build/bloodcraft'), '--solo', '--fresh', '--hidden', '180', '--size', '320,200'], stdout=log, stderr=log, stdin=subprocess.DEVNULL, env=env, cwd=ROOT)
 try:
     end = time.time() + 60
     while time.time() < end:
@@ -76,7 +88,17 @@ try:
     expect('one at a time', 'still making' in (r := ask('music another one')), r)
     ask('music stop'); time.sleep(1.5)
     expect('it can be given up', 'Making' not in (r := ask('music')), r)
-    expect('and its program is gone', not subprocess.run(['pgrep', '-f', f'{home}/maker.py'], capture_output=True).stdout)
+    expect('and its program is gone', gone(), running())
+    # Told to stop just as it starts: the program may not have run at all yet.
+    for i in range(8):
+        ask('music one that takes forever'); time.sleep(0.01 * i); ask('music stop')
+    time.sleep(0.5)
+    expect('nor does one stay that is stopped as it starts', gone(), running())
+    ask('music a stubborn one that takes forever')
+    end = time.time() + 20
+    while not (home / '.build/maker/request.json.deaf').exists() and time.time() < end: time.sleep(0.1)
+    ask('music stop')
+    expect('one that will not listen is ended', gone(), running())
     expect('a sound starts', 'ok making' in (r := ask('sound heavy wooden door')), r)
     until('ready')
     expect('a sound needs a name the game knows', 'error' in ask('sound keep nosuchsound'))
