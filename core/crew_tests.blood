@@ -29,7 +29,7 @@ fn Yard.frame(mut y: Yard, w: Crew, chores: std.sync.Channel<u8>, rush: std.sync
     y.c.seek(4, 64)
     y.d.turn(w, mut y.c, mut y.s, true, 4, std.u64.MAX)
     for k in 0..n {
-        let job: Option<Chore> = if k % 2 == 0 && rush.len() > 0 { (rush.try_recv()).ok() } else if chores.try_recv() is .Ok(_) { w.stores.pick() } else { .None }
+        let job: Option<Chore> = if k % 2 == 0 && rush.len() > 0 { (rush.try_recv()).ok() } else if chores.try_recv() is .Ok(_) { w.stores.pick().0 } else { .None }
         match move job { .Some(j) => { let r = if j.shelf == 0 { y.c.g.r.clone() } else { y.s.g.r.clone() }; let _ = out.send(w.stores.make(move j, r, mut y.hands)) }, .None => {} }
     }
 }
@@ -110,6 +110,56 @@ fn Crew.live_through(w: Crew, chores: std.sync.Channel<u8>, rush: std.sync.Chann
             assert good
         }
     } }
+}
+
+test "nobody is given ground with blocks in it that they haven't been told of yet" {
+    let board = new_board()
+    let larder = new_larder(4)
+    let chores = std.sync.Channel.unbounded<u8>()
+    let rush = std.sync.Channel.unbounded<Chore>()
+    let made = std.sync.Channel.unbounded<Made>()
+    let out = made.sink()
+    let book = std.sync.Shared.new_mutex(blank_book())
+    let w = Crew.new(chores, rush, move made, book, board, larder)
+    let y = yard()
+    // Both sides want the ground around, and the crew has only begun with it.
+    for _i in 0..12u32 { y.frame(w, chores, rush, out, 3) }
+    let both: u64 = 0
+    for z in -6..=6i32 { for x in -6..=6i32 { if y.d.ground.lookup(chunk_key((y.c.g.p.body.p.x.floor().to_i32() >> 4) + x, (y.c.g.p.body.p.z.floor().to_i32() >> 4) + z)) is .Some(o) { if o.sides == FOR_CLIENT | FOR_SERVER { both += 1 } } } }
+    assert both > 0
+    // Then a plugin adds a block that lies about everywhere. The crew works before the news of it has crossed over.
+    let known = y.c.g.r.blocks.len()
+    assert y.s.command(0, "defblock newcomer paint=cobble").starts_with("ok")
+    assert y.s.command(0, "defscatter newcomer chance=1 many=8 size=9").starts_with("ok")
+    assert y.c.g.r.blocks.len() == known && y.s.g.r.blocks.len() == known + 1
+    for _i in 0..3u32 {
+        y.d.turn(w, mut y.c, mut y.s, true, 4, std.u64.MAX)
+        while chores.try_recv() is .Ok(_) { if w.stores.pick().0 is .Some(j) { let r = if j.shelf == 0 { y.c.g.r.clone() } else { y.s.g.r.clone() }; let _ = out.send(w.stores.make(move j, r, mut y.hands)) } }
+    }
+    y.d.turn(w, mut y.c, mut y.s, true, 4, std.u64.MAX)
+    for i in 0..y.c.g.w.slots.len() {
+        if !y.c.g.w.slots[i].ready { continue }
+        for q in 0..CELLS { assert (y.c.g.w.cells[y.c.g.w.base(i) + q] & ID).to_u64() < known }
+    }
+    // Once it has, both have the same ground, newcomers and all.
+    for _i in 0..60u32 { y.frame(w, chores, rush, out, 40) }
+    assert y.d.ground.len() == 0 && y.d.meshing.len() == 0 && y.c.settled(4) && y.c.g.r.blocks.len() == known + 1
+    let seen: u64 = 0
+    for i in 0..y.c.g.w.slots.len() {
+        let p = y.c.g.w.slots[i]
+        if !p.ready { continue }
+        let j = y.s.g.w.find(p.cx, p.cz)
+        if j == TABLE { continue }
+        for q in 0..CELLS { let b = y.c.g.w.cells[y.c.g.w.base(i) + q]; assert b == y.s.g.w.cells[y.s.g.w.base(j) + q]; if (b & ID).to_u64() == known { seen += 1 } }
+    }
+    assert seen > 0
+    w.dismiss()
+    w.close()
+    release_stores(move board, move larder)
+    std.sync.Sink.release(move out)
+    std.sync.Channel.release(move chores)
+    std.sync.Channel.release(move rush)
+    std.sync.Shared.release_mutex(move book)
 }
 
 test "a page that held a tower is air above what comes to it next, however the tower was let go of" {

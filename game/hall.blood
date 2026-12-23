@@ -25,6 +25,10 @@ pub struct Hall {
     pub save_t: f32 = 60.0
     /// The last try at saving failed.
     pub unsaved: bool = false
+    /// The file on the disk is from before the lands grew, and stays there under another name before anything is written.
+    pub older: bool = false
+    /// Why the last try at saving failed; see `why_unsaved`.
+    pub why: i32 = 0
     /// The write under way, if any.
     saving: i64 = 0
     /// Saved, and about to be closed once that is done. See `Hall.shelve`.
@@ -58,18 +62,76 @@ fn Hall.from(root: str, save_path: str, sock: str, seed: u32, fresh: bool, mode:
         std.sys.Stdio.eprintln("bloodcraft: $save_path is damaged; keeping it as $save_path.bad and starting fresh")
         let _ = try { std.sys.Fs.rename(save_path, "$save_path.bad")?; 0u8 } catch { std.sys.IoError { .. } => 1 }
     }
+    // What can't be read has just been put elsewhere, so nothing lies in the way of a save.
+    let moved = s.is_some()
     let hall = Hall { s: s ?? core.Server.make(seed, mode), host: Host.new(root), desk: Office { said: Map.new() }, root: root.clone(), save_path: save_path.clone(), sock: sock.clone(), buf: Vec.zeroed_u8(65536) }
     if !fresh { hall.s.notes = read_notes(save_path) }
+    if moved { hall.come_from(old) }
     move hall
 }
 
+/// Tells the hall which file its world was read from. One from before the lands grew has to be kept, and whoever plays
+/// is told; every way of opening a world has to come through here.
+fn Hall.come_from(mut h: Hall, raw: Vec<u8>) needs { std.sys.Fs } {
+    h.older = s_is_older(raw)
+    if h.older {
+        let name = before_name(h.save_path, raw).replace("${h.root}/worlds/", "")
+        h.s.g.say("This world is from an older version of Bloodcraft. Its lands are eight times as wide now, and all that was in it came along. The world as it was stays beside it as $name.")
+    }
+}
+
 /// Saves, and returns once it is safe: for the way out. While people play, `save_soon`.
-pub fn Hall.save(mut h: Hall) -> bool needs { Plug } { let k = h.save_soon(); let ok = Plug.kept(k, 1) == 1; h.see_save(); ok }
+pub fn Hall.save(mut h: Hall) -> bool needs { std.sys.Fs, Plug } { let k = h.save_soon(); let ok = Plug.kept(k, 1) == 1; h.see_save(); ok }
+
+/// Whether a file is a world from before the lands grew.
+fn s_is_older(raw: [u8]) -> bool { !core.is_newest(raw) }
+
+/// Where the next save of a world goes; every one asks here. A world from before is first copied beside itself, whole,
+/// under a name no save ever takes. Until that has worked `older` stays, and saving fails rather than write over the only copy.
+fn goal_of(path: str, mut older: bool, mut why: i32) -> str needs { std.sys.Fs, Plug } {
+    if older { why = put_by(path); older = why != 0 }
+    if older { "$path/no" } else { path.clone() }
+}
+fn Hall.goal(mut h: Hall) -> str needs { std.sys.Fs, Plug } { goal_of(h.save_path, mut h.older, mut h.why) }
+
+/// Where an older world is kept: `NAME.blood-world.before`, or `.before2` and so on where another one lies.
+fn before_name(path: str, raw: Vec<u8>) -> str needs { std.sys.Fs } {
+    for k in 1..100u32 {
+        let to = "$path.before${if k == 1 { "" } else { "$k" }}"
+        if !((try std.sys.Fs.exists(to)).ok() ?? true) { return to }
+        let had: Vec<u8> = (try std.sys.Fs.read(to)).ok() ?? []
+        if had == raw { return to }
+    }
+    ""
+}
+
+/// Copies an older world there. 0 once it is there, else why not, as `Plug.why` says it.
+fn put_by(path: str) -> i32 needs { std.sys.Fs, Plug } {
+    // Gone since it was opened: then there is nothing to lose.
+    if !((try std.sys.Fs.exists(path)).ok() ?? true) { return 0 }
+    let raw: Vec<u8> = (try std.sys.Fs.read(path)).ok() ?? []
+    if raw.len() == 0 { return 3 }
+    if !s_is_older(raw) { return 0 }
+    let to = before_name(path, raw)
+    if to.len() == 0 { return 3 }
+    if (try std.sys.Fs.exists(to)).ok() ?? false { return 0 }
+    let part = "$to.part"
+    if Plug.kept(Plug.keep(part, raw), 1) != 1 { return Plug.why() }
+    let back: Vec<u8> = (try std.sys.Fs.read(part)).ok() ?? []
+    if back == raw && move_file(part, to) { return 0 }
+    let _ = try std.sys.Fs.remove(part)
+    3
+}
+
+/// Why a world isn't written, for whoever plays in it.
+fn why_unsaved(why: i32) -> str { if why == 1 { "The disk is full." } else if why == 2 { "Its folder can't be written to." } else { "The disk doesn't take it." } }
 
 /// A world put away, on its way to the disk. A busy disk takes seconds, and nobody should look at a world that stands
 /// still for that: the menu comes at once, and whoever opens this world meanwhile gets it from here.
 /// `lost` is one that couldn't be written. It stays, for whoever opens it again, and is tried once more before it goes.
-pub struct Wake { path: str = "", file: i64 = 0, data: Vec<u8> = [], lost: bool = false }
+pub struct Wake { path: str = "", file: i64 = 0, data: Vec<u8> = [], lost: bool = false,
+    /// What lies on the disk is still from before the lands grew.
+    older: bool = false, why: i32 = 0 }
 
 /// The save of a world, from here while it is still being written, else from the disk.
 fn Wake.read(w: Wake, path: str) -> Vec<u8> needs { std.sys.Fs } { if (w.file != 0 || w.lost) && w.path == path { w.data.clone() } else { (try std.sys.Fs.read(path)).ok() ?? [] } }
@@ -81,22 +143,27 @@ fn Wake.tell(mut w: Wake, wait: bool) -> Option<bool> needs { Plug } {
     if r == -1 { return .None }
     w.file = 0
     w.lost = r != 1
+    if w.lost && !w.older { w.why = Plug.why() }
     if !w.lost { w.data = [] }
     .Some(r == 1)
 }
 
 /// Before another world takes its place, or the program ends: waits, and tries again what couldn't be written. False when
 /// that was in vain.
-fn Wake.over(mut w: Wake) -> bool needs { Plug } {
+fn Wake.over(mut w: Wake) -> bool needs { std.sys.Fs, Plug } {
     let _ = w.tell(true)
-    if w.lost { w.file = Plug.keep(w.path, w.data); let _ = w.tell(true) }
+    if w.lost { w.file = Plug.keep(goal_of(w.path, mut w.older, mut w.why), w.data); let _ = w.tell(true) }
     !w.lost
 }
 
+/// What to say of one that couldn't be written.
+fn Wake.trouble(w: Wake) -> str { "Couldn't save ${w.path}. ${why_unsaved(w.why)}${if w.older { " The world as it was before this version is untouched." } else { "" }}" }
+
 /// Hands the world to the thread that writes it. `Plug.kept` says when that is done.
-fn Hall.save_soon(mut h: Hall) -> i64 needs { Plug } {
+fn Hall.save_soon(mut h: Hall) -> i64 needs { std.sys.Fs, Plug } {
     h.host.settle_numbers(mut h.s)
-    h.saving = Plug.keep(h.save_path, h.s.save())
+    let to = h.goal()
+    h.saving = Plug.keep(to, h.s.save())
     h.saving
 }
 
@@ -107,6 +174,7 @@ fn Hall.see_save(mut h: Hall) needs { Plug } {
     if r == -1 { return }
     h.saving = 0
     h.unsaved = r == 0 && h.save_path.len() > 0
+    if r == 0 && !h.older { h.why = Plug.why() }
     if r == 0 && h.save_t > 15.0 { h.save_t = 15.0 }
 }
 
@@ -117,7 +185,7 @@ fn Hall.tell_savers(mut h: Hall) needs { Plug, Ctl } {
     for q in all {
         let r = Plug.kept(q.file, 0)
         if r == -1 { h.savers.push(q.clone()); continue }
-        let said = if r == 1 { "ok saved" } else { "error: could not write ${h.save_path}" }
+        let said = if r == 1 { "ok saved" } else { "error: could not write ${h.save_path}: ${why_unsaved(h.why)}" }
         if q.held >= 0 { Ctl.answer(q.held, "$said\n") } else { h.s.finish(q.e, said) }
     }
 }
@@ -210,7 +278,7 @@ pub fn Hall.errand(mut h: Hall, e: core.Errand) -> Option<str> needs { Net, Plug
     if a[0] == "plugins" { return .Some(if a.len() > 1 && a[1] == "cost" { h.host.cost() } else { h.host.report() }) }
     if a[0] == "reload" { h.host.due = true; for i in 0..h.host.list.len() { h.host.list[i].stamp = 0 }; return .Some("ok") }
     if a[0] == "save" {
-        if e.to == 0 && !h.patient { return .Some(if h.save() { "ok saved" } else { "error: could not write ${h.save_path}" }) }
+        if e.to == 0 && !h.patient { return .Some(if h.save() { "ok saved" } else { "error: could not write ${h.save_path}: ${why_unsaved(h.why)}" }) }
         let k = h.save_soon()
         h.savers.push(Saver { file: k, e: e.clone() })
         return .Some("later")

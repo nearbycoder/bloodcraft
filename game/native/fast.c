@@ -18,6 +18,8 @@
 // by this in choosing one; a thread that says nothing may end up on a slow one. Other systems see for themselves who is busy.
 void hf_role(int32_t who) {
 #ifdef __APPLE__
+  static int off = -1; if (off < 0) { const char *t = SDL_getenv("BLOODCRAFT_ROLES"); off = t && *t == '0'; } // to compare
+  if (off) return;
   pthread_set_qos_class_self_np(who == 2 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_USER_INTERACTIVE, 0);
 #else
   (void)who;

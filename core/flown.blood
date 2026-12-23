@@ -1,0 +1,148 @@
+/// A creative flier's own game says where each step took them. Steering a fast flight looks up to 276 blocks
+/// ahead, and no two games have the same land that far out: a server that worked the way out by itself went
+/// another way, or stopped for land it hadn't made, and pulled the flier back. So the server only looks
+/// whether the step was one the rules allow, by the land it has. If it wasn't, or something moved the flier that
+/// their game hadn't heard of, the server takes the step itself as for everyone else, and that is what counts.
+///
+/// A claim is the end of a MOVE frame, which either side may leave out or not read.
+namespace core
+
+@derive(Copy) pub struct Flown {
+    pub body: Body
+    pub rush: f32
+    pub flying: bool
+    /// The server's step in the last answer that game had when it said so.
+    pub beat: u16
+}
+
+/// Whether someone's own game says where they go, given whether they fly.
+fn Player.steers_alone(p: Player, flying: bool) -> bool { flying && p.mode is .Creative && p.mount == 0 && p.perch.on == 0 && !p.sat }
+
+fn put_flown(mut b: Vec<u8>, q: Flown) {
+    put_place(mut b, q.body)
+    put_v(mut b, q.body.v)
+    put_f(mut b, q.rush)
+    b.push((if q.body.grounded { 1u8 } else { 0 }) | (if q.body.bumped { 2u8 } else { 0 }) | (if q.body.wet { 4u8 } else { 0 }) | (if q.flying { 8u8 } else { 0 }))
+    b.push_u16_le(q.beat)
+}
+
+fn get_flown(mut r: std.bytes.Reader) -> Option<Flown> {
+    let b = Body {}
+    get_place(mut r, mut b)?
+    b.v = get_v(mut r)?
+    let rush = clampf(get_f(mut r)?, 0.0, 30.0)
+    let k = r.u8()?
+    b.grounded = k & 1 != 0
+    b.bumped = k & 2 != 0
+    b.wet = k & 4 != 0
+    .Some(Flown { body: b, rush, flying: k & 8 != 0, beat: r.u16_le()? })
+}
+
+// ---- the server ----
+
+/// What a server remembers of someone's own steps.
+@derive(Copy) struct Trust {
+    /// Where its last step for them ended. Anything else moved them if they are elsewhere.
+    p: V3 = V3 {}
+    v: V3 = V3 {}
+    /// The step at which it last knew better. Claims made before the answer to that arrived don't count.
+    since: u32 = 0
+    /// Steps of theirs it had no time for, which the next one makes up.
+    missed: u32 = 0
+    /// How many more of those it will believe. Only time earns them, one a second, so sending too many steps to have
+    /// some left out makes nobody faster.
+    spare: f32 = MADE_UP
+}
+
+const MADE_UP: f32 = 60.0
+
+fn Trust.makes_up(t: Trust) -> u32 { let n = t.spare.to_u32(); if t.missed < n { t.missed } else { n } }
+
+/// After every step, whoever said where it led.
+fn Trust.settle(mut t: Trust) {
+    t.spare = (t.spare - t.makes_up().to_f32() + STEP).min(MADE_UP)
+    t.missed = 0
+}
+
+/// Whether a claim may stand, before looking at where it leads.
+fn Server.may_have_flown(mut s: Server, i: u64, q: Flown) -> bool {
+    let b = s.g.p.body
+    let t = s.peers[i].trust
+    if b.p.sub(t.p).len() > 0.05 || b.v.sub(t.v).len() > 0.05 { s.peers[i].trust.since = s.beat; return false }
+    let age = (s.beat & 0xffff).to_u16().wrapping_sub(q.beat).to_u32()
+    age <= s.beat && s.beat - age > t.since
+}
+
+fn Game.flies_clear(g: Game, o: V3, d: V3) -> bool { let far = d.len(); far < 0.001 || feel(g.w, g.r, o, d.mul(1.0 / far), far) >= far }
+
+/// Goes where a flier says they went, if they can have. `missed` steps before this one were never taken.
+fn Game.goes_as_told(mut g: Game, input: Input, dt: f32) -> bool {
+    let .Some(q) = g.told else { return false }
+    if !g.p.steers_alone(g.may_fly()) { return false }
+    let b = g.p.body
+    let d = q.body.p.sub(b.p)
+    let top = g.rush_top(input.top).max(level_pace(b.v))
+    let most = top * dt * (g.told_missed + 1).to_f32() * 1.02 + 0.05
+    // Written so that nothing odd passes. Over a hill they climb up to 1.8 blocks for each one ahead.
+    if !(level_pace(d) <= most && d.y.abs() <= most * 1.9 && level_pace(q.body.v) <= top * 1.02 + 1.0 && q.body.v.y.abs() <= top * 1.9 + 1.0) { return false }
+    // The membrane has pushed them back already; a second push from here would lead elsewhere. It gives nine blocks at most.
+    let (rx, rz) = edge_room(q.body.p.x, q.body.p.z)
+    if !(rx > -9.0 && rz > -9.0) || realm_of(q.body.p.x.floor().to_i32()) != realm_of(b.p.x.floor().to_i32()) { return false }
+    if collides(g.w, g.r, q.body.p.add(v3(0.0, 0.03, 0.0)), b.half - 0.03, TALL - 0.06) { return false }
+    // One step can go up a wall and on over it, so any of three ways will do.
+    let o = b.p.add(v3(0.0, 0.9, 0.0))
+    let (up, on) = (v3(0.0, d.y, 0.0), v3(d.x, 0.0, d.z))
+    if d.len() > 0.6 && !g.flies_clear(o, d) && !(g.flies_clear(o, up) && g.flies_clear(o.add(up), on)) && !(g.flies_clear(o, on) && g.flies_clear(o.add(on), up)) { return false }
+    let was = b.p
+    b.p = q.body.p
+    b.v = q.body.v
+    b.crumb = q.body.crumb
+    b.grounded = q.body.grounded
+    b.bumped = q.body.bumped
+    b.wet = q.body.wet
+    b.tall = TALL
+    g.p.body = b
+    g.p.flying = q.flying
+    g.p.foot = Stride { rush: q.rush, jump_was: input.jump, sink_was: input.sink, coyote: if b.grounded { COYOTE } else { 0.0 } }
+    g.p.stamina = clampf(g.p.stamina + dt * (if g.p.food > 20.0 { 16.0 } else { 5.0 }), 0.0, 100.0)
+    g.wade_veil(was, dt)
+    g.cross_plane(was)
+    g.told = .None
+    true
+}
+
+// ---- the client ----
+
+/// Where a step ended.
+@derive(Copy) struct Stand { body: Body, foot: Stride, flying: bool }
+
+/// A step the server has not answered yet, and where we told it that one ended.
+@derive(Copy) struct Trod { seq: u32, told: Option<Stand>, passes: u32 }
+
+fn Client.flown(c: Client) -> Flown { Flown { body: c.g.p.body, rush: c.g.p.foot.rush, flying: c.g.p.flying, beat: c.beat } }
+
+fn Client.stand(c: Client) -> Stand { Stand { body: c.g.p.body, foot: c.g.p.foot, flying: c.g.p.flying } }
+
+fn Client.stands(c: Client, q: Stand) -> bool { c.g.p.body.p.sub(q.body.p).len() < 0.02 && c.g.p.body.v.sub(q.body.v).len() < 0.05 && c.g.p.flying == q.flying }
+
+/// Takes the steps the server hasn't answered yet once more, from where it says we were. If that is where we told it,
+/// what we told it of the steps after stands as well: from land that has come since, they could lead elsewhere.
+fn Client.walk_again(mut c: Client, ack: u32) {
+    let all = std.mem.take(mut c.path)
+    let believed = false
+    if all.find({ q => q.seq == ack }) is .Some(q) {
+        if q.told is .Some(t) { believed = c.stands(t) }
+        for k in all { if k.seq > ack && k.passes != q.passes { believed = false } }
+        // The next answer may be to the same step.
+        c.path.push(q)
+    }
+    for s in c.steps.clone() {
+        let told: Option<Stand> = if all.find({ q => q.seq == s.seq }) is .Some(q) { q.told } else { .None }
+        if told is .Some(t) && believed {
+            c.g.p.body = t.body
+            c.g.p.foot = t.foot
+            c.g.p.flying = t.flying
+        } else { believed = false; c.predict(s) }
+        c.path.push(Trod { seq: s.seq, told, passes: c.g.p.passes })
+    }
+}

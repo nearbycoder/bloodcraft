@@ -20,14 +20,23 @@ test "building is thought about briefly, and what is new or wanted with care isn
     assert pace_of("a carpet and a ramp by the bowling lane", "quick") == "quick"
 }
 
+/// A folder with settings of its own, and a program that ends at once whatever it is told: `true`, or `where` on Windows.
+fn waiting_room(who: str, can_wait: bool) -> (Minds, agents.Conf) needs { std.sys.Host, agents.Procs } {
+    let root = ".build/ahead-${std.perf.now_ns()}"
+    assert agents.Procs.folder(root) != 0 && agents.Procs.folder(agents.folder(root)) != 0
+    let c = agents.Conf { first: who.clone(), list: [agents.Agent { name: "claude", preset: "claude" }, agents.Agent { name: "other", preset: "gemini" }] }
+    assert c.save(root)
+    let m = Minds.new(root, "/s")
+    m.can_wait = can_wait
+    m.program = if agents.Procs.have("true") != 0 { "true" } else { "where" }
+    assert agents.Procs.have(m.program) != 0
+    (m, c)
+}
+
 test "a program that waits is only told what it was started for" {
     provide { std.sys.Host, agents.Procs } {
-        let root = ".build/ahead-${std.perf.now_ns()}"
-        let _ = agents.Procs.folder(root)
-        let _ = agents.Procs.folder(agents.folder(root))
-        let c = agents.Conf { first: "claude", list: [agents.Agent { name: "claude", preset: "claude" }, agents.Agent { name: "other", preset: "gemini" }] }
-        let _ = c.save(root)
-        let m = Minds { root: root.clone(), sock: "/s", program: "/bin/true" }
+        let (m, c) = waiting_room("claude", true)
+        let root = m.root.clone()
         m.hears_typing("hello @ivo ")
         m.hears_typing("@iv")
         assert m.list.len() == 0
@@ -38,7 +47,7 @@ test "a program that waits is only told what it was started for" {
         assert was != same_start(m.job_for(0, agents.Conf.load(root), "careful"), agents.Conf.load(root))
         // Other limits, another model or another talk: it is let go, never told.
         c.budget = 0.25
-        let _ = c.save(root)
+        assert c.save(root)
         assert was != same_start(m.job_for(0, agents.Conf.load(root), "quick"), agents.Conf.load(root))
         // No more than two are kept, the ones needed last.
         m.list[0].ahead_t = 9.0
@@ -48,17 +57,58 @@ test "a program that waits is only told what it was started for" {
         // And nobody's for long.
         m.step([], AHEAD_MOST + 1.0)
         assert m.list[1].ahead.is_none() && m.list[2].ahead.is_none()
-        // Whoever doesn't want it, or thinks with a program that wasn't seen to wait quietly, has none.
+        // Whoever doesn't want it has none.
         c.ahead = false
-        let _ = c.save(root)
+        assert c.save(root)
         m.hears_typing("@ivo ")
         assert m.list[0].ahead.is_none()
-        c.ahead = true
-        c.first = "other"
-        let _ = c.save(root)
-        m.asked_t = 9.0
-        m.hears_typing("@ivo ")
-        assert m.list[0].ahead.is_none()
+        m.close()
+    }
+}
+
+test "where nothing can wait, nothing is started early and a request goes the ordinary way" {
+    provide { std.sys.Host, agents.Procs } {
+        assert Minds.new(".build", "/s").can_wait == (agents.Procs.waits() != 0)
+        // As on Windows, and with a program that nobody has seen waiting quietly.
+        for (who, can_wait) in [("claude", false), ("other", true)] {
+            let (m, _c) = waiting_room(who, can_wait)
+            m.hears_typing("@ivo build ")
+            m.wanted("ivo")
+            m.asked_t = 9.0
+            m.wanted("ivo")
+            assert !m.list.any({ q => q.ahead.is_some() })
+            let i = m.find("ivo")
+            m.list[i].real = "ivo"
+            m.list[i].now = Ask { text: "build a small hut" }
+            m.think(i, "{}", "")
+            assert m.list[i].run.is_some() && m.list[i].again.is_none() && m.tell.len() == 0
+            let dir = agents.folder(m.root)
+            assert ((try std.sys.Fs.read_text("$dir/ivo.job")).ok() ?? "").contains("build a small hut")
+            let early: Option<str> = (try std.sys.Fs.read_text("$dir/ivo.ahead")).ok()
+            let told: Option<str> = (try std.sys.Fs.read_text(agents.told_path(m.root, "ivo"))).ok()
+            assert early.is_none() && told.is_none()
+            m.close()
+        }
+    }
+}
+
+test "a request told to a program just as it gives up is not lost" {
+    provide { std.sys.Host, agents.Procs } {
+        let (m, c) = waiting_room("claude", true)
+        let i = m.find("ivo")
+        m.list[i].real = "ivo"
+        let j = m.job_for(i, c, "quick")
+        j.ask = "build a small hut"
+        j.prompt = j.ask.clone()
+        // It ends at once and says nothing, as one does that is too old.
+        m.list[i].run = agents.ahead(j, m.program)
+        m.list[i].again = .Some(j)
+        assert m.list[i].run.is_some()
+        let job = "${agents.folder(m.root)}/ivo.job"
+        for _k in 0..1000u32 { m.step([], 0.0); if m.list[i].run.is_none() { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+        assert ((try std.sys.Fs.read_text(job)).ok() ?? "").contains("build a small hut")
+        // The second one says nothing either, and is not tried for ever.
+        assert m.list[i].run.is_none() && m.tell.len() == 1 && m.tell[0].contains("ended without a word")
         m.close()
     }
 }

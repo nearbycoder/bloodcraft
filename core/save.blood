@@ -1,7 +1,9 @@
 /// The save file. Blocks and items are stored by name, so a world outlives changes to its plugins.
 namespace core
 
-const HEAD: str = "BLOODCRAFT5\n"
+const HEAD: str = "BLOODCRAFT6\n"
+/// The same file when the surface was small and the underworld lay closer: `resettle` moves it.
+const HEAD5: str = "BLOODCRAFT5\n"
 /// The same file when a block and its state shared sixteen bits.
 const HEAD4: str = "BLOODCRAFT4\n"
 /// The same file before stacks remembered their wear and players had parts.
@@ -29,7 +31,7 @@ fn Player.read_part(mut p: Player, g: Registry, name: str, mut r: std.bytes.Read
 fn save_stack(mut b: Vec<u8>, r: Registry, s: Stack) { put_s(mut b, if s.n > 0 { r.stack_name(s) } else { "" }); b.push(s.n.to_u8()); b.push_u16_le((if s.wear > 65535 { 65535u32 } else { s.wear }).to_u16()) }
 
 fn save_player(mut b: Vec<u8>, r: Registry, p: Player) {
-    put_v(mut b, p.body.p)
+    put_place(mut b, p.body)
     put_v(mut b, p.spawn)
     for x in [p.yaw, p.pitch, p.health, p.food, p.warmth, p.stamina] { put_f(mut b, x) }
     b.push(if p.mode is .Creative { 1 } else { 0 })
@@ -90,7 +92,7 @@ fn load_stack(mut r: std.bytes.Reader, g: Registry, old: bool) -> Option<Stack> 
 
 fn load_player(mut r: std.bytes.Reader, g: Registry, old: bool) -> Option<Player> {
     let p = Player.new()
-    p.body.put(get_v(mut r)?)
+    get_place(mut r, mut p.body)?
     p.spawn = get_v(mut r)?
     p.yaw = get_f(mut r)?
     p.pitch = get_f(mut r)?
@@ -116,13 +118,25 @@ pub fn is_later(raw: [u8]) -> bool {
     n > own[10].to_u32() - 48
 }
 
+/// False for a world from before the lands grew, which `Server.load` moves on its way in.
+pub fn is_newest(raw: [u8]) -> bool { raw.len() >= 12 && std.text.from_utf8_lossy(raw[0..12]) == HEAD }
+
 /// `.None` when the file is not a whole, sound save.
 pub fn Server.load(raw: [u8]) -> Option<Server> {
     let r = std.bytes.Reader.new(raw)
     let head = std.text.from_utf8_lossy(r.take(12)?)
-    let narrow = head != HEAD
+    if head == HEAD { return Server.read(raw[12..], false, false, true) }
+    let narrow = head != HEAD5
     let old = narrow && head != HEAD4
     if old && head != HEAD3 && head != HEAD2 { return .None }
+    let parts = head != HEAD2
+    let moved = resettle(mut r, narrow, old, parts)?
+    Server.read(moved, narrow, old, parts)
+}
+
+/// The file after its head.
+fn Server.read(raw: [u8], narrow: bool, old: bool, parts: bool) -> Option<Server> {
+    let r = std.bytes.Reader.new(raw)
     let s = Server.new(r.u32_le()?)
     s.g.time = clampf(get_f(mut r)?, 0.0, 0.9999)
     s.g.day = r.u32_le()? % 1000000
@@ -159,7 +173,7 @@ pub fn Server.load(raw: [u8]) -> Option<Server> {
         s.g.settle_unit(move u)
     }
     for _i in 0..r.u32_le()? { let token = get_s(mut r)?; let name = get_s(mut r)?; let p = load_player(mut r, s.g.r, old)?; p.suit(s.g.mode); s.vault.push(Saved { token, name, p: move p }) }
-    if head != HEAD2 { s.get_parts(mut r)? }
+    if parts { s.get_parts(mut r)? }
     s.g.adopt_nodes()
     s.g.fit_units()
     s.g.f.stale = true

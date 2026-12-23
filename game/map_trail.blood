@@ -1,6 +1,6 @@
 /// What a fast flier passes goes on the map too. Few chunks are whole around somebody that fast (see
 /// `near_at`), so the map would show only a narrow strip: the rest of what they would have seen at a
-/// walk is noted here and made by the crew when it has nothing better to do.
+/// walk is noted here and made by the crew when it has nothing better to do. Until then the map has it from map_rough.blood.
 namespace game
 
 /// How far to either side, in chunks, and how many may wait. Past that, the map stays blank.
@@ -10,51 +10,66 @@ const TRAIL_LONG: u64 = 12000
 const TRAIL_BUDGET: u64 = 60000
 
 pub struct Trail {
+    /// What the crew is to make for the map.
     todo: Map<u64, u32>
-    /// The chunk they were last seen in, and whether what is around that was noted.
+    /// The chunk they were last seen in, how far around it was noted, and whether for the crew too.
     x: i32 = 0x7fffffff
     z: i32 = 0
+    r: i32 = -1
     noted: bool = false
     turn: u64 = 0
+    /// What they came near, until it is on the map one way or the other. See map_rough.blood.
+    bare: Map<u64, u32>
+    sweep: Sweep
+    plates: Map<u64, Vec<u32>>
+    asked: Map<u64, u8>
 }
 
-pub fn Trail.new() -> Trail { Trail { todo: Map.new() } }
+pub fn Trail.new() -> Trail { Trail { todo: Map.new(), bare: Map.new(), sweep: Sweep.new(), plates: Map.new(), asked: Map.new() } }
 
 /// Notes what is passed. `whole` is how far chunks are whole at a walk, and `now` how far they are now.
 fn Trail.note(mut t: Trail, cx: i32, cz: i32, whole: i32, now: i32) {
     let (px, pz) = (t.x, t.z)
+    let r = if whole < TRAIL_WIDE { whole } else { TRAIL_WIDE }
+    if px == cx && pz == cz && t.r == r { return }
+    // Only what is new since the last chunk.
+    let been = t.r == r
     let noted = t.noted
-    if px == cx && pz == cz { return }
     t.x = cx
     t.z = cz
+    t.r = r
     t.noted = now < whole
-    if !t.noted { return }
-    let r = if whole < TRAIL_WIDE { whole } else { TRAIL_WIDE }
+    t.sweep.stand(cx, cz)
+    t.sweep.rest = false
     for z in -r..=r { for x in -r..=r {
-        if x * x + z * z > r * r || t.todo.len() >= TRAIL_LONG { continue }
-        // Only what is new since the last chunk.
-        if noted { let (dx, dz) = (cx + x - px, cz + z - pz); if dx.abs() <= r && dz.abs() <= r && dx * dx + dz * dz <= r * r { continue } }
-        t.todo.insert(core.chunk_key(cx + x, cz + z), 0)
+        if x * x + z * z > r * r { continue }
+        let old = been && { let (dx, dz) = (cx + x - px, cz + z - pz); dx.abs() <= r && dz.abs() <= r && dx * dx + dz * dz <= r * r }
+        if old && (noted || !t.noted) { continue }
+        let k = core.chunk_key(cx + x, cz + z)
+        if !old && t.bare.len() < TRAIL_LONG { t.bare.insert(k, 0) }
+        if t.noted && t.todo.len() < TRAIL_LONG { t.todo.insert(k, 0) }
     } }
 }
 
-/// Whether a chunk is on the map. None while the disk hasn't said yet.
-fn Tiles.drawn(mut t: Tiles, cx: i32, cz: i32) -> Option<bool> needs { std.sys.Fs } {
+/// What the map has of a chunk: 0 nothing, 1 what was worked out, 2 the real thing. None while the disk hasn't said yet.
+fn Tiles.drawn(mut t: Tiles, cx: i32, cz: i32) -> Option<u32> needs { std.sys.Fs } {
     let key = tile_key(SURFACE, cx >> 3, cz >> 3)
-    if !t.known(key) { return .Some(false) }
+    if !t.known(key) { return .Some(0) }
     let .Some(i) = t.get(key, false) else { return .None }
-    .Some(t.list[i].px[((((cz & 7) * 16 + 8) * 128 + (cx & 7) * 16 + 8) * 4 + 3).to_u64()] != 0)
+    let k = (((cz & 7) * 16 + 8) * 128 + (cx & 7) * 16 + 8).to_u64()
+    .Some(if t.list[i].px[k * 4 + 3] == 0 { 0 } else if t.list[i].ids[k] & ROUGH != 0 { 1 } else { 2 })
 }
 
 /// Once a frame, after the crew's things came in.
-pub fn MapBook.follow_trail(mut b: MapBook, c: core.Client, mut d: core.Desk, w: core.Crew, whole: i32, now: i32) needs { std.sys.Fs } {
-    if !b.open || d.hands == 0 || !c.g.rule_on("map") || b.tones.len() != c.g.r.blocks.len() { d.sketches.clear(); return }
+pub fn MapBook.follow_trail(mut b: MapBook, c: core.Client, s: core.Server, mut d: core.Desk, w: core.Crew, whole: i32, now: i32) needs { std.sys.Fs } {
+    if !b.open || d.hands == 0 || !c.g.rule_on("map") || b.tones.len() != c.g.r.blocks.len() { d.sketches.clear(); d.charts.clear(); return }
     let until = std.perf.now_ns() + TRAIL_BUDGET
     b.trail.note(c.g.p.body.p.x.floor().to_i32() >> 4, c.g.p.body.p.z.floor().to_i32() >> 4, whole, now)
+    b.draft(c, s, mut d, w, until)
     while d.sketches.len() > 0 && std.perf.now_ns() < until {
         let .Some(m) = (try d.sketches.pop()).ok() else { break }
         // It may have been drawn from the real thing meanwhile.
-        if b.tiles.drawn(m.cx, m.cz) is .Some(false) { b.tiles.sketch(m.cells, m.top, b.tones, c.g.w.seed, m.cx, m.cz) }
+        if b.tiles.drawn(m.cx, m.cz) is .Some(q) && q < 2 { b.tiles.sketch(m.cells, m.top, b.tones, c.g.w.seed, m.cx, m.cz) }
     }
     let looked: u32 = 0
     while b.trail.todo.len() > 0 && looked < 16 && d.sketching.to_u64() + d.sketches.len() < d.hands * 2 && std.perf.now_ns() < until {
@@ -62,7 +77,8 @@ pub fn MapBook.follow_trail(mut b: MapBook, c: core.Client, mut d: core.Desk, w:
         if b.trail.turn >= b.trail.todo.len() { b.trail.turn = 0 }
         let k = b.trail.todo.keys_view()[b.trail.turn]
         let (cx, cz) = core.key_chunk(k)
-        let .Some(known) = b.tiles.drawn(cx, cz) else { b.trail.turn += 1; continue }
+        let .Some(seen) = b.tiles.drawn(cx, cz) else { b.trail.turn += 1; continue }
+        let known = seen == 2
         // What is whole soon is drawn from that. Farther off, its neighbours may never come.
         let (dx, dz) = ((cx - b.trail.x).abs() + 1, (cz - b.trail.z).abs() + 1)
         if !known && b.todo.contains(k) && dx <= now && dz <= now && dx * dx + dz * dz <= now * now { b.trail.turn += 1; continue }

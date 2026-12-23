@@ -4,7 +4,7 @@ namespace core
 
 pub const MAGIC: u32 = 0x31434c42
 /// Raise this whenever terrain generation or a frame's layout changes.
-pub const PROTOCOL: u32 = 29
+pub const PROTOCOL: u32 = 31
 pub const PORT: u32 = 25077
 pub const STEP: f32 = 0.016666667
 
@@ -94,7 +94,7 @@ pub const ACT_STOKE: u8 = 81
 pub const ACT_PIN_RECIPE: u8 = 82
 
 /// One sixtieth of a second of someone's controls.
-@derive(Copy) pub struct Step { pub seq: u32, pub input: Input, pub yaw: f32, pub pitch: f32, pub held: u8, pub seen: u16 = 0, pub turns: u32 = 0, pub smooth: bool = false }
+@derive(Copy) pub struct Step { pub seq: u32, pub input: Input, pub yaw: f32, pub pitch: f32, pub held: u8, pub seen: u16 = 0, pub turns: u32 = 0, pub smooth: bool = false, pub flown: Option<Flown> = .None }
 
 fn begin(mut b: Vec<u8>, kind: u8) -> u64 { let at = b.len(); b.push_u32_le(0); b.push(kind); at }
 fn end(mut b: Vec<u8>, at: u64) {
@@ -139,6 +139,16 @@ fn put_stack(mut b: Vec<u8>, s: Stack) { put_item(mut b, s.item); b.push(s.n.to_
 fn get_f(mut r: std.bytes.Reader) -> Option<f32> { let x = std.f32.from_bits(r.u32_le()?); if x.is_finite() && x.abs() < 100000000.0 { .Some(x) } else { .None } }
 /// A place or a direction, near enough to the world that block arithmetic can't overflow.
 fn get_v(mut r: std.bytes.Reader) -> Option<V3> { let p = v3(get_f(mut r)?, get_f(mut r)?, get_f(mut r)?); let far = WORLD_FARTHEST + 1000.0; if p.x.abs() < far && p.y.abs() < far && p.z.abs() < far { .Some(p) } else { .None } }
+/// Where a body is, with what a 32-bit number can't hold of it.
+fn put_place(mut b: Vec<u8>, q: Body) { put_v(mut b, q.p); put_f(mut b, q.crumb.x); put_f(mut b, q.crumb.z) }
+fn get_place(mut r: std.bytes.Reader, mut q: Body) -> Option<()> {
+    let p = get_v(mut r)?
+    let crumb = Crumb { x: get_f(mut r)?, z: get_f(mut r)? }
+    if crumb.x.abs() > 1.0 || crumb.z.abs() > 1.0 { return .None }
+    q.p = p
+    q.crumb = crumb
+    .Some(())
+}
 fn get_i(mut r: std.bytes.Reader) -> Option<i32> { let x = r.i32_le()?; if x > -9000000 && x < 9000000 { .Some(x) } else { .None } }
 fn get_s(mut r: std.bytes.Reader) -> Option<str> { let n = r.u16_le()?; .Some(std.text.from_utf8_lossy(r.take(n.to_u64())?)) }
 fn get_stack(mut r: std.bytes.Reader, g: Registry) -> Option<Stack> {
@@ -174,7 +184,7 @@ pub fn put_step(mut b: Vec<u8>, s: Step) {
     let i = s.input
     b.push_u32_le(s.seq)
     b.push((if i.jump { 1u8 } else { 0 }) | (if i.sink { 2u8 } else { 0 }) | (if i.sprint { 4u8 } else { 0 }) | (if i.mine { 8u8 } else { 0 }) | (if i.hit { 16u8 } else { 0 }) | (if i.place { 32u8 } else { 0 }) | (if i.lift { 64u8 } else { 0 }))
-    b.push((if i.hold { 1u8 } else { 0 }) | (if i.dodge { 2u8 } else { 0 }) | (s.turns.to_u8() << 2) | (if s.smooth { 16u8 } else { 0 }))
+    b.push((if i.hold { 1u8 } else { 0 }) | (if i.dodge { 2u8 } else { 0 }) | (s.turns.to_u8() << 2) | (if s.smooth { 16u8 } else { 0 }) | (if s.flown.is_some() { 32u8 } else { 0 }))
     b.push((lever(i.fwd) * 100.0 + 100.5).to_u8())
     b.push((lever(i.side) * 100.0 + 100.5).to_u8())
     b.push(i.top)
@@ -182,6 +192,7 @@ pub fn put_step(mut b: Vec<u8>, s: Step) {
     put_f(mut b, s.yaw)
     put_f(mut b, s.pitch)
     b.push_u16_le(s.seen)
+    if s.flown is .Some(q) { put_flown(mut b, q) }
     end(mut b, at)
 }
 
@@ -198,7 +209,7 @@ fn get_step(mut r: std.bytes.Reader) -> Option<Step> {
     let seen = r.u16_le()?
     if fwd > 200 || side > 200 || held > 7 || pitch.abs() > 1.571 || yaw.abs() > 100000.0 { return .None }
     let input = Input { fwd: (fwd.to_f32() - 100.0) / 100.0, side: (side.to_f32() - 100.0) / 100.0, top, jump: k & 1 != 0, sink: k & 2 != 0, sprint: k & 4 != 0, mine: k & 8 != 0, hit: k & 16 != 0, place: k & 32 != 0, lift: k & 64 != 0, hold: k2 & 1 != 0, dodge: k2 & 2 != 0 }
-    .Some(Step { seq, input, yaw, pitch, held, seen, turns: (k2.to_u32() >> 2) & 3, smooth: k2 & 16 != 0 })
+    .Some(Step { seq, input, yaw, pitch, held, seen, turns: (k2.to_u32() >> 2) & 3, smooth: k2 & 16 != 0, flown: if k2 & 32 != 0 { .Some(get_flown(mut r)?) } else { .None } })
 }
 
 fn text_frame(mut b: Vec<u8>, kind: u8, s: str) { let at = begin(mut b, kind); put_s(mut b, s); end(mut b, at) }

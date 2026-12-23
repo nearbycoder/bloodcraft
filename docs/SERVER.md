@@ -64,7 +64,7 @@ One ordinary core and 1 GB of memory is plenty for a group of friends. The game 
 - **Creatures and machines**: 32 players with 200 creatures, 8 yards of machines, trains, crops and running liquid took 12% of a core.
 - **Saving** doesn't stop the game. With 16 players in a world with 3.4 million changed blocks, the longest step was 7 ms, of the 16.7 there are.
 - **A slow machine**: held to a third of that core, a server with 32 players, 182 creatures and 4 such yards kept up, and nobody was pulled back. Held to 8%, one with 64 players and 175 creatures stood still for 8 seconds in all, and at 4% it was plainly too little.
-- **Flying at full sprint** (250 blocks a second) costs most, since all that land has to be made: 21% of a core for 16 people at once and 33% for 32. Each was pulled back about twice in 15 seconds, waiting for land.
+- **Flying at full sprint** (250 blocks a second) costs little, since each flier's own game steers them and the server only checks it, by the land it has: 4% of a core for 16 people at once and 5% for 32, with 86 and 84 MB (the middle of three runs of 15 seconds). Nobody among the 16 was pulled back, and one of the 32 was, once, just after joining.
 
 **By invite code** the helper that carries the connection works harder than the game does. With everyone connected directly it took 10% of a core and 56 MB for 8 guests, 16% and 75 MB for 16, 41% and 102 MB for 32, and 72% and 111 MB for 64, on the same machine, with nothing going over the internet. It runs beside the server, so give it a core of its own from about 32 guests. Guests who can't be reached directly share a relay, and `far rate` (200 KB/s) is for all of those together: about 24 in one crowd, or 60 spread over the land, by a simulation of such a relay. With more, everyone on the relay hears less often about the others. docs/ONLINE.md has more.
 
@@ -211,6 +211,8 @@ Under systemd:
 **Who did what:** `worlds/NAME.admin.log` lists who used a power over people, plugins, hosting or companions.
 
 **Monitoring:** `./bloodcraft-server --health` exits with 0 when the server is well. It fails when nothing answers, and when the last save did not work. `./bcraft pace` says whether the machine is fast enough; see [What size of machine](#what-size-of-machine).
+
+**A world from before 0.2.0** is moved into the larger one when the server opens it: every block, chest, gate and creature of the underworld goes along, and nothing on the surface changes. Before the first save, the old file is put beside the new one as `NAME.blood-world.before`; an older server can still open that one, but not the new one: 0.1.0 and the first trial of 0.2.0 would set it aside as `.bad` and begin an empty world. If the old file can't be copied, because the disk is full or the folder can't be written to, it stays as it is, `--health` fails and the log says why. In the game, people below read and type the same coordinates as ever. The console and `bcraft` count the underworld from its true middle, x = 155,648: add 122,880 to an x that somebody below tells you.
 
 ## Backups
 

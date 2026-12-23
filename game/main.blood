@@ -182,6 +182,9 @@ fn given() -> Vec<str> needs { std.sys.Env } {
     if from.len() > 0 { [w.clone() for w in from.split(" ")] } else { std.os.args() }
 }
 
+/// Meshes and light handed to the graphics chip in one frame, at most, once there is ground underfoot.
+const FRAME_BYTES: u64 = 1048576
+
 pub fn main() -> u8 {
     provide { agents.Procs, std.sys.Host, Win, Gl, Art, Plug, Ctl, Net, Fast, Roles, Outpost, Mapper, Album, Pics, Wall, std.tasks.PoolTasks } { staffed() }
 }
@@ -276,8 +279,9 @@ fn tools(mut hall: Hall, mut sh: Shell, mut c: core.Client, mut req: Vec<u8>, mu
         // A tool that asks for one thing can be left waiting while the world goes on.
         let one = body.trim().lines().len() == 1
         let held = false
-        for line in body.lines() {
-            if line.trim().len() == 0 { continue }
+        for told in body.lines() {
+            if told.trim().len() == 0 { continue }
+            let line = core.typed_there(told, core.realm_of(c.g.p.body.p.x.floor().to_i32()) == 1)
             // Only what comes in here was sent from this computer. Plugins and other players never get as far as `own`.
             let mine = robot.hear(line)
             if line.trim() == "place" { mine = .Some("ok {\"world\":${std.json.encode(hall.s.title.clone())},\"server\":\"\",\"role\":\"owner\"}") }
@@ -290,7 +294,7 @@ fn tools(mut hall: Hall, mut sh: Shell, mut c: core.Client, mut req: Vec<u8>, mu
             out.push(r)
             out.push("\n")
         }
-        if !held { Ctl.reply(out) }
+        if !held { Ctl.reply(core.shown_text(out)) }
     }
 }
 
@@ -329,6 +333,9 @@ pub fn staffed() -> u8 needs { agents.Procs, Mapper, Album, Pics, Wall, std.sys.
     // A server saves from a copy of its process, which must have no other threads in the middle of something.
     // One core stays free for drawing, and where there are enough of them one more for the graphics driver.
     let hands: u64 = if o.shot.len() > 0 || o.server || width < 3 { 0 } else if width > 13 { 12 } else if width > 5 { width - 2 } else { width - 1 }
+    // To try how many are best on a computer nobody has measured: see docs/HACKING.md.
+    let asked = std.num.parse_u64((try std.os.env("BLOODCRAFT_HANDS")).ok() ?? "0") ?? 0
+    if hands > 0 && asked > 0 && asked < 65 { hands = asked }
     let board = core.new_board()
     let larder = core.new_larder(hands)
     let calls = std.sync.Channel.unbounded<u8>()
@@ -339,6 +346,10 @@ pub fn staffed() -> u8 needs { agents.Procs, Mapper, Album, Pics, Wall, std.sys.
     let slabs = std.sync.Channel.unbounded<ReelSlab>()
     let slab = slabs.sink()
     let reels = ReelLine.new(tunes, move slabs)
+    let sittings = std.sync.Channel.unbounded<Sitting>()
+    let drawings = std.sync.Channel.unbounded<Drawing>()
+    let drawing = drawings.sink()
+    let easel = EaselLine.new(sittings, move drawings)
     let book = std.sync.Shared.new_mutex(core.blank_book())
     let crew = core.Crew.new(calls, rush, move made, book, board, larder)
     let leave = std.sync.Channel.unbounded<u8>()
@@ -351,16 +362,21 @@ pub fn staffed() -> u8 needs { agents.Procs, Mapper, Album, Pics, Wall, std.sys.
         for _i in 0..(if hands > 0 { 3u64 } else { 0 }) { ts.push_linear(fork { Roles.role(1); core.toil_fast(rush, out, book, board, larder) }) }
         ts.push_linear(fork { reel_reader(tunes, slab) })
         ts.push_linear(fork { lookout(home, leave) })
-        code = run(o, crew, core.Desk.new(hands), reels)
+        for _i in 0..(if hands > 6 { 3u64 } else if hands > 0 { 1u64 } else { 0u64 }) { ts.push_linear(fork { Roles.role(2); draw_all(sittings, drawing) }) }
+        code = run(o, crew, core.Desk.new(hands), reels, easel)
         crew.dismiss()
         let _ = leaving.send(1)
         reels.hush()
+        easel.hush()
         std.Vec.drain_with(move ts, { move t => std.tasks.Task.join_ok(move t) })
     }
     crew.close()
     reels.close()
     std.sync.Sink.release(move leaving)
     std.sync.Channel.release(move leave)
+    easel.close()
+    std.sync.Sink.release(move drawing)
+    std.sync.Channel.release(move sittings)
     std.sync.Sink.release(move slab)
     std.sync.Channel.release(move tunes)
     std.sync.Sink.release(move out)
@@ -375,7 +391,7 @@ pub fn staffed() -> u8 needs { agents.Procs, Mapper, Album, Pics, Wall, std.sys.
 /// list of the servers they have met, and a false one goes unnoticed.
 fn who_am_i(root: str, secret: Vec<u8>, name: str) -> Me { Me { secret: secret.clone(), name: name.clone(), root: root.clone() } }
 
-fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 needs { agents.Procs, Mapper, Album, Pics, Wall, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock, Win, Gl, Art, Plug, Ctl, Net, Fast, std.sys.Process } {
+fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine, easel: EaselLine) -> u8 needs { agents.Procs, Mapper, Album, Pics, Wall, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock, Win, Gl, Art, Plug, Ctl, Net, Fast, std.sys.Process } {
     let root = (try std.os.env("BLOODCRAFT_HOME")).ok() ?? "."
     let shooting = o.shot.len() > 0
     let hidden = shooting || o.film.len() > 0 || o.hidden > 0.0 || o.script.len() > 0
@@ -715,7 +731,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
         // or deleted waits for that, since those work on the files.
         if wake.tell(at_menu && !(front.page is .Home)) is .Some(ok) {
             if at_menu { front.worlds = list_worlds(root) }
-            if !ok { let bad = "Couldn't save ${wake.path}. Is the disk full?"; if at_menu { front.note = bad } else { c.g.say(bad) } }
+            if !ok { let bad = wake.trouble(); if at_menu { front.note = bad } else { c.g.say(bad) } }
         }
         if at_menu && front.page is .Join {
             let e = std.mem.take(mut ear) ?? Ear.open(o.bind)
@@ -900,18 +916,20 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             for (tag, t) in c.replies { if relay.heard(tag, t) { continue }; if t.starts_with("error") && !(face.screen is .Console) { c.g.say(t) } else { face.con.answer(t) } }
             c.replies.clear()
             cam.radius = reach(sh.set.sharp(), c.g)
-            // Until there is ground to stand on, loading may take most of the frame. Later it gets a millisecond and a half in all.
+            // Until there is ground to stand on, loading may take most of the frame. Later it gets less than a millisecond and a half in all.
             let here = c.g.p.rushes() || c.g.w.has(c.g.p.body.p.x.floor().to_i32() >> 4, c.g.p.body.p.z.floor().to_i32() >> 4)
             let near = c.near_for(core.near_ring(cam.radius, core.realm_of(c.g.p.body.p.x.floor().to_i32())))
-            let (share, rest): (u64, u64) = if here { (900000, 600000) } else { (8000000, 8000000) }
+            let share: u64 = if here { 900000 } else { 8000000 }
+            let land_from = std.perf.now_ns()
             if desk.hands > 0 { c.seek(near, 128); desk.turn(crew, mut c, mut h.s, h.live, near, std.perf.now_ns() + share) }
             else { let _ = c.stream(near, if here { 3 } else { 8 }) }
+            let land_took = std.perf.now_ns() - land_from
             Plug.lap("ask and take land")
             wires.carry(mut minds, mut c, dt)
             face.thinking = minds.thinking()
             Plug.lap("minds")
             trim_t -= dt
-            if trim_t <= 0.0 { trim_t = 1.0; c.trim(near + 3, cam.radius + 4) }
+            if trim_t <= 0.0 { trim_t = 1.0; let (lx, lz) = c.far_lead(); c.trim(near + 3, cam.radius + 4 + (if lx.abs() > lz.abs() { lx.abs() } else { lz.abs() })) }
             Plug.lap("trim")
             c.animate(dt)
             Plug.lap("animate")
@@ -920,6 +938,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             if c.panel.is_none() && face.screen is .Machine { face.screen = .Play; Win.grab(1) }
             let undressed = c.g.art_dirty
             sh.art.spread = true
+            sh.art.trade(easel, desk.hands > 0 && face.moments.ready && !c.travelling())
             if c.g.art_dirty || sh.art.again { sh.wardrobe.put_on(c.g.r, mut sh.art); sh.wardrobe.join(mut c.g); ui.icons = sh.wardrobe.icons.clone(); ui.packed = sh.wardrobe.extras; gpu.packs.wear(sh.wardrobe); c.g.art_dirty = false; sh.book.dress(c.g.r, sh.wardrobe.tones); gpu.vast.dress(c.g.r, sh.wardrobe.tones); sh.sound.wear(sh.wardrobe) }
             if undressed { wear_rails(mut c.g, sh.wardrobe.dressed); ui.flat_rails = c.g.w.flat_rails.clone() }
             sh.wardrobe.animate(cam.clock, mut sh.art)
@@ -929,7 +948,8 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             gates.v.furnish(c, mut h, mut gpu, mut desk, crew, sh.set.far)
             Plug.lap("furnish")
             let _ = gpu.heed(mut c, mut desk, crew, cam.radius)
-            gpu.land.tidy(c.g.w.seed, c.g.w.epoch, c.g.p.body.p, cam.radius)
+            let land_on = std.perf.now_ns()
+            gpu.land.tidy(c.g.w.seed, c.g.w.epoch, c.g.p.body.p, cam.radius, c.far_lead())
             Plug.lap("heed and tidy")
             gpu.stir(if c.local { h.s.g.w.take_stirred() } else { c.g.w.take_stirred() })
             c.see_far(reach_far(sh.set.far, c.g))
@@ -937,7 +957,11 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             Plug.lap("horizon")
             if here { gpu.look_far(mut c, mut desk, crew, near, 2) }
             Plug.lap("look far")
-            if desk.hands > 0 { desk.wait_for_edits(crew, mut c, mut h.s, std.perf.now_ns() + 4000000); Plug.lap("edits"); gpu.take(mut c.g, mut desk, std.perf.now_ns() + rest) }
+            // What the crew's first part and the horizon took is taken off this one's, so that all of it stays under a millisecond
+            // and a half. A little always goes on, or a slow computer would never see its land.
+            let took = land_took + std.perf.now_ns() - land_on
+            let rest: u64 = if !here { 8000000 } else if took > 1050000 { 200000 } else if took < 650000 { 600000 } else { 1250000 - took }
+            if desk.hands > 0 { desk.wait_for_edits(crew, mut c, mut h.s, std.perf.now_ns() + 4000000); Plug.lap("edits"); gpu.take(mut c.g, mut desk, std.perf.now_ns() + rest, if here { FRAME_BYTES } else { 1 << 40 }) }
             else { let _ = gpu.upload(mut c.g, 6) }
             // A film shows what has been begun only once it is finished, so a busy machine makes no holes in the land.
             if robot.rolls() && desk.hands > 0 && !at_menu {
@@ -945,7 +969,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
                 while std.perf.now_ns() < until && !desk.idle() {
                     let soon = std.perf.now_ns() + 8000000
                     desk.turn(crew, mut c, mut h.s, h.live, near, soon)
-                    gpu.take(mut c.g, mut desk, soon)
+                    gpu.take(mut c.g, mut desk, soon, 1 << 40)
                     std.sys.Clock.sleep(std.time.millis(1))
                 }
             }
@@ -954,7 +978,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             bench.w.lap(3)
             Plug.lap("upload")
             sh.book.tick(mut c, dt)
-            sh.book.follow_trail(c, mut desk, crew, core.near_ring(cam.radius, core.realm_of(c.g.p.body.p.x.floor().to_i32())), near)
+            sh.book.follow_trail(c, h.s, mut desk, crew, core.near_ring(cam.radius, core.realm_of(c.g.p.body.p.x.floor().to_i32())), near)
             Plug.lap("map ink")
             sh.skins.step(mut c, dt)
             Plug.lap("map")
@@ -986,7 +1010,11 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             Plug.lap("view")
             cam.stay_this_side(c.g)
             robot.crane.hold(c, mut cam, dt)
-            c.seen_land = !c.travelling() || gpu.shown(c.g, 2)
+            // Somewhere else before the ground there is drawn: better a moment's cover than a hole in the world. A chunk brings
+            // its light along, so where it is drawn there is light too.
+            let most = std.mem.replace(mut c.came_out, 0.0)
+            if most > 0.0 && !gpu.shown(c.g, 1) { c.wait_for_ground(most) }
+            c.seen_land = !c.travelling() || gpu.shown(c.g, c.trip_ring) && !sh.art.raw()
             look_t += dt
             if look_t > 0.4 {
                 look_t = 0.0
@@ -999,7 +1027,8 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             let bad = gpu.lab.arrive()
             if bad.len() > 0 && sh.look.name.len() > 0 { let lines = bad.lines(); c.g.say("Shader ${sh.look.name}: ${if lines.len() > 0 { lines[0].clone() } else { "it doesn't compile" }}") }
             face.moments.unlit = !gpu.lab.lit() || !sh.art.based()
-            face.moments.bare = !gpu.shown(c.g, 1) || sh.art.behind() > 0
+            face.moments.bare = !gpu.shown(c.g, 1) || sh.art.raw()
+            face.moments.rough = sh.art.behind() > 0
             gpu.feel.set = sh.feel
             tryout.tick(real, chip_was, gpu.lab.gfx.scale, sh.w, sh.h, if sh.set.screen.limit > 0 { 1.0 / sh.set.screen.limit.to_f32() } else { 0.0167 })
             gpu.feel.step(mut c.g, cam, dt)
@@ -1074,7 +1103,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             face.prefer(sh.set, pause.card.title)
             if !at_menu && !trial.on { face.hints.keep(root) }
             if sh.touch.on { face.hints.bag = sh.touch.where_is("satchel") }
-            face.unsaved = h.unsaved
+            face.unsaved = if h.unsaved { why_unsaved(h.why) } else { "" }
             face.address = if again.place is .Some(p) { p.text() } else { "" }
             // Below the ground there is no day.
             sh.set.shade.wear(mut ui, at_menu, !(face.screen is .Play), if den_at(c.g, c.g.eye()).is_some() { 0.0 } else { c.g.daylight() }, Gl.desk_theme(), dt)
@@ -1268,7 +1297,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
     pause.settle_time()
     gates.v.close(mut h)
     let (trouble, _mods) = put_away(mut h, mut line, mut c, if passing { blank() } else { pause.card.clone() }, root, mut wake)
-    if !wake.over() { trouble = "Couldn't save ${wake.path}. Is the disk full?" }
+    if !wake.over() { trouble = wake.trouble() }
     Net.tube_end()
     if trouble.len() > 0 { std.sys.Stdio.eprintln("bloodcraft: $trouble") }
     Win.close()
@@ -1415,7 +1444,8 @@ fn steer(mut c: core.Client, mut sh: Shell, mut face: Face, mut pad: Desk, mut i
         .Packs | .Crew => {}
         .Console => {
             let names = [n.clone() for n in c.names.values_view()]
-            if face.con.write(mut pad, c.g, names) is .Some(l) {
+            if face.con.write(mut pad, c.g, names) is .Some(told) {
+                let l = core.typed_there(told, core.realm_of(c.g.p.body.p.x.floor().to_i32()) == 1)
                 if for_minds(l) { face.asked = l.clone() } else if for_skins(l) { face.con.answer(sh.skins.typed(mut c, l)) } else if l.len() > 0 { if sh.own(c.g, l) is .Some(r) { face.con.answer(r) } else if sh.perform(mut c.g, l) is .Some(r) { face.con.answer(r) } else { let _ = c.ask(l) } }
                 if l.len() == 0 || l.starts_with("say ") || l.starts_with("sign ") || l.starts_with("@") || l.starts_with("make ") || l.starts_with("/make ") { face.screen = .Play }
             }
@@ -1461,7 +1491,7 @@ fn shoot(mut hall: Hall, mut line: Line, mut c: core.Client, mut sh: Shell, mut 
         line.take(mut c, mut hall)
         let near = core.near_ring(cam.radius, core.realm_of(c.g.p.body.p.x.floor().to_i32()))
         let made = c.stream(near, 64)
-        if c.settled(near) { gpu.land.tidy(c.g.w.seed, c.g.w.epoch, c.g.p.body.p, cam.radius); gpu.look_far(mut c, mut desk, crew, near, 64) }
+        if c.settled(near) { gpu.land.tidy(c.g.w.seed, c.g.w.epoch, c.g.p.body.p, cam.radius, (0, 0)); gpu.look_far(mut c, mut desk, crew, near, 64) }
         if cam.far > 0 { gpu.stir(if c.local { hall.s.g.w.take_stirred() } else { c.g.w.take_stirred() }); gpu.roam(c, mut desk, crew, hall.s, cam.far * 16, 64, i.to_f32() / 60.0) }
         if made == 0 && c.settled(near) && gpu.land.full() && gpu.vast.full() { calm += 1 } else { calm = 0 }
         if c.ended.len() > 0 { std.sys.Stdio.eprintln(c.ended); return 1 }

@@ -73,6 +73,8 @@ pub struct Client {
     pub hums: Vec<(i32, i32, i32)> = []
     tag: u32 = 0
     steps: Vec<Step>
+    /// Where each of those ended. See flown.blood.
+    path: Vec<Trod> = []
     /// Chunks asked for, by when. One whose answer came stays here until it is built.
     pub asked: Map<u64, f32>
     /// Chunks whose changes are all here, and far ones asked about for that. The server keeps the same
@@ -110,6 +112,8 @@ pub struct Client {
     pub told: f32 = 0.0
     /// The largest correction since someone last reset this. Good prediction keeps it near nothing.
     pub jolt: f32 = 0.0
+    /// How often the server had it differently by more than half a block: that is felt as being pulled back.
+    pub pulls: u32 = 0
     wake: Wake = Wake {}
     /// See assets.blood.
     pub trunk: Trunk = Trunk {}
@@ -121,6 +125,13 @@ pub struct Client {
     /// Seconds since setting off somewhere far, or below zero when not travelling. See gate_wire.blood.
     pub trip_t: f32 = -1.0
     pub trip_to: str = ""
+    /// Seconds after which the screen lifts whatever is still missing.
+    trip_most: f32 = 25.0
+    /// Chunks each way that must be drawn before it does.
+    pub trip_ring: i32 = 2
+    /// Came somewhere else at one stroke since the game last looked, through a gate or by a leap: how many seconds the view
+    /// may be covered if the ground there isn't drawn yet. Otherwise 0.
+    pub came_out: f32 = 0.0
     /// Whether the land around the player is on the screen, not only in memory.
     pub seen_land: bool = true
     /// The far side of a gate nearby, whose land is held as well, and for how much longer. See crossing.blood.
@@ -174,6 +185,10 @@ pub fn Client.step(mut c: Client, controls: Input) {
     input.side = lever(input.side)
     c.seq += 1
     let s = Step { seq: c.seq, input, yaw: c.g.p.yaw, pitch: c.g.p.pitch, held: c.g.p.held.to_u8(), seen: c.aimed_at(), turns: c.g.p.turns, smooth: c.g.portals.smooth }
+    // What a flier says of this step goes with it, once it is known.
+    let told = c.g.p.steers_alone(c.g.p.flying != (input.lift && c.g.may_fly()))
+    if told { s.flown = .Some(c.flown()) }
+    let sent = c.out.len()
     put_step(mut c.out, s)
     let base = c.base()
     let rode = c.g.p.perch.on
@@ -185,13 +200,16 @@ pub fn Client.step(mut c: Client, controls: Input) {
     let gone = c.g.p.passes
     let was = c.g.p.body.p
     c.predict(s)
+    if told { s.flown = .Some(c.flown()); let b: Vec<u8> = []; put_step(mut b, s); for k in 0..b.len() { c.out[sent + k] = b[k] } }
+    c.path.push(Trod { seq: s.seq, told: if told { .Some(c.stand()) } else { .None }, passes: c.g.p.passes })
     c.act_early(s, dodge)
-    if c.g.p.passes != gone { c.before = c.g.p.sill; c.slip = V3 {}; c.beyond = .Some(was); c.beyond_t = LINGER; if !c.g.land_here(c.g.p.body.p, 1) { c.trip_to = ""; c.set_off() } }
+    if c.g.p.passes != gone { c.came_out = GROUND_MOST; c.before = c.g.p.sill; c.slip = V3 {}; c.beyond = .Some(was); c.beyond_t = LINGER; if !c.g.land_here(c.g.p.body.p, 1) { c.trip_to = ""; c.set_off() } }
     if c.g.p.perch.on != rode { c.before = c.before.add(base).sub(c.base()) }
     c.guess_hands(s)
     if c.driven() is .Some(i) { if c.g.fleet.craft_of(i).drive is .Skiff | .Cart && c.g.fleet.list[i].train == 0 { c.g.p.yaw += c.g.fleet.list[i].m.yaw - c.wake.yaw } }
     c.steps.push(s)
-    if c.steps.len() > 240 { let _ = c.steps.remove(0) ?? s }
+    if c.steps.len() > 240 { let _ = c.steps.remove(0) ?? s; }
+    if c.path.len() > 241 { let _ = c.path.drop_front(1) }
 }
 
 /// In place of a step while the world stands still: what was asked still goes out.
@@ -238,15 +256,18 @@ pub fn Client.seek(mut c: Client, radius: i32, most: u32) {
     if !c.joined || (c.looking && !c.porch_known) { return }
     let open: u32 = 0
     for k in 0..c.asked.len() { if (c.clock - c.asked.values_view()[k]).abs() < 5.0 { open += 1 } }
-    c.seek_at(c.g.p.body.p, radius, most, mut open)
-    if c.beyond is .Some(p) { c.seek_at(p, if radius < BEYOND_RING { radius } else { BEYOND_RING }, most, mut open) }
+    c.seek_at(c.g.p.body.p, c.lead(), radius, most, mut open)
+    if c.beyond is .Some(p) { c.seek_at(p, (0, 0), if radius < BEYOND_RING { radius } else { BEYOND_RING }, most, mut open) }
 }
 
-fn Client.seek_at(mut c: Client, p: V3, radius: i32, most: u32, mut open: u32) {
+fn Client.seek_at(mut c: Client, p: V3, lead: (i32, i32), radius: i32, most: u32, mut open: u32) {
     let h = heading_of(p, c.g.p.body.v)
     let list: Vec<(i32, i32, i32)> = []
-    for dz in -radius..=radius { for dx in -radius..=radius {
-        if dx * dx + dz * dz > radius * radius + 2 { continue }
+    let most_d = radius * radius + 2
+    let (lx, lz) = lead
+    let (rx, rz) = (radius + lx.abs(), radius + lz.abs())
+    for dz in -rz..=rz { for dx in -rx..=rx {
+        if dx * dx + dz * dz > most_d && (dx - lx) * (dx - lx) + (dz - lz) * (dz - lz) > most_d { continue }
         let x = h.cx + dx
         let z = h.cz + dz
         if c.g.w.has(x, z) || h.left(x, z) { continue }
@@ -477,7 +498,7 @@ fn Client.take_me(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
     let rode = c.g.p.perch
     let drove = if c.driven() is .Some(i) { c.g.fleet.list[i].m } else { Motion {} }
     let health = c.g.p.health
-    c.g.p.body.put(get_v(mut r)?)
+    get_place(mut r, mut c.g.p.body)?
     let v = get_v(mut r)?
     let k = r.u8()?
     // A wild speed would take the replay below a very long time. Only creative fliers are ever faster than 200.
@@ -517,10 +538,9 @@ fn Client.take_me(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
     // Replay whatever the server hasn't seen yet on top of its answer.
     c.settle_guesses(ack, acts)
     c.steps.retain { s => s.seq > ack }
-    let todo = c.steps.clone()
     // Going through a gate again in a replay isn't going through again.
     let passes = c.g.p.passes
-    for s in todo { c.predict(s) }
+    c.walk_again(ack)
     c.g.p.passes = passes
     c.settle_ride(was, rode, drove)
     c.noticed_leap(was.sub(c.g.p.body.p).len())

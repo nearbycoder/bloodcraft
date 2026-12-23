@@ -22,14 +22,108 @@ fn map_case1() needs { std.sys.Fs } {
     }
 }
 
+/// How far apart two pictures of a chunk are, on average, of 255.
+fn tint_gap(a: Tiles, b: Tiles, cx: i32, cz: i32) -> f32 {
+    let mean: [f32; 3] = [0.0; 3]
+    for z in 0..16u64 { for x in 0..16u64 {
+        let (p, q) = (drawn_at(a, cx, cz, x, z), drawn_at(b, cx, cz, x, z))
+        mean[0] += p.0.to_f32() - q.0.to_f32()
+        mean[1] += p.1.to_f32() - q.1.to_f32()
+        mean[2] += p.2.to_f32() - q.2.to_f32()
+    } }
+    (mean[0].abs() + mean[1].abs() + mean[2].abs()) / 768.0
+}
+
+test "the map before the land is there looks much like the map after, and knows it from it" { provide { std.sys.Host } { map_case2() } }
+fn map_case2() needs { std.sys.Fs } {
+    let r = core.Registry.standard()
+    let tones = tones_of(r)
+    let far = core.realm_x(1) >> 8
+    for (px, pz, den) in [(0i32, 0i32, false), (-3, 4, false), (9, -7, false), (far + 1, 2, true)] {
+        let q = core.make_plate(7, px * 256, pz * 256, r, [], den)
+        let (a, b) = (Tiles.new(), Tiles.new())
+        let off: f32 = 0.0
+        for k in 0..16i32 {
+            let (cx, cz) = (px * 16 + (k & 3) * 5, pz * 16 + (k >> 2) * 5)
+            assert a.drawn(cx, cz) == .Some(0)
+            a.rough(q, tones, cx, cz)
+            assert a.drawn(cx, cz) == .Some(1)
+            b.sketch(core.generate_with(7, cx, cz, r), 127, tones, 7, cx, cz)
+            assert b.drawn(cx, cz) == .Some(2)
+            off += tint_gap(a, b, cx, cz) / 16.0
+            // The same pixels, drawn over, count as the real thing.
+            a.sketch(core.generate_with(7, cx, cz, r), 127, tones, 7, cx, cz)
+            assert a.drawn(cx, cz) == .Some(2) && tint_gap(a, b, cx, cz) == 0.0
+        }
+        // Below, much hangs in the way that only the real thing shows.
+        assert off < (if den { 30.0 } else { 15.0 })
+    }
+}
+
+test "the map is drawn from the player outward, and rests when there is nothing to do" {
+    let s = Sweep.new()
+    let list: Map<u64, u32> = Map.new()
+    for z in -20..=20i32 { for x in -20..=20i32 { list.insert(core.chunk_key(100 + x, z), 0) } }
+    s.stand(100, 0)
+    let last: i32 = 0
+    for _k in 0..700u32 {
+        let .Some(k) = s.next(list) else { assert false; return }
+        let (x, z) = core.key_chunk(k)
+        let d = (x - 100) * (x - 100) + z * z
+        assert d >= last
+        last = d
+        let _ = list.remove(k)
+        s.did = true
+    }
+    // Something new right here goes first.
+    list.insert(core.chunk_key(101, 0), 0)
+    s.hear(core.chunk_key(101, 0))
+    assert s.next(list) == .Some(core.chunk_key(101, 0))
+    // Nothing comes of any of them: two rounds, then silence until there is news.
+    let asked: u32 = 0
+    while !s.rest && asked < 100000 { let _ = s.next(list); asked += 1 }
+    assert s.rest && s.next(list).is_none()
+    s.hear(core.chunk_key(100, 3))
+    assert s.next(list).is_some()
+}
+
 test "what a flier passes is noted once, and nothing at a walk" {
     let t = Trail.new()
     for i in 0..40i32 { t.note(i, 0, 12, 12) }
     assert t.todo.len() == 0
+    // Nothing but what they were near is ever drawn from what is only known of the land.
+    assert t.bare.len() == 441 + 39 * 25
+    for k in t.bare.keys() { let (x, z) = core.key_chunk(k); assert z.abs() <= 12 && x >= -12 && x <= 51 }
     for i in 40..60i32 { t.note(i, 0, 12, 5) }
     // A disc of 441 chunks, and 25 more for each chunk flown.
     let n = t.todo.len()
     assert n == 441 + 19 * 25
     t.note(8000000, 0, 12, 5)
     assert t.todo.len() == n + 441
+}
+
+test "only what changed on the map goes to the graphics card" { provide { std.sys.Host } { map_case3() } }
+fn map_case3() needs { std.sys.Fs } {
+    let t = Tiles.new()
+    let i = t.get(tile_key(SURFACE, 0, 0), true) ?? 99
+    // A new tile goes whole, and nothing more comes to that.
+    t.spoil(i, 16, 16, 16, 16)
+    assert t.list[i].boxes.len() == 1
+    t.list[i].boxes.clear()
+    let want: Map<u32, u32> = Map.new()
+    for k in 0..40u32 {
+        let h = core.hash3(k, 3, 1, 4)
+        let (x, z) = ((h & 7).to_i32() * 16, ((h >> 3) & 7).to_i32() * 16)
+        t.spoil(i, x, z, 16, 16)
+        want.insert(h & 63, 0)
+        assert t.list[i].boxes.len() <= BOXES
+        for q in want.keys() { let (qx, qz) = ((q & 7).to_i32() * 16, (q >> 3).to_i32() * 16); assert t.list[i].boxes.any({ b => b[0] <= qx && b[1] <= qz && b[2] >= qx + 16 && b[3] >= qz + 16 }) }
+    }
+    // Two chunks at opposite corners are not the whole tile.
+    t.list[i].boxes.clear()
+    t.spoil(i, 0, 0, 16, 16)
+    t.spoil(i, 112, 112, 16, 16)
+    let sum: i32 = 0
+    for b in t.list[i].boxes { sum += room_of(b) }
+    assert sum == 512
 }

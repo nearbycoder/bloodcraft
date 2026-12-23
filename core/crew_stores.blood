@@ -15,7 +15,8 @@ pub linear struct Larder { list: Vec<Loaf>, keeps: u64 }
 
 /// A chore that waits. The smallest rank goes first.
 struct Waiting { rank: i32, chore: Chore }
-pub struct Board { list: Vec<Waiting> = [] }
+/// `bin` holds meshes already on the screen: giving their memory back takes a while, and is nothing the main thread should do.
+pub struct Board { list: Vec<Waiting> = [], bin: Vec<Made> = [] }
 
 pub linear struct Stores { board: std.sync.Shared<std.sync.Mutex<Board>>, larder: std.sync.Shared<std.sync.Mutex<Larder>> }
 
@@ -120,21 +121,21 @@ fn Larder.bare(mut l: Larder) -> Vec<Loaf> { std.mem.replace(mut l.list, Vec.new
 
 /// Adds what a frame thought of to the larder and the board. A worker may have been stopped by the system
 /// just while holding a lock, and a frame can't wait for that: then what is left is tried in the next one.
-/// Answers how many chores went up.
-fn Stores.post(s: Stores, mut loaves: Vec<(u64, Vec<u32>)>, mut list: Vec<Waiting>) -> u64 {
+/// Answers how many workers to call.
+fn Stores.post(s: Stores, mut loaves: Vec<(u64, Vec<u32>)>, mut list: Vec<Waiting>, mut spent: Vec<Made>) -> u64 {
     while loaves.len() > 0 {
         let (stamp, cells) = loaves.pop() ?? (0, [])
         let f = Loaf.of(stamp, move cells)
         let old = s.larder.with_mutex({ mut l => l.put(move f) })
         std.Vec.drain_with(move old, { move f => f.toss() })
     }
-    let n = list.len()
+    let n = if list.len() == 0 && spent.len() > 0 { 1 } else { list.len() }
     if n == 0 { return 0 }
-    if s.board.try_with_mutex({ mut b => b.list.append_move(std.mem.take(mut list)) }) is .Some(_) { n } else { 0 }
+    if s.board.try_with_mutex({ mut b => b.list.append_move(std.mem.take(mut list)); b.bin.append_move(std.mem.take(mut spent)) }) is .Some(_) { n } else { 0 }
 }
 
-/// The chore most wanted now, if any is left.
-pub fn Stores.pick(s: Stores) -> Option<Chore> { s.board.with_mutex({ mut b => b.best() }) }
+/// The chore most wanted now, if any is left, and what is to be thrown away, which is best done after this.
+pub fn Stores.pick(s: Stores) -> (Option<Chore>, Vec<Made>) { s.board.with_mutex({ mut b => (b.best(), std.mem.take(mut b.bin)) }) }
 
 fn Board.best(mut b: Board) -> Option<Chore> {
     if b.list.len() == 0 { return .None }

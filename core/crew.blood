@@ -45,6 +45,10 @@ pub struct Made {
     pub mesh: Mesh
     /// Light in a near chunk's cells, for whatever moves there. See lightvol.blood.
     pub light: Vec<u16> = []
+    /// From this layer up it is open sky.
+    pub tall: i32 = CH
+    /// Whether there may be anything for `rigs_in` to find.
+    pub rigs: bool = true
     /// For ground and a sketch, how high its blocks go; for ground, its mark.
     pub top: i32 = 0
     stamp: u64 = 0
@@ -71,7 +75,7 @@ pub fn Crew.new(calls: std.sync.Channel<u8>, rush: std.sync.Channel<Chore>, move
 
 /// Puts up what a frame thought of, and calls as many workers.
 fn Desk.post(mut d: Desk, w: Crew) {
-    let n = w.stores.post(mut d.loaves, mut d.posts)
+    let n = w.stores.post(mut d.loaves, mut d.posts, mut d.spent)
     for _i in 0..n { let _ = w.calls.send(1) }
 }
 
@@ -98,7 +102,9 @@ pub fn toil(calls: std.sync.Channel<u8>, made: std.sync.Sink<Made>, book: std.sy
     loop {
         let _ = calls.recv() catch { std.sync.ChannelClosed { .. } => break }
         // What was called out may have been taken off the board since.
-        if stores.pick() is .Some(c) { carry_out(move c, made, book, stores, mut mine, mut s) }
+        let (next, old) = stores.pick()
+        let _ = move old
+        if next is .Some(c) { carry_out(move c, made, book, stores, mut mine, mut s) }
     }
     stores.close()
 }
@@ -132,7 +138,7 @@ pub fn Stores.make(q: Stores, move c: Chore, r: Registry, mut s: Scratch) -> Mad
     if c.work is .Mesh && c.tall > 0 {
         let t = std.perf.now_ns()
         let m = Made { work: .Mesh, cx: c.cx, cz: c.cz, cells: [], mesh: Mesh { solid: [], liquid: [] }, era: c.era }
-        if q.mesh(c, r, mut s) is .Some(mesh) { m.mesh = move mesh; m.light = s.light(c.tall, r) } else { m.lost = true }
+        if q.mesh(c, r, mut s) is .Some(mesh) { m.mesh = move mesh; m.light = s.light(c.tall, r); m.tall = c.tall; m.rigs = s.has_rigs(r) } else { m.lost = true }
         m.took = std.perf.now_ns() - t
         return m
     }
@@ -156,10 +162,11 @@ pub fn do_chore(move c: Chore, r: Registry, mut s: Scratch) -> Made {
     let m = Made { work: c.work, cx: c.cx, cz: c.cz, cells: [], mesh: Mesh { solid: [], liquid: [] }, step: c.step, era: c.era }
     match c.work {
         .Ground => { m.cells = generate_with(c.seed, c.cx, c.cz, r) }
-        .Mesh => { m.mesh = mesh_nine(c.nine, r, mut s); m.light = s.light(c.nine.tall, r) }
+        .Mesh => { m.mesh = mesh_nine(c.nine, r, mut s); m.light = s.light(c.nine.tall, r); m.tall = c.nine.tall; m.rigs = s.has_rigs(r) }
         .Tract if c.step & IS_RELIC != 0 => { let all = c.changes.clone(); all.sort(); m.tract = make_relics(c.seed, c.cx, c.cz, r, all) }
-        .Tract if c.step >= IN_DEN => { m.tract = make_den_tract(c.seed, c.cx, c.cz, c.step & 255, c.step & IS_ROOF != 0) }
-        .Tract => { let all = c.changes.clone(); all.sort(); m.tract = make_tract(c.seed, c.cx, c.cz, c.step, r, all) }
+        .Tract if c.step & FOR_MAP != 0 => { let all = c.changes.clone(); all.sort(); m.tract = make_plate(c.seed, c.cx, c.cz, r, all, c.step & IN_DEN != 0) }
+        .Tract if c.step & IN_DEN != 0 => { m.tract = make_den_tract(c.seed, c.cx, c.cz, c.step & 255, c.step & IS_ROOF != 0) }
+        .Tract => { let all = c.changes.clone(); all.sort(); m.tract = make_tract(c.seed, c.cx, c.cz, c.step & 255, r, all) }
         .Sketch => {
             m.cells = generate_with(c.seed, c.cx, c.cz, r)
             for e in c.changes { m.cells[e >> 32] = (e & 0xffffffff).to_u32() }
@@ -204,6 +211,8 @@ pub struct Desk {
     pz: i32 = 0
     /// Meshes ready for the screen.
     pub fresh: Vec<Made>
+    /// What the screen has no more use for.
+    pub spent: Vec<Made> = []
     /// Tracts ready for it.
     pub tracts: Vec<Made> = []
     pub tract_ns: u64 = 0
@@ -219,9 +228,13 @@ pub struct Desk {
     /// Land for the map alone: how many chunks of it are being made, and those that came in.
     pub sketching: u32 = 0
     pub sketches: Vec<Made> = []
+    /// The same for what it shows before that. See plate.blood.
+    pub charting: u32 = 0
+    pub charts: Vec<Made> = []
 }
 
-@derive(Copy) struct Order { sides: u8, client: u32, server: u32 }
+/// `theirs`: made by the server's registry, which can be ahead of the client's.
+@derive(Copy) struct Order { sides: u8, client: u32, server: u32, theirs: bool = false }
 @derive(Copy) struct Near { d: i32, i: u32 }
 
 pub fn Desk.new(hands: u64) -> Desk { Desk { hands, ground: Map.new(), meshing: Map.new(), fresh: [] } }
@@ -250,6 +263,8 @@ pub fn Desk.renew(mut d: Desk) {
     d.tracts.clear()
     d.sketches.clear()
     d.sketching = 0
+    d.charts.clear()
+    d.charting = 0
     d.mail.clear()
     for k in 0..3u64 { d.seen[k] = 0xffffffff }
 }
@@ -276,10 +291,10 @@ fn Desk.publish(mut d: Desk, w: Crew, k: u64, g: Game) {
 fn Desk.order(mut d: Desk, w: Crew, g: Game, k: u64, side: u8, cx: i32, cz: i32, rank: i32, o: Order) {
     let key = chunk_key(cx, cz)
     if d.ground.lookup(key) is .Some(had) {
-        d.ground.insert(key, Order { sides: had.sides | side, client: if side == FOR_CLIENT { o.client } else { had.client }, server: if side == FOR_SERVER { o.server } else { had.server } })
+        d.ground.insert(key, Order { sides: had.sides | side, client: if side == FOR_CLIENT { o.client } else { had.client }, server: if side == FOR_SERVER { o.server } else { had.server }, theirs: had.theirs })
         return
     }
-    d.ground.insert(key, Order { sides: side, ..o })
+    d.ground.insert(key, Order { sides: side, theirs: side == FOR_SERVER, ..o })
     d.stamp += 1
     d.give(rank, Chore { work: .Ground, cx, cz, seed: g.w.seed, shelf: k, lore: d.lore[k], era: d.era, nine: Nine { cells: [] }, stamp: d.stamp, fixed: side == FOR_SERVER })
 }
@@ -387,6 +402,7 @@ fn Desk.take(mut d: Desk, w: Crew, mut c: Client, mut s: Server, until: u64) {
 }
 
 fn Desk.keep_mesh(mut d: Desk, move m: Made, mut c: Client) {
+    if m.work is .Tract && m.step & FOR_MAP != 0 { if d.charting > 0 { d.charting -= 1 }; d.charts.push(move m); return }
     if m.work is .Tract { d.tract_ns += m.took; d.tracts.push(move m); return }
     if m.work is .Sketch { if d.sketching > 0 { d.sketching -= 1 }; d.sketches.push(move m); return }
     if m.work is .Far { d.far_ns += m.took; d.fars += 1; d.fresh.push(move m); return }
@@ -410,9 +426,12 @@ fn Desk.place(mut d: Desk, move m: Made, mut c: Client, mut s: Server) {
     let key = chunk_key(m.cx, m.cz)
     let o = d.ground.remove(key) ?? Order { sides: 0, client: 0, server: 0 }
     if o.sides & FOR_CLIENT != 0 {
-        if o.client == c.g.w.epoch && !c.g.w.has(m.cx, m.cz) { let _ = c.g.w.settle(m.cx, m.cz, m.cells, m.top, m.stamp) }
-        // Ground from before the terrain changed is asked for again.
-        let _ = c.asked.remove(key)
+        // There may be blocks in it that the client is only about to be told of. Then it has its own made, by what it knows.
+        if o.client == c.g.w.epoch && o.theirs && !same_ground(c.g, s.g) { c.ripe.push((m.cx, m.cz)) } else {
+            if o.client == c.g.w.epoch && !c.g.w.has(m.cx, m.cz) { let _ = c.g.w.settle(m.cx, m.cz, m.cells, m.top, m.stamp) }
+            // Ground from before the terrain changed is asked for again.
+            let _ = c.asked.remove(key)
+        }
     }
     if o.sides & FOR_SERVER != 0 && o.server == s.g.w.epoch && !s.g.w.has(m.cx, m.cz) { let _ = s.g.w.settle(m.cx, m.cz, m.cells, m.top, m.stamp) }
 }
@@ -424,7 +443,9 @@ fn Desk.hand_out_meshes(mut d: Desk, w: Crew, mut c: Client, radius: i32, until:
     let px = at.x.floor().to_i32() >> 4
     let pz = at.z.floor().to_i32() >> 4
     let h = c.heading()
+    let lead = c.lead()
     let hold: Vec<Waiting> = []
+    let none: Vec<Made> = []
     let hurry: u64 = 0
     for i in 0..c.g.w.slots.len() {
         let q = c.g.w.slots[i]
@@ -442,14 +463,14 @@ fn Desk.hand_out_meshes(mut d: Desk, w: Crew, mut c: Client, radius: i32, until:
         let q = c.g.w.slots[i]
         let key = chunk_key(q.cx, q.cz)
         if d.meshing.contains(key) { continue }
-        if !q.urgent && !(if c.beyond is .Some(b) { if far(b, q.cx, q.cz) < far(at, q.cx, q.cz) { c.g.w.ringed(q.cx, q.cz, fi(b.x) >> 4, fi(b.z) >> 4, if radius < BEYOND_RING { radius } else { BEYOND_RING }) } else { c.g.w.ringed(q.cx, q.cz, px, pz, radius) } } else { c.g.w.ringed(q.cx, q.cz, px, pz, radius) }) { continue }
+        if !q.urgent && !(if c.beyond is .Some(b) { if far(b, q.cx, q.cz) < far(at, q.cx, q.cz) { c.g.w.ringed(q.cx, q.cz, fi(b.x) >> 4, fi(b.z) >> 4, (0, 0), if radius < BEYOND_RING { radius } else { BEYOND_RING }) } else { c.g.w.ringed(q.cx, q.cz, px, pz, lead, radius) } } else { c.g.w.ringed(q.cx, q.cz, px, pz, lead, radius) }) { continue }
         let job = Chore { work: .Mesh, cx: q.cx, cz: q.cz, shelf: d.shelf, lore: d.lore[d.shelf], era: d.era, nine: Nine { cells: [] } }
         d.parts_of(w, mut c.g.w, mut job)
         d.meshing.insert(key, if q.urgent { 1 } else { 0 })
         if q.urgent { d.urgent += 1 }
         c.g.w.slots[i].dirty = false
         c.g.w.slots[i].urgent = false
-        if q.urgent { let _ = w.stores.post(mut d.loaves, mut hold); let _ = w.rush.send(move job) } else { d.give(n.d, move job) }
+        if q.urgent { let _ = w.stores.post(mut d.loaves, mut hold, mut none); let _ = w.rush.send(move job) } else { d.give(n.d, move job) }
         if !q.urgent && std.perf.now_ns() > until { return }
     }
 }
@@ -479,12 +500,13 @@ fn Desk.parts_of(mut d: Desk, w: Crew, mut g: World, mut job: Chore) {
 
 /// Whether a chunk's neighbours are here. The diagonal ones only have to be if they are on their way,
 /// so that a chunk is meshed once and not again for each that arrives.
-fn World.ringed(w: World, cx: i32, cz: i32, px: i32, pz: i32, radius: i32) -> bool {
+fn World.ringed(w: World, cx: i32, cz: i32, px: i32, pz: i32, lead: (i32, i32), radius: i32) -> bool {
     for dz in -1..=1i32 { for dx in -1..=1i32 {
         if w.has(cx + dx, cz + dz) { continue }
         let x = cx + dx - px
         let z = cz + dz - pz
-        if dx == 0 || dz == 0 || x * x + z * z <= radius * radius + 2 { return false }
+        let (ax, az) = (x - lead.0, z - lead.1)
+        if dx == 0 || dz == 0 || x * x + z * z <= radius * radius + 2 || ax * ax + az * az <= radius * radius + 2 { return false }
     } }
     true
 }
@@ -526,6 +548,13 @@ pub fn Desk.send_tract(mut d: Desk, w: Crew, c: Client, s: Server, x0: i32, z0: 
     let n = job.changes.len()
     if soon { let _ = w.rush.send(move job) } else { d.give(job.rank(c.heading(), c.beyond), move job) }
     n
+}
+
+/// Has a plate made for the map.
+pub fn Desk.send_plate(mut d: Desk, w: Crew, c: Client, s: Server, x0: i32, z0: i32, rank: i32) {
+    d.publish(w, d.shelf, c.g)
+    d.charting += 1
+    d.give(rank, Chore { shelf: d.shelf, lore: d.lore[d.shelf], era: d.era, fixed: true, ..c.tract_chore(s, x0, z0, TRACT_FINE + FOR_MAP + (if realm_of(x0) == 1 { IN_DEN } else { 0 })) })
 }
 
 /// Hands out one far chunk.

@@ -1,0 +1,57 @@
+namespace game
+
+/// A tile whose every pixel is one color.
+fn Tiles.dip(mut t: Tiles, key: u64, c: u8) needs { std.sys.Fs } {
+    t.frame += 1
+    let .Some(i) = t.get(key, true) else { assert false; return }
+    for k in 0..(SIDE * SIDE).to_u64() { t.list[i].px[k * 4] = c; t.list[i].px[k * 4 + 1] = c; t.list[i].px[k * 4 + 2] = c; t.list[i].px[k * 4 + 3] = 255 }
+    t.spoil(i, 0, 0, SIDE, SIDE)
+}
+
+/// What the first pixel of a tile shows, once it has been read from the disk.
+fn Tiles.peek(mut t: Tiles, key: u64) -> Option<u8> needs { std.sys.Fs } {
+    t.reads = 3
+    t.frame += 1
+    let i = t.get(key, false)?
+    if t.list[i].px[3] == 0 { .None } else { .Some(t.list[i].px[0]) }
+}
+
+test "an older map moves its underworld over once, and fills in the view of half the world" { provide { std.sys.Host } { map_moves() } }
+fn map_moves() needs { std.sys.Fs } {
+    let root = ".build/map-moves"
+    let _ = try { std.sys.Fs.remove_tree(root)?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+    // As a version before the wide world left it: a tile above, one of the caves, two below and their far ones, and no mark.
+    let t = Tiles.new()
+    t.open(root, "w")
+    let old = [(SURFACE, 3i32, -2i32, 40u8), (CAVES, 3, -2, 50), (SURFACE, 256, 1, 60), (SURFACE, 128, 0, 70), (FAR, 0, -1, 80)]
+    for (layer, x, z, c) in old { t.dip(tile_key(layer, x, z), c); let .Some(i) = t.at.lookup(tile_key(layer, x, z)) else { assert false; return }; for q in 0..4u64 { t.fold(i, q) }; t.write(i) }
+    assert (try std.sys.Fs.remove("$root/w/wide")) is .Ok(_)
+    for _again in 0..2u32 {
+        let n = Tiles.new()
+        n.open(root, "w")
+        assert n.peek(tile_key(SURFACE, 3, -2)) == .Some(40) && n.peek(tile_key(CAVES, 3, -2)) == .Some(50) && n.peek(tile_key(FAR, 0, -1)) == .Some(80)
+        assert n.peek(tile_key(SURFACE, 256 + 960, 1)) == .Some(60) && n.peek(tile_key(SURFACE, 128 + 960, 0)) == .Some(70)
+        assert n.peek(tile_key(SURFACE, 256, 1)) is .None && n.peek(tile_key(SURFACE, 128, 0)) is .None
+        for _i in 0..20u32 { n.reads = 3; n.frame += 1; n.tidy(0.0) }
+        n.save_all()
+        n.reads = 3
+        // The far tile right north of the middle lies in the last row of the widest one there.
+        let .Some(i) = n.get(tile_key(WIDEST, 0, -1), false) else { assert false; return }
+        let o: u64 = 112 * 128 * 4
+        assert n.list[i].px[o] == 80 && n.list[i].px[o + 3] == 255 && n.list[i].px[3] == 0
+    }
+    let _ = try { std.sys.Fs.remove_tree(root)?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+}
+
+test "a long journey never pushes the view from afar off the map" { provide { std.sys.Host } { map_forgets() } }
+fn map_forgets() needs { std.sys.Fs } {
+    let t = Tiles.new()
+    for i in 0..600i32 { t.stamp += 1; t.disk.insert(tile_key(FAR, i, 0), t.stamp) }
+    for i in 0..9000i32 { t.stamp += 1; t.disk.insert(tile_key(SURFACE, i, 0), t.stamp) }
+    while t.drop_oldest() {}
+    assert t.disk.len() == KEPT + 600
+    assert t.disk.contains(tile_key(FAR, 0, 0)) && t.disk.contains(tile_key(SURFACE, 8999, 0)) && !t.disk.contains(tile_key(SURFACE, 0, 0))
+    for i in 0..5000i32 { t.stamp += 1; t.disk.insert(tile_key(WIDEST, i, 0), t.stamp) }
+    while t.drop_oldest() {}
+    assert t.disk.len() == KEPT + KEPT_FAR && !t.disk.contains(tile_key(FAR, 0, 0))
+}

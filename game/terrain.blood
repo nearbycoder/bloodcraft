@@ -60,6 +60,9 @@ pub struct Terrain {
     /// The chunk everything is counted from, and the section the camera is in.
     px: i32 = 0
     pz: i32 = 0
+    /// How many chunks ahead land is wanted as well, for somebody fast. See `lead_of`.
+    lx: i32 = 0
+    lz: i32 = 0
     ex: i32 = 0
     ey: i32 = -1000
     ez: i32 = 0
@@ -201,14 +204,21 @@ pub fn Gpu.renew(mut u: Gpu, mut d: core.Desk) needs { Gl } {
 }
 
 /// Drops patches that are out of range. Call once a frame, before `look`.
-pub fn Terrain.tidy(mut t: Terrain, seed: u32, epoch: u32, eye: core.V3, radius: i32) needs { Gl } {
+pub fn Terrain.tidy(mut t: Terrain, seed: u32, epoch: u32, eye: core.V3, radius: i32, lead: (i32, i32)) needs { Gl } {
     if t.seed is .Some(was) { if was != seed { t.clear() } }
     t.seed = .Some(seed)
     if epoch != t.epoch { t.epoch = epoch; t.hungry = true; for k in 0..t.patches.len() { t.patches[k].old = true } }
     let far = if radius > FARTHEST { FARTHEST } else { radius }
     let px = eye.x.floor().to_i32() >> 4
     let pz = eye.z.floor().to_i32() >> 4
-    if far + 2 == t.reach && px == t.px && pz == t.pz { return }
+    // A chunk's home in the grid is another's 128 farther on, so the two circles together stay within that.
+    let most = GRID / 2 - 1 - far - 2
+    let (lx, lz) = lead
+    if lx.abs() > most { lx = if lx > 0 { most } else { -most } }
+    if lz.abs() > most { lz = if lz > 0 { most } else { -most } }
+    if far + 2 == t.reach && px == t.px && pz == t.pz && lx == t.lx && lz == t.lz { return }
+    t.lx = lx
+    t.lz = lz
     if far + 2 != t.reach {
         t.reach = far + 2
         t.around.clear()
@@ -221,7 +231,7 @@ pub fn Terrain.tidy(mut t: Terrain, seed: u32, epoch: u32, eye: core.V3, radius:
         k -= 1
         let x = t.patches[k].cx - px
         let z = t.patches[k].cz - pz
-        if x * x + z * z > t.reach * t.reach { t.remove(k); gone += 1 }
+        if !t.holds(x, z) { t.remove(k); gone += 1 }
         // A whole land left behind through a gate goes bit by bit.
         if gone > 600 { t.reach += 1; break }
     }
@@ -237,6 +247,9 @@ pub fn Terrain.changed(mut t: Terrain, cx: i32, cz: i32) {
 }
 
 /// Far chunks to make next, nearest first. Whole chunks, out to `near`, come from the world instead.
+/// Whether a chunk this far off is within reach, of here or of where one is headed.
+@inline fn Terrain.holds(t: Terrain, x: i32, z: i32) -> bool { x * x + z * z <= t.reach * t.reach || (x - t.lx) * (x - t.lx) + (z - t.lz) * (z - t.lz) <= t.reach * t.reach }
+
 fn Terrain.lacks(mut t: Terrain, near: i32, most: u64) -> Vec<Lack> {
     let out: Vec<Lack> = []
     if !t.hungry { return out }
@@ -260,6 +273,14 @@ fn Terrain.lacks(mut t: Terrain, near: i32, most: u64) -> Vec<Lack> {
         if t.asked.contains(core.chunk_key(x, z)) { continue }
         out.push(Lack { cx: x, cz: z, step })
     }
+    if realm == 0 && (t.lx != 0 || t.lz != 0) { for q in t.around {
+        if q.d > edge || out.len() >= most { break }
+        let (dx, dz) = (q.x + t.lx, q.z + t.lz)
+        let d = dx * dx + dz * dz
+        let (x, z) = (t.px + dx, t.pz + dz)
+        if d <= edge || core.realm_of(x * 16) != realm || t.find(x, z).is_some() || t.asked.contains(core.chunk_key(x, z)) { continue }
+        out.push(Lack { cx: x, cz: z, step: if core.step_for(d) == 1 { 2 } else { core.step_for(d) } })
+    } }
     if out.len() == 0 && t.asked.len() == 0 { t.hungry = false }
     out
 }
@@ -272,7 +293,7 @@ fn Terrain.show_far(mut t: Terrain, m: core.Made) needs { Gl } {
     let _ = t.asked.remove(core.chunk_key(m.cx, m.cz))
     let x = m.cx - t.px
     let z = m.cz - t.pz
-    if x * x + z * z > t.reach * t.reach { return }
+    if !t.holds(x, z) { return }
     if t.find(m.cx, m.cz) is .Some(k) { let near = core.NEAR_RING + 4; if t.patches[k].step == 1 && !t.patches[k].old && x * x + z * z <= near * near { return } }
     t.show(m.cx, m.cz, m.step, m.mesh)
 }
@@ -322,6 +343,14 @@ pub fn Terrain.look(mut t: Terrain, vp: [f32; 16], eye: core.V3) {
         let mask: u32 = 255
         if !all { mask = t.sight.mask(t.px + q.x - ex, t.pz + q.z - ez) }
         let m = v.sections(t.px + q.x, t.pz + q.z, mask)
+        if m != 0 { t.seen.push(Seen { i: k.to_u32(), mask: m }) }
+    }
+    // What was made ahead of somebody fast. The land beyond leaves room for it already, so it must be seen.
+    if t.lx == 0 && t.lz == 0 { return }
+    for k in 0..t.patches.len() {
+        let (x, z) = (t.patches[k].cx, t.patches[k].cz)
+        if (x - t.px) * (x - t.px) + (z - t.pz) * (z - t.pz) <= t.reach * t.reach { continue }
+        let m = v.sections(x, z, 255)
         if m != 0 { t.seen.push(Seen { i: k.to_u32(), mask: m }) }
     }
 }

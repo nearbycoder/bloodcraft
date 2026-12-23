@@ -50,6 +50,8 @@ struct Mind {
     ahead: Option<agents.Run> = .None
     ahead_for: str = ""
     ahead_t: f32 = 0.0
+    /// What a program that waited was told, until it is heard. If it gives up without a word, another does it.
+    again: Option<agents.Job> = .None
 }
 
 pub struct Minds {
@@ -62,6 +64,8 @@ pub struct Minds {
     /// Words for the player alone.
     pub tell: Vec<str> = []
     next: u32 = 0
+    /// Whether programs can be left waiting on this system. A test plays it both ways.
+    can_wait: bool = true
     /// Questions whose answer the player should read, and what to say before it.
     asked: Vec<(u32, str)> = []
     /// Orders the server may carry out without a mind, and what to do if it isn't sure.
@@ -88,7 +92,7 @@ const AHEAD_MANY: u64 = 2
 /// Words wait for blocks this long at most.
 const LATER_MOST: f32 = 40.0
 
-pub fn Minds.new(root: str, sock: str) -> Minds needs { std.sys.Fs } { Minds { root: agents.full_path(root), sock: sock.clone() } }
+pub fn Minds.new(root: str, sock: str) -> Minds needs { std.sys.Fs, agents.Procs } { Minds { root: agents.full_path(root), sock: sock.clone(), can_wait: agents.Procs.waits() != 0 } }
 
 fn one_line(t: str, most: u64) -> str {
     let s = t.replace("\n", " ").replace("\r", " ").replace("\t", " ").trim().clone()
@@ -263,6 +267,7 @@ fn same_start(j: agents.Job, c: agents.Conf) -> str { "${j.who} ${j.session} ${j
 /// Has the program of a companion started before there is anything to do, so that it only has to be told. This
 /// asks nothing of a model: whoever thinks is only ever asked by a request of the player.
 fn Minds.get_ready(mut m: Minds, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, agents.Procs } {
+    if !m.can_wait { return }
     let c = agents.Conf.load(m.root)
     let .Some(k) = c.pick(name) else { return }
     if !c.ahead || !c.list[k].waits() { return }
@@ -394,6 +399,7 @@ fn Minds.think(mut m: Minds, i: u64, place: str, about: str) needs { std.sys.Fs,
     if m.list[i].ahead_for == start { if std.mem.take(mut m.list[i].ahead) is .Some(r) { waiting = r.give(j); if waiting { m.list[i].run = .Some(r) } else { r.stop(); m.leaving.push(r) } } }
     // One started for something else, such as less thought, would go on with an older talk later.
     m.let_go(i)
+    m.list[i].again = if waiting { .Some(j.clone()) } else { .None }
     if !waiting { match agents.begin(j, m.program) { .Ok(r) => m.list[i].run = .Some(r), .Err(why) => { m.tell.push("$n can't start: $why"); let _ = m.send("companion $n finish failed"); return } } }
     m.list[i].ended = ""
     m.list[i].why = ""
@@ -448,6 +454,7 @@ pub fn Minds.step(mut m: Minds, crew: Vec<core.Fellow>, dt: f32) needs { std.sys
             let gone = r.gone
             let told = r.told > 0
             m.list[i].run = .Some(r)
+            if all.len() > 0 || told { m.list[i].again = .None }
             for e in all { if m.list[i].ended.len() == 0 { m.heed(i, e) } }
             // Somebody else may stop it, or its player may lose the right to it: then its body stops or goes.
             let n = m.list[i].real.clone()
@@ -458,6 +465,8 @@ pub fn Minds.step(mut m: Minds, crew: Vec<core.Fellow>, dt: f32) needs { std.sys
             if lost && !told { m.list[i].ended = "stopped"; m.list[i].why = if here.is_some() { "" } else { "$n is no longer here, so its work stops." }; m.stop_run(i) }
             if !gone { m.mood_line(i); continue }
             m.list[i].run = .None
+            // It was told just as it gave up, so nothing of it was done: too old a program, say. The ordinary way says what is wrong.
+            if std.mem.take(mut m.list[i].again) is .Some(j) { if m.list[i].ended.len() == 0 { if agents.begin(j, m.program) is .Ok(q) { m.list[i].run = .Some(q); continue } } }
             m.finish(i)
             // Most requests are followed by another.
             if m.list[i].queue.len() == 0 && m.list[i].name != HANDY && m.list[i].ended == "done" { let who = m.list[i].name.clone(); m.get_ready(who) }

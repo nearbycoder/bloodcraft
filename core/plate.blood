@@ -1,0 +1,86 @@
+/// The land from above for the map, 256 by 256 blocks of it, worked out from a tract (tract.blood) without
+/// making a chunk. game/map_rough.blood shows it until the land itself is there.
+///
+/// One word a block: what lies on top, how bright it is in 128ths (8 bits), and its biome (8 bits; 255 for none).
+namespace core
+
+pub const PLATE: i32 = 256
+/// Around it, so that slopes and crowns go on over its edge.
+const PLATE_ROW: u64 = 257
+
+/// How bright a block is that is as high as this, beside one to the north and one to the west. `Tiles.ink` in
+/// game/map_scan.blood says the same of real land; it spells both out, as a call costs it 3 in 100.
+@inline fn slope_light(h: i32, up: i32, left: i32) -> f32 {
+    let slope = clampf((h - up).to_f32() + (h - left).to_f32() * 0.7, -4.0, 4.0)
+    0.88 + clampf((h - 40).to_f32() / 80.0, -0.25, 1.0) * 0.30 + slope * 0.075
+}
+/// Deeper is darker, and the surface itself is flat.
+@inline fn depth_light(deep: i32) -> f32 { 1.05 - clampf(deep.to_f32() / 16.0, 0.0, 1.0).sqrt() * 0.55 }
+
+/// Sets round crowns onto it, each a word: its leaves, and how high it stands over the ground. A corner of the
+/// tract has one near it as often as its woods are thick.
+fn crowns_on(q: Vec<u32>, seed: u32, x0: i32, z0: i32) -> Vec<u32> {
+    let out: Vec<u32> = Vec.filled<u32>(PLATE_ROW * PLATE_ROW, 0)
+    for j in 0..=TRACT { for n in 0..=TRACT {
+        let w = q[(j.to_u64() * TRACT_ROW + n.to_u64()) * 4 + 2]
+        let share = ((w >> 16) & 255).to_f32() / 256.0
+        if share < 0.01 { continue }
+        let dice = hash3(seed ^ 0xc22, (x0 >> 2) + n, 0, (z0 >> 2) + j)
+        let area = 50.0f32
+        for k in CROWNS { if k.leaf == w & ID { area = if k.area > 150.0 { 150.0 } else { k.area }; break } }
+        if (dice & 1023).to_f32() / 1024.0 > -(1.0 - share).ln() * 16.0 / area { continue }
+        let rr = area / 3.1416 * (0.75 + ((dice >> 10) & 255).to_f32() / 512.0)
+        let r = rr.sqrt().ceil().to_i32()
+        // Counted from one row and one column before the first.
+        let cx = n * 4 + ((dice >> 18) & 3).to_i32() + 1
+        let cz = j * 4 + ((dice >> 20) & 3).to_i32() + 1
+        for z in cz - r..=cz + r { for x in cx - r..=cx + r {
+            if x < 0 || z < 0 || x > PLATE || z > PLATE { continue }
+            let d = ((x - cx) * (x - cx) + (z - cz) * (z - cz)).to_f32() / rr
+            if d > 1.0 { continue }
+            let y = 4 + ((1.0 - d) * 4.0).to_u32()
+            let k = z.to_u64() * PLATE_ROW + x.to_u64()
+            if y > out[k] >> 16 { out[k] = (w & ID) | (y << 16) }
+        } }
+    } }
+    out
+}
+
+pub fn make_plate(seed: u32, x0: i32, z0: i32, r: Registry, known: [u64], den: bool) -> Vec<u32> {
+    let q = if den { make_den_tract(seed, x0, z0, TRACT_FINE, false) } else { make_tract(seed, x0, z0, TRACT_FINE + FOR_MAP, r, known) }
+    let crowns = crowns_on(q, seed, x0, z0)
+    let sea = if den { UNDER_SEA } else { SEA }
+    let out: Vec<u32> = Vec.with_capacity<u32>((PLATE * PLATE).to_u64())
+    let up: Vec<i32> = Vec.filled<i32>(PLATE.to_u64(), 0)
+    for z in -1..PLATE {
+        let j = if z < 0 { 0 } else { z >> 2 }
+        let fz = (z - j * 4).to_f32() * 0.25
+        let left: i32 = 0
+        for x in -1..PLATE {
+            let n = if x < 0 { 0 } else { x >> 2 }
+            let fx = (x - n * 4).to_f32() * 0.25
+            let a = (j.to_u64() * TRACT_ROW + n.to_u64()) * 4
+            let b = a + TRACT_ROW * 4
+            let north = (q[a] & 0xffff).to_f32() * (1.0 - fx) + (q[a + 4] & 0xffff).to_f32() * fx
+            let south = (q[b] & 0xffff).to_f32() * (1.0 - fx) + (q[b + 4] & 0xffff).to_f32() * fx
+            let h = ((north * (1.0 - fz) + south * fz) / 256.0).floor().to_i32() - 1
+            let crown = crowns[(z + 1).to_u64() * PLATE_ROW + (x + 1).to_u64()]
+            let deep = if h < sea { sea - h } else { 0 }
+            h = if deep > 0 { sea } else { h + (crown >> 16).to_i32() }
+            if x < 0 { left = h; continue }
+            if z < 0 { up[x.to_u64()] = h; continue }
+            // What lies on top changes somewhere between two corners, not along a line.
+            let dice = hash3(0x3a9, x0 + x, 0, z0 + z)
+            let near = (if fz > (dice & 255).to_f32() / 256.0 { b } else { a }) + (if fx > ((dice >> 8) & 255).to_f32() / 256.0 { 4 } else { 0 })
+            let id = if deep > 0 { q[near + 3] & ID } else if crown > 0 { crown & ID } else { q[near + 1] & ID }
+            // As in `u_dress`.
+            if den && deep == 0 && h < UNDER_SEA + 2 && id != SCALD { id = GALLCRUST }
+            let wet = deep > 0 || r.blocks[id.to_u64()].shape is .Liquid
+            let light = if deep > 0 { depth_light(deep) } else if wet { depth_light(2) } else { slope_light(h, up[x.to_u64()], left) }
+            up[x.to_u64()] = h
+            left = h
+            out.push(id | (clampf(light * 128.0, 0.0, 255.0).to_u32() << 16) | ((if den || wet { 255 } else { (q[near + 3] >> 16) & 255 }) << 24))
+        }
+    }
+    out
+}

@@ -71,8 +71,13 @@ pub struct Painter {
     bare: bool = false
     /// `get_ahead` has been here.
     ahead: bool = false
-    /// Block pictures that wear only their colors, until the program that paints them is ready.
+    /// Block pictures that wear only their colors, until they are drawn or the program that paints them is ready.
     plain: Vec<bool>
+    /// Somebody else draws what is made in memory (easel.blood): what to ask them for, what they are at, and what is back.
+    helped: bool = false
+    orders: Vec<Sitting> = []
+    ordered: Map<u64, (Look, u64)> = Map.new()
+    drawings: Map<u64, Drawing> = Map.new()
 }
 
 /// Whether there is a picture to show where one is missing. Nothing should be drawn before that.
@@ -80,6 +85,9 @@ pub fn Painter.based(p: Painter) -> bool { p.made != 0 && !p.bare }
 
 /// Pictures still to be painted.
 pub fn Painter.behind(p: Painter) -> u64 { p.later.len() }
+
+/// Whether some block would be seen as plain stone, for its picture hasn't even its own colors yet.
+pub fn Painter.raw(p: Painter) -> bool { p.later.any({ q => q < core.PIC_OWN.to_u32() && p.shelves.layer(q) == 0 }) }
 
 pub fn Painter.new() -> Painter { Painter { queued: Vec.filled<bool>(BOOK_SIZE, false), plain: Vec.filled<bool>(BOOK_SIZE, false), looks: [], stand: [], shelves: Shelves.new(), items: [], item_progs: Vec.filled<u32>(64, 0), progs: Vec.filled<u32>(100, 0), tried: Vec.filled<bool>(100, false) } }
 
@@ -100,17 +108,6 @@ fn drift(p: core.Paint) -> u32 {
 
 /// Pictures made in memory instead of by the shader.
 fn drawn(t: core.Tex) -> bool { !t.asleep && (t.paint is .Flora | .Hang | .Flame | .Sign || (t.paint is .Farm && t.form >= 16)) }
-
-/// One such picture to make: which layer, how many pixels a side, and of what.
-struct Sitting { layer: u64, n: u64, tex: core.Tex }
-
-/// Drawn stroke by stroke; see farm_art.blood, flora_art.blood and flow_art.blood.
-fn sketch(q: Sitting) -> Vec<u8> {
-    let px: Vec<u8> = Vec.zeroed_u8(q.n * q.n * 4)
-    let seed = q.layer.to_u32() * 7919 + 13
-    if q.tex.paint is .Farm { paint_farm(mut px, 0, q.n, q.tex) } else if q.tex.paint is .Flora { paint_flora(mut px, 0, q.n, q.tex, seed) } else if q.tex.paint is .Sign { paint_sign(mut px, q.n, q.tex, seed) } else { paint_flow(mut px, 0, q.n, q.tex, seed) }
-    px
-}
 
 fn Painter.paint(mut p: Painter, k: Look, pic: u64) needs { Gl, Art } { p.paint_at(k, pic, p.shelves.layer(pic.to_u32()).to_i32()) }
 
@@ -152,7 +149,7 @@ fn Painter.at_hand(mut p: Painter, r: core.Registry, q: u32) -> bool needs { Gl 
     if Gl.ready(p.fit) == 0 || Gl.ready(p.mip) == 0 { return false }
     if q >= BOOK_ITEMS { let i = (q - BOOK_ITEMS).to_u64(); return i >= r.items.len() || p.wants(p.pencil(icon_kind(r.items[i])), p.item_progs[icon_kind(r.items[i]).to_u64()]) }
     if q.to_u64() >= r.texs.len() { return true }
-    if drawn(r.texs[q.to_u64()]) { return p.brush(PHOTO) }
+    if drawn(r.texs[q.to_u64()]) { let there = p.sketched(r, q.to_u64()); return p.brush(PHOTO) && there }
     let (k, _how) = p.look_of(r, q.to_u64())
     p.wants(p.brush(k.kind), p.progs[k.kind.to_u64()])
 }
@@ -174,13 +171,13 @@ fn Painter.put_off(mut p: Painter, r: core.Registry, q: u32) -> bool needs { Gl 
 /// Somebody looks at it, so its program goes before those that only may be needed.
 fn Painter.wants(p: Painter, there: bool, prog: u32) -> bool needs { Gl } { if !there { Gl.later(prog, 1) }; there }
 
-/// A picture's own colors, scattered over it, so that it is never seen as stone while its program is made. What stands by
+/// A picture's own colors, scattered over it, so that it is never seen as stone while it or its program is made. What stands by
 /// itself or hangs in the air stays clear, since its shape isn't known yet.
 fn Painter.undercoat(mut p: Painter, r: core.Registry, q: u32) needs { Gl, Art } {
     let i = q.to_u64()
     let t = r.texs[i]
     let px: Vec<u8> = Vec.with_capacity(1024)
-    let clear: u8 = if i < p.stand.len() && p.stand[i] { 0 } else { 255 }
+    let clear: u8 = if i < p.stand.len() && p.stand[i] || t.paint is .Hang | .Flame { 0 } else { 255 }
     for k in 0..256u32 {
         let c = blend(t.base, t.accent, ((k * 2654435 + (k >> 4) * 40503) >> 7 & 7).to_f32() * 0.07)
         for j in 0..3u32 { px.push(((c >> (16 - j * 8) & 255) * 5 / 8).to_u8()) }
@@ -236,13 +233,14 @@ fn Painter.paint_all(mut p: Painter, r: core.Registry, list: Vec<u32>) -> u64 ne
             let img = if picture_mark(r, r.texs[i].picture) is .Some((_, at)) { picture_at(r, at) } else { continue }
             Art.photo(img.w.to_i32(), img.w.to_i32(), img.pixels)
             p.paint(k, i)
-        } else if drawn(r.texs[i]) { sittings.push(Sitting { layer: i, n: (if p.made > 256 { 256 } else { p.made }).to_u64(), tex: r.texs[i].clone() }) } else { p.paint(k, i) }
+        } else if drawn(r.texs[i]) {
+            let q = p.sitting(r, i)
+            if p.finished(q) is .Some(d) { p.put_up(d) } else { sittings.push(move q) }
+        } else { p.paint(k, i) }
     }
     let sketches = std.tasks.par_map_dynamic(sittings, 1, sketch)
     for j in 0..sittings.len() {
-        let i = sittings[j].layer
-        Art.photo(sittings[j].n.to_i32(), sittings[j].n.to_i32(), sketches[j])
-        p.paint(Look { kind: PHOTO, ..p.looks[i] }, i)
+        p.put_up(Drawing { of: sittings[j].clone(), px: sketches[j].clone() })
     }
     if todo.len() > 0 { Gl.use_program(p.mip); Art.mips(0, p.mip, todo) }
     todo.len()
@@ -382,6 +380,11 @@ fn Painter.paint_items(mut p: Painter, r: core.Registry, list: Vec<u32>) needs {
         todo.push(l)
     }
     if todo.len() > 0 { Gl.use_program(p.mip); Art.mips(1, p.mip, todo) }
+}
+
+fn Painter.put_up(mut p: Painter, d: Drawing) needs { Gl, Art } {
+    Art.photo(d.of.n.to_i32(), d.of.n.to_i32(), d.px)
+    p.paint(Look { kind: PHOTO, ..p.looks[d.of.layer] }, d.of.layer)
 }
 
 /// Puts a pack's picture on a layer, with its own relief when it has some. Call between `Art.begin` and

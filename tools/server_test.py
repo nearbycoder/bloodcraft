@@ -3,7 +3,7 @@
 
     tools/server_test.py                     everything, in about half a minute
     tools/server_test.py --root DIR          run the server inside an unpacked system image instead
-    tools/server_test.py --only NAME         one part: settings, play, seeds, pair, crash, disk, idle, busy, backups, compile, moves, old, crowd, logs, invite
+    tools/server_test.py --only NAME         one part: settings, play, seeds, pair, crash, disk, idle, busy, fliers, backups, compile, moves, old, crowd, logs, invite
 
 A guest is a real game with no window. Every server started here is stopped again.
 """
@@ -367,6 +367,20 @@ def busy():
     s.stop()
 
 
+def fliers():
+    """Eight at full sprint, each their own way over land the server hasn't got: their own games steer them, so nobody is pulled back."""
+    s = Server(f"{TMP}/fliers", "--mode", "creative", "--seed", "7")
+    p = subprocess.Popen([GAME, "--bot", "8", "--roam", "rush", "--join", f"127.0.0.1:{s.port}"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env={**ENV, "BLOODCRAFT_HOME": f"{TMP}/fliers-bots"})
+    live.append(p)
+    ok(s.until(lambda: s.cmd("health").startswith("ok 8 "), 15), "eight fliers get in", s.cmd("health"))
+    time.sleep(12)
+    p.terminate()
+    pulled = sum(map(int, re.findall(r"(\d+) pulled back", p.communicate(timeout=60)[0])))
+    # Whoever is still on foot when the crowd comes in may be.
+    ok(pulled < 3, f"eight at full sprint are pulled back {pulled} times in all")
+    s.stop()
+
+
 def backups():
     s = Server(f"{TMP}/back", "--backups-kept", "3")
     s.cmd("defblock first")
@@ -459,10 +473,22 @@ def old():
         ok("kept_from_before" in s.cmd("blocks"), f"a save from an older game ({world}) opens")
         ok(guest(s.port, "wait 0.3")[0] == 0 and s.stop() == 0, "and can be joined and saved")
         kept = os.listdir(f"{home}/backups")
+        ok(read(s.world(world) + ".before") == read(f"{ROOT}/tests/saves/{f}") and f"{world}.blood-world.before" in s.out(), "the file as it was lies beside it, and the log says so", str(os.listdir(f"{home}/worlds")))
         ok(any(read(f"{home}/backups/{b}") == read(f"{ROOT}/tests/saves/{f}") for b in kept), "and the file as it was is in backups/", str(kept))
         s.start()
         ok("kept_from_before" in s.cmd("blocks"), "and what it became opens too")
         s.stop()
+    # In a folder nobody may write to it stays as it is, and the log and `health` say why.
+    home, was = f"{TMP}/locked", read(f"{ROOT}/tests/saves/before3.blood-world")
+    os.makedirs(f"{home}/worlds")
+    open(f"{home}/worlds/home.blood-world", "wb").write(was)
+    s = Server(home)
+    os.chmod(f"{home}/worlds", 0o555)
+    said, how = s.cmd("save"), s.cmd("health")
+    ok("can't be written to" in said and "can't be written to" in how, "an older world that can't be kept is not saved over, and the reason is told", (said, how))
+    s.stop()
+    os.chmod(f"{home}/worlds", 0o755)
+    ok(os.listdir(f"{home}/worlds") == ["home.blood-world"] and read(f"{home}/worlds/home.blood-world") == was, "and it stays as it was", str(os.listdir(f"{home}/worlds")))
     # One from a version to come is left alone, and called what it is.
     raw = b"BLOODCRAFT9\n" + read(f"{ROOT}/tests/saves/before3.blood-world")[12:]
     os.makedirs(f"{TMP}/later/worlds")
@@ -557,7 +583,7 @@ def end():
 if __name__ == "__main__":
     atexit.register(end)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
-    parts = [settings, play, seeds, pair, crash, disk, idle, busy, backups, compile, moves, old, crowd, logs, invite]
+    parts = [settings, play, seeds, pair, crash, disk, idle, busy, fliers, backups, compile, moves, old, crowd, logs, invite]
     if "--only" in sys.argv:
         parts = [p for p in parts if p.__name__ == sys.argv[sys.argv.index("--only") + 1]]
 

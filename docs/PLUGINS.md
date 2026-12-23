@@ -352,6 +352,14 @@ There are no globals: a plugin starts afresh at every event, which is why it can
 
 `sdk.of_creature(id)` lasts until the world closes. A value is any text up to a megabyte. `sdk.kept_keys(owner)` lists yours, and `sdk.kept_by("foundry", owner, key)` reads another plugin's.
 
+### Places in the underworld
+
+The underworld's middle is at x = 155,648. Until version 0.2.0 it was at 32,768, where the surface now reaches. So a plugin written before then that has such a number in its code must add 122,880 to it: a place counts as below from x = 139,264 on.
+
+What it kept is moved for you when an older world is opened: everything kept on a block, and every value or key that holds a whole place, three numbers in a row such as `32775 64 -2`. An `x` kept alone stays as it was, since nothing says that it is one.
+
+People go on seeing and typing the old numbers. What you `tell` with a whole place in it is shown that way by itself, and a command somebody types below reaches you with the true ones. Only an x you show alone needs 122,880 taken off.
+
 For things looked at every tick, `sdk.store(i, number)` and `sdk.load(i)` are 64 numbers that cost nothing to read.
 
 ## Timers

@@ -184,7 +184,7 @@ pub fn Gpu.upload(mut u: Gpu, mut g: core.Game, budget: u32) -> u32 needs { Gl }
         let .Some(i) = best else { return done }
         let s = g.w.slots[i]
         let m = core.build_mesh(g.w, g.r, s.cx, s.cz, mut u.scratch)
-        u.lab.keep(u.scratch.light(u.scratch.tall(), g.r), s.cx, s.cz, px, pz)
+        u.lab.keep(u.scratch.light(u.scratch.tall(), g.r), u.scratch.tall(), s.cx, s.cz, px, pz)
         u.land.show(s.cx, s.cz, 1, m)
         u.yard.lay(g, s.cx, s.cz, mut u.land.stock)
         u.shop.set_up(g, s.cx, s.cz, mut u.land.stock)
@@ -195,24 +195,42 @@ pub fn Gpu.upload(mut u: Gpu, mut g: core.Game, budget: u32) -> u32 needs { Gl }
     done
 }
 
-/// Shows meshes the crew has made, until its share of the frame is up.
-pub fn Gpu.take(mut u: Gpu, mut g: core.Game, mut d: core.Desk, until: u64) needs { Gl } {
+/// Shows meshes the crew has made, until its share of the frame is up or so many bytes are on their way: a driver
+/// that copies them, as on a Mac, would make a later frame wait for more.
+pub fn Gpu.take(mut u: Gpu, mut g: core.Game, mut d: core.Desk, until: u64, most: u64) needs { Gl } {
     let px = g.p.body.p.x.floor().to_i32() >> 4
     let pz = g.p.body.p.z.floor().to_i32() >> 4
     u.recall(mut g.w, px, pz)
-    let k: u64 = 0
-    while k < d.fresh.len() {
+    let n = d.fresh.len()
+    if n == 0 { return }
+    // First what is within arm's reach, where somebody may have changed a block, then what fills a hole, and last what
+    // only looks better than what is there. Two of one chunk stay in the order they were made.
+    let order: Vec<u32> = []
+    let class = [if (m.cx - px).abs() <= 2 && (m.cz - pz).abs() <= 2 { 0u8 } else if u.land.find(m.cx, m.cz).is_none() { 1 } else { 2 } for m in d.fresh]
+    for c in 0..3u8 { for k in 0..n { if class[k] == c { order.push(k.to_u32()) } } }
+    let done: Vec<bool> = Vec.filled<bool>(n, false)
+    let sent: u64 = 0
+    for o in order {
+        let k = o.to_u64()
         let whole = !(d.fresh[k].work is .Far)
-        if !whole || g.w.has(d.fresh[k].cx, d.fresh[k].cz) { u.land_mesh(g, d.fresh[k]) }
-        if whole && !u.far.over && g.w.has(d.fresh[k].cx, d.fresh[k].cz) { u.yard.lay(g, d.fresh[k].cx, d.fresh[k].cz, mut u.land.stock); u.shop.set_up(g, d.fresh[k].cx, d.fresh[k].cz, mut u.land.stock) }
-        k += 1
+        let here = !whole || g.w.has(d.fresh[k].cx, d.fresh[k].cz)
+        let bytes = if here { weight_of(d.fresh[k]) } else { 0 }
+        // One always goes, however large it is.
+        if sent > 0 && sent + bytes > most { break }
+        done[k] = true
+        if here { u.land_mesh(g, d.fresh[k]) }
+        if whole && here && !u.far.over { u.yard.lay(g, d.fresh[k].cx, d.fresh[k].cz, mut u.land.stock); if d.fresh[k].rigs { u.shop.set_up(g, d.fresh[k].cx, d.fresh[k].cz, mut u.land.stock) } else { u.shop.strike(d.fresh[k].cx, d.fresh[k].cz, mut u.land.stock) } }
+        sent += bytes
         if std.perf.now_ns() > until { break }
     }
-    if k == d.fresh.len() { d.fresh.clear(); return }
+    let k: u64 = 0
     let rest = std.mem.take(mut d.fresh)
-    let n: u64 = 0
-    for m in move rest { if n >= k { d.fresh.push(move m) }; n += 1 }
+    // Letting go of a mesh costs as much as sending it, so the crew does that.
+    for m in move rest { if done[k] { d.spent.push(move m) } else { d.fresh.push(move m) }; k += 1 }
 }
+
+/// Bytes a mesh is on its way to the graphics chip, with the light that comes with a whole chunk.
+fn weight_of(m: core.Made) -> u64 { (m.mesh.solid.len() + m.mesh.liquid.len() + m.mesh.shaped.len() + m.mesh.tint.len()) * 4 + m.light.len() * 2 }
 
 /// Whether every chunk within `radius` of the player is loaded and drawn as it is now.
 pub fn Gpu.shown(u: Gpu, g: core.Game, radius: i32) -> bool {

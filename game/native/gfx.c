@@ -134,19 +134,25 @@ void hg_bank(int32_t surfaces, int32_t volume) { bank = surfaces != 0; which = v
 void hg_crop(float x0, float y0, float x1, float y1) { crop[0] = x0; crop[1] = y0; crop[2] = x1; crop[3] = y1; }
 // Leaves out what lies behind the plane `cut` in the block and body programs.
 void hg_cut(int32_t on) { es_switch(GL_CLIP_DISTANCE0, on); }
+// How many layers of each chunk's column in a volume may hold something else than open sky.
+static uint8_t deep[2][1024];
 int32_t hg_volume(int32_t unit, int32_t w, int32_t h) {
   glActiveTexture(GL_TEXTURE0 + (GLenum)unit); int fresh = !vol || vw != w || vh != h;
   if (fresh) {
-    if (vol) glDeleteTextures(1, &vol); glGenTextures(1, &vol); glBindTexture(GL_TEXTURE_3D, vol); vw = w; vh = h;
+    if (vol) glDeleteTextures(1, &vol); glGenTextures(1, &vol); glBindTexture(GL_TEXTURE_3D, vol); vw = w; vh = h; memset(deep[which], 255, sizeof deep[which]);
     glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA4, w, w, h, 0, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, NULL);
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_REPEAT); glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_REPEAT); glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
   }
   glBindTexture(GL_TEXTURE_3D, vol); return fresh;
 }
-void hg_volume_put(int32_t cx, int32_t cz, const uint16_t *d, size_t n) {
-  if (!vol || n < (size_t)(256 * vh)) return; int c = vw / 16; glActiveTexture(GL_TEXTURE0 + hg_at_work); glBindTexture(GL_TEXTURE_3D, vol); glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
-  glTexSubImage3D(GL_TEXTURE_3D, 0, ((cx % c + c) % c) * 16, ((cz % c + c) % c) * 16, 0, 16, 16, vh, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, d); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+// From layer `tall` up there is only open sky. What is there already isn't sent again, which is most of the work.
+void hg_volume_put(int32_t cx, int32_t cz, const uint16_t *d, size_t n, int32_t tall) {
+  if (!vol || n < (size_t)(256 * vh)) return; int c = vw / 16;
+  uint8_t *was = &deep[which][((cz % c + c) % c * c + (cx % c + c) % c) & 1023]; int layers = tall > *was ? tall : *was; if (layers > vh) layers = vh;
+  *was = (uint8_t)(tall < 0 ? 0 : tall > 255 ? 255 : tall); if (layers < 1) return;
+  glActiveTexture(GL_TEXTURE0 + hg_at_work); glBindTexture(GL_TEXTURE_3D, vol); glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+  glTexSubImage3D(GL_TEXTURE_3D, 0, ((cx % c + c) % c) * 16, ((cz % c + c) % c) * 16, 0, 16, 16, layers, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, d); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 }
 
 // Pictures for moving things, 128 by 128. See game/skin.blood.

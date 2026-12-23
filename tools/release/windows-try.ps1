@@ -38,7 +38,7 @@ Start-Game '--world', 'attic', '--creative', '--seed', '7'; $w = Has who '(?m)^o
 foreach ($p1 in Get-ChildItem "$P\plugins") { Say (Has plugins "== $($p1.BaseName) v\d*: running") "plugin $($p1.BaseName) runs with no compiler" }
 Say (@([regex]::Matches((Ask shader), '\b(ink|neon|toon|winter)\b').Value | Sort-Object -Unique).Count -ge 4) 'the shaders that come along are there'; Say (Test-Path "$home_\skins\mossback.skin") 'and the skins'; Say (Test-Path "$home_\assets\title.png") 'and the picture behind the first menu'
 Say ((Ask fill 0 100 0 8 100 8 ribplank) -match '^ok') 'it can be built in'
-[void](Ask tp 4 101 7); [void](Ask time 0.3); [void](Ask fill 3 101 2 5 103 2 emberlamp); Ask look 0 0 > "$Out\look.txt"; Start-Sleep 8
+[void](Ask tp 4 101 7); [void](Ask time 0.3); [void](Ask fill 3 101 2 5 103 2 emberlamp); Ask look 0 0 > "$Out\look.txt"; Start-Sleep 2; Say (Has 'gfx loaded' 'ok yes' 120) 'the land around is drawn'
 Ask shot tried > "$Out\shot.txt"; $s = $null; for ($i = 0; $i -lt 100 -and -not $s; $i++) { Start-Sleep -Milliseconds 300; $s = Get-ChildItem -Recurse $home_ -Filter 'tried*.png' | Where-Object Length -gt 8kb | Select-Object -First 1 }
 Start-Sleep 1; if ($s) { Copy-Item $s.FullName "$Out\world.png" }; Say ([bool]$s) 'it takes a picture'
 # A helper of the player's own, here one that never ends and starts another. Both have to go with the game.

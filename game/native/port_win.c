@@ -52,6 +52,8 @@ static int fault(DWORD e) {
   case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: errno = ENOENT; break;
   case ERROR_FILE_EXISTS: case ERROR_ALREADY_EXISTS: errno = EEXIST; break;
   case ERROR_ACCESS_DENIED: case ERROR_SHARING_VIOLATION: errno = EACCES; break;
+  case ERROR_DISK_FULL: case ERROR_HANDLE_DISK_FULL: errno = ENOSPC; break;
+  case ERROR_WRITE_PROTECT: errno = EROFS; break;
   case WSAEWOULDBLOCK: errno = EAGAIN; break;
   case WSAEINTR: errno = EINTR; break;
   case WSAECONNREFUSED: errno = ECONNREFUSED; break;

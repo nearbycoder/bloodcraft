@@ -39,6 +39,7 @@ int32_t ha_start(B dir, size_t dn, B args, size_t an, B env, size_t en, B log, s
   }
   free(a); free(q); return c ? c : -1;
 }
+int32_t ha_waits(void) { return 0; }
 int32_t ha_feed(B data, size_t n) { (void)data; (void)n; return 0; } // none is ever left waiting there
 int32_t ha_done(int32_t c) { int code; return port_over(c, &code) ? code : -1; }
 // Windows has no way to ask a program without a window to end, so it is ended the first time.

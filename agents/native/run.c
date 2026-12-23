@@ -94,6 +94,7 @@ int32_t ha_start(B dir, size_t dn, B args, size_t an, B env, size_t en, B log, s
 // -1 while it runs, otherwise how it ended: its code, 254 if a signal ended it, 255 if it is not ours.
 int32_t ha_done(int32_t pid) { int s; pid_t r = waitpid(pid, &s, WNOHANG); if (r == 0) return -1; return r < 0 ? 255 : WIFEXITED(s) ? WEXITSTATUS(s) : 254; }
 void ha_stop(int32_t pid, uint32_t group, uint32_t hard) { if (pid > 1) kill(group ? -pid : pid, hard ? SIGKILL : SIGTERM); }
+int32_t ha_waits(void) { return 1; } // whether a program can be left waiting for its input on this system
 // Whether the waiting program took all of its input. It hears that nothing more comes.
 int32_t ha_feed(B data, size_t n) {
   if (feeding < 0) return 0;

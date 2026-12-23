@@ -74,13 +74,25 @@ enum { TO_FLUSH = O_RDWR };
 enum { TO_FLUSH = O_RDONLY };
 static int flush_dir(const char *p) { char d[4096]; snprintf(d, sizeof d, "%s", p); char *s = strrchr(d, '/'); if (s == d) s++; if (s) *s = 0; int f = open(s ? d : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (f < 0) return 0; int r = fsync(f); close(f); return !r; }
 #endif
+// Why the last write failed: 1 no room, 2 not allowed there, 3 something else.
+static _Atomic int why;
+static int fail(int e) { why = e == ENOSPC || e == EFBIG
+#ifdef EDQUOT
+  || e == EDQUOT
+#endif
+  ? 1 : e == EACCES || e == EPERM || e == EROFS ? 2 : 3; return 0; }
+int32_t hs_disk_why(void) { return why; }
 static int put(struct job *j) {
   if (!j->data) { int f = open(j->path, TO_FLUSH | O_CLOEXEC); if (f < 0) return errno == ENOENT; fsync(f); close(f); return flush_dir(j->path); }
   // Written beside the old one and then swapped in, so a crash can't leave half a file.
   char t[4096]; if (snprintf(t, sizeof t, "%s.new", j->path) >= (int)sizeof t) return 0;
-  int f = open(t, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (f < 0) return 0;
-  size_t g = 0; while (g < j->n) { ssize_t r = write(f, j->data + g, j->n - g); if (r < 0 && errno == EINTR) continue; if (r <= 0) break; g += (size_t)r; }
-  int ok = g == j->n && !fsync(f); ok = !close(f) && ok; ok = ok && !rename(t, j->path); if (!ok) unlink(t); else flush_dir(j->path); return ok;
+  int f = open(t, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644), e = 0; if (f < 0) return fail(errno);
+  size_t g = 0; while (g < j->n) { ssize_t r = write(f, j->data + g, j->n - g); if (r < 0 && errno == EINTR) continue; if (r <= 0) { e = r ? errno : ENOSPC; break; } g += (size_t)r; }
+  if (!e && fsync(f)) e = errno;
+  if (close(f) && !e) e = errno;
+  if (!e && rename(t, j->path)) e = errno;
+  if (e) { unlink(t); return fail(e); }
+  flush_dir(j->path); return 1;
 }
 static void drop(struct job *j) { free(j->path); free(j->data); free(j); }
 static void *work(void *x) {

@@ -1,0 +1,72 @@
+/// Pictures drawn stroke by stroke in memory, as plants, vines and flames are, on threads of their own. One takes a few
+/// milliseconds and a new kind of land brings dozens, so whoever draws the world never waits for them: until a picture
+/// is back, its block wears plain colors, and what stands or hangs by itself can't be seen yet. See `Painter.trade`.
+namespace game
+
+/// One such picture to make: which, how many pixels a side, of what, and what it is to look like.
+struct Sitting { layer: u64, n: u64, tex: core.Tex, look: Look }
+
+/// One that is done.
+pub struct Drawing { of: Sitting, px: Vec<u8> }
+
+/// The main thread's ends of the line to those who draw.
+pub linear struct EaselLine { orders: std.sync.Sink<Sitting>, done: std.sync.Channel<Drawing> }
+
+pub fn EaselLine.new(orders: std.sync.Channel<Sitting>, move done: std.sync.Channel<Drawing>) -> EaselLine { EaselLine { orders: orders.sink(), done: move done } }
+/// Sends them home.
+pub fn EaselLine.hush(l: EaselLine) { l.orders.close() }
+pub fn EaselLine.close(move l: EaselLine) { let EaselLine { orders, done } = move l; std.sync.Sink.release(move orders); std.sync.Channel.release(move done) }
+
+/// Draws what is asked for, until the line closes.
+pub fn draw_all(orders: std.sync.Channel<Sitting>, out: std.sync.Sink<Drawing>) {
+    loop {
+        let q = orders.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let px = sketch(q)
+        let _ = out.send(Drawing { of: move q, px: move px })
+    }
+}
+
+/// Drawn stroke by stroke; see farm_art.blood, flora_art.blood and flow_art.blood.
+fn sketch(q: Sitting) -> Vec<u8> {
+    let px: Vec<u8> = Vec.zeroed_u8(q.n * q.n * 4)
+    let seed = q.layer.to_u32() * 7919 + 13
+    if q.tex.paint is .Farm { paint_farm(mut px, 0, q.n, q.tex) } else if q.tex.paint is .Flora { paint_flora(mut px, 0, q.n, q.tex, seed) } else if q.tex.paint is .Sign { paint_sign(mut px, q.n, q.tex, seed) } else { paint_flow(mut px, 0, q.n, q.tex, seed) }
+    px
+}
+
+/// Once a frame: takes in what has been drawn and asks for what is missing. `aside` is off while the view is covered: then
+/// nobody sees a picture come late, and all that is missing is drawn at once by every core, so that the cover lifts sooner.
+pub fn Painter.trade(mut p: Painter, line: EaselLine, aside: bool) {
+    p.helped = aside
+    let come: Vec<Drawing> = []
+    let _ = line.done.drain(mut come)
+    for d in move come {
+        // What it should look like, or its size, may have changed since.
+        if (p.ordered.get(d.of.layer) ?? (Look {}, 0)) == (d.of.look, d.of.n) { let _ = p.ordered.remove(d.of.layer); p.drawings.insert(d.of.layer, move d) }
+    }
+    if p.later.len() == 0 && p.drawings.len() > 0 { p.drawings = Map.new() }
+    let all = std.mem.take(mut p.orders)
+    for o in move all { let _ = line.orders.send(move o) }
+}
+
+fn Painter.sitting(p: Painter, r: core.Registry, i: u64) -> Sitting {
+    let (look, _how) = p.look_of(r, i)
+    Sitting { layer: i, n: (if p.made > 256 { 256 } else { p.made }).to_u64(), tex: r.texs[i].clone(), look }
+}
+
+/// Whether a picture drawn in memory is there to be hung up. If not, it is on its way from now on.
+fn Painter.sketched(mut p: Painter, r: core.Registry, i: u64) -> bool {
+    if !p.helped { return true }
+    let q = p.sitting(r, i)
+    if p.drawings.get_view(i) is .Some(d) { if d.of.look == q.look && d.of.n == q.n { return true } }
+    if p.ordered.contains(i) && (p.ordered.get(i) ?? (Look {}, 0)) == (q.look, q.n) { return false }
+    p.ordered.insert(i, (q.look, q.n))
+    p.orders.push(move q)
+    false
+}
+
+/// Takes one that is there, if it still is what is wanted.
+fn Painter.finished(mut p: Painter, q: Sitting) -> Option<Drawing> {
+    let .Some(d) = p.drawings.remove(q.layer) else { return .None }
+    if d.of.look == q.look && d.of.n == q.n { .Some(move d) } else { .None }
+}
