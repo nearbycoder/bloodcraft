@@ -11,6 +11,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <netinet/in.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -23,6 +24,7 @@
 
 #ifndef __APPLE__
 #include <sys/prctl.h>
+#include <netinet/tcp.h>
 // Who is at the other end of a local socket. 0 when that is known.
 static inline int port_peer(int f, pid_t *pid, uid_t *uid) { struct ucred u; socklen_t l = sizeof u; if (getsockopt(f, SOL_SOCKET, SO_PEERCRED, &u, &l)) return -1; *pid = u.pid; *uid = u.uid; return 0; }
 // The program's own file. Like readlink, it does not end the text.
@@ -30,6 +32,8 @@ static inline void port_quiet(int f) { (void)f; } // MSG_NOSIGNAL does it
 static inline ssize_t port_self(char *b, size_t n) { return readlink("/proc/self/exe", b, n); }
 // Called in a child just started by `us`: end with that program, and gain no rights.
 static inline void port_tie(pid_t us) { prctl(PR_SET_PDEATHSIG, SIGKILL); if (getppid() != us) _exit(125); prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); }
+// There and back on a TCP connection, in microseconds. 0 when unknown.
+static inline uint32_t port_rtt(int f) { struct tcp_info i; socklen_t n = sizeof i; return getsockopt(f, IPPROTO_TCP, TCP_INFO, &i, &n) ? 0 : i.tcpi_rtt; }
 // Closes everything from `a` up. By number, since the C library learned the call later than Linux did.
 static inline void port_close_from(int a) {
 #ifndef SYS_close_range
@@ -43,6 +47,7 @@ static inline void port_close_from(int a) {
 #include <stdlib.h>
 #include <sys/event.h>
 #include <sys/un.h>
+#include <netinet/tcp.h>
 #ifndef SOCK_CLOEXEC
 #define SOCK_CLOEXEC 0x1000000
 #define SOCK_NONBLOCK 0x2000000
@@ -72,6 +77,7 @@ static inline char *port_strchrnul(const char *s, int c) { while (*s && *s != (c
 #define accept4 port_accept4
 #define pipe2 port_pipe2
 #define strchrnul port_strchrnul
+static inline uint32_t port_rtt(int f) { struct tcp_connection_info i; socklen_t n = sizeof i; return getsockopt(f, IPPROTO_TCP, TCP_CONNECTION_INFO, &i, &n) ? 0 : i.tcpi_srtt * 1000; }
 static inline int port_peer(int f, pid_t *pid, uid_t *uid) { gid_t g; socklen_t l = sizeof *pid; return getpeereid(f, uid, &g) || getsockopt(f, SOL_LOCAL, LOCAL_PEERPID, pid, &l) ? -1 : 0; }
 static inline ssize_t port_self(char *b, size_t n) { char p[4096], r[4096]; uint32_t l = sizeof p; if (_NSGetExecutablePath(p, &l) || !realpath(p, r)) return -1; size_t k = strlen(r); if (k > n) k = n; memcpy(b, r, k); return (ssize_t)k; }
 // macOS has nothing that ends a child with its parent, so a second small process waits for the game's end and then ends

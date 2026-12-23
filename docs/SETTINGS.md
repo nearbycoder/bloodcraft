@@ -26,7 +26,7 @@ Everything is in the main menu and in the pause menu, by mouse, by keyboard and 
 
 A mode that could leave a black screen, or move the picture to another screen, asks "Keep this?" and goes back by itself after ten seconds. Until then the old one stays in the file, so a crash or a power cut can't leave you with it. If the saved screen or mode is gone at the next start, the nearest thing there is gets used and the wish stays in the file.
 
-`scale` is how finely the world is drawn against the window; the interface is always sharp. Above 100% it stops at 16.6 million pixels, about 900 MB of surfaces by estimate. `auto` goes by the graphics card's own time, down after 0.4 s of being late and up only when the next step should still fit.
+`scale` is how finely the world is drawn against the window; the interface is always sharp. Above 100% it stops at 16.6 million pixels, about 900 MB of surfaces by estimate. `auto` goes by the graphics card's own time, down after 0.4 s of being late and up only when the next step should still fit. Where the card can't be timed, as on an iPhone, it tries a step up after five seconds on time, and waits longer after each try that fails. It never aims for more than `limit` or the screen allow; set `auto` and `limit` to the same number and they move together.
 
 Sizes are real pixels, also on a screen the desktop enlarges.
 

@@ -258,13 +258,15 @@ def building():
         x, y, z = g.pos()
         g.cmd(f"fill {x - 6} {y} {z - 6} {x + 6} {y + 7} {z + 6} air", f"fill {x - 6} {y - 1} {z - 6} {x + 6} {y - 1} {z + 6} bonebrick")
         g.do("tap space; wait 0.05; hold space; wait 0.12; free space; wait 0.3; expect fly = yes")
+        # From a height of one, always: a little more, and the outer planks are beyond an arm's reach.
+        g.cmd(f"tp {x} {y + 1} {z}")
+        g.do("wait 0.2", "expect fly = yes")
         hold(g, "ribplank")
-        ok = 0
         for i in range(-2, 3):
             g.do(f"aim {x + i + .5} {y + .01} {z + 3.5}; click right; wait 0.15")
         ok = sum(n == "ribplank" for n in g.scan(8, 4, 8).values())
         print("   planks placed:", ok, flush=True)
-        if ok < 4:
+        if ok < 5:
             g.failures.append(f"placed {ok} of 5 planks")
         g.do(f"aim {x + .5} {y + .5} {z + 3.5}", "wait 0.2")
         g.shot("wall")

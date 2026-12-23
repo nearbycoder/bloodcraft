@@ -57,9 +57,11 @@ void hn_rest(int32_t f) {
 }
 
 // ---- the disk ----
-// In order, one after another. `data` NULL means the file is written already and only has to be made to last.
+// Whole files to write (`keep`) come first, in order. Behind them come files that are written already and only have to be
+// made to last (`rest`): nobody waits for those, and leaving the game does not either, since what is written survives that.
 struct job { struct job *next; char *path; uint8_t *data; size_t n; int64_t id; };
-static struct job *head, **tail = &head; static pthread_mutex_t desk = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t more = PTHREAD_COND_INITIALIZER, less = PTHREAD_COND_INITIALIZER;
+static struct job *keep, **keep_end = &keep, *rest, **rest_end = &rest;
+static pthread_mutex_t desk = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t more = PTHREAD_COND_INITIALIZER, less = PTHREAD_COND_INITIALIZER;
 static int clerk; static int64_t given, done; static int64_t failed[16]; static unsigned nfailed;
 #ifdef _WIN32
 // A folder can't be flushed there; port_rename waits until its change is on the disk instead.
@@ -78,30 +80,38 @@ static int put(struct job *j) {
   size_t g = 0; while (g < j->n) { ssize_t r = write(f, j->data + g, j->n - g); if (r < 0 && errno == EINTR) continue; if (r <= 0) break; g += (size_t)r; }
   int ok = g == j->n && !fsync(f); ok = !close(f) && ok; ok = ok && !rename(t, j->path); if (!ok) unlink(t); else flush_dir(j->path); return ok;
 }
+static void drop(struct job *j) { free(j->path); free(j->data); free(j); }
 static void *work(void *x) {
   (void)x;
   for (;;) {
-    pthread_mutex_lock(&desk); while (!head) pthread_cond_wait(&more, &desk);
-    struct job *j = head; pthread_mutex_unlock(&desk); int ok = put(j);
-    pthread_mutex_lock(&desk); head = j->next; if (!head) tail = &head; done = j->id; if (!ok) failed[nfailed++ % 16] = j->id; pthread_cond_broadcast(&less); pthread_mutex_unlock(&desk);
-    free(j->path); free(j->data); free(j);
+    pthread_mutex_lock(&desk); while (!keep && !rest) pthread_cond_wait(&more, &desk);
+    struct job *j = keep ? keep : rest;
+    if (j == keep) { if (!(keep = j->next)) keep_end = &keep; } else if (!(rest = j->next)) rest_end = &rest;
+    pthread_mutex_unlock(&desk); int ok = put(j);
+    if (j->id) { pthread_mutex_lock(&desk); done = j->id; if (!ok) failed[nfailed++ % 16] = j->id; pthread_cond_broadcast(&less); pthread_mutex_unlock(&desk); }
+    drop(j);
   }
   return NULL;
 }
-static int64_t ask(B p, size_t pn, uint8_t *data, size_t n) {
-  struct job *j = calloc(1, sizeof *j); j->path = malloc(pn + 1); memcpy(j->path, p, pn); j->path[pn] = 0; j->data = data; j->n = n;
-  pthread_mutex_lock(&desk); if (!clerk) clerk = thread(work);
-  int64_t id = j->id = ++given; if (clerk) { *tail = j; tail = &j->next; pthread_cond_signal(&more); } pthread_mutex_unlock(&desk);
-  // No thread to be had: then it is done here after all.
-  if (!clerk) { int ok = put(j); pthread_mutex_lock(&desk); done = id; if (!ok) failed[nfailed++ % 16] = id; pthread_mutex_unlock(&desk); free(j->path); free(j->data); free(j); }
-  return id;
-}
+static struct job *job(B p, size_t pn) { struct job *j = calloc(1, sizeof *j); j->path = malloc(pn + 1); memcpy(j->path, p, pn); j->path[pn] = 0; return j; }
 // Writes a whole file, some time soon. Returns a number to ask after it with.
-int64_t hs_disk_keep(B p, size_t pn, B d, size_t n) { uint8_t *b = malloc(n + 1); memcpy(b, d, n); return ask(p, pn, b, n); }
-// Makes sure that a file which is there already will still be after a power cut.
-void hs_disk_flush(B p, size_t pn) { ask(p, pn, NULL, 0); }
-// 1 it is safe, 0 it could not be written, -1 not yet. With `wait`, not before it is one or the other. 0 asks after all.
+int64_t hs_disk_keep(B p, size_t pn, B d, size_t n) {
+  struct job *j = job(p, pn); j->data = malloc(n + 1); memcpy(j->data, d, n); j->n = n;
+  pthread_mutex_lock(&desk); if (!clerk) clerk = thread(work);
+  int64_t id = j->id = ++given; if (clerk) { *keep_end = j; keep_end = &j->next; pthread_cond_signal(&more); pthread_mutex_unlock(&desk); return id; }
+  // No thread to be had: then it is done here after all.
+  if (!put(j)) failed[nfailed++ % 16] = id;
+  done = id; pthread_mutex_unlock(&desk); drop(j); return id;
+}
+// Makes sure that a file which is there already will still be after a power cut. One that waits for this already does so once.
+void hs_disk_flush(B p, size_t pn) {
+  struct job *j = job(p, pn); pthread_mutex_lock(&desk); if (!clerk) clerk = thread(work);
+  struct job *q = rest; while (q && strcmp(q->path, j->path)) q = q->next;
+  int mine = clerk && !q; if (mine) { *rest_end = j; rest_end = &j->next; pthread_cond_signal(&more); } pthread_mutex_unlock(&desk);
+  if (!mine) drop(j);
+}
+// 1 it is safe, 0 it could not be written, -1 not yet. With `wait`, not before it is one or the other.
 int32_t hs_disk_kept(int64_t id, int32_t wait) {
-  pthread_mutex_lock(&desk); if (!id) id = given; while (wait && done < id) pthread_cond_wait(&less, &desk);
+  pthread_mutex_lock(&desk); while (wait && done < id) pthread_cond_wait(&less, &desk);
   int r = done < id ? -1 : 1; for (int i = 0; i < 16; i++) if (failed[i] == id) r = 0; pthread_mutex_unlock(&desk); return r;
 }

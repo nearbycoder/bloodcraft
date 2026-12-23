@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Every screen that holds things, opened by hand, with a picture of each: tools/x panels [PART...]
 
-    TAG=after SIZE=1920,1080 SCALE=1.5 LIGHT=1 tests/play/panels.py [strip|sign|satchel|forge|pot|crate|cart|machines|store|page|creative]
+    TAG=after SIZE=1920,1080 SCALE=1.5 LIGHT=1 tests/play/panels.py [strip|sign|satchel|forge|pot|crate|cart|bags|gate|machines|store|page|creative]
 
 Pictures land in .build/play/panels-TAG/shots. BLOODCRAFT_GAME takes another build, to compare two.
 """
@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import play
 
 TAG, SIZE, SCALE = os.environ.get("TAG", "now"), os.environ.get("SIZE", "1280,720"), os.environ.get("SCALE", "1")
-PARTS = "strip sign satchel forge pot crate machines store page cart creative".split()
+PARTS = "strip sign satchel forge pot crate machines store page cart bags gate creative".split()
 PAGE = '''
 namespace stall
 pub fn on_event(e: sdk.Event) needs { sdk.Game } {
@@ -56,9 +56,13 @@ def foundry():
 def main():
     want = [a for a in sys.argv[1:] if a in PARTS] or PARTS
     creative = want == ["creative"]
-    if "creative" in want and not creative:
-        want.remove("creative")
-        os.system(f"{sys.executable} {os.path.abspath(__file__)} creative")
+    # These need a satchel or a world of their own, so each is played by itself.
+    failed = False
+    for part in ("creative", "bags", "gate"):
+        if part in want and len(want) > 1:
+            want.remove(part)
+            tag = TAG if part == "creative" else f"{TAG}-{part}"
+            failed |= os.system(f"TAG='{tag}' {sys.executable} {os.path.abspath(__file__)} {part}") != 0
     home = f"{play.ROOT}/.build/play/panels-{TAG}{'-all' if creative else ''}"
     os.makedirs(home, exist_ok=True)
     open(f"{home}/settings", "w").write(f"scale {SCALE}\nhints false\n")
@@ -70,14 +74,15 @@ def main():
     g.cmd("appearance light" if os.environ.get("LIGHT") else "appearance dark")
     if creative:
         for l in foundry(): g.cmd(l)
-        g.do("tap e; wait 0.5; shot all; on #ware coal; wait 0.4; shot tip; on Tools; click; wait 0.3; shot tools; on All; click; tap /; type bone; wait 0.3; shot search; tap escape; wait 0.2; tap escape")
-        return done(g)
+        g.do("tap e; wait 0.5; shot all; tap /; type coal; wait 0.3; on #ware coal; wait 0.4; shot tip; tap escape; wait 0.2; on Tools; click; wait 0.3; shot tools; on All; click; tap /; type bone; wait 0.3; shot search; tap escape; wait 0.2; tap escape")
+        return done(g, failed)
     g.cmd("rule difficulty calm", "time 0.3", "weather clear")
     x, y, z = g.pos()
     # A flat place to stand, so every picture has the same behind it.
     g.cmd(f"fill {x-6} {y-1} {z-6} {x+6} {y-1} {z+6} loam", f"fill {x-6} {y} {z-6} {x+6} {y+5} {z+6} air")
     for i, l in enumerate("bone_pick 1,ribwood 99,ribwood 37,coal 48,bonestone 99,raw_copper 24,raw_iron 31,ribplank 40,splinter 12,marrow 6,bone_helm 1,bone_plate 1,hemite_pick 1,raw_tin 16,bulbroot 5".split(",")):
         g.cmd(f"give {l}")
+    if "bags" in want: g.cmd("give hodder_bags 1")
     if any(p in want for p in ("machines", "crate", "store")):
         for l in foundry(): g.cmd(l)
         g.cmd("give circuit 6", "give hemite_ore 30", "give haste_core 2")
@@ -122,15 +127,24 @@ def main():
         g.do("wait 1; shot page; tap escape")
     if "cart" in want:
         g.cmd("defvehicle barrow drive=cart seats=0 hold=12", f"set {x} {y} {z-2} air", f"park barrow {x} {y} {z-2}")
-        g.do(f"wait 0.6; aim {x+.5} {y+.4} {z-1.5}; click right; wait 0.5; shot cart; tap e; wait 0.3")
+        g.do(f"wait 0.6; aim {x+.5} {y+.4} {z-1.5}; click right; wait 0.5; shot cart; expect see Barrow; expect hidden search the shelves; tap e; wait 0.3")
         g.cmd("wreck 1")
-    done(g)
+    if "bags" in want:
+        g.cmd(f"set {x} {y} {z-2} air")
+        beast = re.findall(r"\d+", g.cmd(f"spawn hodder {x+.5} {y} {z-2} ids=yes"))[-1]
+        g.cmd("tame 8", f"mob {beast} slow 60")
+        g.do(f"tap e; wait 0.4; on #slot 15; wait 0.2; tap 1; wait 0.3; tap escape; wait 0.3; tap 1; wait 0.2; aim {x+.5} {y+1} {z-1.5}; click right; wait 0.8; tap 8; wait 0.2; click right; wait 0.8; hold shift; on #slot 1; click; free shift; wait 0.5; shot bags; tap escape; wait 0.3")
+        g.cmd(f"mob {beast} gone")
+    if "gate" in want:
+        g.cmd(f"tp {x+.5} {y+.1} {z+4.5}", f"gate {x} {y} {z} needle")
+        g.do(f"wait 0.5; aim {x+.5} {y+3.5} {z+.9}; wait 0.2; click right; until 10 see Name this gate; wait 0.5; type Old Road; wait 0.2; shot gate; tap escape; wait 0.3")
+    done(g, failed)
 
 
-def done(g):
+def done(g, failed):
     g.quit()
     print(f"pictures in {g.home}/shots", flush=True)
-    sys.exit(1 if g.failures else 0)
+    sys.exit(1 if g.failures or failed else 0)
 
 
 main()

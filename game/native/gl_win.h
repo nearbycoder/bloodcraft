@@ -16,10 +16,10 @@
   X(glCopyBufferSubData) X(glCreateProgram) X(glCreateShader) X(glDeleteBuffers) X(glDeleteFramebuffers) X(glDeleteProgram) X(glDeleteVertexArrays) \
   X(glDisableVertexAttribArray) X(glDrawArraysInstanced) X(glDrawBuffers) X(glDrawElementsBaseVertex) X(glEnableVertexAttribArray) X(glEndQuery) \
   X(glFramebufferTexture2D) X(glFramebufferTextureLayer) X(glGenBuffers) X(glGenFramebuffers) X(glGenQueries) X(glGenSamplers) X(glGenVertexArrays) \
-  X(glGenerateMipmap) X(glGetProgramInfoLog) X(glGetProgramiv) X(glGetQueryObjectiv) X(glGetQueryObjectui64v) X(glGetShaderInfoLog) X(glGetShaderiv) \
-  X(glGetUniformBlockIndex) X(glGetUniformLocation) X(glIsProgram) X(glLinkProgram) X(glMapBuffer) X(glQueryCounter) X(glSamplerParameteri) \
+  X(glGenerateMipmap) X(glGetProgramInfoLog) X(glGetProgramiv) X(glGetQueryObjectiv) X(glGetQueryObjectui64v) X(glGetQueryObjectuiv) X(glGetShaderInfoLog) X(glGetShaderiv) \
+  X(glGetUniformBlockIndex) X(glGetUniformLocation) X(glIsProgram) X(glLinkProgram) X(glMapBuffer) X(glMapBufferRange) X(glQueryCounter) X(glSamplerParameteri) \
   X(glShaderSource) X(glTexBuffer) X(glTexImage3D) X(glTexSubImage3D) X(glUniform1i) X(glUniform3i) X(glUniform4f) X(glUniformBlockBinding) \
-  X(glUniformMatrix4fv) X(glUnmapBuffer) X(glUseProgram) X(glVertexAttrib4f) X(glVertexAttribDivisor) X(glVertexAttribIPointer) X(glVertexAttribPointer)
+  X(glUniformMatrix4fv) X(glUnmapBuffer) X(glUseProgram) X(glValidateProgram) X(glVertexAttrib4f) X(glVertexAttribDivisor) X(glVertexAttribIPointer) X(glVertexAttribPointer)
 #define X(f) extern __typeof__(&f) win_##f;
 GL_CALLS(X)
 #undef X
@@ -66,6 +66,7 @@ const char *gl_ready(void);
 #define glGetProgramiv win_glGetProgramiv
 #define glGetQueryObjectiv win_glGetQueryObjectiv
 #define glGetQueryObjectui64v win_glGetQueryObjectui64v
+#define glGetQueryObjectuiv win_glGetQueryObjectuiv
 #define glGetShaderInfoLog win_glGetShaderInfoLog
 #define glGetShaderiv win_glGetShaderiv
 #define glGetUniformBlockIndex win_glGetUniformBlockIndex
@@ -73,6 +74,7 @@ const char *gl_ready(void);
 #define glIsProgram win_glIsProgram
 #define glLinkProgram win_glLinkProgram
 #define glMapBuffer win_glMapBuffer
+#define glMapBufferRange win_glMapBufferRange
 #define glQueryCounter win_glQueryCounter
 #define glSamplerParameteri win_glSamplerParameteri
 #define glShaderSource win_glShaderSource
@@ -86,6 +88,7 @@ const char *gl_ready(void);
 #define glUniformMatrix4fv win_glUniformMatrix4fv
 #define glUnmapBuffer win_glUnmapBuffer
 #define glUseProgram win_glUseProgram
+#define glValidateProgram win_glValidateProgram
 #define glVertexAttrib4f win_glVertexAttrib4f
 #define glVertexAttribDivisor win_glVertexAttribDivisor
 #define glVertexAttribIPointer win_glVertexAttribIPointer

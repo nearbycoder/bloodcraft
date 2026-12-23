@@ -1,0 +1,150 @@
+/// The camera of a film: it travels along marks at its own pace, eased, while the game is played.
+/// The scripted player sets it with `camera ...` lines (docs/PLAYTEST.md):
+///
+///     camera new                               forget the last way, and wait at the first mark of the next
+///     camera with NAME|me|creature KIND|world  marks are counted from there (from the feet), and move along
+///     camera turning                           ... and turn with where they are heading
+///     camera SECS X Y Z to X Y Z [LENS]        a mark: when, from where, at what, how wide in degrees
+///     camera round                             the last mark is the first: go round for ever, with no stop
+///     camera go                                the clock starts
+///     camera unseen                            leave the player out of the picture
+///     camera off                               back to the player's own eyes
+namespace game
+
+@derive(Copy) struct CamMark { t: f32, eye: core.V3, at: core.V3, lens: f32 }
+
+pub struct Crane {
+    pub on: bool = false
+    pub unseen: bool = false
+    way: Vec<CamMark> = []
+    t: f32 = 0.0
+    going: bool = false
+    round: bool = false
+    /// Whom it travels with; "" is nobody.
+    who: str = ""
+    turning: bool = false
+    base: core.V3 = core.V3 {}
+    pace: core.V3 = core.V3 {}
+    head: f32 = 0.0
+    held: bool = false
+    /// Whoever it is with isn't there.
+    pub lost: bool = false
+}
+
+fn lerp3(a: core.V3, b: core.V3, k: f32) -> core.V3 { a.add(b.sub(a).mul(k)) }
+
+/// Between two values with a slope at each end.
+fn ease_through(a: core.V3, b: core.V3, u: core.V3, v: core.V3, k: f32, dt: f32) -> core.V3 {
+    let k2 = k * k
+    let k3 = k2 * k
+    a.mul(2.0 * k3 - 3.0 * k2 + 1.0).add(b.mul(3.0 * k2 - 2.0 * k3)).add(u.mul((k3 - 2.0 * k2 + k) * dt)).add(v.mul((k3 - k2) * dt))
+}
+
+/// Where it is and what it looks at, `t` seconds along its way. It starts and stops gently.
+fn Crane.at(c: Crane, t0: f32) -> (core.V3, core.V3, f32) {
+    let n = c.way.len()
+    if n == 1 { return (c.way[0].eye, c.way[0].at, c.way[0].lens) }
+    let whole = c.way[n - 1].t - c.way[0].t
+    let t = t0 + c.way[0].t
+    if c.round && whole > 0.0 { t = c.way[0].t + t0 % whole }
+    if t <= c.way[0].t { return (c.way[0].eye, c.way[0].at, c.way[0].lens) }
+    if t >= c.way[n - 1].t { return (c.way[n - 1].eye, c.way[n - 1].at, c.way[n - 1].lens) }
+    let i: u64 = 0
+    while i + 2 < n && t >= c.way[i + 1].t { i += 1 }
+    let a = c.way[i]
+    let b = c.way[i + 1]
+    let dt = std.f32.max(b.t - a.t, 0.001)
+    let k = (t - a.t) / dt
+    let (u, u2, ul) = c.slope(i, whole)
+    let (v, v2, vl) = c.slope(i + 1, whole)
+    let lens = ease_through(core.v3(a.lens, 0.0, 0.0), core.v3(b.lens, 0.0, 0.0), core.v3(ul, 0.0, 0.0), core.v3(vl, 0.0, 0.0), k, dt).x
+    (ease_through(a.eye, b.eye, u, v, k, dt), ease_through(a.at, b.at, u2, v2, k, dt), lens)
+}
+
+/// How fast it passes a mark: as fast as the marks on both sides ask, and not at all at the ends.
+fn Crane.slope(c: Crane, i: u64, whole: f32) -> (core.V3, core.V3, f32) {
+    let n = c.way.len()
+    let edge = i == 0 || i + 1 == n
+    if edge && !c.round { return (core.V3 {}, core.V3 {}, 0.0) }
+    let a = if edge { c.way[n - 2] } else { c.way[i - 1] }
+    let b = if edge { c.way[1] } else { c.way[i + 1] }
+    let dt = if edge { b.t - a.t + whole } else { b.t - a.t }
+    let k = 1.0 / std.f32.max(dt, 0.001)
+    (b.eye.sub(a.eye).mul(k), b.at.sub(a.at).mul(k), (b.lens - a.lens) * k)
+}
+
+/// Carries out a `camera` line. Empty when it was understood.
+pub fn Crane.hear(mut c: Crane, a: Vec<str>) -> str {
+    let how = if a.len() > 1 { a[1].clone() } else { "" }
+    if how == "new" { c = Crane { on: true }; return "" }
+    if how == "off" { c = Crane {}; return "" }
+    if how == "go" { c.going = true; c.t = 0.0; return "" }
+    if how == "round" { c.round = true; return "" }
+    if how == "unseen" { c.unseen = true; return "" }
+    if how == "turning" { c.turning = true; return "" }
+    if how == "with" && a.len() > 2 { c.who = if a[2] == "world" { "" } else if a[2] == "creature" && a.len() > 3 { "creature ${a[3]}" } else { std.text.lower(a[2]) }; c.held = false; return "" }
+    if a.len() < 9 || a[5] != "to" { return "camera SECS X Y Z to X Y Z [LENS], or new, with, turning, round, unseen, go, off" }
+    let v: Vec<f32> = []
+    for k in 1..a.len() { if k == 5 { continue }; let .Some(x) = (try std.num.parse_f64(a[k])).ok() else { return "${a[k]} is not a number" }; if !x.is_finite() { return "${a[k]} is not a number" }; v.push(x.to_f32()) }
+    if c.way.len() > 0 && v[0] <= c.way[c.way.len() - 1].t { return "a mark comes after the one before it" }
+    c.on = true
+    c.way.push(CamMark { t: v[0], eye: core.v3(v[1], v[2], v[3]), at: core.v3(v[4], v[5], v[6]), lens: if v.len() > 7 { core.clampf(v[7], 5.0, 120.0) } else if c.way.len() > 0 { c.way[c.way.len() - 1].lens } else { 50.0 } })
+    ""
+}
+
+/// Whom it is with: where they stand and which way they face.
+fn Crane.host(c: Crane, k: core.Client) -> Option<(core.V3, f32)> {
+    if c.who == "me" { return .Some((k.g.p.body.p, k.g.p.yaw)) }
+    if c.who.starts_with("creature ") {
+        let kind = c.who[9..c.who.len()].clone()
+        let best: Option<(core.V3, f32)> = .None
+        let near: f32 = 1000000.0
+        // The one it was with, before a nearer one.
+        let from = if c.held { c.base } else { k.g.p.body.p }
+        for m in k.g.mobs { if k.g.kinds[m.kind.to_u64()].name == kind { let d = m.body.p.sub(from).len(); if d < near { near = d; best = .Some((m.body.p, m.yaw)) } } }
+        return best
+    }
+    for o in k.others { if (k.names.lookup(o.id) ?? "") == c.who { return .Some((o.p, o.yaw)) } }
+    .None
+}
+
+/// Puts the game's camera where the film wants it. Bumps in the way of whoever it is with are smoothed out.
+pub fn Crane.hold(mut c: Crane, k: core.Client, mut cam: Cam, dt: f32) {
+    if !c.on || c.way.len() == 0 { return }
+    if c.going { c.t += dt }
+    c.lost = false
+    if c.who.len() > 0 { if c.host(k) is .None { c.lost = true } else if c.host(k) is .Some((p, yaw)) {
+        if !c.held || p.sub(c.base).len() > 40.0 { c.held = true; c.base = p; c.pace = core.V3 {}; c.head = yaw }
+        // Springs without a swing: sideways it stays close, up and down it takes its time.
+        let left = dt
+        while left > 0.0001 {
+            let h = std.f32.min(left, 0.0084)
+            left -= h
+            let gap = p.sub(c.base)
+            let (w, wy) = (7.0f32, 4.5f32)
+            c.pace = c.pace.add(core.v3((gap.x * w - 2.0 * c.pace.x) * w * h, (gap.y * wy - 2.0 * c.pace.y) * wy * h, (gap.z * w - 2.0 * c.pace.z) * w * h))
+            c.base = c.base.add(c.pace.mul(h))
+        }
+        c.head += around(yaw - c.head) * (1.0 - (-dt * 2.2).exp())
+    } }
+    let (e, l, lens) = c.at(c.t)
+    if c.who.len() > 0 {
+        if c.turning { e = turned(e, c.head); l = turned(l, c.head) }
+        e = e.add(c.base)
+        l = l.add(c.base)
+    }
+    let d = l.sub(e)
+    cam.eye = e
+    cam.yaw = d.x.atan2(-d.z)
+    cam.pitch = d.y.atan2((d.x * d.x + d.z * d.z).sqrt())
+    cam.fov = lens * 0.01745329
+    cam.sight = if c.unseen { 0 } else { 1 }
+    cam.hand = false
+    cam.apart = true
+}
+
+/// `v` as seen by someone facing `yaw`: x to their right, z behind them.
+fn turned(v: core.V3, yaw: f32) -> core.V3 {
+    let (s, k) = (yaw.sin(), yaw.cos())
+    core.v3(v.x * k - v.z * s, v.y, v.x * s + v.z * k)
+}

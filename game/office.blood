@@ -179,12 +179,17 @@ fn Hall.find_plugin(h: Hall, name: str) -> Result<(bool, Vec<Leaf>), str> needs 
 
 // ---- requests ----
 
+/// Whether two `sender`s are the same player, whatever they are called now: a name may be taken when its owner comes back.
+fn same_person(a: str, b: str) -> bool {
+    let (x, y) = ((try a.find("#")).ok(), (try b.find("#")).ok())
+    if x is .Some(i) { if y is .Some(k) { return a[i..a.len()] == b[k..b.len()] } }
+    a == b
+}
+
 /// Answers a `plugin ...` line. `later` means the answer follows when the build is done.
 fn Hall.office_hears(mut h: Hall, e: core.Errand) -> str needs { Plug, std.sys.Fs } {
     let a = core.words(e.line)
     if a.len() < 2 || a[1] == "help" { return "ok\n$HELP_PLUGIN" }
-    // Their line went before their turn came.
-    if e.id != 0 && h.s.peer(e.id).is_none() { return "error: whoever asked is gone" }
     let c = a[1].clone()
     if c == "list" { return h.office_list() }
     if c == "config" || c == "settings" { return h.settings_hear(e, a) }
@@ -195,11 +200,11 @@ fn Hall.office_hears(mut h: Hall, e: core.Errand) -> str needs { Plug, std.sys.F
     h.desk.drafts.retain { d => now - d.at < 900 }
     let from: Option<u32> = if a.find_index({ w => w.starts_with("from=") }) is .Some(k) { .Some(rev_named(a[k][5..a[k].len()])) } else { .None }
     if from is .Some(0) && !a.contains("from=0") { return "error: from= takes the number of a version" }
-    let mine = h.desk.drafts.find_index { d => d.name == name && d.who == h.s.sender(e.id) }
+    let mine = h.desk.drafts.find_index { d => d.name == name && same_person(d.who, e.by) }
     if c == "file" || c == "cut" || c == "commit" || c == "abort" {
         let .Some(k) = mine else { return "error: begin with `plugin put $name` or `plugin edit $name from=REV`" }
         h.desk.drafts[k].at = now
-        if c == "abort" { h.desk.drafts.retain { d => !(d.name == name && d.who == h.s.sender(e.id)) }; return "ok" }
+        if c == "abort" { h.desk.drafts.retain { d => !(d.name == name && same_person(d.who, e.by)) }; return "ok" }
         if c == "commit" { return h.office_commit(k, e, std.text.join([a[q].clone() for q in 3..a.len()], " ")) }
         if a.len() < 4 { return "error: plugin $c $name PATH" }
         if c == "cut" { return h.desk.drafts[k].take(c, a[3], "") }
@@ -242,8 +247,8 @@ fn Hall.office_hears(mut h: Hall, e: core.Errand) -> str needs { Plug, std.sys.F
         if Plug.compiler() == 0 { return NO_COMPILER }
         if bulk("${h.root}/plugins/.history", 0) > HISTORY_MOST { return "error: the server keeps ${HISTORY_MOST / 1000000} MB of old versions already; whoever runs it must clear plugins/.history" }
         if h.desk.drafts.len() >= 8 && mine.is_none() { return "error: eight changes are being sent already; try again later" }
-        h.desk.drafts.retain { d => !(d.name == name && d.who == h.s.sender(e.id)) }
-        h.desk.drafts.push(Draft { name: name.clone(), who: h.s.sender(e.id), rev, files: if c == "edit" { files.clone() } else { [] }, at: now })
+        h.desk.drafts.retain { d => !(d.name == name && same_person(d.who, e.by)) }
+        h.desk.drafts.push(Draft { name: name.clone(), who: e.by.clone(), rev, files: if c == "edit" { files.clone() } else { [] }, at: now })
         return "ok send the files, then `plugin commit $name`"
     }
     if c == "disable" || c == "enable" {
@@ -265,7 +270,7 @@ fn Hall.office_hears(mut h: Hall, e: core.Errand) -> str needs { Plug, std.sys.F
         if needed.len() > 0 { return "error: $needed needs $name; remove that first" }
         let none: Vec<Leaf> = []
         if !lay_files("${h.root}/plugins", name, none) || !lay_files("${h.root}/plugins/.off", name, none) { return "error: the server could not write its plugins folder" }
-        let _ = h.record(name, h.s.sender(e.id), "removed", "", none)
+        let _ = h.record(name, e.by, "removed", "", none)
         h.host.scan = 0.0
         return "ok $name is gone; `plugin rollback $name` brings it back"
     }
@@ -325,7 +330,7 @@ fn Hall.office_commit(mut h: Hall, k: u64, e: core.Errand, note: str) -> str nee
     if !files.any({ f => f.path.ends_with(".blood") && f.path != "mod.blood" && !f.path.starts_with("api/") }) { return "error: $name has no code: send at least one *.blood file with `pub fn on_event(e: sdk.Event) needs { sdk.Game }`" }
     for f in files { let why = art_fault(f.path, f.data); if why.len() > 0 { return why } }
     files.sort_by({ (a: Leaf, b: Leaf) -> Ordering => std.text.cmp(a.path, b.path) })
-    if was.len() > 0 && hash_of(files) == hash_of(was) { h.desk.drafts.retain { d => !(d.name == name && d.who == h.s.sender(e.id)) }; return "ok $name is already exactly that, version $rev" }
+    if was.len() > 0 && hash_of(files) == hash_of(was) { h.desk.drafts.retain { d => !(d.name == name && same_person(d.who, e.by)) }; return "ok $name is already exactly that, version $rev" }
     h.change(name, e, if was.len() > 0 { "changed" } else { "added" }, note, was, files)
 }
 
@@ -339,7 +344,7 @@ fn Hall.begin_job(mut h: Hall, name: str, e: core.Errand, act: str, note: str, w
     h.host.scan = 0.0
     let gen = if h.host.list.find_index({ p => p.name == name }) is .Some(k) { h.host.list[k].gen } else { 0 }
     let _ = h.desk.said.shift_remove(name)
-    h.desk.jobs.push(Job { name: name.clone(), by: h.s.sender(e.id), who: h.s.sender(e.id), to: e.clone(), act: act.clone(), note: note.clone(), gen, was: was.clone(), had, at: Plug.clock() })
+    h.desk.jobs.push(Job { name: name.clone(), by: e.by.clone(), who: e.by.clone(), to: e.clone(), act: act.clone(), note: note.clone(), gen, was: was.clone(), had, at: Plug.clock() })
     if e.to == 0 { "ok building; `plugin outcome $name` says how it went" } else { "later" }
 }
 
@@ -357,7 +362,7 @@ fn Hall.office_ticks(mut h: Hall) needs { Plug, std.sys.Fs } {
             k += 1
             continue
         }
-        let j = h.desk.jobs.remove(k) ?? Job { name: "", by: "", who: "", to: core.Errand { id: 0, line: "" }, act: "", note: "", gen: 0, was: [], had: false, at: 0 }
+        let j = h.desk.jobs.remove(k) ?? Job { name: "", by: "", who: "", to: core.Errand { id: 0, by: "", line: "" }, act: "", note: "", gen: 0, was: [], had: false, at: 0 }
         let said = h.settle_job(j, at, end)
         h.desk.said.insert(j.name.clone(), said.clone())
         h.s.finish(j.to, said)
@@ -370,7 +375,7 @@ fn Hall.settle_job(mut h: Hall, j: Job, at: Option<u64>, end: str) -> str needs 
     if end == "running" || end.starts_with("waiting") {
         let files = files_at(base, name).ok() ?? []
         let rev = if j.act == "enabled" { h.rev_of(name, files) } else { h.record(name, j.by, j.act, j.note, files) }
-        h.desk.drafts.retain { d => !(d.name == name && d.who == j.who) }
+        h.desk.drafts.retain { d => !(d.name == name && same_person(d.who, j.who)) }
         return if end == "running" { "ok $name is running, version $rev" } else { "ok $name is in place as version $rev, $end" }
     }
     // It did not come up: the files go back too, so a restart finds what was running.

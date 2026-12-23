@@ -1,0 +1,135 @@
+/// Saves that don't stop the game, and the copies kept of them.
+namespace game
+
+/// What saving looks like from outside.
+pub struct Keeping {
+    /// Seconds between saves.
+    pub every: f32 = 60.0
+    /// The server's own loop saves, from a copy of this process, so nobody waits for the disk.
+    pub aside: bool = false
+    pid: i32 = 0
+    /// Counts saves begun, and whether another must follow the one under way.
+    turn: i64 = 0
+    more: bool = false
+    since: u64 = 0
+    /// Something may have changed since the last save.
+    pub dirty: bool = false
+    /// The last one was made on the spot, for want of a second process, and nobody has heard yet how it went.
+    pub here: bool = false
+    /// What went wrong last time, if anything.
+    pub trouble: str = ""
+}
+
+fn said_error(e: i32) -> str needs { Ctl } { let b: Vec<u8> = Vec.zeroed_u8(128); let n = Ctl.error(e, mut b); std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()]) }
+
+/// Starts a save and returns at once. `h.saved` picks up how it went.
+fn Hall.save_aside(mut h: Hall) needs { std.sys.Fs, Plug, Ctl } {
+    if h.keeping.pid != 0 { h.keeping.more = true; return }
+    h.keeping.turn += 1
+    h.host.settle_numbers(mut h.s)
+    h.keeping.dirty = false
+    h.keeping.since = std.perf.now_ns()
+    let pid = Ctl.fork()
+    if pid == 0 {
+        let b = h.s.save()
+        Ctl.exit(Ctl.store(h.save_path, b))
+    }
+    if pid < 0 { let _ = h.save_now(); h.keeping.here = true; return }
+    h.keeping.pid = pid
+}
+
+/// Saves for `e`, who hears of it once everything up to now is on the disk. `held` is a tool on this computer, or -2 for the console.
+fn Hall.save_for(mut h: Hall, e: core.Errand, held: i32) needs { std.sys.Fs, Plug, Ctl } {
+    // A save under way may have missed the newest changes, so that one is not enough.
+    h.save_aside()
+    h.savers.push(Saver { file: if h.keeping.more { h.keeping.turn + 1 } else { h.keeping.turn }, e: e.clone(), held })
+}
+
+/// Whether a save that was under way has just finished; the text is empty when it went well.
+fn Hall.saved(mut h: Hall) -> Option<str> needs { Plug, Ctl } {
+    if std.mem.replace(mut h.keeping.here, false) { return .Some(h.keeping.trouble.clone()) }
+    if h.keeping.pid == 0 { return .None }
+    let code = Plug.built(h.keeping.pid)
+    if code == -1 {
+        if std.perf.now_ns() - h.keeping.since < 120000000000 { return .None }
+        Plug.kill(h.keeping.pid)
+        code = 110
+    }
+    h.keeping.pid = 0
+    h.keeping.trouble = if code == 0 { "" } else { "could not save ${h.save_path}: ${said_error(code)}" }
+    if code != 0 { h.keeping.dirty = true }
+    .Some(h.keeping.trouble.clone())
+}
+
+/// Saves here and now, all the way to the disk.
+fn Hall.save_now(mut h: Hall) -> bool needs { std.sys.Fs, Plug, Ctl } {
+    if h.keeping.pid != 0 { Plug.kill(h.keeping.pid); while Plug.built(h.keeping.pid) == -1 { Ctl.wait(-1, 0, 5) }; h.keeping.pid = 0 }
+    h.keeping.turn += 1
+    h.keeping.more = false
+    h.host.settle_numbers(mut h.s)
+    let e = Ctl.store(h.save_path, h.s.save())
+    h.keeping.trouble = if e == 0 { "" } else { "could not save ${h.save_path}: ${said_error(e)}" }
+    h.keeping.dirty = e != 0
+    e == 0
+}
+
+const SAVE_END: str = ".blood-world"
+
+fn backup_dir(root: str) -> str { "$root/backups" }
+
+/// This world's copies, oldest first: `home-2026-12-22_15-04-05.blood-world`.
+fn backups_of(root: str, world: str) -> Vec<str> needs { std.sys.Fs } {
+    let long = world.len() + 20 + SAVE_END.len()
+    let v = [e.name.clone() for e in list_or(backup_dir(root)) if e.name.starts_with("$world-") && e.name.ends_with(SAVE_END) && (e.name.len() == long || e.name.len() == long + 2)]
+    v.sort()
+    v
+}
+
+/// Keeps the save as it is now, and drops the oldest copies past `most`. Returns its name, or nothing
+/// when the newest copy is already the same.
+fn keep_backup(root: str, world: str, save_path: str, most: u64) -> Result<str, str> needs { std.sys.Fs, Plug, Ctl } {
+    let dir = backup_dir(root)
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+    let all = backups_of(root, world)
+    if all.len() > 0 { if Ctl.same("$dir/${all[all.len() - 1]}", save_path) != 0 { return .Ok("") } }
+    let b: Vec<u8> = Vec.zeroed_u8(64)
+    let n = Ctl.now(mut b)
+    let base = "$world-${std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()])}"
+    let name = "$base$SAVE_END"
+    // `_2` sorts after the plain name, so order still means age.
+    let k: u32 = 2
+    while k < 10 && ((try std.sys.Fs.exists("$dir/$name")).ok() ?? false) { name = "${base}_$k$SAVE_END"; k += 1 }
+    // A second name for the same bytes costs nothing. Where the disk can't do that, a real copy.
+    if Ctl.link(save_path, "$dir/$name") == 0 { Plug.flush("$dir/$name") } else {
+        let raw: Vec<u8> = (try std.sys.Fs.read(save_path)).ok() ?? []
+        if raw.len() == 0 { return .Err("could not read $save_path") }
+        let e = Ctl.store("$dir/$name", raw)
+        if e != 0 { return .Err("could not write $dir/$name: ${said_error(e)}") }
+    }
+    all.push(name.clone())
+    for i in 0..all.len() { if i + most < all.len() { let _ = try std.sys.Fs.remove("$dir/${all[i]}") } }
+    .Ok(name)
+}
+
+fn sound(root: str, name: str) -> bool needs { std.sys.Fs } { let raw: Vec<u8> = (try std.sys.Fs.read("${backup_dir(root)}/$name")).ok() ?? []; raw.len() > 0 && core.Server.load(raw).is_some() }
+
+/// Puts a copy back. The save it replaces is kept as a copy of its own first.
+fn restore_backup(root: str, world: str, which: str, most: u64) -> Result<str, str> needs { std.sys.Fs, Plug, Ctl } {
+    let all = backups_of(root, world)
+    if all.len() == 0 { return .Err("there are no backups of $world in ${backup_dir(root)}") }
+    let name = ""
+    if which.len() > 0 && which != "latest" {
+        let found = [b.clone() for b in all if b == which || b.starts_with(which) || b.starts_with("$world-$which")]
+        if found.len() != 1 { return .Err(if found.len() == 0 { "no backup is called $which; --backups lists them" } else { "$which fits ${found.len()} backups; name one of them in full" }) }
+        name = found[0].clone()
+        if !sound(root, name) { return .Err("$name is damaged; try an older one") }
+    } else {
+        for i in 0..all.len() { if name.len() == 0 && sound(root, all[all.len() - 1 - i]) { name = all[all.len() - 1 - i].clone() } }
+        if name.len() == 0 { return .Err("every backup of $world is damaged") }
+    }
+    let raw: Vec<u8> = (try std.sys.Fs.read("${backup_dir(root)}/$name")).ok() ?? []
+    let path = "$root/worlds/$world$SAVE_END"
+    if (try std.sys.Fs.exists(path)).ok() ?? false { match keep_backup(root, world, path, most + 1) { .Err(why) => return .Err(why), .Ok(kept) => if kept.len() > 0 { Ctl.settle("${backup_dir(root)}/$kept") } } }
+    let e = Ctl.store(path, raw)
+    if e != 0 { .Err("could not write $path: ${said_error(e)}") } else { .Ok(name) }
+}

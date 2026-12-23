@@ -26,6 +26,16 @@ The same as commands: `host on [PORT]`, `host off`, `port N`, `password WORD|off
 
 `core.Refusal` says why not (`PasswordNeeded`, `Full`, `Banned` ...) and `.text()` puts it in words. `enter(mut hall, me)` steps into this process's own world. `Ear` lists worlds heard on the local network.
 
+## A look without joining
+
+For a list of servers, `game/peek.blood`:
+
+    let k = Peek.at(parse_place(text))      then k.poll(dt) once a frame while k.state == .Asking
+    k.state                                 Here, Foreign (another version), Away
+    k.said, k.ms                            title, creative, locked, players, most; and the delay
+
+It connects, hears the greeting and leaves. The server spends one greeting of about 80 bytes on it, over TCP, so it can't be aimed at anyone else.
+
 ## Who may do what
 
 `core/roles.blood`. Roles are guest, operator, admin and owner, kept by key and saved with the world. Every check asks one function, at the moment it matters:
@@ -59,7 +69,7 @@ Commands: `role NAME [ROLE]`, `roles`, `op`, `deop`, `claim CODE`. Nobody gives 
 
 Every frame is a u32 length, the kind, then the body, little end first. The client picks ids and must not reuse one that is open. Questions are up to 256 KB, answers 1 MB, 8 open at once and 10 a second after a burst of 20; past that the answer is a failure saying so. Pieces are 4 KB and wait while game traffic does, so a long answer runs at up to 240 KB/s on a good link and pauses on a bad one.
 
-A line may drop before the answer comes. The next session takes the open questions over (`Client.resume`, `core/kept.blood`) and asks them again under the same mark. The server knows a mark it has seen from that player: it carries nothing out twice, and sends the answer it had, or the one still to come. Answers are kept five minutes, 32 to a player. A server that started in between says that it doesn't know. Files on their way (bundles) are not taken over.
+A line may drop before the answer comes. The next session takes the open questions over (`Client.resume`, `core/kept.blood`) and asks them again under the same mark. The server knows a mark it has seen from that player: it carries nothing out twice, and sends the answer it had, or the one still to come. Answers are kept five minutes, 32 to a player. A server that started in between says that it doesn't know. A question that arrives together with the end of its line is still carried out, so work for the program around the server (`Errand`) names who asked in `by`; don't look them up by connection, they may be gone. Compare players by the part after the `#` (`same_person`), never by name: a name may be taken when its owner comes back. Files on their way (bundles) are not taken over.
 
 ## What keeps this honest
 

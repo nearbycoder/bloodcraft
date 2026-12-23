@@ -159,6 +159,12 @@ fn read_opts(a: Vec<str>) -> Opts {
     o
 }
 
+/// The options, from the command line, or from BLOODCRAFT_OPTIONS where there is none, as on a phone.
+fn given() -> Vec<str> needs { std.sys.Env } {
+    let from = (try std.os.env("BLOODCRAFT_OPTIONS")).ok() ?? ""
+    if from.len() > 0 { [w.clone() for w in from.split(" ")] } else { std.os.args() }
+}
+
 pub fn main() -> u8 {
     provide { agents.Procs, std.sys.Host, Win, Gl, Art, Plug, Ctl, Net, Fast, Mapper, Album, Pics, Wall, std.tasks.PoolTasks } { staffed() }
 }
@@ -235,17 +241,13 @@ fn my_token(root: str) -> Vec<u8> needs { Net } {
 
 /// Answers the CLI and MCP tools.
 fn tools(mut hall: Hall, mut sh: Shell, mut c: core.Client, mut req: Vec<u8>, mut robot: Robot) needs { agents.Procs, Net, Ctl, Gl, Plug, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
-    if hall.s.g.watched { hall.s.g.watched = Ctl.tell(hall.s.g.gossip()) > 0 }
+    hall.gossip()
     hall.tell_savers()
     for _k in 0..8u32 {
         let n = Ctl.poll(mut req)
         if n <= 0 { break }
         let body = std.text.from_utf8_lossy(req.view_of()[0..n.to_u64()])
-        if body.trim() == "watch" {
-            // Kept open; `gossip` goes down it from now on.
-            if Ctl.keep() > 0 { hall.s.g.watched = true; let _ = Ctl.tell("watching\n") } else { Ctl.reply("error: too many are watching already\n") }
-            continue
-        }
+        if hall.watcher(body) { continue }
         let out: str = ""
         // A tool that asks for one thing can be left waiting while the world goes on.
         let one = body.trim().lines().len() == 1
@@ -271,6 +273,7 @@ fn tools(mut hall: Hall, mut sh: Shell, mut c: core.Client, mut req: Vec<u8>, mu
 /// Carries out queued errands and sends each answer where it belongs. Returns the last one.
 fn settle(mut hall: Hall, mut sh: Shell, mut c: core.Client) -> str needs { agents.Procs, Net, Gl, Plug, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let said = "ok"
+    hall.s.sign_errands(0)
     let todo = std.mem.take(mut hall.s.errands)
     for e in todo {
         let r = hall.errand(e)
@@ -283,9 +286,10 @@ fn settle(mut hall: Hall, mut sh: Shell, mut c: core.Client) -> str needs { agen
 }
 
 /// Runs the game with a crew of worker threads beside it.
-fn staffed() -> u8 needs { agents.Procs, Mapper, Album, Pics, Wall, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock, Win, Gl, Art, Plug, Ctl, Net, Fast, std.tasks.Tasks, std.sys.Process } {
-    if asks_help(std.os.args()) { return if (try std.sys.Stdio.write_out(USAGE)).is_ok() { 0 } else { 1 } }
-    let o = read_opts(std.os.args())
+pub fn staffed() -> u8 needs { agents.Procs, Mapper, Album, Pics, Wall, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock, Win, Gl, Art, Plug, Ctl, Net, Fast, std.tasks.Tasks, std.sys.Process } {
+    let words = given()
+    if asks_help(words) { return if (try std.sys.Stdio.write_out(USAGE)).is_ok() { 0 } else { 1 } }
+    let o = read_opts(words)
     if o.netbench { netbench(); return 0 }
     // Other users can read a command line, so a password may come this way instead.
     if o.password.len() == 0 { o.password = (try std.os.env("BLOODCRAFT_PASSWORD")).ok() ?? "" }
@@ -294,7 +298,8 @@ fn staffed() -> u8 needs { agents.Procs, Mapper, Album, Pics, Wall, std.sys.Fs, 
     if o.herd { bench_herd(o.seed); return 0 }
     if o.play.len() > 0 { return listen(core.Game.new(o.seed), o.wav, o.play) }
     let width = std.tasks.Tasks.width()
-    let hands: u64 = if o.shot.len() > 0 || width < 3 { 0 } else if width > 13 { 12 } else { width - 1 }
+    // A server saves from a copy of its process, which must have no other threads in the middle of something.
+    let hands: u64 = if o.shot.len() > 0 || o.server || width < 3 { 0 } else if width > 13 { 12 } else { width - 1 }
     let chores = std.sync.Channel.unbounded<core.Chore>()
     let rush = std.sync.Channel.unbounded<core.Chore>()
     let made = std.sync.Channel.unbounded<core.Made>()
@@ -367,6 +372,8 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
         return bots(o.bot, place, o.password, o.hidden)
     }
     let set = Settings.load(root)
+    let phone = if o.server { 0 } else { Win.phone() }
+    if phone > 0 { set.pocket(root, phone > 1) }
     // A flag wins for this run; it is only kept if the player then changes something.
     if o.name.len() > 0 { set.name = o.name.clone() }
     if o.light { set.shade.theme = 1 }
@@ -427,11 +434,17 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
         }
         if !shooting && (!menu || robot.open) && Ctl.listen(sock) == 0 { std.sys.Stdio.eprintln("bloodcraft: another game owns $sock; tools will talk to that one") }
     }
+    if o.server {
+        if h.hosting() is .None && !h.far.live() { if h.far.state is .Failed(w) { std.sys.Stdio.eprintln("bloodcraft: ${w.advice()}") }; return 1 }
+        let k = Keeper.plain(root, world)
+        h.steward.on = true
+        return h.serve(mut k)
+    }
     // A world that won't be kept leaves no map behind.
     let folder = if menu || o.fresh || shooting || o.bench { "" } else if o.join.len() > 0 { world_folder(o.join, o.port) } else { world_folder(world, 0) }
     let sh = Shell { skins: Skins.new(root, !o.server), set: move set, root: root.clone(), wardrobe: Wardrobe.new(root), art: Painter.new(), gfx: if shooting && o.gfx.len() == 0 { Gfx {} } else { Gfx.load(root) }, feel: Comfort.load(root), w: o.w, h: o.h, book: MapBook.new(root, folder), gallery: Gallery.new(root), sound: Sound.new(), maker: Maker.new(root, (try std.os.env("BLOODCRAFT_MAKER_MB")).ok() ?? "") }
+    if phone > 0 && !((try std.sys.Fs.exists("$root/gfx.txt")).ok() ?? false) { let _ = sh.gfx.turn("preset", if phone > 1 { "medium" } else { "low" }) }
     if Gfx.preset(o.gfx) is .Some(q) { sh.gfx = q.clone(); sh.gfx.version = 2 }
-    if o.server { sh.live = false; return serve(mut h, mut sh, mut c, crew, mut desk) }
 
     if Win.open(o.w, o.h, if hidden { 1 } else { 0 }) == 0 { std.sys.Stdio.eprintln("bloodcraft: could not open an OpenGL 3.3 window"); return 1 }
     if h.live { let (c2, l2) = enter(mut h, me); c = move c2; line = move l2 }
@@ -472,6 +485,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
     let text: Vec<u8> = Vec.zeroed_u8(256)
     let req: Vec<u8> = Vec.zeroed_u8(1 << 20)
     let relay = Relay {}
+    let friends = Friends {}
     let leaves = Leaves.new()
     let conf = read_or("$root/keys.conf")
     let m: [f32; 10] = [0.0; 10]
@@ -518,6 +532,9 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
     let blurred: f32 = -9.0
     let smoke = Smoke {}
     let gates = GateDesk.new(Voyage.new(root, start_at, if c.greeting.title.len() > 0 { c.greeting.title.clone() } else if o.join.len() > 0 { o.join.clone() } else { world.clone() }, o.password))
+    let eased: i32 = 0
+    let chip_was: f32 = 0.0
+    let tryout = Tryout.new(((try std.os.env("BLOODCRAFT_TRIAL")).ok() ?? "").len() > 0)
     let bench = Bench.new(o.bench)
     bench.blind = o.blind
     bench.brief = o.brief
@@ -531,6 +548,22 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
         let dt = robot.pace(core.clampf(real, 0.0, 0.1))
         face.fps = face.fps * 0.95 + (1.0 / (real + 0.0001)) * 0.05
         let pumped = Win.pump(mut keys, mut hits, mut m, mut text)
+        // Only a phone does this: another app is in front now. It may never let this one back, so all is saved first.
+        if Win.away() != 0 {
+            if h.live && !h.quiet { let _ = h.save() }
+            let _ = sh.set.save(root)
+            if !at_menu && face.screen is .Play { face.screen = .Paused }
+            // A screen being folded does this too, and is back at once: nobody wants the pause screen for that.
+            let playing = !at_menu && face.screen is .Play
+            let gone = Win.rest()
+            if gone < 1500 && playing { face.screen = .Play }
+            // A line left alone that long is most likely dead: don't wait the whole time to find out.
+            if gone > 5000 && line.quiet < 6.0 { line.quiet = 6.0 }
+            last = std.perf.now_ns()
+            continue
+        }
+        // Short of memory: what is far away goes first, until the world is opened anew.
+        if Win.tight() != 0 { eased = if eased < 4 { eased + 2 } else { eased }; std.sys.Stdio.eprintln("bloodcraft: the phone wants memory back; seeing $eased chunks less far"); if h.live && !h.quiet { let _ = h.save_soon() } }
         let typed = robot.play(mut h, line, mut c, mut sh, mut keys, mut hits, mut m, mut text, pumped, dt)
         // A controller left plugged in has no say in a game played by a script.
         sh.set.deeds.next()
@@ -671,7 +704,12 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
         let solo = h.alone() && line.peer != 0 && face.screen is .Paused
         bench.lap(0)
         if h.live {
-            h.run(core.clampf(real, 0.0, CATCH_UP), solo)
+            h.run(if robot.steady { dt } else { core.clampf(real, 0.0, CATCH_UP) }, solo)
+            if robot.on {
+                for l in std.mem.take(mut robot.calls) { let bad = friends.hear(mut h, sh, l) ?? "nobody of that name is here"; if bad.len() > 0 { robot.failed += 1; std.sys.Stdio.eprintln("script: FAIL $l: $bad") } }
+                friends.turn(mut h, mut sh, dt)
+                robot.company = if friends.ready() { if friends.idle() { "both" } else { "ready" } } else { "on their way" }
+            }
             let _ = settle(mut h, mut sh, mut c)
             face.plugins = h.host.list.len()
             bench.edit(mut h.s)
@@ -733,6 +771,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             face.roll = sh.set.held(keys, "people") && face.screen is .Play
             for (tag, t) in c.replies { if relay.heard(tag, t) { continue }; if t.starts_with("error") && !(face.screen is .Console) { c.g.say(t) } else { face.con.answer(t) } }
             c.replies.clear()
+            cam.radius = reach(sh.set.radius, c.g)
             // Until there is ground to stand on, loading may take most of the frame.
             let here = c.g.w.has(c.g.p.body.p.x.floor().to_i32() >> 4, c.g.p.body.p.z.floor().to_i32() >> 4)
             let near = core.near_ring(cam.radius, core.realm_of(c.g.p.body.p.x.floor().to_i32()))
@@ -761,6 +800,18 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             if here { gpu.look_far(mut c, mut desk, crew, near, 2) }
             if desk.hands > 0 { desk.wait_for_edits(crew, mut c, mut h.s, std.perf.now_ns() + 4000000); gpu.take(mut c.g, mut desk, std.perf.now_ns() + share) }
             else { let _ = gpu.upload(mut c.g, 6) }
+            // A film shows what has been begun only once it is finished, so a busy machine makes no holes in the land.
+            if robot.rolls() && desk.hands > 0 && !at_menu {
+                let until = std.perf.now_ns() + 1000000000
+                while std.perf.now_ns() < until && !desk.idle() {
+                    let soon = std.perf.now_ns() + 8000000
+                    desk.turn(crew, mut c, mut h.s, h.live, near, soon)
+                    gpu.take(mut c.g, mut desk, soon)
+                    std.sys.Clock.sleep(std.time.millis(1))
+                }
+            }
+            if robot.hushed { robot.hushed = false; face.con.log.clear() }
+            if robot.on { robot.landed = c.settled(near) && gpu.shown(c.g, near - 1) && gpu.land.full() }
             bench.lap(3)
             Plug.lap("upload")
             sh.book.tick(mut c, dt)
@@ -769,7 +820,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             gpu.beams.clear()
             if sh.book.beacons { beams(mut gpu.beams, c, c.g.eye()) }
             bench.lap(8)
-            cam.clock = ((now - start) / 1000000 % 3600000).to_f32() / 1000.0
+            cam.clock = robot.clocked(((now - start) / 1000000 % 3600000).to_f32() / 1000.0, dt)
             cam.hand = !at_menu && (face.screen is .Play | .Console)
             face.clock = cam.clock
             let true_p = c.g.p.body.p
@@ -779,16 +830,19 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             if at_menu { let (p, yaw, pitch) = title_eye(c.g, true_p, cam.clock); c.g.p.body.p = p; c.g.p.yaw = yaw; c.g.p.pitch = pitch }
             sh.bob = sh.set.bob
             cam.lens = sh.set.fov * 0.01745329
-            cam.radius = sh.set.radius
+            let allowed = reach(sh.set.radius, c.g)
+            cam.radius = if eased > 0 && allowed > 4 { if allowed - eased < 4 { 4 } else { allowed - eased } } else { allowed }
             sh.sound.m.hush = if at_menu { 0.5 } else { 1.0 }
             ears_t += dt
             if ears_t > 2.0 || sh.set.device != sh.set.dress.ears.device { ears_t = 0.0; sh.set.dress.ears.device = sh.set.device.clone(); let _ = Win.audio_use(sh.set.device) }
             sh.sound.quiet = sh.set.hush && !hidden && !sh.set.screen.front()
             if sh.set.art != sh.art.size { sh.art.size = sh.set.art; sh.wardrobe.plain = 0; c.g.art_dirty = true }
             cam.sight = sh.sight
+            cam.apart = false
             cam.bob = sh.bob
             cam.follow(c.g, dt)
             cam.stay_this_side(c.g)
+            robot.crane.hold(c, mut cam, dt)
             c.seen_land = !c.travelling() || gpu.shown(c.g, 2)
             if gpu.lab.gfx.version != sh.gfx.version { gpu.lab.gfx = sh.gfx.clone() }
             look_t += dt
@@ -798,6 +852,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
                 if bad.len() > 0 { let lines = bad.lines(); c.g.say("Shader ${sh.look.name}: ${if lines.len() > 0 { lines[0].clone() } else { "it doesn't compile" }}") }
             }
             gpu.feel.set = sh.feel
+            tryout.tick(real, chip_was, gpu.lab.gfx.scale, sh.w, sh.h, if sh.set.screen.limit > 0 { 1.0 / sh.set.screen.limit.to_f32() } else { 0.0167 })
             gpu.feel.step(mut c.g, cam, dt)
             gpu.troupe.fit(mut c)
             gpu.troupe.follow(c.g, c.others, dt)
@@ -806,8 +861,9 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             let most = fair_scale(sh.w, sh.h, if sh.set.screen.hold > 0 { 1.0 } else { sh.gfx.scale })
             if (sh.set.screen.hold > 0) != timing { timing = !timing; Gl.timing(if timing { 1 } else { 0 }) }
             let chip = if timing && Gl.times(mut marks) > 0 && marks[0] > 0.0 { marks[0] / 1000.0 } else { 0.0 }
+            chip_was = chip * 1000.0
             let fine = gpu.lab.gfx.scale
-            gpu.lab.gfx.scale = if timing { sh.set.screen.pace.step(real, chip, sh.set.screen.hold, most) } else { most }
+            gpu.lab.gfx.scale = if timing { sh.set.screen.pace.step(real, chip, sh.set.screen.aim(), most) } else { most }
             // Times taken at the old size say nothing about the new one.
             if timing && gpu.lab.gfx.scale != fine { Gl.timing(1) }
             let out = gates.v.view(c, cam.eye)
@@ -897,6 +953,11 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             }
             letters.mind(ui)
             letters.draw(mut ui)
+            if tryout.on {
+                tryout.desk.begin(keys, hits, m, "", dt)
+                let place = if at_menu { "in the menu" } else if h.live { "own world" } else { "a server" }
+                tryout.draw(mut ui, face.fps, gpu.lab.gfx.scale, place, "seeing ${cam.radius} chunks, ${sh.gfx.name}, $place", at_menu || !(face.screen is .Play), if at_menu { front.page is .Home } else { face.screen is .Paused && pause.page.len() == 0 })
+            }
             robot.saw(mut ui)
             // Behind a world at rest hardly anything moves, so its blur is made twice a second and not every frame.
             ui.same = rests && h.alone() && ui.panes && ui.clock - blurred < 0.5 && ui.clock >= blurred
@@ -985,6 +1046,9 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
     if robot.failed > 0 { 1 } else { 0 }
 }
 
+/// How far to see: as far as the player likes and the server allows.
+fn reach(want: i32, g: core.Game) -> i32 { let most = g.rule_num("view_distance").to_i32(); if most >= 4 && most < want { most } else { want } }
+
 /// Nothing seen or pressed in the last world carries into the next.
 fn fresh_eyes(mut gpu: Gpu, mut desk: core.Desk, mut cam: Cam, mut face: Face, mut input: core.Input, guest: bool) needs { Gl } {
     gpu.renew(mut desk)
@@ -995,46 +1059,6 @@ fn fresh_eyes(mut gpu: Gpu, mut desk: core.Desk, mut cam: Cam, mut face: Face, m
     face = Face { screen: .Play, guest, debug: face.debug, fps: face.fps, hints: Hints { known } }
     face.grip.attic = move attic
     input = core.Input {}
-}
-
-/// A server with no window, until interrupted.
-fn serve(mut h: Hall, mut sh: Shell, mut c: core.Client, crew: core.Crew, mut desk: core.Desk) -> u8 needs { agents.Procs, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, Gl, Plug, Ctl, Net, std.sys.Env, std.sys.Process } {
-    if h.hosting() is .None && !h.far.live() { if h.far.state is .Failed(w) { std.sys.Stdio.eprintln("bloodcraft: ${w.advice()}") }; return 1 }
-    let told = false
-    let lost = false
-    let req: Vec<u8> = Vec.zeroed_u8(1 << 20)
-    let last = std.perf.now_ns()
-    let robot = Robot {}
-    h.steward.on = true
-    while Net.quitting() == 0 {
-        Plug.turn("server turn")
-        let now = std.perf.now_ns()
-        h.tend_wishes((now - last).to_f32() / 1000000000.0)
-        h.run((now - last).to_f32() / 1000000000.0, false)
-        if desk.hands > 0 { desk.turn(crew, mut c, mut h.s, true, 0, now + 4000000) }
-        last = now
-        Plug.lap("ground")
-        tools(mut h, mut sh, mut c, mut req, mut robot)
-        Plug.lap("tools")
-        let _ = settle(mut h, mut sh, mut c)
-        Plug.lap("errands")
-        if !told && h.far.state is .Open {
-            told = true
-            // The code goes to a person at a terminal, never into a log.
-            std.sys.Stdio.eprintln(if Net.tube_tty() != 0 { "Friends anywhere can join with this invite code. Treat it like a password.\n${h.far.code}" } else { "Open by invite code. `bcraft far code` shows it." })
-        }
-        if h.far.state is .Failed(w) && h.hosting() is .None { std.sys.Stdio.eprintln("bloodcraft: ${w.advice()}"); lost = true; break }
-        std.sys.Clock.sleep(std.time.millis(5))
-        Plug.lap("rest")
-    }
-    Plug.sum("server")
-    h.dismiss_wishes()
-    h.close()
-    Net.tube_end()
-    let ok = h.save()
-    std.sys.Stdio.eprintln(if ok { "Saved ${h.save_path}." } else { "bloodcraft: could not save ${h.save_path}" })
-    Ctl.close()
-    if ok && !lost { 0 } else { 1 }
 }
 
 /// What a controller's buttons are for just now.

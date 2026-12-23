@@ -36,6 +36,7 @@ An original voxel sandbox written in [Blood](https://github.com/anomalyco/blood)
 | `core/caves.blood` | Everything hollow under the ground: worms, caverns, lakes, mouths, the deep stone and what glows. One call from `gen.blood`. A worm is walked again in every chunk it may reach, so nothing is cut at a border; use square roots there and not sines, which differ between machines. |
 | `core/ores.blood`, `ore_blocks.blood`, `ore_tools.blood` | What lies in the ground and where (`LODES`), metals and what they make, the lode fork and `defvein`. Numbers in docs/ORES.md. |
 | `game/` | Window, renderer, HUD, sound, packs, plugin host, network, save files. C lives in `native/`: `host.c` for the window, `net.c` for sockets, `plug.c` for plugins. docs/NETWORK.md covers hosting and joining. |
+| `phone/` | The game as an Android and iOS app; its scripts are in `tools/phone/`. Drawing on phones is OpenGL ES 3.0: C files include `gl.h` for OpenGL, and shaders say floats as `1.0`, never `1`, so both accept them. docs/PHONES.md. |
 | `game/art*.blood` | Block textures, painted by a shader into two arrays (color, relief). To add a kind: `core/paints.blood`, a function in `art_shader*.blood` guarded by its number, and `drift` in `art.blood`. |
 | `game/ore_shader.blood` | Ore, with a fleck shape for each (`FLECK_*`). |
 | `game/stock.blood`, `core/pictures.blood` | A block picture has a number, not a layer: `Mesh.pics` lists those a mesh wears, `Stock` counts them, and each gets a layer when first worn. A shader finds it with `texelFetch(book, ivec2(n & 255, n >> 8), 0).r & 65535u`. To draw a block picture yourself, push its number to `stock.wants` before the frame (`Ui.face` does so for you). In the interface, item icons begin at 100,000, pictures from packs at 200,000 and 300,000, and photographs (`wall.blood`) at 400,000. A play can ask whether a part of the window shows anything: `g.lively(name, x0, y0, x1, y1)`. Pack a vertex with `pic_lo`/`pic_hi`. |
@@ -45,6 +46,7 @@ An original voxel sandbox written in [Blood](https://github.com/anomalyco/blood)
 | `core/aim.blood`, `makings.blood`, `facts.blood`, `figures.blood`, `sleep.blood`, `game/effigies.blood` | What plugins may declare: outlines, ways from item to item, live lines on items, models, and the stand-ins for what a missing plugin made. docs/STREAMING.md says how a client is kept safe from all of it. |
 | `sdk/` | What plugins import. |
 | `tests/play/` | Scripts for the scripted player (docs/PLAYTEST.md). |
+| `server/` | `bloodcraft-server`, the same server as a program with no graphics. `tools/build-server` builds it from this folder, `core/` and the files of `game/` named in `server/files`: when one of those starts using something from another file, add that file there. None of them may use `Win`, `Gl` or `Fast`, and C in them must build against glibc 2.28; a newer system call can be added to `since.h` in `tools/old-libc`. docs/SERVER.md is for the people who run one. |
 | `cli/` | `bcraft`: commands, scripts, schematics, plugin templates, MCP server. See docs/TOOLS.md. |
 | `core/mates.blood`, `crew_*.blood`, `bestow.blood` | Companions: orders, bodies, paced building, duties, jobs with undo and a log (docs/COMPANIONS.md). A mate is a `Seat` with `helper` set. |
 | `agents/`, `game/minds.blood`, `steward.blood` | Who thinks for them. Only `agents/` knows what a Claude or a chat API is; the rest sees one stream of events (docs/AGENTS.md). |
@@ -134,6 +136,7 @@ Gates and realm edges: a membrane 16320 blocks from each realm's middle turns ev
 
     tools/x check | test | build | live | play | crew | agents | all
     tools/crew_test.py [here] [abroad] [own]                         /make and companions with a fake agent; nothing is spent
+    tools/x serverbuild && tools/x server [--only PART]    bloodcraft-server, started, joined, killed and restored
     tools/x shot out.png --creative --run "tp ~ ~30 ~;time 0.2;spawn loper ^ ^ ^" --look YAW,PITCH --size 1280,720 --wait 0.5
     tools/x guard | net | fuzz 0:20    what must not be possible; read docs/SECURITY.md before you add a message or a command
     tools/x bench [--radius N]    frame times, chunk and server costs, memory; compare two builds back to back
@@ -144,7 +147,7 @@ Gates and realm edges: a membrane 16320 blocks from each realm's middle turns ev
 
     tools/x steady                a server held up for ten seconds on a slow disk: nobody may drop, and it says what took how long
 
-**Never wait on the main loop.** `std.sys.Fs.write` and `write_text` force the file and its folder onto the disk before they return: 15 ms here on a good day, seconds while others write, and everyone on the server stands still for it. Use `put_loose` for what can be made again, `put_soon` for what must last, and `Plug.keep` for worlds (`game/disk.blood`). To see what holds a loop up, run with `BLOODCRAFT_SLOW=250`: every turn over 250 ms is printed with its parts, and with how much was computing, waiting for a core or waiting for something else. A new part of a loop ends with `Plug.lap("name")`. `BLOODCRAFT_STALL="20 10"` holds the loop up at 20 s for 10 s, and `tools/slow_disk.c` makes a disk slow for one program.
+**Never wait on the main loop.** `std.sys.Fs.write` and `write_text` force the file and its folder onto the disk before they return: 15 ms here on a good day, seconds while others write, and everyone on the server stands still for it. Use `put_loose` for what can be made again, `put_soon` for what must last, and `Plug.keep` for worlds (`game/disk.blood`). To see what holds a loop up, run with `BLOODCRAFT_SLOW=250`: every turn over 250 ms is printed with its parts, and with how much was computing, waiting for a core or waiting for something else. A new part of a loop ends with `Plug.lap("name")`. `BLOODCRAFT_STALL=FILE` holds the loop up for as many seconds as FILE says once it appears, and `tools/slow_disk.c` makes a disk slow for one program and names every file its main loop waited for.
 
 Set `BLOODCRAFT_HOME` and `BLOODCRAFT_SOCKET` (keep the path under 100 bytes) to a folder of your own when you run a game by hand, so you don't collide with anyone else's. Never open a visible window from an automated job, and stop any game you start. `bcraft heard` prints the last lines the player saw. LOOK at the pictures you render: a passing check says nothing about looks.
 

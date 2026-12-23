@@ -36,6 +36,6 @@ int32_t hs_keep(const uint8_t *p, size_t pn, const uint8_t *d, size_t n) {
   size_t k = 0; while (k < n) { ssize_t r = write(f, d + k, n - k); if (r <= 0) break; k += (size_t)r; }
   int ok = k == n; if (close(f)) ok = 0; if (ok && !rename(b, a)) return 1; unlink(b); return 0;
 }
-void hs_full(int32_t on) { int n; SDL_Window **w = SDL_GetWindows(&n); if (w && n) SDL_SetWindowFullscreen(w[0], on != 0); SDL_free(w); }
+void hs_full(int32_t on) { if (PHONE) return; int n; SDL_Window **w = SDL_GetWindows(&n); if (w && n) SDL_SetWindowFullscreen(w[0], on != 0); SDL_free(w); }
 
 void hs_warp(float x, float y) { SDL_Window *win = SDL_GL_GetCurrentWindow(); if (!win) return; float d = SDL_GetWindowPixelDensity(win); if (d > 0) SDL_WarpMouseInWindow(win, x / d, y / d); }

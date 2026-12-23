@@ -95,12 +95,14 @@ uint64_t hp_toil(void) {
   return ((((uint64_t)k.dwHighDateTime + u.dwHighDateTime) << 32) + k.dwLowDateTime + u.dwLowDateTime) * 100;
 }
 int32_t hp_compiler(void) { char p[8300]; return compiler(p, sizeof p); }
+static uint32_t most_mb = 8192, most_secs = 600;
+void hp_limits(uint32_t mb, uint32_t secs) { if (mb) most_mb = mb; if (secs) most_secs = secs; }
 int32_t hp_build(B dir, size_t dn, B name, size_t nn, B so, size_t sn, B log, size_t ln, int32_t quick) {
   char d[4096], a[128], o[4096], l[4096], prog[8300]; cstr(d, sizeof d, dir, dn); cstr(a, sizeof a, name, nn); cstr(o, sizeof o, so, sn); cstr(l, sizeof l, log, ln);
   if (!compiler(prog, sizeof prog)) return NO_PROGRAM;
   char *v[] = {"blood", "build", a, "--emit", "cdylib", "-o", o, quick ? "--dev" : "--release", NULL}; int c = port_start(prog, v, NULL, 1, d, NULL, l, NULL, !quick);
   // A plugin that is hard to compile may not take the machine with it. Windows has no walls to put around the compiler.
-  if (c) port_hold(c, 8192, 600);
+  if (c) port_hold(c, most_mb, (int)most_secs);
   return c ? c : NO_PROGRAM;
 }
 int32_t hp_built(int32_t c) { int code; if (c == NO_PROGRAM) return 127; return port_over(c, &code) ? code : -1; }
@@ -124,3 +126,4 @@ int32_t hp_run(B dir, size_t dn, B args, size_t an, B env, size_t en, B log, siz
 }
 void hp_stop(int32_t c) { if (c != NO_PROGRAM) port_end(c); }
 void hp_end(int32_t c) { hp_stop(c); }
+void hp_kill(int32_t c) { if (c > 0) hp_stop(c); }

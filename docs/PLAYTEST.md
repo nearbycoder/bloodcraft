@@ -33,3 +33,26 @@ A line `# pack NAME block/grass_block_top 90 180 60` puts a picture of that colo
 A world keeps the mode it was made with, so a play that needs creative starts with the line `# options: --creative`.
 
 A play that needs plugins names them on a line starting `# plugins:`, and waits for one with something only that plugin makes, `until 60 give red_notes 1 = ok`, since building takes a moment.
+
+## Films
+
+`tools/film.py SCENE.play` plays a scene and films it at a perfect 60 pictures a second, however slow the machine: with `steady on` the game takes a sixtieth of a second for every picture and waits until each is done and the land in sight is there. Scenes live in `tools/films/`, films land in `.build/films/`.
+
+    tools/film.py tools/films/opening.play --draft        small, plain and quick, to judge the picture by
+    tools/film.py tools/films/opening.play                1920x1080; `--size 1080,1920 --tag tall` for an upright one
+    tools/film.py --sheet FILM.mp4                        twelve moments side by side
+    tools/film.py --deliver FILM.mp4 FOLDER NAME          mp4, webm and stills for a web page, each to a size in MB
+
+What a scene can do beside the steps above:
+
+- `friend Moss 113 48 61 patchling` brings somebody into the world, in a skin from `skins/`. They are real players with keys of their own: `Moss: go run 100 60 92 61`, `Moss: look 117 47 58`, `Moss: run emote wave`, `Moss: hold w`. Their steps run beside yours. Give places in full, not with `~`.
+- `camera with Moss` and then marks, `camera SECS X Y Z to X Y Z LENS`, let the camera travel along a smooth way, counted from whoever it goes with. `camera go` starts it. The rest is at the top of [crane.blood](../game/crane.blood).
+- `reel NAME SECS` films, `reel done` waits for the end of it.
+- `also SECS COMMAND` gives a command that much later while other steps go on. `keep NAME COMMAND` keeps what a command answered, to say again as `$NAME`: `keep hill spawn barrow 99 47 61 ids=yes`, `run mob $hill go 74 44 67`.
+- `write TEXT` types a letter at a time. `hush` empties the chat. `go run X Z ...` and `look X Y Z` move like a person.
+- `wide: STEP` and `tall: STEP` are steps for a lying or an upright picture only.
+- `until 90 at = X Z` waits until the player is within a step or two of a place. In somebody else's world nothing else can be asked; `see` and `beyond` work there too.
+- `prefer fov 96` widens the player's own view, for an upright picture through their eyes, and `prefer scale 1.5` makes the interface large enough to be read on a phone. The camera has a lens of its own, and shows nothing of what its player feels.
+- `# partners: ONE.play TWO.play` starts more games beside this one, as servers at `127.0.0.1:$PORT1` and `:$PORT2`. Each says `run waypoint add ready` when its world stands. The one that films says `tempo tell` and the others `tempo hear`, and all live by one clock.
+- `# plugins: foundry arcana` lends the world plugins that come with the game. `# files: MINE=plugins/its.blood` puts a file from beside the scene into the game's folder, and `save FILE NAME` puts one there in another's place while it runs, as an editor would.
+- `# companion: SHELL LINE` answers `@ivo ...` in place of an agent.

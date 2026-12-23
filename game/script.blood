@@ -10,18 +10,37 @@
 ///     on TEXT                       put the pointer on words the screen is showing
 ///                                   (`on #slot 9` finds a satchel cell; see Ui.mark)
 ///     type TEXT                     text into the console or a text box
+///     write TEXT                    the same, a letter at a time, as fast as people type
 ///     aim X Y Z                     turn until looking at a spot
 ///     walk X Z [SECS]               go there on foot, jumping and sidestepping
 ///     dig X Y Z [SECS]              aim, hold the left button until the block is gone
 ///     run COMMAND                   a game command (setup only: a real player types it)
+///     keep NAME COMMAND             the last word of its answer stands for $NAME from then on
+///     also SECS COMMAND             a game command in SECS from now, while the next steps go on
 ///     shot NAME                     a picture in shots/
 ///     film NAME N [EVERY]           the next N frames, or every EVERYth, as pictures; time runs at 60 a second
+///     steady on|off [SPEED]         every frame is a sixtieth of a second of play, however long it takes, and waits for
+///                                   the land; SPEED 4 plays four times as fast, 0.5 at half speed
+///     tempo tell|hear               several games on one clock: the one that films tells, the others hear, all given
+///                                   the same file in BLOODCRAFT_TEMPO
+///     reel NAME SECS [EVERY]        SECS of moving pictures into shots/NAME.rgba (tools/film.py makes films of them)
+///     land                          waits until all the land in sight is there
+///     save FILE NAME                puts a file of this game's folder in another's place, as an editor would
+///     hush                          forgets what the chat and the console have shown so far
+///     reel done                     waits until the last one is finished
+///     prefer fov 96                 the player's own settings: fov, scale, numbers, names ..
+///     camera ...                    a camera of its own, on a path: see crane.blood
+///     go run|walk X Z [X Z ...]     through these places on foot, turning like a person does
+///     look X Y Z [SECS]             turns there without haste
+///     friend NAME X Y Z [SKIN]      somebody joins;  `NAME: STEP` is what they do: see friends.blood
+///     friends ready|idle            waits until they are all here, or done with all they were told
 ///     time NAME                     starts timing frames; `time` alone stops and prints what it saw
 ///     expect COMMAND = TEXT         the answer must contain TEXT
 ///     expect see TEXT               the screen must show it; `expect hidden TEXT` the opposite
 ///     expect fly = yes              the player is in the air on purpose
 ///     expect clear                  no two pieces of text may overlap
 ///     until SECS COMMAND = TEXT     like expect, but wait for it
+///     until SECS at = X Z           they stand within two blocks of there; works on somebody else's server too
 ///     until SECS beyond = ready     the far side of the gate ahead can be walked into
 ///     expect hour beyond = 76      percent of the day in the world on the other side of the gate ahead
 ///     expect covered               whether anything has lain over the picture between two places since `time NAME`
@@ -67,6 +86,29 @@ pub struct Robot {
     left: u32 = 0
     each: u32 = 1
     frame: u32 = 0
+    /// Every frame is as long as every other. Then how much is played in one, and what the clock says.
+    pub steady: bool = false
+    speed: f32 = 1.0
+    clock: f32 = 0.0
+    /// 1 tells other games how long it has played, 2 plays only as long as it hears. BLOODCRAFT_TEMPO is where.
+    tempo: u32 = 0
+    heard: f64 = 0.0
+    /// Moving pictures still to take.
+    roll: u32 = 0
+    skip: u32 = 1
+    pub crane: Crane = Crane {}
+    /// Lines for friends, who are the main loop's to call.
+    pub calls: Vec<str> = []
+    pub company: str = "idle"
+    /// Whether everything in sight is there.
+    pub landed: bool = false
+    /// The talk so far is to be forgotten.
+    pub hushed: bool = false
+    leg: u64 = 0
+    /// Commands on their way, and in how many seconds.
+    later: Vec<(f32, str)> = []
+    /// What `keep` remembers.
+    kept: Vec<(str, str)> = []
     /// Milliseconds each timed frame took, how many the screen was covered for, and where the player was.
     timing: str = ""
     laps: Vec<f32> = []
@@ -87,21 +129,6 @@ pub fn Robot.new(path: str) -> Robot needs { std.sys.Fs, std.sys.Stdio } {
     let text = std.text.from_utf8_lossy(raw)
     for l in text.lines() { r.lines.push(l.trim().clone()) }
     r
-}
-
-const NAMED: [(str, u64); 34] = [
-    ("0", 39), ("enter", 40), ("escape", 41), ("backspace", 42), ("tab", 43), ("space", 44), ("minus", 45), ("equals", 46), ("[", 47), ("]", 48), (";", 51), ("'", 52), ("`", 53), (",", 54), (".", 55), ("/", 56),
-    ("insert", 73), ("home", 74), ("pageup", 75), ("delete", 76), ("end", 77), ("pagedown", 78), ("right", 79), ("left", 80), ("down", 81), ("up", 82), ("ctrl", 224), ("shift", 225), ("alt", 226), ("f10", 67), ("f11", 68), ("f12", 69), ("capslock", 57), ("super", 227),
-]
-
-/// The scancode SDL uses for a key's name.
-pub fn key_named(s: str) -> Option<u64> {
-    let b: [u8] = s
-    if b.len() == 1 && b[0] >= 'a' && b[0] <= 'z' { return .Some((b[0] - 'a').to_u64() + 4) }
-    if b.len() == 1 && b[0] >= '1' && b[0] <= '9' { return .Some((b[0] - '1').to_u64() + 30) }
-    if b.len() == 2 && b[0] == 'f' && b[1] >= '1' && b[1] <= '9' { return .Some((b[1] - '1').to_u64() + 58) }
-    for (n, k) in NAMED { if n == s { return .Some(k) } }
-    .None
 }
 
 priv fn button_named(s: str) -> u32 { if s == "left" { 2 } else if s == "middle" { 4 } else if s == "right" { 8 } else { 0 } }
@@ -168,7 +195,18 @@ fn Robot.turn(mut r: Robot, c: core.Client, to: core.V3, flat: bool, mut m: [f32
     dy.abs() < 0.012 && dp.abs() < 0.012
 }
 
-fn Robot.next(mut r: Robot) { r.at += 1; r.t = 0.0; r.stuck = 0.0; r.dodge = 0.0; r.pad.fresh() }
+fn Robot.next(mut r: Robot) { r.at += 1; r.t = 0.0; r.stuck = 0.0; r.dodge = 0.0; r.leg = 0; r.pad.fresh() }
+
+/// Turns like a person: quicker the farther there is to go, never faster than `most` a second. True once there.
+fn Robot.ease(mut r: Robot, c: core.Client, to: core.V3, level: Option<f32>, rate: f32, most: f32, dt: f32, mut m: [f32]) -> bool {
+    let d = to.sub(c.g.eye())
+    let dy = around(d.x.atan2(-d.z) - c.g.p.yaw)
+    let dp = (level ?? d.y.atan2((d.x * d.x + d.z * d.z).sqrt())) - c.g.p.pitch
+    let k = 1.0 - (-dt * rate).exp()
+    m[0] += core.clampf(dy * k, -most * dt, most * dt) / 0.0024
+    m[1] -= core.clampf(dp * k, -most * dt, most * dt) / 0.0024
+    dy.abs() < 0.02 && dp.abs() < 0.02
+}
 
 fn Robot.fail(mut r: Robot, why: str) needs { std.sys.Stdio } {
     r.failed += 1
@@ -184,6 +222,12 @@ fn Robot.judge(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh
     if what.starts_with("hidden ") { return if r.find(what[7..what.len()].trim()).is_some() { "it is on the screen" } else { "" } }
     if what == "rumble" { let m: [f32; 2] = [0.0, 0.0]; let n = Win.pad_shaken(mut m); let was = r.pad.shakes; r.pad.shakes = n; return if n > was { "" } else { "it hasn't shaken" } }
     // What only this end knows.
+    if what.starts_with("at = ") {
+        let w = core.words(what[5..what.len()].clone())
+        if w.len() != 2 { return "at = X Z" }
+        let p = c.g.p.body.p
+        return if core.v3(p.x - real(w[0]), 0.0, p.z - real(w[1])).len() < 2.0 { "" } else { "at ${p.x.floor().to_i32()} ${p.z.floor().to_i32()}" }
+    }
     if what == "fly = yes" { return if c.g.p.flying { "" } else { "not flying" } }
     if what == "fly = no" { return if c.g.p.flying { "flying" } else { "" } }
     if what.starts_with("not ") { return if r.judge(mut h, line, mut c, mut sh, what[4..what.len()].trim().clone()).len() > 0 { "" } else { "just that" } }
@@ -218,10 +262,24 @@ pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut
     if !r.on || r.over { return typed }
     let n = typed
     r.t += dt
+    if r.later.len() > 0 {
+        let due: Vec<str> = []
+        for i in 0..r.later.len() {
+            let (left, what) = r.later[i].clone()
+            r.later[i] = (left - dt, what.clone())
+            if left > 0.0 && left <= dt { due.push(what) }
+        }
+        for what in due {
+            // `as SOMEBODY ...` is what tools say, and they speak as the machine's own console.
+            let got = if line.peer != 0 { h.s.command(if what.starts_with("as ") { 0 } else { line.peer }, what) } else { let _ = c.ask(what); "sent" }
+            if got.starts_with("error") { r.failed += 1; std.sys.Stdio.eprintln("script: FAIL also $what: $got") }
+        }
+    }
     let steps: u32 = 0
     while r.at < r.lines.len() && steps < 200 {
         steps += 1
         let l = r.lines[r.at].clone()
+        for i in 0..r.kept.len() { l = l.replace("$$${r.kept[i].0}", r.kept[i].1) }
         let a = core.words(l)
         if a.len() == 0 || l.starts_with("#") { r.next(); continue }
         let v = a[0].clone()
@@ -314,6 +372,83 @@ pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut
             r.next()
             break
         }
+        if v == "land" { if r.landed { r.next(); continue }; if r.t > 90.0 { r.fail("the land is not all there"); continue }; break }
+        if v == "save" {
+            // As an editor would: the whole file at once, with the plugins folder watching.
+            let bad = if a.len() < 3 || rest.contains("..") { "save FILE NAME, both inside this game's folder" } else { try { put_loose("${sh.root}/${a[2]}", std.sys.Fs.read("${sh.root}/${a[1]}")?)?; "" } catch { std.sys.IoError { .. } => "could not save ${a[2]}" } }
+            if bad.len() > 0 { r.fail(bad) } else { r.next() }
+            break
+        }
+        if v == "hush" { r.hushed = true; r.next(); break }
+        if v == "tempo" { r.tempo = if one == "tell" { 1 } else if one == "hear" { 2 } else { 0 }; if r.tempo == 2 { r.steady = true }; r.next(); continue }
+        if v == "steady" { r.steady = one != "off"; r.speed = if a.len() > 2 { core.clampf(arg(a, 2), 0.05, 6.0) } else { 1.0 }; r.next(); continue }
+        if v == "camera" { let bad = r.crane.hear(a); if bad.len() > 0 { r.fail(bad) } else { r.next() }; continue }
+        if v == "friend" || v.ends_with(":") { r.calls.push(l); r.next(); continue }
+        if v == "friends" { if r.t > 60.0 { r.fail("they are ${r.company}"); continue }; if r.t < dt * 2.5 || !(r.company == one || r.company == "both") { break }; r.next(); continue }
+        if v == "reel" {
+            if one == "done" { if r.roll > 0 { break }; r.next(); continue }
+            if r.roll > 0 { break }
+            let path: [u8] = "${sh.root}/shots/$one.rgba"
+            let _ = try { std.sys.Fs.make_dir_all("${sh.root}/shots")?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+            if Gl.reel(path) == 0 { r.fail("could not open shots/$one.rgba"); continue }
+            r.steady = true
+            r.skip = if a.len() > 3 { std.num.max(arg(a, 3).to_u32(), 1u32) } else { 1 }
+            r.roll = (arg(a, 2) * 60.0).round().to_u32()
+            r.next()
+            continue
+        }
+        if v == "look" {
+            if a.len() < 4 { r.fail("look X Y Z [SECS]"); continue }
+            let there = r.ease(c, core.v3(arg(a, 1), arg(a, 2), arg(a, 3)), .None, 5.0, 3.5, dt, mut m)
+            if a.len() > 4 { if r.t < arg(a, 4) { break } } else if !there && r.t < 4.0 { break }
+            r.next()
+            continue
+        }
+        if v == "go" {
+            if a.len() < 4 || a.len() % 2 != 0 { r.fail("go run|walk X Z [X Z ...]"); continue }
+            let p = c.g.p.body.p
+            let n = (a.len() - 2) / 2
+            while r.leg < n {
+                let d = core.v3(arg(a, 2 + r.leg * 2) - p.x, 0.0, arg(a, 3 + r.leg * 2) - p.z).len()
+                // Corners are cut, as people do; only the last place is walked up to.
+                if d < (if r.leg + 1 == n { 0.6 } else { 2.2 }) { r.leg += 1; r.t = 0.0 } else { break }
+            }
+            if r.leg >= n { r.next(); continue }
+            if r.t > 30.0 { r.fail("stopped at ${p.x.floor().to_i32()} ${p.y.floor().to_i32()} ${p.z.floor().to_i32()}"); continue }
+            let to = core.v3(arg(a, 2 + r.leg * 2), p.y, arg(a, 3 + r.leg * 2))
+            let _ = r.ease(c, to, .Some(-0.04), 7.0, 3.2, dt, mut m)
+            keys[26] = 1
+            // Slower toward the last place, or a runner would circle it.
+            if one == "run" && (r.leg + 1 < n || to.sub(p).len() > 2.6) { keys[225] = 1 }
+            // Up a block before running into it.
+            let f = core.look_dir(c.g.p.yaw, 0.0)
+            let ahead = p.add(f.mul(if one == "run" { 1.15 } else { 0.75 }))
+            let solid = core.collides(c.g.w, c.g.r, core.v3(ahead.x, p.y + 0.6, ahead.z), 0.1, 0.3)
+            let went = core.v3(p.x - r.last.x, 0.0, p.z - r.last.z).len()
+            r.last = p
+            if went < dt * 1.0 { r.stuck += dt } else { r.stuck = 0.0 }
+            if (solid && c.g.p.body.grounded) || r.stuck > 0.4 || c.g.p.body.wet { keys[44] = 1 }
+            break
+        }
+        if v == "also" {
+            if a.len() < 3 { r.fail("also SECS COMMAND"); continue }
+            r.later.push((std.f32.max(arg(a, 1), 0.001), rest[one.len()..rest.len()].trim().clone()))
+            r.next()
+            continue
+        }
+        if v == "write" {
+            // A letter at a time, with the little hesitations of real fingers, longest between words.
+            let b: [u8] = rest
+            if r.leg >= b.len() { r.next(); continue }
+            if r.t < r.stuck { break }
+            let whole = r.leg + 1
+            while whole < b.len() && b[whole] & 192 == 128 { whole += 1 }
+            for k in r.leg..whole { if n.to_u64() < text.len() { text[n.to_u64()] = b[k]; n += 1 } }
+            r.leg = whole
+            r.t = 0.0
+            r.stuck = 0.045 + ((whole * 37 + 11) % 19).to_f32() * 0.004 + (if b[whole - 1] == ' ' { 0.05 } else { 0.0 })
+            break
+        }
         if v == "aim" {
             if a.len() < 4 { r.fail("aim X Y Z"); continue }
             let to = core.v3(arg(a, 1), arg(a, 2), arg(a, 3))
@@ -376,7 +511,17 @@ pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut
         }
         // Not before what is in it has its colors.
         if v == "shot" && sh.art.behind() > 0 && r.t < 20.0 { break }
+        if v == "keep" {
+            if a.len() < 3 || line.peer == 0 { r.fail("keep NAME COMMAND, in a world of one's own"); continue }
+            let got = h.s.command(line.peer, rest[one.len()..rest.len()].trim())
+            if got.starts_with("error") { r.fail(got); continue }
+            let w = core.words(got)
+            r.kept.push((one, w[w.len() - 1].clone()))
+            r.next()
+            continue
+        }
         if v == "shot" { let got = sh.perform(mut c.g, l) ?? ""; std.sys.Stdio.eprintln("script: $got"); r.said = got; r.next(); continue }
+        if v == "prefer" { let got = sh.perform(mut c.g, l) ?? ""; if got.starts_with("error") { r.fail(got) } else { r.next() }; continue }
         if v == "film" { r.film = one; r.left = arg(a, 2).to_u32(); r.each = if a.len() > 3 { arg(a, 3).to_u32() } else { 1 }; r.frame = 0; r.next(); continue }
         if v == "time" {
             if one.len() > 0 { r.timing = one; r.looks.clear(); r.laps.clear(); r.works.clear(); r.work_was = Gl.worked(); r.covered = 0; r.covered_ms = 0.0; r.passed = .None; r.passes = c.g.p.passes; r.next(); continue }
@@ -409,7 +554,32 @@ pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut
 }
 
 /// A frame's length to play with: a film runs at a steady 60 a second, however long its pictures take.
-pub fn Robot.pace(r: Robot, dt: f32) -> f32 { if r.left > 0 { 1.0 / 60.0 } else { dt } }
+pub fn Robot.pace(mut r: Robot, dt: f32) -> f32 needs { Plug } {
+    if r.tempo == 2 {
+        let now = Plug.tempo_hear(r.heard, 400)
+        // Until the other one films, it runs by itself.
+        if now == 0.0 { return dt }
+        if r.heard == 0.0 { r.heard = now; return 0.001 }
+        let d = std.f64.min(now - r.heard, 0.1)
+        r.heard += d
+        return std.f32.max(d.to_f32(), 0.0001)
+    }
+    let d = r.beat(dt)
+    if r.tempo == 1 { Plug.tempo_tell(d.to_f64()) }
+    d
+}
+
+fn Robot.beat(r: Robot, dt: f32) -> f32 { if r.steady { r.speed / 60.0 } else if r.left > 0 { 1.0 / 60.0 } else { dt } }
+
+/// Whether a film is being taken this very frame.
+pub fn Robot.rolls(r: Robot) -> bool { r.roll > 0 }
+
+/// What the clock on the wall says to whatever sways, flickers or flows, given the real one.
+pub fn Robot.clocked(mut r: Robot, now: f32, dt: f32) -> f32 {
+    if !r.steady { r.clock = now; return now }
+    r.clock = (r.clock + dt) % 3600.0
+    r.clock
+}
 
 /// Notes how everybody was drawn, if frames are being timed.
 pub fn Robot.watch(mut r: Robot, t: Troupe, c: core.Client) {
@@ -426,6 +596,12 @@ pub fn Robot.lap(mut r: Robot, mut c: core.Client, mut sh: Shell, covered: bool,
         r.work_was = done
         if covered { r.covered += 1; r.covered_ms += took }
         if r.passed.is_none() && c.g.p.passes != r.passes { r.passed = .Some(r.laps.len() - 1) }
+    }
+    if r.roll > 0 {
+        r.roll -= 1
+        if r.crane.lost { r.roll = 0; r.failed += 1; std.sys.Stdio.eprintln("script: the camera can't find whom it is with") }
+        else if r.roll % r.skip == 0 && Gl.reel_put() == 0 { r.roll = 0; r.failed += 1; std.sys.Stdio.eprintln("script: the film could not be written") }
+        if r.roll == 0 { let none: [u8] = ""; let _ = Gl.reel(none) }
     }
     if r.left == 0 { return }
     if r.frame % r.each == 0 { let n = r.frame / r.each; let _ = sh.perform(mut c.g, "shot ${r.film}-${if n < 10 { "00" } else if n < 100 { "0" } else { "" }}$n") }

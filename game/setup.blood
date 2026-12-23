@@ -1,0 +1,219 @@
+/// A server's settings: what they are called, what they mean, and where they come from. One table
+/// makes the file a new server writes, reads it back, and names the flags and environment variables,
+/// so they can't drift apart. Later wins: the default, `server.conf`, BLOODCRAFT_NAME, --name.
+namespace game
+
+/// Settled when the world is made, read at start, or taken up again by `config reload`.
+enum When { Made, Start, Live }
+
+struct Key {
+    name: str
+    value: str
+    /// `a|b` for a choice, `1..9` for a number in a range, `word` for a plain name, empty for anything.
+    fits: str = ""
+    when: When = .Live
+    /// Never taken from a flag, which everyone on the machine can read, and never printed.
+    secret: bool = false
+    /// A heading to start before it.
+    head: str = ""
+    about: str
+}
+
+const YES: str = "yes|no"
+
+fn setup_keys() -> Vec<Key> {
+    [
+        Key { name: "world", value: "home", fits: "word", when: .Start, head: "The world", about: "Its name: small letters, digits and _. A name that isn't in worlds/ yet makes a new world." },
+        Key { name: "mode", value: "survival", fits: "survival|creative", when: .Made, about: "survival or creative. Chosen when the world is made, and fixed for good." },
+        Key { name: "seed", value: "", when: .Made, about: "A number or words that decide the land; the same ones give the same land in the game. Empty picks one. Also fixed for good." },
+        Key { name: "port", value: "25077", fits: "1..65535", when: .Start, head: "Reaching it", about: "The TCP port players connect to." },
+        Key { name: "bind", value: "", when: .Start, about: "Listen on this address only, such as 127.0.0.1 or a private network's. Empty means every address." },
+        Key { name: "invite_code", value: "no", fits: YES, about: "yes also lets players in by an invite code, encrypted and without opening anything on a router. The code stays the same; `far code` shows it, and `far new` replaces it. See docs/ONLINE.md." },
+        Key { name: "invite_relay", value: "", about: "Meet through relays of your own: a host name, or the https address of a relay list. Empty uses Tailscale's free ones." },
+        Key { name: "lan", value: "no", fits: YES, about: "yes lets games on the same local network find this server by themselves. Pointless on a rented machine." },
+        Key { name: "title", value: "", head: "What players see", about: "The name in server lists. Empty uses the world's name." },
+        Key { name: "motd", value: "", about: "A message everyone sees when they join." },
+        Key { name: "password", value: "", secret: true, head: "Who may join", about: "Needed to join. Empty means none. Better kept out of this file: use password_file or BLOODCRAFT_PASSWORD." },
+        Key { name: "password_file", value: "", about: "A file whose first line is the password." },
+        Key { name: "who", value: "anyone", fits: "anyone|invited", about: "anyone, or only invited players: type `invite NAME` in the console, or list them below." },
+        Key { name: "invited", value: "", about: "Names to invite, with spaces between them." },
+        Key { name: "max_players", value: "16", fits: "1..200", about: "How many may play at once." },
+        Key { name: "view_distance", value: "64", fits: "4..64", head: "How it runs", about: "The farthest anyone may see, in chunks of 16 blocks." },
+        Key { name: "when_empty", value: "rest", fits: "rest|run", about: "rest stops the world's clock while nobody is on and uses almost no processor time. run keeps farms and machines going." },
+        Key { name: "autosave_minutes", value: "2", fits: "0.1..1440", about: "How often to save. It also saves when it stops." },
+        Key { name: "backup_hours", value: "6", fits: "0..8760", about: "How often to keep a copy in backups/. 0 keeps none." },
+        Key { name: "backups_kept", value: "12", fits: "1..10000", about: "Older copies than this many are deleted." },
+        Key { name: "log_file", value: "", when: .Start, about: "Also write the log here, for example logs/server.log. Empty prints it only." },
+        Key { name: "log_megabytes", value: "10", fits: "1..10000", when: .Start, about: "Start a new log file at this size." },
+        Key { name: "logs_kept", value: "5", fits: "0..100", when: .Start, about: "Old log files to keep, as server.log.1 and so on." },
+        Key { name: "compile_memory_mb", value: "2048", fits: "256..1000000", head: "Plugins", about: "Most memory each compiler process may use. A build that wants more fails and the old version keeps running." },
+        Key { name: "compile_seconds", value: "120", fits: "5..3600", about: "Longest a build may take." },
+        Key { name: "compiles_at_once", value: "2", fits: "1..8", about: "Plugins built at the same time. 1 is kinder to a small machine." },
+        Key { name: "agent", value: "off", fits: "off|on", head: "An AI agent of the server's own (optional)", about: "off is right for nearly everyone: an admin's own agent runs on the admin's machine. on lends admins without one the agent you set up here with `bcraft agent add`, on your account. See docs/SERVER.md." },
+    ]
+}
+
+/// Settings and where each came from. `faults` is everything wrong, in words.
+pub struct Setup { keys: Vec<Key>, from: Vec<str>, pub faults: Vec<str> = [] }
+
+pub fn Setup.new() -> Setup { let keys = setup_keys(); let from = ["" for _k in keys]; Setup { keys: move keys, from: move from } }
+
+pub fn Setup.get(s: Setup, name: str) -> str { for k in s.keys { if k.name == name { return k.value.clone() } }; "" }
+pub fn Setup.num(s: Setup, name: str) -> f64 { std.num.parse_f64(s.get(name)) ?? 0.0 }
+pub fn Setup.yes(s: Setup, name: str) -> bool { s.get(name) == "yes" }
+/// Whether someone chose it, rather than leaving it alone.
+fn Setup.chosen(s: Setup, name: str) -> bool { for i in 0..s.keys.len() { if s.keys[i].name == name { return s.from[i].len() > 0 } }; false }
+
+fn Key.trouble(k: Key, v: str) -> str {
+    if v.len() == 0 && k.value.len() == 0 { return "" }
+    if k.fits == "word" { return if plugin_name_ok(v) { "" } else { "must be small letters, digits and _, starting with a letter" } }
+    let ends = k.fits.split("..")
+    if ends.len() == 2 {
+        let lo = std.num.parse_f64(ends[0]) ?? 0.0
+        let hi = std.num.parse_f64(ends[1]) ?? 0.0
+        let x: Option<f64> = (try std.num.parse_f64(v)).ok()
+        let whole = k.name == "port" || k.name == "max_players"
+        if x is .Some(n) { if n >= lo && n <= hi && !(whole && n != n.floor()) { return "" } }
+        return "must be a${if whole { " whole" } else { "" }} number from ${ends[0]} to ${ends[1]}"
+    }
+    if k.fits.contains("|") { for c in k.fits.split("|") { if c == v { return "" } }; return "must be ${k.fits.replace("|", " or ")}" }
+    if k.name == "invite_relay" { return if relay_ok(v) { "" } else { "must be a name like relay.example.com, or the https address of a relay list" } }
+    if v.len() > 400 { return "is too long" }
+    ""
+}
+
+/// Sets one, or says what is wrong. `where_` says who asked, for the message.
+fn Setup.put(mut s: Setup, name: str, value: str, where_: str) {
+    let .Some(i) = s.keys.find_index({ k => k.name == name }) else {
+        let near = core.nearest_name(name, [k.name.clone() for k in s.keys])
+        s.faults.push("$where_: there is no setting called $name${if near is .Some(n) { "; did you mean $n?" } else { "" }}")
+        return
+    }
+    let t = s.keys[i].trouble(value)
+    if t.len() > 0 { s.faults.push("$where_: $name $t${if s.keys[i].secret { "" } else { ", not \"$value\"" }}"); return }
+    s.keys[i].value = value.clone()
+    s.from[i] = where_.clone()
+}
+
+/// Reads `name = value` lines. `#` starts a comment line, and a value may stand in quotes.
+fn Setup.read(mut s: Setup, text: str, file: str) {
+    let n: u32 = 0
+    let seen: Vec<str> = []
+    for raw in text.lines() {
+        n += 1
+        let l = raw.trim()
+        if l.len() == 0 || l.starts_with("#") { continue }
+        let cut_: Option<u64> = (try l.find("=")).ok()
+        let .Some(cut) = cut_ else { s.faults.push("$file line $n: expected name = value"); continue }
+        let name = l[0..cut].trim().clone()
+        let v = l[cut + 1..l.len()].trim().clone()
+        if v.len() >= 2 && v.starts_with("\"") && v.ends_with("\"") { v = v[1..v.len() - 1].clone() }
+        if seen.any({ q => q == name }) { s.faults.push("$file line $n: $name is set twice"); continue }
+        seen.push(name.clone())
+        s.put(name, v, "$file line $n")
+    }
+}
+
+/// `max_players` in the environment is BLOODCRAFT_MAX_PLAYERS.
+fn env_name(name: str) -> str {
+    let b: [u8] = name
+    let up: Vec<u8> = [if c >= 'a' && c <= 'z' { c - 32 } else { c } for c in b]
+    "BLOODCRAFT_${std.text.from_utf8_lossy(up)}"
+}
+
+/// Secrets are taken out of it, so no compiler or helper started later inherits them.
+fn Setup.read_env(mut s: Setup) needs { std.sys.Env, Ctl } {
+    for i in 0..s.keys.len() {
+        let name = s.keys[i].name.clone()
+        let v: Option<str> = if s.keys[i].secret { secret_env(env_name(name)) } else { (try std.os.env(env_name(name))).ok() }
+        if v is .Some(x) { s.put(name, x.trim(), env_name(name)) }
+    }
+}
+
+fn secret_env(name: str) -> Option<str> needs { Ctl } {
+    let b: Vec<u8> = Vec.zeroed_u8(4096)
+    let n = Ctl.secret(name, mut b)
+    if n < 0 { return .None }
+    .Some(std.text.from_utf8_lossy(b.view_of()[0..(if n > 4096 { 4096 } else { n }).to_u64()]))
+}
+
+/// `--max-players 8`, `--max_players 8` or `--max-players=8`. Returns the arguments that are something else.
+fn Setup.read_flags(mut s: Setup, a: Vec<str>) {
+    let i: u64 = 0
+    while i < a.len() {
+        let f = a[i].clone()
+        i += 1
+        if !f.starts_with("--") { s.faults.push("I don't know what to do with \"$f\"; settings look like --port 25077"); continue }
+        let eq: Option<u64> = (try f.find("=")).ok()
+        let end = eq ?? f.len()
+        let name: str = f[2..end].clone().replace("-", "_").clone()
+        let value = ""
+        if eq is .Some(k) { value = f[k + 1..f.len()].clone() } else if i < a.len() && !a[i].starts_with("--") { value = a[i].clone(); i += 1 } else { s.faults.push("--${f[2..end]} needs a value"); continue }
+        if s.keys.any({ k => k.name == name && k.secret }) { s.faults.push("--${f[2..end]}: everyone on this machine could read that from the process list. Use ${name}_file, or ${env_name(name)}"); continue }
+        s.put(name, value, "--${f[2..end]}")
+    }
+}
+
+/// Checks what only makes sense together, and fetches secrets from their files.
+fn Setup.settle(mut s: Setup, home: str) needs { std.sys.Fs } {
+    for name in ["password"] {
+        let file = s.get("${name}_file")
+        if file.len() == 0 { continue }
+        let path = under(home, file)
+        let text: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+        let .Some(t) = text else { s.faults.push("${name}_file: I can't read $path"); continue }
+        let first = ""
+        for l in t.lines() { first = l.trim().clone(); break }
+        if first.len() == 0 { s.faults.push("${name}_file: $path is empty"); continue }
+        s.put(name, first, path)
+    }
+    if s.get("password").len() > 100 { s.faults.push("password: at most 100 letters") }
+}
+
+/// A path from the settings: as it is, or inside the server's folder.
+fn under(home: str, path: str) -> str { if path.starts_with("/") { path.clone() } else { "$home/$path" } }
+
+/// The file a new server starts with. What was chosen on the first start is written down in it.
+pub fn Setup.write(s: Setup) -> str {
+    let out = """
+        # Settings for a Bloodcraft server. Lines starting with # are notes.
+        #
+        # Each can also be given as a flag (--max-players 8) or in the environment (BLOODCRAFT_MAX_PLAYERS=8).
+        # A flag beats the environment, and the environment beats this file.
+        # `bloodcraft-server --check` says whether this file is right without starting anything.
+        # After an edit, type `config reload` in the console. Those marked (restart) need a restart.
+        """
+    for k in s.keys {
+        if k.head.len() > 0 { out.push("\n\n# ---- ${k.head} ----\n") }
+        out.push("\n# ${k.about}${if k.when is .Start { " (restart)" } else { "" }}\n")
+        let shy = k.secret
+        out.push(if shy { "# ${k.name} =\n" } else { "${k.name} = ${k.value}\n" })
+    }
+    out
+}
+
+/// What is in force, for `config`. Secrets are only said to be set.
+pub fn Setup.show(s: Setup) -> str {
+    let out = "ok"
+    for i in 0..s.keys.len() {
+        let v = if s.keys[i].secret { if s.keys[i].value.len() > 0 { "(set)" } else { "(none)" } } else { s.keys[i].value.clone() }
+        out.push("\n${s.keys[i].name} = $v${if s.from[i].len() > 0 && !s.from[i].contains("server.conf") { "   from ${s.from[i]}" } else { "" }}")
+    }
+    out
+}
+
+/// Reads everything there is. `file` need not exist.
+pub fn read_setup(home: str, file: str, flags: Vec<str>) -> Setup needs { std.sys.Fs, std.sys.Env, Ctl } {
+    let s = Setup.new()
+    let there = (try std.sys.Fs.exists(file)).ok() ?? false
+    if there {
+        let text: Option<str> = try { .Some(std.sys.Fs.read_text(file)?) } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .None }
+        if text is .Some(t) { s.read(t, short_name(file)) } else { s.faults.push("I can't read $file") }
+    }
+    s.read_env()
+    s.read_flags(flags)
+    s.settle(home)
+    s
+}
+
+fn short_name(path: str) -> str { let p = path.split("/"); p[p.len() - 1].clone() }

@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# package-server [--toolchain] [OUTDIR]   Makes bloodcraft-server-VERSION-linux-x86_64.tar.gz: the server,
+# bcraft, the SDK, plugins with builds of them, docs, a systemd unit and the Docker files. It runs on
+# glibc 2.28 and later. --toolchain adds the Blood compiler (about 225 MB unpacked), for the full image
+# or a machine that has clang 16 or newer.
+set -eu; cd "$(dirname "$0")/.."; R=$PWD; tool=; [ "${1:-}" = --toolchain ] && { tool=1; shift; }
+out=$(realpath -m "${1:-.build/dist}"); export PATH="$HOME/.blood/bin:$PATH"
+v=$(git describe --tags --always --dirty 2>/dev/null || date +%Y%m%d); n=bloodcraft-server-$v-linux-x86_64; D=$out/$n
+rm -rf "$D"; mkdir -p "$D/kit/built" "$D/docs"
+S=$(tools/old-libc); export BLOOD_CC=$S/cc BLOOD_CPU=generic BLOOD_NO_RELR=1
+tools/build-server "$D/bloodcraft-server" & one=$!
+blood build cli.main --release -o "$D/bcraft"; wait $one
+rsync -a --exclude='*_tests.blood' sdk plugins "$D/kit/"
+for f in SERVER PLUGINS AGENTS ONLINE NETWORK; do [ -e "docs/$f.md" ] && cp "docs/$f.md" "$D/docs/"; done
+# The helper behind invite codes: Tailscale's own release, checked against a sum kept here.
+tools/fetch-tailcat "$D" || echo "WARNING: this package has no tailcat, so no invite codes"
+cp server/bloodcraft-server.service server/docker/Dockerfile server/docker/compose.yaml "$D/"
+printf 'Bloodcraft server %s\n\nRun ./bloodcraft-server and read what it prints. docs/SERVER.md has the rest.\n' "$v" > "$D/README.txt"
+printf '*\n!bloodcraft-server\n!bcraft\n!tailcat*\n!kit\n!docs\n!toolchain\n' > "$D/.dockerignore"
+# Builds of the plugins that come along, so a server without a compiler can run them. They run at once, and are noted
+# as built when the optimized version is there too.
+# A build may read little more than its own folder and ~/.blood, so the old C library goes there, in a home made for this.
+T=$(mktemp -d "${TMPDIR:-/tmp}/bcp.XXXX"); mkdir "$T/.blood"; cp -a "$S" "$T/.blood/libc"
+HOME=$T BLOOD_CC=$T/.blood/libc/cc "$D/bloodcraft-server" --home "$T" --bind 127.0.0.1 --port $((20000 + $$ % 20000)) --when-empty run > "$T/out" 2>&1 < /dev/null & P=$!
+trap 'kill $P 2>/dev/null || true; rm -rf "$T"' EXIT
+want=$(ls plugins | wc -l)
+for _ in $(seq 300); do said=$(BLOODCRAFT_SOCKET=$T/server.sock "$D/bcraft" plugins 2>/dev/null || true); [ "$(grep -c ': running' <<< "$said")" = "$want" ] && [ "$(ls "$T"/.build/plugins/*/built 2>/dev/null | wc -l)" = "$want" ] && break
+  case $said in *"build error"*|*"load error"*|*stopped*) said=bad:$said; break;; esac; sleep .2; done
+[ "$(ls "$T"/.build/plugins/*/built 2>/dev/null | wc -l)" = "$want" ] || { echo "the plugins that come along did not all build"; head -c 1500 <<< "$said"; exit 1; }
+for b in "$T"/.build/plugins/*/built; do p=$(basename "$(dirname "$b")"); mkdir "$D/kit/built/$p"; cp "$b" "$(dirname "$b")/$(cut -d' ' -f2 "$b")" "$D/kit/built/$p/"; done
+kill $P; wait $P
+[ -z "$tool" ] || { mkdir "$D/toolchain"; B=$(realpath "$HOME/.blood/default"); cp -a "$B/blood" "$B/std-store" "$B/LICENSE" "$B/THIRD-PARTY-NOTICES.md" "$B/UNICODE-LICENSE.txt" "$D/toolchain/"; }
+# Whoever unpacks it, everyone may read it.
+chmod -R a+rX,go-w "$D"
+tar --owner=0 --group=0 -C "$out" -czf "$out/$n.tar.gz" "$n"
+echo "$out/$n.tar.gz  $(du -h "$out/$n.tar.gz" | cut -f1), unpacked $(du -sh "$D" | cut -f1)"

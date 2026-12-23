@@ -262,6 +262,7 @@ int port_getsockname(int f, struct sockaddr *a, socklen_t *n) { return getsockna
 int port_getpeername(int f, struct sockaddr *a, socklen_t *n) { return getpeername(sock(f), a, n) ? bad() : 0; }
 int port_setsockopt(int f, int level, int what, const void *v, socklen_t n) {
   if (level == SOL_SOCKET && what == SO_SNDTIMEO) { const struct timeval *t = v; tab[f].wait = t->tv_sec * 1000 + t->tv_usec / 1000; return 0; }
+  if (level == SOL_SOCKET && what == SO_RCVTIMEO) { const struct timeval *t = v; DWORD ms = (DWORD)(t->tv_sec * 1000 + t->tv_usec / 1000); return setsockopt(sock(f), level, what, (char *)&ms, sizeof ms) ? bad() : 0; }
   if (level == SOL_SOCKET && what == SO_REUSEPORT) return 0;
   if (level == IPPROTO_TCP && what == TCP_NOTSENT_LOWAT) { int room = 131072; return setsockopt(sock(f), SOL_SOCKET, SO_SNDBUF, (char *)&room, sizeof room) ? bad() : 0; }
   // For a door it would let another program take the port over, and a port just left is free without it.
@@ -290,6 +291,12 @@ int port_poll(struct port_pollfd *p, int n, int ms) {
 int port_peer(int f, pid_t *pid, uid_t *uid) {
   ULONG p = 0; DWORD k = 0; if (WSAIoctl(sock(f), _WSAIOR(IOC_VENDOR, 256), NULL, 0, &p, sizeof p, &k, NULL, NULL)) return -1; // SIO_AF_UNIX_GETPEERPID
   HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p); *pid = (int)p; *uid = h && us(h) ? getuid() : 0; if (h) CloseHandle(h); return 0;
+}
+
+uint32_t port_rtt(int f) {
+  // SIO_TCP_INFO and the start of its answer, which older headers don't have.
+  struct { DWORD state, piece; uint64_t ms; DWORD stamps, rtt; char more[128]; } i = {0}; DWORD v = 0, k = 0;
+  return WSAIoctl(sock(f), _WSAIORW(IOC_VENDOR, 39), &v, sizeof v, &i, sizeof i, &k, NULL, NULL) ? 0 : i.rtt;
 }
 
 int getifaddrs(struct ifaddrs **o) {

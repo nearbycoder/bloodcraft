@@ -1,4 +1,5 @@
-// Window, OpenGL, audio and the control socket. Sockets are in net.c, plugin loading in plug.c.
+// Window, OpenGL and audio. Sockets are in net.c and ctl.c, plugin loading in plug.c, and what only a
+// server with no window needs in serve.c.
 // Everything crosses as numbers or (pointer, length) pairs. No game rules live here.
 #define _GNU_SOURCE
 #include <time.h>
@@ -49,6 +50,7 @@ static int32_t no_window(const char *what, int32_t hidden) {
   (void)hidden; return 0;
 }
 void pad_event(const SDL_Event *e); // in pad.c
+void hs_life(void);               // in life.c
 int32_t hs_open(int32_t w, int32_t h, int32_t hidden) {
 #ifdef __APPLE__
   if (hidden) SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1"); // no icon in the Dock; its windows stay hidden
@@ -58,22 +60,24 @@ int32_t hs_open(int32_t w, int32_t h, int32_t hidden) {
   if (hidden) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
 #endif
   SDL_SetAppMetadata("Bloodcraft", NULL, "bloodcraft");    // so the desktop finds the entry and icon of tools/desktop, and the volume mixer the name
-  SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0"); // the game brings its own: see letters.blood
+  if (!PHONE) SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0"); // the game brings its own: see letters.blood
+  if (PHONE) hs_life();
   if (!SDL_Init(hidden ? SDL_INIT_VIDEO : SDL_INIT_VIDEO | SDL_INIT_AUDIO)) return no_window("SDL", hidden);
-  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3); SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-  SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+  int es = PHONE || SDL_getenv("BLOODCRAFT_ES");
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3); SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, es ? 0 : 3);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, es ? SDL_GL_CONTEXT_PROFILE_ES : SDL_GL_CONTEXT_PROFILE_CORE);
   SDL_WindowFlags large = 0;
 #ifdef _WIN32
   if (!hidden) large = fit(&w, &h);
 #endif
-  win = SDL_CreateWindow("Bloodcraft", w, h, large | SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (hidden ? SDL_WINDOW_HIDDEN : 0));
+  win = SDL_CreateWindow("Bloodcraft", w, h, large | SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | (SDL_getenv("BLOODCRAFT_COARSE") ? 0 : SDL_WINDOW_HIGH_PIXEL_DENSITY) | (PHONE ? SDL_WINDOW_FULLSCREEN : hidden ? SDL_WINDOW_HIDDEN : 0));
   if (!win || !(ctx = SDL_GL_CreateContext(win))) return no_window("window", hidden);
   const char *lack = gl_ready(); if (lack) { SDL_SetError("this graphics driver has no %s, which OpenGL 3.3 promises", lack); return no_window("window", hidden); }
-#ifndef __APPLE__    // there the app has its own, assets/icon.icns
+#if !defined(__APPLE__) && !PHONE    // there the app has its own, assets/icon.icns
   if (!hidden) hs_icon(win);
 #endif
-  SDL_GL_SetSwapInterval(hidden ? 0 : 1);
-  SDL_StartTextInput(win);
+  es_begin(); SDL_GL_SetSwapInterval(hidden ? 0 : 1);
+  if (!PHONE) SDL_StartTextInput(win); // which would put the keyboard on a phone's screen
   if (!hidden) {
     // The color of dusk, from the first moment: programs and pictures take a while to get ready.
     glClearColor(0.11f, 0.05f, 0.08f, 1); glClear(GL_COLOR_BUFFER_BIT); SDL_GL_SwapWindow(win);
@@ -98,6 +102,7 @@ int32_t hs_pump(uint8_t *keys, size_t kn, uint8_t *hits, size_t hn, float *m, si
   }
   int n; const bool *k = SDL_GetKeyboardState(&n);
   for (int i = 0; i < 512; i++) { keys[i] = i < n && k[i]; hits[i] = pressed[i]; }
+  if (PHONE) { keys[SDL_SCANCODE_ESCAPE] |= keys[SDL_SCANCODE_AC_BACK]; hits[SDL_SCANCODE_ESCAPE] |= hits[SDL_SCANCODE_AC_BACK]; } // the way back on Android
   float dx, dy, x, y; uint32_t held = SDL_GetMouseState(&x, &y); SDL_GetRelativeMouseState(&dx, &dy);
   int w, h; SDL_GetWindowSizeInPixels(win, &w, &h); float d = SDL_GetWindowPixelDensity(win);
   m[0] = dx; m[1] = dy; m[2] = wheel; m[3] = x * d; m[4] = y * d; m[5] = (float)(held << 1); m[6] = (float)clicks; m[7] = (float)w; m[8] = (float)h; m[9] = (float)quit;
@@ -105,7 +110,10 @@ int32_t hs_pump(uint8_t *keys, size_t kn, uint8_t *hits, size_t hn, float *m, si
 }
 void hs_grab(int32_t on) { SDL_SetWindowRelativeMouseMode(win, on != 0); }
 void hs_cursor(int32_t on) { if (on) SDL_ShowCursor(); else SDL_HideCursor(); }
-void hs_swap(void) { SDL_GL_SwapWindow(win); }
+void hs_swap(void) {
+  static int missed; if (SDL_GL_SwapWindow(win)) { missed = 0; return; }
+  if (!missed++) fprintf(stderr, "bloodcraft: a picture didn't reach the screen: %s\n", SDL_GetError());
+}
 void hs_close(void) { SDL_Quit(); }
 // Time this thread has really worked, which a busy machine does not stretch.
 uint64_t hs_worked_ns(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
@@ -129,6 +137,7 @@ int32_t hs_audio_use(const uint8_t *p, size_t n) {
   if (audio) SDL_DestroyAudioStream(audio);
   audio = next; on = to; SDL_ResumeAudioStreamDevice(audio); return 1;
 }
+void hs_mute(int32_t on) { if (audio) { if (on) SDL_PauseAudioStreamDevice(audio); else SDL_ResumeAudioStreamDevice(audio); } }
 int32_t hs_audio_room(void) { return audio ? 44100 / 12 - SDL_GetAudioStreamQueued(audio) / 8 : 0; }
 void hs_audio_put(const float *p, size_t n) { if (audio) SDL_PutAudioStreamData(audio, p, (int)(n * 4)); }
 
@@ -138,7 +147,11 @@ static char wrong[1600]; // the first thing that went wrong since hg_calm
 void hg_calm(void) { wrong[0] = 0; }
 int32_t hg_trouble(uint8_t *o, size_t n) { size_t c = strlen(wrong); if (c > n) c = n; memcpy(o, wrong, c); return (int32_t)c; }
 static GLuint shader(GLenum k, B p, size_t n) {
-  GLuint s = glCreateShader(k); const char *c = (const char *)p; GLint l = (GLint)n, ok; glShaderSource(s, 1, &c, &l); glCompileShader(s);
+  // The first line says the version, and what stands in for it depends on what draws.
+  static const char first[] = "#version 330 core\n"; const size_t f = sizeof first - 1; const char *head = es_head(k == GL_FRAGMENT_SHADER);
+  while (n && (*p == ' ' || *p == '\n')) { p++; n--; }
+  int ours = n >= f && !memcmp(p, first, f); const char *c[2] = {ours ? head : "", (const char *)p + (ours ? f : 0)}; GLint l[2] = {ours ? (GLint)strlen(head) : 0, (GLint)(n - (ours ? f : 0))}, ok;
+  GLuint s = glCreateShader(k); glShaderSource(s, 2, c, l); glCompileShader(s);
   glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
   if (!ok) { char b[2048]; glGetShaderInfoLog(s, sizeof b, NULL, b); fprintf(stderr, "shader: %s\n", b); if (!wrong[0]) snprintf(wrong, sizeof wrong, "%s", b); }
   return s;
@@ -157,7 +170,7 @@ static GLint loc(B n, size_t c) {
   return glGetUniformLocation(cur, b);
 }
 void hg_forget(void) { memset(locs, 0, sizeof locs); }
-void hg_use(uint32_t p) { cur = p; glUseProgram(p); }
+void hg_use(uint32_t p) { es_refused("by the time another takes over"); cur = p; glUseProgram(p); }
 void hg_vec(B n, size_t c, float x, float y, float z, float w) { if (c == 6 && !memcmp(n, "origin", 6)) glVertexAttrib4f(1, x, y, z, w); else glUniform4f(loc(n, c), x, y, z, w); }
 void hg_int(B n, size_t c, int32_t v) { glUniform1i(loc(n, c), v); }
 void hg_mat(B n, size_t c, const float *m, size_t k) { if (k >= 16) glUniformMatrix4fv(loc(n, c), 1, GL_FALSE, m); }
@@ -192,13 +205,13 @@ void hg_solid_draw(uint64_t m, uint32_t floats) { glBindVertexArray((GLuint)m); 
 // Streamed quads. kind 0: pos3 normal3 color4. kind 1: pos2 uv2 color4 layer1 extra4. kind 2: like 0, kept for hg_again instead of drawn.
 static GLuint body_va;
 void hg_stream(int32_t kind, const float *d, size_t n) {
-  static GLuint va[2], vb[2]; if (!n) return; int k = kind & 1, st = k ? 13 : 10;
+  static GLuint va[2], vb[2]; if (!n) return; int k = kind & 1, st = k ? 13 : 10; if (k) es_refused("before the interface");
   if (!va[k]) { glGenVertexArrays(1, &va[k]); glGenBuffers(1, &vb[k]); }
   glBindVertexArray(va[k]); quads(n / st / 4); glBindBuffer(GL_ARRAY_BUFFER, vb[k]); glBufferData(GL_ARRAY_BUFFER, n * 4, d, GL_STREAM_DRAW);
   int sz[5] = {k ? 2 : 3, k ? 2 : 3, 4, 1, 4}, off = 0;
   for (int i = 0; i < (k ? 5 : 3); i++) { glEnableVertexAttribArray(i); glVertexAttribPointer(i, sz[i], GL_FLOAT, GL_FALSE, st * 4, (void *)(intptr_t)(off * 4)); off += sz[i]; }
   if (kind == 2) { body_va = va[k]; return; }
-  glDrawElements(GL_TRIANGLES, (GLsizei)(n / st / 4 * 6), GL_UNSIGNED_INT, 0);
+  glDrawElements(GL_TRIANGLES, (GLsizei)(n / st / 4 * 6), GL_UNSIGNED_INT, 0); if (k) es_refused("drawing the interface");
 }
 // Draws numbers `from` to `to` of the last bodies streamed, without sending them again.
 void hg_again(uint32_t from, uint32_t to) { if (to > from && body_va) { glBindVertexArray(body_va); glDrawElements(GL_TRIANGLES, (GLsizei)((to - from) / 40 * 6), GL_UNSIGNED_INT, (void *)(uintptr_t)(from / 40 * 24)); } }
@@ -267,73 +280,23 @@ int32_t hg_film_take(uint8_t *o, size_t n) {
   return glGetError() == 0;
 }
 
-
-// ---- control socket: one request per connection, this user only ----
-static int lfd = -1, cfd = -1; static char spath[108];
-int32_t hc_listen(B p, size_t n) {
-  struct sockaddr_un a = {.sun_family = AF_UNIX}; if (n >= sizeof a.sun_path) return 0; cstr(a.sun_path, sizeof a.sun_path, p, n);
-  // Only ever replace a socket of our own. The path may name a file someone cares about, or another user's trap.
-  struct stat st; if (!lstat(a.sun_path, &st) && (!S_ISSOCK(st.st_mode) || st.st_uid != getuid())) return 0;
-  int t = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (!connect(t, (void *)&a, sizeof a)) { close(t); return 0; }
-  close(t); unlink(a.sun_path); lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
-  mode_t m = umask(0177); int r = bind(lfd, (void *)&a, sizeof a); umask(m);
-  if (r || listen(lfd, 16)) { close(lfd); lfd = -1; return 0; }
-  strcpy(spath, a.sun_path); return 1;
+// Every finished picture, one after another, raw and bottom row first: into a pipe that tools/film.py turns into a film.
+// Several are on their way at once. Waiting for each before drawing the next would cost a whole turn of a shared graphics chip a picture.
+enum { REELS = 8 };
+static FILE *reel; static struct { GLuint b; size_t n; GLsync s; } reels[REELS]; static unsigned reel_in, reel_out;
+static int reel_write(void) {
+  int i = reel_out++ % REELS; glClientWaitSync(reels[i].s, GL_SYNC_FLUSH_COMMANDS_BIT, 20000000000ull); glDeleteSync(reels[i].s); reels[i].s = 0;
+  glBindBuffer(GL_PIXEL_PACK_BUFFER, reels[i].b); void *p = glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, reels[i].n, GL_MAP_READ_BIT);
+  int ok = p && fwrite(p, 1, reels[i].n, reel) == reels[i].n; if (p) glUnmapBuffer(GL_PIXEL_PACK_BUFFER); glBindBuffer(GL_PIXEL_PACK_BUFFER, 0); return ok;
 }
-// Requests on their way in and answers on their way out. A tool that is slow to write or to read, or that gets no core on
-// a busy machine, waits here and not in the game.
-static struct { int fd; uint8_t *b; size_t n, cap; int64_t at; } ask[16]; static struct { int fd; uint8_t *b; size_t n, off; int64_t at; } ans[32]; static int asks, anss;
-static int64_t ms_now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000ll + t.tv_nsec / 1000000; }
-void hc_push(void) {
-  for (int i = 0; i < anss; i++) {
-    ssize_t r = send(ans[i].fd, ans[i].b + ans[i].off, ans[i].n - ans[i].off, MSG_NOSIGNAL | MSG_DONTWAIT); if (r > 0) { ans[i].off += r; ans[i].at = ms_now(); }
-    int over = ans[i].off == ans[i].n || (r < 0 && errno != EAGAIN && errno != EINTR) || ms_now() - ans[i].at > 10000;
-    if (over) { close(ans[i].fd); free(ans[i].b); ans[i--] = ans[--anss]; }
-  }
+int32_t hg_reel(const uint8_t *p, size_t n) {
+  char path[1024]; int ok = 1; if (reel) { while (reel_out != reel_in) ok &= reel_write(); fclose(reel); reel = NULL; } if (!n) return ok; if (n >= sizeof path) return 0;
+  memcpy(path, p, n); path[n] = 0; signal(SIGPIPE, SIG_IGN); reel = fopen(path, "wb"); return reel != NULL;
 }
-static void say(int f, B p, size_t n) {
-  if (f < 0) return;
-  ssize_t r = send(f, p, n, MSG_NOSIGNAL | MSG_DONTWAIT); size_t g = r > 0 ? (size_t)r : 0; if (g == n || (r < 0 && errno != EAGAIN && errno != EINTR) || anss == 32) { close(f); return; }
-  ans[anss].b = malloc(n - g); memcpy(ans[anss].b, p + g, n - g); ans[anss].n = n - g; ans[anss].off = 0; ans[anss].fd = f; ans[anss++].at = ms_now();
+int32_t hg_reel_put(void) {
+  int ok = 1; if (!reel) return 0; if (reel_in - reel_out == REELS) ok = reel_write();
+  int i = reel_in++ % REELS; size_t n = (size_t)tg[4].w * tg[4].h * 4; if (!reels[i].b) glGenBuffers(1, &reels[i].b);
+  glBindBuffer(GL_PIXEL_PACK_BUFFER, reels[i].b); if (reels[i].n != n) { glBufferData(GL_PIXEL_PACK_BUFFER, n, NULL, GL_STREAM_READ); reels[i].n = n; }
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, tg[4].fb); glPixelStorei(GL_PACK_ALIGNMENT, 4); glReadPixels(0, 0, tg[4].w, tg[4].h, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+  glBindBuffer(GL_PIXEL_PACK_BUFFER, 0); reels[i].s = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0); glFlush(); return ok;
 }
-// Bytes of the next request, or 0. The connection waits for hc_reply. Never waits.
-int32_t hc_poll(uint8_t *b, size_t n) {
-  hc_push(); if (lfd < 0) return 0;
-  while (asks < 16) {
-    int f = accept4(lfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK); if (f < 0) break;
-    pid_t pid; uid_t uid; if (port_peer(f, &pid, &uid) || uid != getuid()) { close(f); continue; }
-    ask[asks].fd = f; ask[asks].b = NULL; ask[asks].n = ask[asks].cap = 0; ask[asks++].at = ms_now();
-  }
-  for (int i = 0; i < asks; i++) {
-    int whole = 0, bad = 0;
-    for (;;) {
-      if (ask[i].n == ask[i].cap) { if (ask[i].cap >= n) { bad = 1; break; } ask[i].cap = ask[i].cap ? ask[i].cap * 4 : 4096; if (ask[i].cap > n) ask[i].cap = n; ask[i].b = realloc(ask[i].b, ask[i].cap); }
-      ssize_t r = read(ask[i].fd, ask[i].b + ask[i].n, ask[i].cap - ask[i].n);
-      if (r > 0) { ask[i].n += r; ask[i].at = ms_now(); continue; }
-      if (r == 0 || (errno != EAGAIN && errno != EINTR)) whole = 1;
-      break;
-    }
-    // Some never say that they are done.
-    int64_t idle = ms_now() - ask[i].at; if (ask[i].n && idle > 200) whole = 1; if (!whole && !bad && idle < 5000) continue;
-    int f = ask[i].fd; size_t g = bad ? 0 : ask[i].n; if (g) memcpy(b, ask[i].b, g); free(ask[i].b);
-    for (int k = i + 1; k < asks; k++) ask[k - 1] = ask[k];
-    asks--; i--;
-    if (bad) { static const char m[] = "error: that is too much at once\n"; say(f, (B)m, sizeof m - 1); continue; }
-    if (!g) { close(f); continue; }
-    cfd = f; return (int32_t)g;
-  }
-  return 0;
-}
-// Watchers: connections kept open and told what happens. One that can't keep up is dropped, so it never slows the game.
-static int wfd[16], wn = 0;
-int32_t hc_tell(B p, size_t n) {
-  for (int i = 0; i < wn; i++) { struct pollfd q = {wfd[i], 0, 0}; if ((poll(&q, 1, 0) > 0 && q.revents & (POLLHUP | POLLERR)) || (n && send(wfd[i], p, n, MSG_NOSIGNAL | MSG_DONTWAIT) != (ssize_t)n)) { close(wfd[i]); wfd[i--] = wfd[--wn]; } }
-  return wn;
-}
-int32_t hc_keep(void) { hc_tell(NULL, 0); if (cfd < 0 || wn == 16) return 0; wfd[wn++] = cfd; cfd = -1; return 1; }
-void hc_reply(B p, size_t n) { say(cfd, p, n); cfd = -1; }
-// Sets the request being answered aside, to be answered later by the number this gives.
-int32_t hc_hold(void) { int f = cfd; cfd = -1; return f; }
-void hc_answer(int32_t f, B p, size_t n) { say(f, p, n); }
-void hc_close(void) { if (lfd >= 0) { close(lfd); unlink(spath); } lfd = -1; }
