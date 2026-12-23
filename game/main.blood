@@ -155,6 +155,12 @@ fn read_opts(a: Vec<str>) -> Opts {
     o
 }
 
+/// The options, from the command line, or from BLOODCRAFT_OPTIONS where there is none, as on a phone.
+fn given() -> Vec<str> needs { std.sys.Env } {
+    let from = (try std.os.env("BLOODCRAFT_OPTIONS")).ok() ?? ""
+    if from.len() > 0 { [w.clone() for w in from.split(" ")] } else { std.os.args() }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, Win, Gl, Art, Plug, Ctl, Net, Fast, Mapper, Album, Pics, Wall, std.tasks.PoolTasks } { staffed() }
 }
@@ -279,9 +285,10 @@ fn settle(mut hall: Hall, mut sh: Shell, mut c: core.Client) -> str needs { Net,
 }
 
 /// Runs the game with a crew of worker threads beside it.
-fn staffed() -> u8 needs { Mapper, Album, Pics, Wall, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock, Win, Gl, Art, Plug, Ctl, Net, Fast, std.tasks.Tasks, std.sys.Process } {
-    if asks_help(std.os.args()) { return if (try std.sys.Stdio.write_out(USAGE)).is_ok() { 0 } else { 1 } }
-    let o = read_opts(std.os.args())
+pub fn staffed() -> u8 needs { Mapper, Album, Pics, Wall, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock, Win, Gl, Art, Plug, Ctl, Net, Fast, std.tasks.Tasks, std.sys.Process } {
+    let words = given()
+    if asks_help(words) { return if (try std.sys.Stdio.write_out(USAGE)).is_ok() { 0 } else { 1 } }
+    let o = read_opts(words)
     if o.netbench { netbench(); return 0 }
     if o.pieces { bench_pieces(o.seed); return 0 }
     if o.ogg.len() > 0 { return unpack_ogg(o.ogg, o.wav) }
@@ -349,6 +356,8 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
         return bots(o.bot, place, o.password, o.hidden)
     }
     let set = Settings.load(root)
+    let phone = if o.server { 0 } else { Win.phone() }
+    if phone > 0 { set.pocket(root, phone > 1) }
     // A flag wins for this run; it is only kept if the player then changes something.
     if o.name.len() > 0 { set.name = o.name.clone() }
     if o.light { set.shade.theme = 1 }
@@ -407,6 +416,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
     // A world that won't be kept leaves no map behind.
     let folder = if menu || o.fresh || shooting || o.bench { "" } else if o.join.len() > 0 { world_folder(o.join, o.port) } else { world_folder(world, 0) }
     let sh = Shell { skins: Skins.new(root, !o.server), set: move set, root: root.clone(), wardrobe: Wardrobe.new(root), art: Painter.new(), gfx: if shooting && o.gfx.len() == 0 { Gfx {} } else { Gfx.load(root) }, feel: Comfort.load(root), w: o.w, h: o.h, book: MapBook.new(root, folder), gallery: Gallery.new(root), sound: Sound.new(), maker: Maker.new(root, (try std.os.env("BLOODCRAFT_MAKER_MB")).ok() ?? "") }
+    if phone > 0 && !((try std.sys.Fs.exists("$root/gfx.txt")).ok() ?? false) { let _ = sh.gfx.turn("preset", if phone > 1 { "medium" } else { "low" }) }
     if Gfx.preset(o.gfx) is .Some(q) { sh.gfx = q.clone(); sh.gfx.version = 2 }
     if o.server { sh.live = false; return serve(mut h, mut sh, mut c, crew, mut desk) }
 
@@ -485,6 +495,9 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
     let blurred: f32 = -9.0
     let smoke = Smoke {}
     let gates = GateDesk.new(Voyage.new(root, start_at, if c.greeting.title.len() > 0 { c.greeting.title.clone() } else if o.join.len() > 0 { o.join.clone() } else { world.clone() }, o.password))
+    let eased: i32 = 0
+    let chip_was: f32 = 0.0
+    let tryout = Tryout.new(((try std.os.env("BLOODCRAFT_TRIAL")).ok() ?? "").len() > 0)
     let bench = Bench.new(o.bench)
     bench.blind = o.blind
     bench.brief = o.brief
@@ -498,6 +511,22 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
         let dt = robot.pace(core.clampf(real, 0.0, 0.1))
         face.fps = face.fps * 0.95 + (1.0 / (real + 0.0001)) * 0.05
         let pumped = Win.pump(mut keys, mut hits, mut m, mut text)
+        // Only a phone does this: another app is in front now. It may never let this one back, so all is saved first.
+        if Win.away() != 0 {
+            if h.live && !h.quiet { let _ = h.save() }
+            let _ = sh.set.save(root)
+            if !at_menu && face.screen is .Play { face.screen = .Paused }
+            // A screen being folded does this too, and is back at once: nobody wants the pause screen for that.
+            let playing = !at_menu && face.screen is .Play
+            let gone = Win.rest()
+            if gone < 1500 && playing { face.screen = .Play }
+            // A line left alone that long is most likely dead: don't wait the whole time to find out.
+            if gone > 5000 && line.quiet < 6.0 { line.quiet = 6.0 }
+            last = std.perf.now_ns()
+            continue
+        }
+        // Short of memory: what is far away goes first, until the world is opened anew.
+        if Win.tight() != 0 { eased = if eased < 4 { eased + 2 } else { eased }; std.sys.Stdio.eprintln("bloodcraft: the phone wants memory back; seeing $eased chunks less far"); if h.live && !h.quiet { let _ = h.save_soon() } }
         let typed = robot.play(mut h, line, mut c, mut sh, mut keys, mut hits, mut m, mut text, pumped, dt)
         // A controller left plugged in has no say in a game played by a script.
         sh.set.deeds.next()
@@ -719,7 +748,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             if at_menu { let (p, yaw, pitch) = title_eye(c.g, true_p, cam.clock); c.g.p.body.p = p; c.g.p.yaw = yaw; c.g.p.pitch = pitch }
             sh.bob = sh.set.bob
             cam.lens = sh.set.fov * 0.01745329
-            cam.radius = sh.set.radius
+            cam.radius = if eased > 0 { if sh.set.radius - eased < 4 { 4 } else { sh.set.radius - eased } } else { sh.set.radius }
             sh.sound.m.hush = if at_menu { 0.5 } else { 1.0 }
             ears_t += dt
             if ears_t > 2.0 || sh.set.device != sh.set.dress.ears.device { ears_t = 0.0; sh.set.dress.ears.device = sh.set.device.clone(); let _ = Win.audio_use(sh.set.device) }
@@ -738,6 +767,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
                 if bad.len() > 0 { let lines = bad.lines(); c.g.say("Shader ${sh.look.name}: ${if lines.len() > 0 { lines[0].clone() } else { "it doesn't compile" }}") }
             }
             gpu.feel.set = sh.feel
+            tryout.tick(real, chip_was, gpu.lab.gfx.scale, sh.w, sh.h, if sh.set.screen.limit > 0 { 1.0 / sh.set.screen.limit.to_f32() } else { 0.0167 })
             gpu.feel.step(mut c.g, cam, dt)
             gpu.troupe.fit(mut c)
             gpu.troupe.follow(c.g, c.others, dt)
@@ -746,6 +776,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             let most = fair_scale(sh.w, sh.h, if sh.set.screen.hold > 0 { 1.0 } else { sh.gfx.scale })
             if (sh.set.screen.hold > 0) != timing { timing = !timing; Gl.timing(if timing { 1 } else { 0 }) }
             let chip = if timing && Gl.times(mut marks) > 0 && marks[0] > 0.0 { marks[0] / 1000.0 } else { 0.0 }
+            chip_was = chip * 1000.0
             let fine = gpu.lab.gfx.scale
             gpu.lab.gfx.scale = if timing { sh.set.screen.pace.step(real, chip, sh.set.screen.hold, most) } else { most }
             // Times taken at the old size say nothing about the new one.
@@ -823,6 +854,10 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             gpu.crossing(smoke, c.cover(), c, cam.clock, sh.w, sh.h)
             if !at_menu { gates.show(mut ui, mut c, mut h, me, sh.set) }
             if at_menu { sh.skins.attend(mut c, mut front.screens.character, mut ui, dt) } else { sh.skins.attend(mut c, mut pause.screens.character, mut ui, dt) }
+            if tryout.on {
+                tryout.desk.begin(keys, hits, m, "", dt)
+                tryout.draw(mut ui, face.fps, gpu.lab.gfx.scale, "seeing ${cam.radius} chunks, ${sh.gfx.name}, ${if at_menu { "in the menu" } else if h.live { "own world" } else { "a server" }}", !(face.screen is .Play))
+            }
             robot.saw(mut ui)
             // Behind a world at rest hardly anything moves, so its blur is made twice a second and not every frame.
             ui.same = rests && h.alone() && ui.panes && ui.clock - blurred < 0.5 && ui.clock >= blurred

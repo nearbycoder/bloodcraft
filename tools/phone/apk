@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# apk [OUT]   Builds Bloodcraft-android-arm64.apk in OUT (dist unless you say otherwise), without Gradle: the phone
+#   package as a library, SDL with its own Java, and one screen. It wants ANDROID_HOME with a platform and build tools,
+#   an NDK whose Clang is 20 or newer (ANDROID_NDK_HOME), Java, CMake, and Blood on the path.
+#   The key it signs with is ANDROID_KEYSTORE (with ANDROID_KEYSTORE_PASS), or one made on the spot. An app signed by
+#   another key can't be updated in place, so one made on the spot is for trying things only.
+set -euo pipefail; cd "$(dirname "$0")/../.."; here=$PWD; out=${1:-dist}; mkdir -p "$out"; out=$(cd "$out" && pwd)
+work=${PHONE_WORK:-$here/.build/phone/apk}; mkdir -p "$work"; ndk=${ANDROID_NDK_HOME:?where the NDK is}; bin=$(echo "$ndk"/toolchains/llvm/prebuilt/*/bin)
+tools=$(ls -d "$ANDROID_HOME"/build-tools/3[5-9]* | sort -V | tail -1); jar=$(ls "$ANDROID_HOME"/platforms/android-3[6-9]*/android.jar | sort -V | tail -1); echo "$tools, $jar"
+version=${BLOODCRAFT_VERSION:-0.0.0}; version=${version#v}; IFS=. read -r a b c <<< "${version%%-*}"; code=$((a * 10000 + b * 100 + c + 1))
+
+# ---- SDL ----
+sdl=3.4.22 sum=60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427 # as in tools/release/sdl
+if [ ! -e "$work/sdl-$sdl/lib/libSDL3.so" ]; then
+  curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 300 -o "$work/sdl.tar.gz" "https://github.com/libsdl-org/SDL/releases/download/release-$sdl/SDL3-$sdl.tar.gz"
+  echo "$sum  $work/sdl.tar.gz" | sha256sum -c -; rm -rf "$work/sdl"; mkdir "$work/sdl"; tar -xzf "$work/sdl.tar.gz" -C "$work/sdl" --strip-components=1
+  { cmake -S "$work/sdl" -B "$work/sdl-out" -DCMAKE_TOOLCHAIN_FILE="$ndk/build/cmake/android.toolchain.cmake" -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DCMAKE_BUILD_TYPE=Release \
+      -DCMAKE_INSTALL_PREFIX="$work/sdl-$sdl" -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_C_FLAGS="-ffile-prefix-map=$work=." -DSDL_STATIC=OFF -DSDL_TEST_LIBRARY=OFF -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF -DSDL_ANDROID_JAR=OFF \
+    && cmake --build "$work/sdl-out" -j "${JOBS:-4}" && cmake --install "$work/sdl-out"; } > "$work/sdl.log" 2>&1 || { tail -40 "$work/sdl.log"; exit 1; }
+fi
+
+# ---- the game ----
+# This stands between Blood and the NDK's compiler: it says where SDL is, and what to link in the last step.
+cat > "$work/cc" <<END
+#!/usr/bin/env bash
+a=() last=1; for x in "\$@"; do case \$x in -c|-S|-E|-fsyntax-only|--version|-v|-dumpversion) last=0; a+=("\$x");; -lGL|-lSDL3|-L/usr/local/lib) ;; *) a+=("\$x");; esac; done
+more=(); [ \$last = 0 ] || more=(-L"$work/sdl-$sdl/lib" -lSDL3 -lGLESv3 -landroid -llog -lm -ldl)
+exec "$bin/clang" -Qunused-arguments -I"$work/sdl-$sdl/include" "\${a[@]}" "\${more[@]}"
+END
+chmod +x "$work/cc"; rm -rf "$work/app"; mkdir -p "$work/app/lib/arm64-v8a" "$work/classes" "$work/gen"
+BLOOD_CC=$work/cc blood build phone --emit cdylib --target android-arm64 --release -o "$work/app/lib/arm64-v8a/libmain.so"
+cp "$work/sdl-$sdl/lib/libSDL3.so" "$work/app/lib/arm64-v8a/"; "$bin/llvm-strip" --strip-unneeded "$work"/app/lib/arm64-v8a/*.so
+"$bin/llvm-nm" -D --defined-only "$work/app/lib/arm64-v8a/libmain.so" | grep " SDL_main$" > /dev/null || { echo "libmain.so has no SDL_main"; exit 1; }
+tools/phone/carried "$work/app/assets"
+
+# ---- the Java part ----
+java=$work/java; rm -rf "$java" "$work/classes"; mkdir -p "$java" "$work/classes"; cp -r "$work/sdl/android-project/app/src/main/java/." phone/android/java/. "$java/"
+# The game wants as much stack as a computer gives its first thread.
+f=$java/org/libsdl/app/SDLActivity.java; sed -i 's/new Thread(new SDLMain(), "SDLThread")/new Thread(null, new SDLMain(), "SDLThread", 16L << 20)/' "$f"; grep -q '16L << 20' "$f"
+find "$java" -name '*.java' > "$work/java.txt"; javac -nowarn --release 17 -cp "$jar" -d "$work/classes" "@$work/java.txt" 2>&1 | grep -v '^Note:' || true
+find "$work/classes" -name '*.class' > "$work/classes.txt"; "$tools/d8" --release --min-api 28 --lib "$jar" --output "$work/app" "@$work/classes.txt"
+
+# ---- together ----
+res=$work/res; rm -rf "$res"; cp -r phone/android/res "$res"
+for s in mdpi:48 hdpi:64 xhdpi:128 xxhdpi:128 xxxhdpi:256; do mkdir -p "$res/mipmap-${s%:*}"; cp "assets/icon/${s#*:}.png" "$res/mipmap-${s%:*}/icon.png"; done
+"$tools/aapt2" compile --dir "$res" -o "$work/res.zip"
+debug=(--debug-mode); [ -z "${ANDROID_KEYSTORE:-}" ] || debug=()
+"$tools/aapt2" link -o "$work/bare.apk" -I "$jar" --manifest phone/android/AndroidManifest.xml --version-code "$code" --version-name "$version" ${debug[@]+"${debug[@]}"} "$work/res.zip"
+(cd "$work/app"; zip -q -r -0 "$work/bare.apk" lib assets; zip -q "$work/bare.apk" classes.dex)
+rm -f "$work/even.apk"; "$tools/zipalign" -P 16 -f 4 "$work/bare.apk" "$work/even.apk"
+key=${ANDROID_KEYSTORE:-$work/try.keystore}; pass=${ANDROID_KEYSTORE_PASS:-android}
+[ -e "$key" ] || keytool -genkeypair -keystore "$key" -storepass "$pass" -keypass "$pass" -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Trying Bloodcraft" > /dev/null 2>&1
+apk=$out/Bloodcraft-android-arm64.apk; "$tools/apksigner" sign --ks "$key" --ks-pass "pass:$pass" --out "$apk" "$work/even.apk"; rm -f "$apk.idsig"
+"$tools/apksigner" verify --min-sdk-version 28 "$apk"; "$tools/zipalign" -c -P 16 4 "$apk"
+if unzip -p "$apk" lib/arm64-v8a/libmain.so | grep -aqE '/home/|/Users/'; then echo "the app holds the path of a home folder"; exit 1; fi
+ls -l "$apk" "$work"/app/lib/arm64-v8a

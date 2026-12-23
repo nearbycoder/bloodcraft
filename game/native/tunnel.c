@@ -10,7 +10,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -18,6 +17,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include "port.h"
 
 typedef const uint8_t *B;
 static char *cstr(char *o, size_t cap, B p, size_t n) { if (n >= cap) n = cap - 1; memcpy(o, p, n); o[n] = 0; return o; }
@@ -28,7 +28,7 @@ static int runs(const char *p) { struct stat s; return !stat(p, &s) && S_ISREG(s
 // The helper beside the game, or on PATH. BLOODCRAFT_TAILCAT names another, or "none" to do without.
 int32_t hs_tube_find(uint8_t *b, size_t n) {
   char p[4400], me[4096]; const char *o = getenv("BLOODCRAFT_TAILCAT"); if (o && *o) return runs(o) ? give(o, b, n) : 0;
-  ssize_t k = readlink("/proc/self/exe", me, sizeof me - 1);
+  ssize_t k = port_self(me, sizeof me - 1);
   if (k > 0) { me[k] = 0; char *s = strrchr(me, '/'); if (s) { *s = 0; snprintf(p, sizeof p, "%s/tailcat", me); if (runs(p)) return give(p, b, n); } }
   for (const char *s = getenv("PATH"); s && *s;) {
     const char *e = strchrnul(s, ':'); int l = (int)(e - s);
@@ -40,7 +40,7 @@ int32_t hs_tube_find(uint8_t *b, size_t n) {
 
 // The script that fetches it, beside the game's own files.
 int32_t hs_tube_fetcher(uint8_t *b, size_t n) {
-  char p[4400], me[4096]; ssize_t k = readlink("/proc/self/exe", me, sizeof me - 1); if (k <= 0) return 0; me[k] = 0; char *s = strrchr(me, '/'); if (!s) return 0; *s = 0;
+  char p[4400], me[4096]; ssize_t k = port_self(me, sizeof me - 1); if (k <= 0) return 0; me[k] = 0; char *s = strrchr(me, '/'); if (!s) return 0; *s = 0;
   snprintf(p, sizeof p, "%s/../tools/fetch-tailcat", me); return runs(p) ? give(p, b, n) : 0;
 }
 
@@ -104,10 +104,9 @@ int32_t hs_tube_start(B prog, size_t pn, B room, size_t rn, B args, size_t an) {
   int null = open("/dev/null", O_RDWR | O_CLOEXEC); pid_t us = getpid(), c = fork();
   if (!c) {
     // A game that crashes can't tidy up, so the kernel is asked to.
-    prctl(PR_SET_PDEATHSIG, SIGKILL); if (getppid() != us) _exit(125);
-    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); struct rlimit none = {0, 0}; setrlimit(RLIMIT_CORE, &none);
+    port_tie(us); struct rlimit none = {0, 0}; setrlimit(RLIMIT_CORE, &none);
     sigset_t z; sigemptyset(&z); sigprocmask(SIG_SETMASK, &z, NULL); setpgid(0, 0); signal(SIGPIPE, SIG_DFL);
-    dup2(null, 0); dup2(io[1], 1); dup2(io[1], 2); if (close_range(3, ~0u, 0) && errno == ENOSYS) for (int i = 3; i < 1024; i++) close(i);
+    dup2(null, 0); dup2(io[1], 1); dup2(io[1], 2); port_close_from(3);
     if (chdir(d)) _exit(126); execve(p, v, e); _exit(127);
   }
   for (int i = 0; i < m; i++) free(e[i]); close(io[1]); if (null >= 0) close(null); if (c < 0) { close(io[0]); return 0; }
@@ -143,7 +142,7 @@ int32_t hs_tube_visitor(int32_t door, int32_t h) {
   struct tube *t = of(h);
   for (int i = 0; i < 8; i++) {
     int f = door < 0 ? -1 : accept4(door, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC); if (f < 0) return -1;
-    struct ucred u; socklen_t l = sizeof u; if (t && t->pid > 0 && !getsockopt(f, SOL_SOCKET, SO_PEERCRED, &u, &l) && u.pid == t->pid) return f;
+    pid_t pid; uid_t uid; if (t && t->pid > 0 && !port_peer(f, &pid, &uid) && pid == t->pid) return f;
     close(f);
   }
   return -1;

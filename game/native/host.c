@@ -1,11 +1,8 @@
 // Window, OpenGL, audio and the control socket. Sockets are in net.c, plugin loading in plug.c.
 // Everything crosses as numbers or (pointer, length) pairs. No game rules live here.
-#define GL_GLEXT_PROTOTYPES
 #define _GNU_SOURCE
 #include <time.h>
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
 #include <errno.h>
 #include <poll.h>
 #include <errno.h>
@@ -20,6 +17,8 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "gl.h"
+#include "port.h"
 
 extern const int32_t hg_at_work; // the list of units is in gfx.c
 
@@ -31,15 +30,22 @@ static SDL_Window *win; static SDL_GLContext ctx; static SDL_AudioStream *audio;
 static float wheel; static uint8_t pressed[512]; static uint32_t clicks; static int quit;
 static char typed[256]; static size_t typed_n;
 
+void hs_life(void);               // in life.c
 int32_t hs_open(int32_t w, int32_t h, int32_t hidden) {
+#ifdef __APPLE__
+  if (hidden) SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1"); // no icon in the Dock; its windows stay hidden
+#else
   if (hidden) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+#endif
+  if (PHONE) hs_life();
   if (!SDL_Init(hidden ? SDL_INIT_VIDEO : SDL_INIT_VIDEO | SDL_INIT_AUDIO)) { fprintf(stderr, "SDL: %s\n", SDL_GetError()); return 0; }
-  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3); SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
-  SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-  win = SDL_CreateWindow("Bloodcraft", w, h, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (hidden ? SDL_WINDOW_HIDDEN : 0));
+  int es = PHONE || SDL_getenv("BLOODCRAFT_ES");
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3); SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, es ? 0 : 3);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, es ? SDL_GL_CONTEXT_PROFILE_ES : SDL_GL_CONTEXT_PROFILE_CORE);
+  win = SDL_CreateWindow("Bloodcraft", w, h, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (PHONE ? SDL_WINDOW_FULLSCREEN : hidden ? SDL_WINDOW_HIDDEN : 0));
   if (!win || !(ctx = SDL_GL_CreateContext(win))) { fprintf(stderr, "window: %s\n", SDL_GetError()); return 0; }
-  SDL_GL_SetSwapInterval(hidden ? 0 : 1);
-  SDL_StartTextInput(win);
+  es_begin(); SDL_GL_SetSwapInterval(hidden ? 0 : 1);
+  if (!PHONE) SDL_StartTextInput(win); // which would put the keyboard on a phone's screen
   if (!hidden) {
     // The color of dusk, from the first moment: programs and pictures take a while to get ready.
     glClearColor(0.11f, 0.05f, 0.08f, 1); glClear(GL_COLOR_BUFFER_BIT); SDL_GL_SwapWindow(win);
@@ -63,6 +69,7 @@ int32_t hs_pump(uint8_t *keys, size_t kn, uint8_t *hits, size_t hn, float *m, si
   }
   int n; const bool *k = SDL_GetKeyboardState(&n);
   for (int i = 0; i < 512; i++) { keys[i] = i < n && k[i]; hits[i] = pressed[i]; }
+  if (PHONE) { keys[SDL_SCANCODE_ESCAPE] |= keys[SDL_SCANCODE_AC_BACK]; hits[SDL_SCANCODE_ESCAPE] |= hits[SDL_SCANCODE_AC_BACK]; } // the way back on Android
   float dx, dy, x, y; uint32_t held = SDL_GetMouseState(&x, &y); SDL_GetRelativeMouseState(&dx, &dy);
   int w, h; SDL_GetWindowSizeInPixels(win, &w, &h); float d = SDL_GetWindowPixelDensity(win);
   m[0] = dx; m[1] = dy; m[2] = wheel; m[3] = x * d; m[4] = y * d; m[5] = (float)(held << 1); m[6] = (float)clicks; m[7] = (float)w; m[8] = (float)h; m[9] = (float)quit;
@@ -93,6 +100,7 @@ int32_t hs_audio_use(const uint8_t *p, size_t n) {
   if (audio) SDL_DestroyAudioStream(audio);
   audio = next; on = to; SDL_ResumeAudioStreamDevice(audio); return 1;
 }
+void hs_mute(int32_t on) { if (audio) { if (on) SDL_PauseAudioStreamDevice(audio); else SDL_ResumeAudioStreamDevice(audio); } }
 int32_t hs_audio_room(void) { return audio ? 44100 / 12 - SDL_GetAudioStreamQueued(audio) / 8 : 0; }
 void hs_audio_put(const float *p, size_t n) { if (audio) SDL_PutAudioStreamData(audio, p, (int)(n * 4)); }
 
@@ -102,7 +110,11 @@ static char wrong[1600]; // the first thing that went wrong since hg_calm
 void hg_calm(void) { wrong[0] = 0; }
 int32_t hg_trouble(uint8_t *o, size_t n) { size_t c = strlen(wrong); if (c > n) c = n; memcpy(o, wrong, c); return (int32_t)c; }
 static GLuint shader(GLenum k, B p, size_t n) {
-  GLuint s = glCreateShader(k); const char *c = (const char *)p; GLint l = (GLint)n, ok; glShaderSource(s, 1, &c, &l); glCompileShader(s);
+  // The first line says the version, and what stands in for it depends on what draws.
+  static const char first[] = "#version 330 core\n"; const size_t f = sizeof first - 1; const char *head = es_head(k == GL_FRAGMENT_SHADER);
+  while (n && (*p == ' ' || *p == '\n')) { p++; n--; }
+  int ours = n >= f && !memcmp(p, first, f); const char *c[2] = {ours ? head : "", (const char *)p + (ours ? f : 0)}; GLint l[2] = {ours ? (GLint)strlen(head) : 0, (GLint)(n - (ours ? f : 0))}, ok;
+  GLuint s = glCreateShader(k); glShaderSource(s, 2, c, l); glCompileShader(s);
   glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
   if (!ok) { char b[2048]; glGetShaderInfoLog(s, sizeof b, NULL, b); fprintf(stderr, "shader: %s\n", b); if (!wrong[0]) snprintf(wrong, sizeof wrong, "%s", b); }
   return s;
@@ -264,7 +276,7 @@ int32_t hc_poll(uint8_t *b, size_t n) {
   hc_push(); if (lfd < 0) return 0;
   while (asks < 16) {
     int f = accept4(lfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK); if (f < 0) break;
-    struct ucred u; socklen_t l = sizeof u; if (getsockopt(f, SOL_SOCKET, SO_PEERCRED, &u, &l) || u.uid != getuid()) { close(f); continue; }
+    pid_t pid; uid_t uid; if (port_peer(f, &pid, &uid) || uid != getuid()) { close(f); continue; }
     ask[asks].fd = f; ask[asks].b = NULL; ask[asks].n = ask[asks].cap = 0; ask[asks++].at = ms_now();
   }
   for (int i = 0; i < asks; i++) {

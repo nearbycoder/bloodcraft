@@ -1,17 +1,29 @@
 #!/usr/bin/env bash
-# package [OUT]   makes OUT/Bloodcraft-linux-ARCH, a folder that runs without building anything, and a
-#                 .tar.gz of it. OUT is .build/dist unless you say otherwise.
+# package [OUT]   makes OUT/Bloodcraft-linux-x86_64 (or linux-arm64, or macos-arm64), a folder that runs without
+#                 building anything, and a .tar.gz of it. OUT is .build/dist unless you say otherwise. No screen is
+#                 needed. On a Mac the folder holds an app, Bloodcraft.app, with all of this inside it.
+# It is built for any processor of its kind, not only this one. For how old a system may be, what counts is the
+# C library here: the downloads on GitHub are made in Debian 11, see tools/release/debian.
 set -eu
-cd "$(dirname "$(readlink -f "$0")")/.."; export PATH="$PATH:$HOME/.blood/bin"
-[ -x .build/bloodcraft ] && [ -z "$(find core game sdk cli workspace.blood -type f -newer .build/bloodcraft -print -quit)" ] || tools/x build
-out=${1:-.build/dist}; name=Bloodcraft-linux-$(uname -m); d=$out/$name
-if [ -e "$d" ] && [ ! -e "$d/bin/bloodcraft" ]; then echo "$d exists and isn't one of these packages; not touching it."; exit 1; fi
-rm -rf "$d"; mkdir -p "$d"/{bin,lib,plugins,prebuilt,assets,tools}
-cp .build/bloodcraft .build/bcraft "$d/bin/"; strip "$d/bin/"* 2>/dev/null || true
-cp tools/Bloodcraft.sh "$d/Bloodcraft"; ln -s Bloodcraft "$d/bcraft"; cp tools/desktop "$d/tools/desktop"; chmod +x "$d/Bloodcraft" "$d/tools/desktop"
-cp -r sdk "$d/sdk"; cp -r docs "$d/docs"; rm -rf "$d/docs/shots"; cp -r plugins/. "$d/plugins/"; cp assets/icon.svg "$d/assets/"; [ ! -d audio ] || cp -r audio "$d/audio"
-sdl=$(ldd .build/bloodcraft | awk '/libSDL3/ {print $3}'); cp -L "$sdl" "$d/lib/$(basename "$sdl")"
-for l in /usr/share/licenses/sdl3/LICENSE* /usr/share/doc/libsdl3*/copyright /usr/share/licenses/SDL3/LICENSE*; do [ -e "$l" ] && cp "$l" "$d/lib/SDL3-license.txt" && break; done || true
+cd "$(dirname "$(readlink -f "$0")")/.."; export PATH="$PATH:$HOME/.blood/bin" BLOOD_CPU=${BLOOD_CPU:-generic}
+arch=$(uname -m); [ "$arch" != aarch64 ] || arch=arm64; mac=; on=linux; [ "$(uname -s)" != Darwin ] || { mac=1; on=macos; }
+out=${1:-.build/dist}; mkdir -p "$out"; out=$(cd "$out" && pwd); name=Bloodcraft-$on-$arch; whole=$out/$name; d=$whole${mac:+/Bloodcraft.app/Contents/Resources}
+if [ -e "$whole" ] && [ ! -d "$d/prebuilt" ]; then echo "$whole exists and isn't one of these packages; not touching it."; exit 1; fi
+rm -rf "$whole"; mkdir -p .build "$d"/{plugins,prebuilt,assets,tools}
+# In an app, programs belong in MacOS and libraries in Frameworks; that is also where a Mac looks for them.
+if [ -n "$mac" ]; then mkdir "$d/../MacOS" "$d/../Frameworks"; ln -s ../MacOS "$d/bin"; ln -s ../Frameworks "$d/lib"; else mkdir "$d/bin" "$d/lib"; fi
+blood build game.main --release -o "$d/bin/bloodcraft"; blood build cli.main --release -o "$d/bin/bcraft"; strip ${mac:+-x} "$d/bin/bloodcraft" "$d/bin/bcraft"
+cp tools/Bloodcraft.sh "$d/Bloodcraft"; ln -s Bloodcraft "$d/bcraft"; chmod +x "$d/Bloodcraft"; [ -n "$mac" ] || { cp tools/desktop "$d/tools/desktop"; chmod +x "$d/tools/desktop"; }
+cp -r sdk "$d/sdk"; cp -r docs "$d/docs"; rm -rf "$d/docs/shots"; cp -r plugins/. "$d/plugins/"; cp -r shaders "$d/shaders"; mkdir "$d/skins"; for f in $(git ls-files skins 2>/dev/null || ls skins/*.skin); do cp "$f" "$d/skins/"; done; cp -r assets/icon.svg assets/icon assets/title.png "$d/assets/"; [ ! -d audio ] || cp -r audio "$d/audio"
+rm -f "$d"/sdk/*_tests.blood
+
+# Whose work is in here, and on what terms. Without these it may not be passed on.
+cp LICENSE THIRD_PARTY.md "$d/"; [ -s "$d/docs/OFL.txt" ] && [ -s "$d/docs/AUDIO_CREDITS.md" ] || { echo "docs/OFL.txt or docs/AUDIO_CREDITS.md is missing."; exit 1; }
+b=$(dirname "$(readlink -f "$(command -v blood)")"); cp "$b/LICENSE" "$d/docs/Blood-license.txt"; cp "$b/THIRD-PARTY-NOTICES.md" "$d/docs/Blood-notices.md"
+if [ -n "$mac" ]; then for sdl in /usr/local/lib/libSDL3.0.dylib /opt/homebrew/lib/libSDL3.0.dylib; do [ ! -e "$sdl" ] || break; done; else sdl=$(ldd "$d/bin/bloodcraft" | awk '/libSDL3/ {print $3}'); fi
+own=$d/lib/$(basename "$sdl"); cp -L "$sdl" "$own"; chmod u+w "$own"; strip ${mac:+-x} "$own"
+for l in /usr/local/share/licenses/SDL3/LICENSE* /usr/share/licenses/sdl3/LICENSE* /usr/share/doc/libsdl3*/copyright /opt/homebrew/opt/sdl3/LICENSE* /usr/share/licenses/SDL3/LICENSE*; do [ -e "$l" ] && cp "$l" "$d/docs/SDL3-license.txt" && break; done || true
+[ -s "$d/docs/SDL3-license.txt" ] || { echo "SDL3's licence text is missing."; exit 1; }
 
 # The helper that lets friends join by invite code, when it has been fetched. It carries its licence.
 # The script goes along too: the menu runs it when the helper is missing and the player asks for it.
@@ -20,20 +32,46 @@ from=${TAILCAT_FROM:-.build}
 if [ -x "$from/tailcat" ]; then cp "$from/tailcat" "$d/bin/"; cp "$from"/tailcat-LICENSE* "$d/bin/" 2>/dev/null || { echo "The invite helper's licence text is missing, so it is left out."; rm "$d/bin/tailcat"; }
 else echo "Without the invite helper (tools/fetch-tailcat), friends can join only on the same network."; fi
 
-# Plugins compiled here run on computers without Blood, as long as nobody edits them.
-h=$(mktemp -d "$PWD/.build/pack.XXXX"); trap 'rm -rf "$h" 2>/dev/null || { sleep 2; rm -rf "$h"; }' EXIT    # a compiler may still be writing its last file
-mkdir "$h/plugins"; ln -s "$PWD/sdk" "$h/sdk"; cp -r plugins/. "$h/plugins/"
+# Plugins compiled here run on computers without Blood, as long as nobody edits them. A server does it, which needs no window.
+h=$(mktemp -d "$PWD/.build/pack.XXXX"); g=; trap '[ -z "$g" ] || kill -INT $g 2>/dev/null || true; rm -rf "$h" 2>/dev/null || { sleep 2; rm -rf "$h"; }' EXIT    # a compiler may still be writing its last file
+mkdir "$h/plugins"; ln -s "$d/sdk" "$h/sdk"; cp -r plugins/. "$h/plugins/"
 want=$(ls plugins | wc -l)
-BLOODCRAFT_HOME=$h BLOODCRAFT_SOCKET=$h/s .build/bloodcraft --hidden 150 --solo --fresh --size 320,200 > "$h/log" 2>&1 & g=$!
+BLOODCRAFT_HOME=$h BLOODCRAFT_SOCKET=$h/s LD_LIBRARY_PATH=$d/lib "$d/bin/bloodcraft" --server --fresh --bind 127.0.0.1 --port $((20000 + $$ % 20000)) > "$h/log" 2>&1 < /dev/null & g=$!
 # The game runs a quick build first and records the optimized one when that is done, which is the one to pack.
-n=0; for _ in $(seq 480); do sleep 0.25; n=$(ls "$h"/.build/plugins/*/built 2>/dev/null | wc -l); [ "$n" = "$want" ] && break; kill -0 $g 2>/dev/null || break; done
-kill -INT $g; wait $g || true
-[ "$n" = "$want" ] || { echo "Only $n of $want plugins compiled:"; ls "$h"/.build/plugins; tail -5 "$h/log"; exit 1; }
+n=0; for _ in $(seq 2400); do sleep 0.25; n=$(ls "$h"/.build/plugins/*/built 2>/dev/null | wc -l); [ "$n" = "$want" ] && break; kill -0 $g 2>/dev/null || break; done
+kill -INT $g 2>/dev/null || true; wait $g || true; g=
+[ "$n" = "$want" ] || { echo "Only $n of $want plugins compiled:"; ls "$h"/.build/plugins; tail -5 "$h/log"; tail -n 5 "$h"/.build/plugins/*/*.log; exit 1; }
 # Each is named by a key for its exact content; see Host.build.
-so=; for b in "$h"/.build/plugins/*/built; do read -r key so < "$b" || [ -n "${so:-}" ] || { echo "No compiled copy of $(basename "$(dirname "$b")") was recorded."; exit 1; }; n=$(basename "$(dirname "$b")"); cp "$(dirname "$b")/$so" "$d/prebuilt/$n-$key.so"; done
+made=; for b in "$h"/.build/plugins/*/built; do read -r key made < "$b" || [ -n "${made:-}" ] || { echo "No compiled copy of $(basename "$(dirname "$b")") was recorded."; exit 1; }; n=$(basename "$(dirname "$b")"); cp "$(dirname "$b")/$made" "$d/prebuilt/$n-$key.so"; done
+if [ -n "$mac" ]; then strip -x "$d"/prebuilt/*.so; else strip --strip-unneeded "$d"/prebuilt/*.so; fi
 
+if [ -n "$mac" ]; then
+  version=${BLOODCRAFT_VERSION:-0.0.0}; version=${version#v}; oldest=$(otool -l "$d/bin/bloodcraft" | awk '/minos/ {print $2; exit}'); needs="macOS $oldest"
+  cc -O2 -mmacosx-version-min="$oldest" -o "$d/bin/Start" tools/release/start.c; cp assets/icon.icns "$d/"
+  sed -e "s/@VERSION@/$version/" -e "s/@OLDEST@/$oldest/" tools/release/Info.plist > "$d/../Info.plist"
+  cp LICENSE THIRD_PARTY.md "$whole/"; ln -s Bloodcraft.app/Contents/Resources/bcraft "$whole/bcraft"
+  cat > "$whole/README.txt" <<END
+BLOODCRAFT for Macs with Apple silicon, $oldest or newer
+
+Drag Bloodcraft.app wherever you like, such as Applications, and open it.
+
+THE FIRST TIME, your Mac will refuse, because this free game isn't registered with Apple. To allow it:
+  1. Open it once and close the message.
+  2. Go to System Settings, Privacy & Security, scroll down, and press "Open Anyway" beside Bloodcraft.
+Or in Terminal, in this folder:  xattr -dr com.apple.quarantine Bloodcraft.app
+Do that only if you got it from https://github.com/nearbycoder/bloodcraft and its sum matches SHA256SUMS.txt.
+
+Your worlds, settings and texture packs are in ~/Library/Application Support/Bloodcraft. Deleting the app leaves
+them alone. Writing plugins needs the Blood compiler: https://github.com/anomalyco/blood
+
+Friends on your network can join. Hosting for friends elsewhere by invite code needs a helper, tailcat, whose
+makers have no Mac download.
+
+From Terminal, ./bcraft talks to a running game. LICENSE has the terms, and THIRD_PARTY.md says what comes from others.
+END
+else
 floor() { objdump -T "$@" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1 | tr _ ' ' | sed 's/GLIBC/glibc/'; }
-own=$(floor "$d/bin/bloodcraft" "$d/bin/bcraft" "$d"/prebuilt/*.so); ours=$(floor "$d"/lib/*.so*)
+needs=$(floor "$d/bin/bloodcraft" "$d/bin/bcraft" "$d"/prebuilt/*.so); ours=$(floor "$d"/lib/*.so*)
 cat > "$d/README.txt" <<END
 BLOODCRAFT
 
@@ -46,7 +84,7 @@ Your worlds, settings and texture packs are in ~/.local/share/bloodcraft (or \$X
 Put texture packs in its packs folder. Deleting this program folder leaves them alone.
 
 WHAT THE COMPUTER NEEDS
-  64-bit Linux ($(uname -m)) with $own or newer
+  64-bit Linux ($(uname -m)) with $needs or newer
   a graphics driver with OpenGL 3.3 (libGL), which any Linux desktop has
   SDL3: used from your system if it's there. If not, the copy in lib/ is used, which needs $ours.
   The Blood compiler only if you write or change plugins: https://github.com/anomalyco/blood
@@ -56,7 +94,21 @@ separate program by Tailscale, and its licence is beside it."; else echo "Friend
 
 From a terminal, ./Bloodcraft --help lists every option, ./Bloodcraft --server hosts with no window, and
 ./bcraft talks to a running game. docs/ explains plugins and the rest.
+
+Bloodcraft is free and open source: https://github.com/nearbycoder/bloodcraft
+LICENSE has the terms, and THIRD_PARTY.md says what comes from others.
 END
-tar -C "$out" -czf "$out/$name.tar.gz" "$name"
-echo "$d"; echo "$out/$name.tar.gz ($(du -h "$out/$name.tar.gz" | cut -f1))"
-echo "It needs $own, or $ours where SDL3 isn't installed. To reach older systems, run this on the oldest one you care about."
+fi
+# Nothing of the computer it was made on may go along: no folders of its user, compiled in or beside, and nothing a game wrote.
+# (/home/runner is GitHub's, and is in the invite helper as its makers built it.)
+leaks=$(LC_ALL=C find "$whole" -type f -exec sh -c 'for f; do n=$(tr -c "[:print:]" "\n" < "$f" | grep -oE "/(home|Users)/[A-Za-z0-9_.-]+" | grep -vE "^/(home|Users)/runner$" | sort -u | head -3 | tr "\n" " "); [ -z "$n" ] || echo "$f: $n"; done' - {} +)
+if [ -n "$leaks" ]; then echo "These have folders of somebody's computer in them. Build in a neutral folder, as the workflow does:"; echo "$leaks"; [ -n "${BLOODCRAFT_LEAKY:-}" ] || exit 1; fi
+if [ -n "$(find "$whole" \( -name '*.log' -o -name player.id -o -name worlds -o -name '.git*' -o -name __pycache__ -o -name .build \) -print -quit)" ]; then echo "Something is in $whole that doesn't belong in a package."; exit 1; fi
+chmod -R u=rwX,go=rX "$whole"
+if [ -n "$mac" ]; then
+  # Not Apple's approval, only the seal without which Apple silicon runs nothing. Stripping broke the compiler's own.
+  codesign --force -s - "$d"/prebuilt/*.so "$d"/lib/*.dylib "$d/bin/bcraft" "$d/bin/bloodcraft"; codesign --force -s - "$whole/Bloodcraft.app"; codesign --verify --strict "$whole/Bloodcraft.app"
+  COPYFILE_DISABLE=1 tar --no-xattrs --uid 0 --gid 0 --uname '' --gname '' -C "$out" -czf "$out/$name.tar.gz" "$name"
+else tar --sort=name --owner=0 --group=0 --numeric-owner -C "$out" -czf "$out/$name.tar.gz" "$name"; fi
+echo "$whole"; echo "$out/$name.tar.gz ($(du -h "$out/$name.tar.gz" | cut -f1))"
+[ -n "$mac" ] && echo "It needs $needs." || echo "It needs $needs, or $ours where SDL3 isn't installed. To reach older systems, run this on the oldest one you care about."

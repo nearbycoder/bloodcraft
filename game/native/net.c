@@ -19,13 +19,14 @@
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
+#include "port.h"
 
 typedef const uint8_t *B;
 static char *cstr(char *o, size_t cap, B p, size_t n) { if (n >= cap) n = cap - 1; memcpy(o, p, n); o[n] = 0; return o; }
 
 // Little waits unsent in the kernel, so what the server decides to send now is what goes next.
 static int tune(int f) {
-  int y = 1, low = 32768; setsockopt(f, IPPROTO_TCP, TCP_NODELAY, &y, sizeof y); setsockopt(f, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &low, sizeof low);
+  int y = 1, low = 32768; port_quiet(f); setsockopt(f, IPPROTO_TCP, TCP_NODELAY, &y, sizeof y); setsockopt(f, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &low, sizeof low);
   fcntl(f, F_SETFL, fcntl(f, F_GETFL) | O_NONBLOCK); fcntl(f, F_SETFD, FD_CLOEXEC); return f;
 }
 // `at` is the address to listen on, or empty for every one this machine has.

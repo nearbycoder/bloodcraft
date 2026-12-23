@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# debian   Gets a bare Debian 11 ready to build Bloodcraft for other people's computers. Run it as root in a
+#          container, never on a computer you use: it installs packages and puts SDL3 in /usr/local.
+# Debian 11 because its C library is 2.31, from 2020: what is built here starts on anything newer. Its clang is
+# recent all the same. SDL3 is younger than Debian 11, so it is built here, see tools/release/sdl.
+set -eu; here=$(cd "$(dirname "$0")" && pwd)
+export DEBIAN_FRONTEND=noninteractive; jobs=${JOBS:-$(nproc)}
+# Debian 11 is in Debian's archive now, where nothing changes any more. apt still checks its signatures.
+printf 'deb http://archive.debian.org/%s main\n' "debian bullseye" "debian bullseye-updates" "debian-security bullseye-security" > /etc/apt/sources.list
+echo 'Acquire::Check-Valid-Until "false"; Acquire::Retries "3";' > /etc/apt/apt.conf.d/90archive
+apt-get -q update
+apt-get -qy --no-install-recommends install ca-certificates curl git xz-utils bzip2 file procps python3 rsync binutils util-linux pkg-config make cmake ninja-build meson \
+  clang-19 lld-19 libc6-dev libgl1-mesa-dev libegl1-mesa-dev libgles2-mesa-dev \
+  libasound2-dev libpulse-dev libpipewire-0.3-dev libjack-jackd2-dev libsndio-dev libdbus-1-dev libibus-1.0-dev libudev-dev libusb-1.0-0-dev liburing-dev \
+  libwayland-dev wayland-protocols libxkbcommon-dev libdrm-dev libgbm-dev \
+  libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libthai-dev
+# Threads and dlopen were libraries of their own in this C library, so linking names them.
+rm -f /usr/local/bin/clang; cat > /usr/local/bin/clang <<'SH'
+#!/bin/sh
+l="-Wl,--as-needed -ldl -lpthread"; for a; do case $a in -c|-E|-S|--version) l=;; esac; done
+exec /usr/bin/clang-19 "$@" $l
+SH
+chmod 755 /usr/local/bin/clang; ln -sf /usr/bin/clang++-19 /usr/local/bin/clang++; ln -sf /usr/bin/ld.lld-19 /usr/local/bin/ld.lld
+work=$(mktemp -d); trap 'rm -rf "$work"' EXIT; cd "$work"
+get() { curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 300 -o "$2" "$3"; echo "$1  $2" | sha256sum -c -; mkdir "$4"; tar -xf "$2" -C "$4" --strip-components=1; }
+# Window frames on GNOME. Only its header is used, to know how to call the desktop's own copy.
+get 40a1d8be07d8b1f66e8fb98a1f4a84549ca6bf992407198a5055952be80a8525 decor.tar.gz https://deb.debian.org/debian/pool/main/libd/libdecor-0/libdecor-0_0.2.2.orig.tar.gz decor
+sed -i "/subdir('demo')/d; /subdir('plugins')/d; /subdir('src.plugins')/d" decor/meson.build decor/src/meson.build    # its own drawing needs Cairo and isn't wanted
+CC=clang meson setup decor/out decor --prefix=/usr/local --libdir=lib -Ddemo=false -Dgtk=disabled > decor.log 2>&1 || { tail -40 decor.log; exit 1; }
+ninja -C decor/out install >> decor.log 2>&1 || { tail -40 decor.log; exit 1; }
+PKG_CONFIG_PATH=/usr/local/lib/pkgconfig CC=clang JOBS=$jobs "$here/sdl" /usr/local; ldconfig
+echo "$(clang --version | head -1), glibc $(ldd --version | head -1 | grep -o '[0-9.]*$')"

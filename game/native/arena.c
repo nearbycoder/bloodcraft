@@ -1,12 +1,10 @@
 // Every terrain mesh lives in one big vertex buffer, so a whole view goes to the GPU in one call.
 // Space is handed out in quads (four vertices of two words). See game/terrain.blood.
-#define GL_GLEXT_PROTOTYPES
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gl.h"
 
 void hg_quads(size_t q); // in host.c: binds the shared index buffer, long enough for q quads
 
@@ -63,7 +61,11 @@ void hg_pieces(const int32_t *p, size_t len) {
   static uint32_t *o; static float *f; static size_t cap;
   if (!ar.many) {
     aim(); hg_quads(ar.longest); glDisableVertexAttribArray(1);
-    for (size_t i = 0; i < n; i++, p += 5) { glVertexAttrib4f(1, (float)p[2], 0, (float)p[3], (float)p[4]); glDrawElementsBaseVertex(GL_TRIANGLES, p[1] * 6, GL_UNSIGNED_INT, 0, p[0] * 4); }
+    for (size_t i = 0; i < n; i++, p += 5) {
+      glVertexAttrib4f(1, (float)p[2], 0, (float)p[3], (float)p[4]);
+      if (es_firsts) { glDrawElementsBaseVertex(GL_TRIANGLES, p[1] * 6, GL_UNSIGNED_INT, 0, p[0] * 4); continue; }
+      glVertexAttribIPointer(0, 2, GL_UNSIGNED_INT, 8, (const void *)((uintptr_t)p[0] * QUAD)); glDrawElements(GL_TRIANGLES, p[1] * 6, GL_UNSIGNED_INT, 0);
+    }
     return;
   }
   if (n > cap) { cap = n * 2; o = realloc(o, cap * 20); f = realloc(f, cap * 16); }

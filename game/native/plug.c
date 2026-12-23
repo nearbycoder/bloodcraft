@@ -19,8 +19,11 @@
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
+#ifndef __APPLE__
 #include <ucontext.h>
+#endif
 #include <unistd.h>
+#include "port.h"
 
 typedef const uint8_t *B;
 static char *cstr(char *o, size_t cap, B p, size_t n) { if (n >= cap) n = cap - 1; memcpy(o, p, n); o[n] = 0; return o; }
@@ -31,7 +34,7 @@ enum { STACK = 1 << 20, OUT_MOST = 1 << 20, SLOTS = 256, NUMBERS = 64, MOST_MB =
 
 struct Plug {
   void *dl; int32_t (*event)(B, size_t); const char *(*why)(void);
-  uint8_t *stack; sigjmp_buf host, self; ucontext_t at; int begun, slot, busy;
+  uint8_t *stack; sigjmp_buf host, self; int begun, slot, busy;
   B ev; size_t ev_n; int32_t result;
   uint8_t *out; size_t out_n, out_cap; B ask; size_t ask_n; uint8_t *ans; size_t ans_n, ans_cap;
 };
@@ -43,13 +46,12 @@ static float stats[32]; static double mem[SLOTS][NUMBERS];
 // A second thread looks at the clock, so an ordinary event costs no system call.
 static volatile sig_atomic_t inside; static volatile int64_t since; static volatile int lives; static volatile pthread_t runner; static volatile sig_atomic_t greedy;
 static int64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ll + t.tv_nsec; }
-static long resident_mb(void) { char b[128]; int f = open("/proc/self/statm", O_RDONLY | O_CLOEXEC); if (f < 0) return 0; ssize_t n = read(f, b, sizeof b - 1); close(f); if (n <= 0) return 0; b[n] = 0; char *p = strchr(b, ' '); return p ? atol(p) * (sysconf(_SC_PAGESIZE) / 1024) / 1024 : 0; }
 static void *watch(void *x) {
   int64_t seen = 0; long had = 0; (void)x;
   for (;;) {
     struct timespec t = {0, lives ? 20000000 : 200000000}; nanosleep(&t, NULL); if (!inside) { seen = 0; continue; }
-    int64_t s = since; if (s != seen) { seen = s; had = resident_mb(); }
-    greedy = resident_mb() - had > MOST_MB;
+    int64_t s = since; if (s != seen) { seen = s; had = port_resident_mb(); }
+    greedy = port_resident_mb() - had > MOST_MB;
     if (inside && since == s && (greedy || now_ns() - s > SLOW_NS)) pthread_kill(runner, SIGALRM);
   }
   return NULL;
@@ -72,12 +74,18 @@ static void guard(void) {
 // ---- switching stacks ----
 static void leave(struct Plug *p, int32_t r) { inside = 0; p->result = r; if (!sigsetjmp(p->self, 0)) siglongjmp(p->host, 1); }
 static void body(void) { struct Plug *p = cur; for (;;) { int32_t v = p->event(p->ev, p->ev_n); leave(p, v == 7 ? DONE : TRAPPED); } }
+// Begins `body` on the plugin's own stack, and never comes back here.
+#if defined(__APPLE__) || defined(__ANDROID__) // neither has makecontext
+static void set_off(struct Plug *p) { __asm__ volatile("mov sp, %0\n mov x29, xzr\n mov x30, xzr\n br %1" : : "r"(p->stack + STACK), "r"(body)); __builtin_unreachable(); }
+#else
+static void set_off(struct Plug *p) { static _Thread_local ucontext_t at; getcontext(&at); at.uc_stack.ss_sp = p->stack; at.uc_stack.ss_size = STACK; at.uc_link = NULL; makecontext(&at, body, 0); setcontext(&at); }
+#endif
 static int32_t enter(struct Plug *p) {
   guard(); cur = p; runner = pthread_self(); since = now_ns();
   if (!sigsetjmp(p->host, 0)) {
     inside = 1;
     if (p->begun) siglongjmp(p->self, 1);
-    p->begun = 1; getcontext(&p->at); p->at.uc_stack.ss_sp = p->stack; p->at.uc_stack.ss_size = STACK; p->at.uc_link = NULL; makecontext(&p->at, body, 0); setcontext(&p->at);
+    p->begun = 1; set_off(p);
   }
   inside = 0; cur = NULL; if (p->result == DONE || p->result == TRAPPED) p->busy = 0; return p->result;
 }
