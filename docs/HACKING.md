@@ -42,6 +42,7 @@ An original voxel sandbox written in [Blood](https://github.com/anomalyco/blood)
 | `game/surface_shader.blood` | How textures land on the world: no repeats, bumps, shine. |
 | `skin/` | Reads texture packs made for Minecraft Java and fits them to our blocks (docs/PACKS.md). `game/packs.blood` puts them on, `pack_screen.blood` chooses them. |
 | `core/farcode.blood`, `game/tunnel.blood`, `far*.blood` | Playing by invite code (docs/ONLINE.md). docs/SECURITY.md says what is guarded and what isn't. |
+| `core/aim.blood`, `makings.blood`, `facts.blood`, `figures.blood`, `sleep.blood`, `game/effigies.blood` | What plugins may declare: outlines, ways from item to item, live lines on items, models, and the stand-ins for what a missing plugin made. docs/STREAMING.md says how a client is kept safe from all of it. |
 | `sdk/` | What plugins import. |
 | `tests/play/` | Scripts for the scripted player (docs/PLAYTEST.md). |
 | `cli/` | `bcraft`: commands, scripts, schematics, plugin templates, MCP server. See docs/TOOLS.md. |

@@ -38,12 +38,38 @@ int32_t hs_tube_find(uint8_t *b, size_t n) {
 }
 
 // The script that fetches it, beside the game's own files.
+// Not on a Mac: there is nothing to download, and a file added to a sealed app would break the seal. Nor where the game lies
+// in a place that can't be written to, such as an AppImage.
 int32_t hs_tube_fetcher(uint8_t *b, size_t n) {
+#ifdef __APPLE__
+  (void)b; (void)n; return 0;
+#else
   char p[4400], me[4096]; ssize_t k = port_self(me, sizeof me - 1); if (k <= 0) return 0; me[k] = 0; char *s = strrchr(me, '/'); if (!s) return 0; *s = 0;
-  snprintf(p, sizeof p, "%s/../tools/fetch-tailcat", me); return runs(p) ? give(p, b, n) : 0;
+  snprintf(p, sizeof p, "%s/../tools/fetch-tailcat", me); return !access(me, W_OK) && runs(p) ? give(p, b, n) : 0;
+#endif
+}
+// What sort of copy this is, for telling the player how to get the helper: 1 on a Mac, 2 on Windows, else 0, and 4 more when
+// it was built here from its source.
+int32_t hs_tube_copy(void) {
+  char p[4400], me[4096]; ssize_t k = port_self(me, sizeof me - 1); int source = 0;
+  if (k > 0) { me[k] = 0; char *s = strrchr(me, '/'); if (s) { *s = 0; snprintf(p, sizeof p, "%s/../workspace.blood", me); source = access(p, R_OK) ? 0 : 4; } }
+#ifdef __APPLE__
+  source |= 1;
+#endif
+  return source;
 }
 
 // ---- a folder only this user can open, for the socket and a key while it is needed ----
+// Empties one, with what the helper keeps there for itself: a list of relays, and nothing else so far. Never follows a link.
+static void empty(int f, int deep) {
+  DIR *d = fdopendir(f); struct dirent *e; if (!d) { close(f); return; }
+  while ((e = readdir(d))) {
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !unlinkat(dirfd(d), e->d_name, 0)) continue;
+    int in = deep ? openat(dirfd(d), e->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1; if (in >= 0) empty(in, deep - 1);
+    unlinkat(dirfd(d), e->d_name, AT_REMOVEDIR);
+  }
+  closedir(d);
+}
 static void sweep(const char *top) {
   // Folders left by games that crashed. Each is named after the process that made it.
   DIR *d = opendir(top); struct dirent *e; if (!d) return;
@@ -51,7 +77,7 @@ static void sweep(const char *top) {
     int pid; if (sscanf(e->d_name, "bloodcraft-far-%d-", &pid) != 1 || pid <= 0 || !kill(pid, 0) || errno != ESRCH) continue;
     char p[4400]; struct stat s; snprintf(p, sizeof p, "%s/%s", top, e->d_name); if (lstat(p, &s) || !S_ISDIR(s.st_mode) || s.st_uid != getuid()) continue;
     int f = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); if (f < 0) continue;
-    unlinkat(f, "door", 0); unlinkat(f, "key.private.json", 0); close(f); rmdir(p);
+    empty(f, 6); rmdir(p);
   }
   closedir(d);
 }
@@ -61,8 +87,9 @@ int32_t hs_tube_room(uint8_t *b, size_t n) {
   return mkdtemp(p) ? give(p, b, n) : 0;
 }
 void hs_tube_unroom(B d, size_t dn) {
-  char p[128], q[160]; cstr(p, sizeof p, d, dn); if (!strstr(p, "/bloodcraft-far-")) return;
-  snprintf(q, sizeof q, "%s/door", p); unlink(q); snprintf(q, sizeof q, "%s/key.private.json", p); unlink(q); rmdir(p);
+  char p[128]; cstr(p, sizeof p, d, dn); if (!strstr(p, "/bloodcraft-far-")) return;
+  int f = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); if (f >= 0) empty(f, 6);
+  rmdir(p);
 }
 // Writes a secret where only this user can read it, all at once or not at all.
 int32_t hs_tube_hide(B at, size_t an, B b, size_t n) {

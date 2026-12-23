@@ -1,0 +1,114 @@
+/// `bcraft model FILE.json`: turns a block model in the common JSON form into `defmodel` lines, for a
+/// plugin or for `bcraft -`. No game needs to run. The model's pictures are named, never copied: those
+/// belong to whoever drew them, so a box wears a picture only when `skin=` or `KEY=` says which.
+namespace cli
+
+/// One box as the file has it.
+struct Plank { lo: [f64; 3], hi: [f64; 3], turn: f64 = 0.0, axis: str = "y", about: [f64; 3] = [8.0, 8.0, 8.0], wears: str = "" }
+
+fn three(c: std.json.Cursor, key: str, usual: [f64; 3]) -> [f64; 3] fails { std.json.Bad } {
+    let .Some(q) = c.opt_field(key)? else { return usual }
+    [q.index(0)?.as_f64()?, q.index(1)?.as_f64()?, q.index(2)?.as_f64()?]
+}
+
+fn planks(json: str, mut keys: Vec<(str, str)>, mut parent: str) -> Vec<Plank> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    parent = c.str_or("parent", "")?
+    if c.opt_field("textures")? is .Some(t) { while t.next_field()? is .Some(f) { if f.value.kind()? == .Str { keys.push((std.text.from_utf8_lossy(f.key_raw), f.value.as_str()?)) } } }
+    let out: Vec<Plank> = []
+    let .Some(all) = c.opt_field("elements")? else { return out }
+    while all.next_elem()? is .Some(e) {
+        let p = Plank { lo: three(e, "from", [0.0, 0.0, 0.0])?, hi: three(e, "to", [16.0, 16.0, 16.0])? }
+        if e.opt_field("rotation")? is .Some(r) {
+            p.turn = r.f64_or("angle", 0.0)?
+            p.axis = r.str_or("axis", "y")?
+            p.about = three(r, "origin", [8.0, 8.0, 8.0])?
+        }
+        // A box of ours has one surface; its first side speaks for all.
+        if e.opt_field("faces")? is .Some(sides) { while sides.next_field()? is .Some(f) { if p.wears.len() == 0 { p.wears = f.value.str_or("texture", "")? } } }
+        out.push(p)
+    }
+    out
+}
+
+/// Follows `#side` to `#all` to a picture's name. Answers the last key and the name.
+fn worn_name(keys: Vec<(str, str)>, wears: str) -> (str, str) {
+    let key = wears.replace("#", "")
+    let is = wears.clone()
+    for _i in 0..8u32 {
+        if !is.starts_with("#") { break }
+        let k = is.replace("#", "")
+        let .Some(i) = keys.find_index({ q => q.0 == k }) else { break }
+        is = keys[i].1.clone()
+    }
+    (key, is.replace("minecraft:", ""))
+}
+
+/// Up to two places after the point, and none it doesn't need.
+fn short(x: f64) -> str {
+    let n = (x.abs() * 100.0 + 0.5).to_i64()
+    let sign = if x < 0.0 && n > 0 { "-" } else { "" }
+    if n % 100 == 0 { return "$sign${n / 100}" }
+    let r = n % 100
+    if r % 10 == 0 { "$sign${n / 100}.${r / 10}" } else { "$sign${n / 100}.${if r < 10 { "0" } else { "" }}$r" }
+}
+
+/// The box where it ends up. Ours tilt about their own middle, theirs about any point, so the middle is moved.
+fn Plank.box_text(p: Plank) -> str {
+    let mid: [f64; 3] = [0.0; 3]
+    for i in 0..3u64 { mid[i] = (p.lo[i] + p.hi[i]) * 0.5 }
+    let move_by: [f64; 3] = [0.0; 3]
+    if p.turn != 0.0 {
+        let (k, s) = ((p.turn * 0.017453292519943295).cos(), (p.turn * 0.017453292519943295).sin())
+        let (a, b): (u64, u64) = if p.axis == "x" { (1, 2) } else if p.axis == "z" { (0, 1) } else { (2, 0) }
+        let (u, v) = (mid[a] - p.about[a], mid[b] - p.about[b])
+        move_by[a] = u * k - v * s - u
+        move_by[b] = u * s + v * k - v
+    }
+    let w: Vec<str> = []
+    for i in 0..3u64 { w.push(short(p.lo[i] + move_by[i])) }
+    for i in 0..3u64 { w.push(short(p.hi[i] + move_by[i])) }
+    "box=${std.text.join(w, ",")}${if p.turn != 0.0 { "/tilt=${p.axis}:${short(p.turn)}" } else { "" }}"
+}
+
+/// The lines for a model, or why not. `wear` says what a key of the file's pictures should be.
+fn model_lines(json: str, name: str, usual: str, wear: Vec<(str, str)>, mut why: str) -> Vec<str> {
+    let keys: Vec<(str, str)> = []
+    let parent = ""
+    let got: Option<Vec<Plank>> = try { .Some(planks(json, mut keys, mut parent)?) } catch { std.json.Bad { .. } => .None }
+    let .Some(all) = got else { why = "that isn't a block model in JSON"; return [] }
+    if all.len() == 0 { why = if parent.len() > 0 { "it has no boxes of its own; they are in the model it names, $parent" } else { "it has no boxes" }; return [] }
+    if all.len() > 96 { why = "it has ${all.len()} boxes; a model has up to 96"; return [] }
+    let w: Vec<str> = ["defmodel $name body skin=$usual"]
+    let plain: Vec<str> = []
+    for p in all {
+        let b = p.box_text()
+        for i in 0..3u64 { if p.lo[i] < -16.0 || p.hi[i] > 32.0 { why = "$b reaches further than one block beyond its own"; return [] } }
+        let (key, pic) = worn_name(keys, p.wears)
+        if wear.find_index({ q => q.0 == key || pic.ends_with("/${q.0}") }) is .Some(i) { b.push("/skin=${wear[i].1}") } else if pic.len() > 0 && !plain.contains(pic) { plain.push(pic.clone()) }
+        w[0] = "${w[0]} $b"
+    }
+    if plain.len() > 0 { w.push("# These boxes are $usual where the file has ${std.text.join(plain, ", ")}. Say what they wear with KEY=SKIN.") }
+    w
+}
+
+fn model(a: Vec<str>) -> Report needs { std.sys.Host, std.os.Libc } {
+    if a.len() == 0 { return no("model needs a FILE; see: bcraft help model") }
+    let name = ""
+    let usual = "soft"
+    let wear: Vec<(str, str)> = []
+    for i in 1..a.len() {
+        let e: u64 = a[i].find("=") ?? 0
+        if e == 0 { name = a[i].clone(); continue }
+        let (k, v) = (a[i][0..e].clone(), a[i][e + 1..a[i].len()].clone())
+        if k == "skin" { usual = v } else { wear.push((k, v)) }
+    }
+    if name.len() == 0 { let p: Vec<str> = [w.clone() for w in a[0].split("/")]; name = p[p.len() - 1].replace(".json", "") }
+    if !core.valid_name(name) { return no("$name is no name for a model: small letters, digits and _") }
+    let src: Option<str> = (try std.sys.Fs.read(a[0])).ok().map({ move b => std.text.from_utf8_lossy(b) })
+    let .Some(s) = src else { return no("I can't open ${a[0]}") }
+    let why = ""
+    let l = model_lines(s, name, usual, wear, mut why)
+    if why.len() > 0 { return no("${a[0]}: $why") }
+    Report { ok: true, text: std.text.join(l, "\n") }
+}

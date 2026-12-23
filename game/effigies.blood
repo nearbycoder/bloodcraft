@@ -1,0 +1,273 @@
+/// Draws models (core/figures.blood): on blocks, in hands, on the ground, as creatures, and as
+/// pictures in a bag. What stands still on blocks is kept on the card for each chunk; only parts
+/// that move are worked out anew every frame.
+namespace game
+
+/// What sets a model's parts moving right now.
+@derive(Copy) struct Moment {
+    clock: f32 = 0.0
+    /// How long it has been at work, and how much it is so now.
+    work: f32 = 0.0
+    busy: f32 = 0.0
+    /// Double steps taken, and how fast it goes.
+    steps: f32 = 0.0
+    go: f32 = 0.0
+    /// Where it looks, against where it faces.
+    turn: f32 = 0.0
+    nod: f32 = 0.0
+    glow: f32 = 0.0
+}
+
+/// How a block's machine was moving when last seen.
+@derive(Copy) struct Run { work: f32 = 0.0, busy: f32 = 0.0 }
+
+const ALL_PARTS: u32 = 0
+const STILL_PARTS: u32 = 1
+const MOVING_PARTS: u32 = 2
+
+/// Turns a frame about one of its own axes through the point `c`, right-handed.
+fn Frame.about(f: Frame, c: core.V3, axis: u8, a: f32) -> Frame {
+    if a == 0.0 { return f }
+    let (k, s) = (a.cos(), a.sin())
+    let q = f
+    if axis == 0 { q.y = f.y.mul(k).add(f.z.mul(s)); q.z = f.z.mul(k).sub(f.y.mul(s)) }
+    else if axis == 1 { q.x = f.x.mul(k).sub(f.z.mul(s)); q.z = f.z.mul(k).add(f.x.mul(s)) }
+    else { q.x = f.x.mul(k).add(f.y.mul(s)); q.y = f.y.mul(k).sub(f.x.mul(s)) }
+    q.o = f.p(c.x, c.y, c.z).sub(q.x.mul(c.x)).sub(q.y.mul(c.y)).sub(q.z.mul(c.z))
+    q
+}
+
+/// A frame that takes a model's own numbers. `z` is where its back points; the point (8, `low`, 8) lands on `o`.
+fn model_frame(o: core.V3, up: core.V3, z: core.V3, size: f32, low: f32) -> Frame {
+    let k = size / 16.0
+    let f = Frame { o, x: cross(up, z).mul(k), y: up.mul(k), z: z.mul(k) }
+    f.o = o.sub(f.x.mul(8.0)).sub(f.y.mul(low)).sub(f.z.mul(8.0))
+    f
+}
+
+fn moves_itself(l: core.Bough) -> bool { l.sweep.kind != 0 || l.when is .Look }
+
+/// Where every part is, each carried along by the one it rides on, and whether it moves at all.
+fn joints(q: core.Effigy, base: Frame, p: Moment) -> Vec<(Frame, bool)> {
+    let n = q.limbs.len()
+    let out: Vec<(Frame, bool)> = Vec.filled<(Frame, bool)>(n, (base, false))
+    let done: Vec<bool> = Vec.filled<bool>(n, false)
+    // A part may ride on one that comes later in the list. Chains are at most eight long.
+    for _r in 0..9u32 {
+        let left = false
+        for i in 0..n {
+            if done[i] { continue }
+            let on = q.limbs[i].on
+            if on >= 0 && !done[on.to_u64()] { left = true; continue }
+            let (f, loose) = if on >= 0 { out[on.to_u64()] } else { (base, false) }
+            let at = q.limbs[i].at
+            let m = q.limbs[i].sweep
+            if q.limbs[i].when is .Look { f = f.about(at, 1, p.turn).about(at, 0, p.nod) }
+            else if m.kind != 0 {
+                let (t, much): (f32, f32) = match q.limbs[i].when { .Busy => (p.work, p.busy), .Walk => (p.steps, p.go), _ => (p.clock, 1.0) }
+                let w = m.now(t, much)
+                if m.kind == 3 { let d = if m.axis == 0 { f.x } else if m.axis == 1 { f.y } else { f.z }; f.o = f.o.add(d.mul(w)) } else { f = f.about(at, m.axis, w) }
+            }
+            out[i] = (f, loose || moves_itself(q.limbs[i]))
+            done[i] = true
+        }
+        if !left { break }
+    }
+    out
+}
+
+/// Each side of a box: its corners as picks between low and high (x, y, z), and its axis and sign.
+const SIDE_OF: [([[u8; 3]; 4], u8, f32); 6] = [
+    ([[0, 1, 1], [1, 1, 1], [1, 1, 0], [0, 1, 0]], 1, 1.0),
+    ([[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1]], 1, -1.0),
+    ([[1, 0, 1], [1, 0, 0], [1, 1, 0], [1, 1, 1]], 0, 1.0),
+    ([[0, 0, 0], [0, 0, 1], [0, 1, 1], [0, 1, 0]], 0, -1.0),
+    ([[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]], 2, 1.0),
+    ([[1, 0, 0], [0, 0, 0], [0, 1, 0], [1, 1, 0]], 2, -1.0),
+]
+
+/// Where a point of a side lies on its picture, in whole pictures: sixteen sixteenths are one.
+fn skin_at(side: u64, x: f32, y: f32, z: f32) -> (f32, f32) {
+    match side { 0 => (x / 16.0, z / 16.0), 1 => (x / 16.0, 1.0 - z / 16.0), 2 => (1.0 - z / 16.0, 1.0 - y / 16.0), 3 => (z / 16.0, 1.0 - y / 16.0), 4 => (x / 16.0, 1.0 - y / 16.0), _ => (1.0 - x / 16.0, 1.0 - y / 16.0) }
+}
+
+/// The corners of one side of a box, with their places on the picture, which start within it.
+fn side_points(f: Frame, b: core.Slab, side: u64) -> [(core.V3, f32, f32); 4] {
+    let (pick, _, _) = SIDE_OF[side]
+    let out: [(core.V3, f32, f32); 4] = [(core.V3 {}, 0.0, 0.0); 4]
+    let (lu, lv) = (1000.0f32, 1000.0f32)
+    for k in 0..4u64 {
+        let x = if pick[k][0] == 1 { b.hi.x } else { b.lo.x }
+        let y = if pick[k][1] == 1 { b.hi.y } else { b.lo.y }
+        let z = if pick[k][2] == 1 { b.hi.z } else { b.lo.z }
+        let (u, v) = skin_at(side, x, y, z)
+        if u < lu { lu = u }
+        if v < lv { lv = v }
+        out[k] = (f.p(x, y, z), u, v)
+    }
+    let (du, dv) = ((lu + 0.001).floor(), (lv + 0.001).floor())
+    for k in 0..4u64 { out[k] = (out[k].0, out[k].1 - du, out[k].2 - dv) }
+    out
+}
+
+fn slab_frame(f: Frame, b: core.Slab) -> Frame { if b.tilt == 0.0 { f } else { f.about(b.lo.add(b.hi).mul(0.5), b.axis, b.tilt) } }
+
+fn draw_slab(mut g: Vec<f32>, on: Frame, b: core.Slab, glow: f32) {
+    let f = slab_frame(on, b)
+    let c = rgb(b.color)
+    let lit = if b.glow > glow { b.glow } else { glow }
+    for s in 0..6u64 {
+        let (_, axis, way) = SIDE_OF[s]
+        // A sheet with no thickness has two sides, not six.
+        let size = b.hi.sub(b.lo)
+        let area = if axis == 0 { size.y * size.z } else if axis == 1 { size.x * size.z } else { size.x * size.y }
+        if area <= 0.0 { continue }
+        let n = norm((if axis == 0 { f.x } else if axis == 1 { f.y } else { f.z }).mul(way))
+        for q in side_points(f, b, s) { stuff_point(mut g, q.0, n, c, lit, q.1, q.2, b.skin.to_f32()) }
+    }
+}
+
+/// Draws a model in a frame, all of it or only what stands still or moves.
+fn draw_figure(mut g: Vec<f32>, q: core.Effigy, base: Frame, p: Moment, what: u32) {
+    let at = joints(q, base, p)
+    for i in 0..q.limbs.len() {
+        let (f, loose) = at[i]
+        if (what == STILL_PARTS && loose) || (what == MOVING_PARTS && !loose) { continue }
+        for b in q.limbs[i].slabs { draw_slab(mut g, f, b, p.glow) }
+    }
+}
+
+/// A model's boxes without their pictures, for the pass that asks only what stands in the light. In world places.
+fn shade_figure(mut g: Vec<f32>, q: core.Effigy, base: Frame, p: Moment) {
+    let at = joints(q, base, p)
+    for i in 0..q.limbs.len() { for b in q.limbs[i].slabs { boxy(mut g, slab_frame(at[i].0, b), b.lo.add(b.hi).mul(0.5), b.hi.sub(b.lo).mul(0.5), 0.0, 0, 0.0) } }
+}
+
+/// Shadows of the models near a player: on blocks, and creatures.
+fn Shop.shade_effigies(h: Shop, mut geo: Vec<f32>, g: core.Game, eye: core.V3, fwd: core.V3, clock: f32) {
+    for m in g.mobs { if g.r.figure(g.kinds[m.kind.to_u64()].figure) is .Some(q) { if in_view(m.body.p, eye, fwd) { let (f, now) = effigy_pose(m, clock, core.V3 {}); shade_figure(mut geo, q, f, now) } } }
+    for s in h.stands {
+        if s.figures.len() == 0 || !g.w.has(s.cx, s.cz) { continue }
+        for p in s.figures {
+            let away = p.mid().sub(eye)
+            let d = away.len()
+            if d > 40.0 || (d > 8.0 && dot(away, fwd) < d * 0.2) { continue }
+            let .Some(q) = g.r.figure(g.r.blocks[p.b.to_u64()].figure) else { continue }
+            let run = h.runs.lookup(core.spot(p.x, p.y, p.z)) ?? Run {}
+            shade_figure(mut geo, q, block_frame(p, core.V3 {}), Moment { clock, work: run.work, busy: run.busy })
+        }
+    }
+}
+
+/// Every block picture a model wears.
+fn figure_pics(q: core.Effigy, mut out: Vec<u32>) { for l in q.limbs { for b in l.slabs { if b.skin >= 0 && !out.contains(b.skin.to_u32()) { out.push(b.skin.to_u32()) } } } }
+
+fn Stock.want_figure(mut s: Stock, r: core.Registry, k: u32) { if r.figure(k) is .Some(q) { figure_pics(q, mut s.wants) } }
+
+/// Where a block's model stands, against `from`.
+fn block_frame(p: Part, from: core.V3) -> Frame {
+    let (x, y, z) = core.SIDES[(p.dir % 6).to_u64()]
+    let out = core.v3(x.to_f32(), y.to_f32(), z.to_f32())
+    model_frame(p.mid().sub(from), if y != 0 { core.v3(0.0, 0.0, 1.0) } else { core.v3(0.0, 1.0, 0.0) }, out.mul(-1.0), 1.0, 8.0)
+}
+
+/// Draws the models on blocks that a player at `eye` can see. `shapes` gets the parts that move; call with
+/// the program for shapes in use, which this leaves with nothing shifted.
+fn Shop.draw_effigies(mut h: Shop, mut shapes: Vec<f32>, g: core.Game, eye: core.V3, fwd: core.V3, clock: f32, vp: [f32; 16]) needs { Gl } {
+    let v = core.Lens.of(vp)
+    let dt = core.clampf(clock - h.was, 0.0, 0.2)
+    h.was = clock
+    for s in h.stands {
+        if s.figures.len() == 0 || !g.w.has(s.cx, s.cz) { continue }
+        let o = core.v3((s.cx * 16).to_f32(), 0.0, (s.cz * 16).to_f32())
+        let dx = o.x + 8.0 - eye.x
+        let dz = o.z + 8.0 - eye.z
+        if dx * dx + dz * dz > 160.0 * 160.0 || (dx * dx + dz * dz > 900.0 && v.sections(s.cx, s.cz, 255) == 0) { continue }
+        if s.still != 0 { Gl.vec("off", o.x - eye.x, o.y - eye.y, o.z - eye.z, 0.0); Gl.stuff_draw(s.still, s.still_n) }
+        for p in s.figures {
+            let .Some(q) = g.r.figure(g.r.blocks[p.b.to_u64()].figure) else { continue }
+            let away = p.mid().sub(eye)
+            let d = away.len()
+            if d > 72.0 || (d > 6.0 && dot(away, fwd) < d * 0.35) || !q.limbs.any({ l => moves_itself(l) }) { continue }
+            let k = core.spot(p.x, p.y, p.z)
+            let run = h.runs.lookup(k) ?? Run {}
+            // It gathers speed and slows down again, rather than jumping.
+            run.busy = core.clampf(run.busy + (if view_of(g, p).look.busy { dt } else { -dt }) * 2.0, 0.0, 1.0)
+            run.work += dt * run.busy
+            h.runs.insert(k, run)
+            draw_figure(mut shapes, q, block_frame(p, eye), Moment { clock, work: run.work, busy: run.busy }, MOVING_PARTS)
+        }
+    }
+    Gl.vec("off", 0.0, 0.0, 0.0, 0.0)
+}
+
+/// A creature that wears a model.
+fn draw_effigy(mut g: Vec<f32>, q: core.Effigy, m: core.Mob, clock: f32, eye: core.V3) { let (f, now) = effigy_pose(m, clock, eye); draw_figure(mut g, q, f, now, ALL_PARTS) }
+
+/// How it stands and moves at this moment, against `eye`.
+fn effigy_pose(m: core.Mob, clock: f32, eye: core.V3) -> (Frame, Moment) {
+    let dying = if m.pose is .Dying { core.clampf(m.pose_t / 0.55, 0.0, 1.0) } else { 0.0 }
+    let sink = if m.pose is .Dying { core.clampf(m.pose_t - 0.85, 0.0, 1.0) * m.size * 1.6 } else { 0.0 }
+    let speed = core.v3(m.body.v.x, 0.0, m.body.v.z).len()
+    let f = yaw_frame(m.body.p.sub(eye).add(core.v3(0.0, -sink, 0.0)), m.yaw)
+    let base = model_frame(f.o, f.y, f.z.mul(-1.0), m.size, 0.0)
+    if dying > 0.0 { base = base.about(core.v3(8.0, 0.0, 8.0), 2, dying * 1.5) }
+    if m.hurt > 0.0 { base = base.about(core.v3(8.0, 0.0, 8.0), 0, m.hurt * 0.22) }
+    if m.wind > 0.0 { base = base.about(core.v3(8.0, 0.0, 8.0), 0, smooth(m.wind) * 0.38) }
+    let still = (clock * 0.7 + (m.id % 17).to_f32()).sin()
+    (base, Moment { clock: clock + (m.id % 97).to_f32() * 0.37, busy: if m.pose is .Chase | .Strike { 1.0 } else { 0.0 }, work: clock, steps: m.gait / (1.4 * m.size), go: core.clampf(speed / 0.7, 0.0, 1.0) * (1.0 - dying), turn: core.clampf(m.bend * 0.3, -0.9, 0.9) + still * still * still * 0.35, nod: 0.0, glow: m.hurt * 0.35 })
+}
+
+/// Whether a thing is held by its lower end, as tools are, rather than resting on the palm.
+fn has_handle(it: core.Item) -> bool { it.kind is .Tool | .Blade | .Throw | .Bow || it.name.contains("rod") || it.name.contains("wand") || it.name.contains("staff") }
+
+/// A model in a hand or on the ground. Long things fill the sixteen from their grip up.
+fn held_figure(mut g: Vec<f32>, f: Frame, q: core.Effigy, long: bool, glow: f32) {
+    // Frames of things on the ground are larger than one, which carries over.
+    let size: f32 = if long { 0.22 } else { 0.16 }
+    let base = Frame { o: f.o, x: f.x.mul(-size / 16.0), y: f.y.mul(size / 16.0), z: f.z.mul(-size / 16.0) }
+    base.o = f.o.sub(base.x.mul(8.0)).sub(base.y.mul(if long { 3.5 } else { 0.0 })).sub(base.z.mul(8.0))
+    draw_figure(mut g, q, base, Moment { glow }, ALL_PARTS)
+}
+
+/// A model as its picture in a bag: seen from above its front corner, lit like the blocks beside it.
+fn Ui.figure_icon(mut u: Ui, q: core.Effigy, cx: f32, cy: f32, z: f32) {
+    let one = Frame { o: core.V3 {}, x: core.v3(1.0, 0.0, 0.0), y: core.v3(0.0, 1.0, 0.0), z: core.v3(0.0, 0.0, 1.0) }
+    let at = joints(q, one, Moment {})
+    // What is seen: how near, its corners on the screen, and how it is lit.
+    let sides: Vec<(f32, [(f32, f32, f32, f32); 4], f32, core.Slab)> = []
+    let (low, high) = (core.v3(999.0, 999.0, 0.0), core.v3(-999.0, -999.0, 0.0))
+    for i in 0..q.limbs.len() { for b in q.limbs[i].slabs {
+        let f = slab_frame(at[i].0, b)
+        for s in 0..6u64 {
+            let (_, axis, way) = SIDE_OF[s]
+            let n = (if axis == 0 { f.x } else if axis == 1 { f.y } else { f.z }).mul(way)
+            if -n.x + n.y * 0.82 - n.z < 0.01 { continue }
+            let near: f32 = 0.0
+            let ps: [(f32, f32, f32, f32); 4] = [(0.0, 0.0, 0.0, 0.0); 4]
+            let c = side_points(f, b, s)
+            for k in 0..4u64 {
+                let p = c[k].0
+                near += -p.x + p.y * 0.82 - p.z
+                let (x, y) = ((p.z - p.x) * 0.98 / 16.0, (16.0 - p.x - p.z) * 0.49 / 16.0 - (p.y - 8.0) * 1.18 / 16.0)
+                if x < low.x { low.x = x }
+                if y < low.y { low.y = y }
+                if x > high.x { high.x = x }
+                if y > high.y { high.y = y }
+                ps[k] = (x, y, c[k].1, c[k].2)
+            }
+            sides.push((near, ps, if n.y > 0.6 { 1.0 } else if -n.z > -n.x { 2.0 } else { 3.0 }, b))
+        }
+    } }
+    if sides.len() == 0 { return }
+    sides.sort_by({ a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    // Fitted into its square, whatever its size.
+    let wide = if high.x - low.x > high.y - low.y { high.x - low.x } else { high.y - low.y }
+    let k = z * 2.05 / (if wide < 0.4 { 0.4 } else { wide })
+    let (mx, my) = ((low.x + high.x) * 0.5, (low.y + high.y) * 0.5)
+    for (_, ps, lit, b) in sides {
+        if b.skin >= 0 { u.wants.push(b.skin.to_u32()) }
+        let c = if b.skin >= 0 { b.color } else { blend(b.color, 0x000000, if lit == 1.0 { 0.0 } else if lit == 2.0 { 0.22 } else { 0.40 }) }
+        for q in ps { u.put(cx + (q.0 - mx) * k, cy + (q.1 - my) * k, q.2, q.3, c, 1.0, if b.skin >= 0 { b.skin.to_f32() } else { Q_FLAT }, [lit, 0.0, 0.0, 0.0]) }
+    }
+}

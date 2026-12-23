@@ -17,38 +17,56 @@ fn side_frame(o: core.V3, d: u8) -> Frame {
 }
 
 /// Every chunk slot's parts, and a mesh of what never moves in it.
-pub struct Shop { stands: Vec<Stand> }
+pub struct Shop {
+    stands: Vec<Stand>
+    /// For models at work: see effigies.blood.
+    runs: Map<u64, Run>
+    was: f32 = 0.0
+}
 
 /// What a chunk has of factories: the parts that move, and a mesh of what doesn't, if there is any.
-struct Stand { cx: i32, cz: i32, parts: Vec<Part>, mesh: u64, n: u32 }
+struct Stand {
+    cx: i32, cz: i32, parts: Vec<Part>, mesh: u64, n: u32
+    /// Blocks that wear a model, what of those stands still, and the pictures on them.
+    figures: Vec<Part>, still: u64, still_n: u32, pics: Vec<u32>
+}
 
-fn Shop.new() -> Shop { Shop { stands: [] } }
+fn Shop.new() -> Shop { Shop { stands: [], runs: Map.new() } }
 
-fn Shop.clear(mut h: Shop, k: u64) needs { Gl } {
+fn Shop.clear(mut h: Shop, k: u64, mut stock: Stock) needs { Gl } {
+    if h.stands[k].still != 0 { Gl.mesh_free(h.stands[k].still) }
+    stock.leave(h.stands[k].pics)
     if h.stands[k].mesh != 0 { Gl.mesh_free(h.stands[k].mesh) }
     let _ = (try h.stands.swap_remove(k)).ok()
 }
 
 /// Forgets chunks that were unloaded.
-fn Shop.tidy(mut h: Shop, w: core.World) needs { Gl } {
+fn Shop.tidy(mut h: Shop, w: core.World, mut stock: Stock) needs { Gl } {
     let k = h.stands.len()
-    while k > 0 { k -= 1; if !w.has(h.stands[k].cx, h.stands[k].cz) { h.clear(k) } }
+    while k > 0 { k -= 1; if !w.has(h.stands[k].cx, h.stands[k].cz) { h.clear(k, mut stock) } }
+    if h.runs.len() > 4000 { h.runs = Map.new() }
 }
 
 /// Finds the parts in a loaded chunk again, and builds what stands still.
-fn Shop.set_up(mut h: Shop, g: core.Game, cx: i32, cz: i32) needs { Gl } {
-    if h.stands.find_index({ s => s.cx == cx && s.cz == cz }) is .Some(k) { h.clear(k) }
+fn Shop.set_up(mut h: Shop, g: core.Game, cx: i32, cz: i32, mut stock: Stock) needs { Gl } {
+    if h.stands.find_index({ s => s.cx == cx && s.cz == cz }) is .Some(k) { h.clear(k, mut stock) }
     let i = g.w.find(cx, cz)
     if i == core.TABLE { return }
     let geo: Vec<f32> = []
     let parts: Vec<Part> = []
+    let figures: Vec<Part> = []
+    let still: Vec<f32> = []
+    let pics: Vec<u32> = []
+    let from = core.v3((cx * 16).to_f32(), 0.0, (cz * 16).to_f32())
     for (x, y, z) in core.rigs_in(g.w, g.r, i) {
         let p = Part { x, y, z, b: g.w.get(x, y, z), dir: core.side_in(g.w.cell(x, y, z)) }
+        if g.r.figure(g.r.blocks[p.b.to_u64()].figure) is .Some(q) { figures.push(p); figure_pics(q, mut pics); draw_figure(mut still, q, block_frame(p, from), Moment {}, STILL_PARTS); continue }
         draw_fixed(mut geo, g, p)
         if moves(g, p) { parts.push(p) }
     }
-    if geo.len() == 0 && parts.len() == 0 { return }
-    h.stands.push(Stand { cx, cz, parts, mesh: if geo.len() > 0 { Gl.solid(geo) } else { 0 }, n: geo.len().to_u32() })
+    if geo.len() == 0 && parts.len() + figures.len() == 0 { return }
+    stock.take(pics)
+    h.stands.push(Stand { cx, cz, parts, mesh: if geo.len() > 0 { Gl.solid(geo) } else { 0 }, n: geo.len().to_u32(), figures, still: if still.len() > 0 { Gl.stuff_keep(still) } else { 0 }, still_n: still.len().to_u32(), pics })
 }
 
 /// Draws what stands still with the body program: `within` reach, and in the picture unless `all`.
@@ -66,12 +84,13 @@ fn Shop.draw_still(h: Shop, w: core.World, vp: [f32; 16], eye: core.V3, within: 
 /// Whether anything about a part can change without its block changing.
 fn moves(g: core.Game, p: Part) -> bool {
     let role = g.r.blocks[p.b.to_u64()].role
+    if g.r.blocks[p.b.to_u64()].asleep.len() > 0 && !(g.r.blocks[p.b.to_u64()].shape is .Rig) { return false }
     if role is .Wire | .Pipe | .Link { return false }
     if role is .Machine { if g.machine_of(p.b) is .Some(m) { return !g.f.machines[m].box && g.f.machines[m].look != "none" } }
     true
 }
 
-fn paints(r: core.Registry, b: u32) -> (u32, u32) { let t = r.blocks[b.to_u64()].side.to_u64(); (r.texs[t].base, r.texs[t].accent) }
+fn paints(r: core.Registry, b: u32) -> (u32, u32) { let t = r.blocks[b.to_u64()].side.to_u64(); if r.texs[t].asleep { (blend(r.texs[t].base, 0x8d8a92, 0.8), 0x4a4650) } else { (r.texs[t].base, r.texs[t].accent) } }
 fn item_paint(r: core.Registry, item: u32) -> u32 { if item < core.ITEM_BASE { r.texs[r.blocks[item.to_u64()].side.to_u64()].base } else if r.item(item) is .Some(it) { it.color } else { 0xffffff } }
 
 fn draw_fixed(mut g: Vec<f32>, a: core.Game, p: Part) {
@@ -190,7 +209,15 @@ fn draw_reacher(mut g: Vec<f32>, a: core.Game, p: Part, m: u64) {
 /// One item, small, on the move.
 fn draw_load(mut g: Vec<f32>, r: core.Registry, f: Frame, c: core.V3, item: u32) {
     let color = item_paint(r, item)
-    if item < core.ITEM_BASE { boxy(mut g, f, c, core.v3(0.095, 0.095, 0.095), 0.0, color, 0.08) } else { boxy(mut g, f, c, core.v3(0.10, 0.06, 0.10), 0.35, color, 0.2) }
+    if item < core.ITEM_BASE {
+        boxy(mut g, f, c, core.v3(0.095, 0.095, 0.095), 0.0, color, 0.08)
+        // Rock looks like rock: what is in it tells one ore from another.
+        let t = r.texs[r.blocks[item.to_u64()].side.to_u64()]
+        if t.paint is .Ore {
+            boxy(mut g, f, c.add(core.v3(0.035, 0.03, 0.03)), core.v3(0.04, 0.08, 0.045), 0.0, t.accent, 0.3)
+            boxy(mut g, f, c.add(core.v3(-0.05, -0.02, 0.0)), core.v3(0.055, 0.05, 0.11), 0.0, t.accent, 0.3)
+        }
+    } else { boxy(mut g, f, c, core.v3(0.10, 0.06, 0.10), 0.35, color, 0.2) }
 }
 
 /// The moving parts of one machine, by the words in its `look`.

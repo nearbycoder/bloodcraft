@@ -1,0 +1,103 @@
+/// Who owns how much, what they have taught the table, and the phials they carry.
+namespace assay
+
+const MOST: i64 = 1000000000000000
+
+fn grains_of(who: str) -> i64 needs { sdk.Game } { whole(sdk.kept_on(sdk.of_player(who), "grains")) }
+fn credit(who: str, n: i64) needs { sdk.Game } {
+    let t = grains_of(who) + n
+    let _ = sdk.keep_on(sdk.of_player(who), "grains", "${if t > MOST { MOST } else if t < 0 { 0i64 } else { t }}")
+}
+
+fn knows(who: str) -> str needs { sdk.Game } { let k = sdk.kept_on(sdk.of_player(who), "knows"); if k.len() == 0 { " " } else { k } }
+fn teach(who: str, item: str) -> bool needs { sdk.Game } {
+    let k = knows(who)
+    if k.contains(" $item ") { return false }
+    k.push("$item ")
+    let _ = sdk.keep_on(sdk.of_player(who), "knows", k)
+    if k.split(" ").len() >= 12 { sdk.run("as $who journal done assay_feed") }
+    true
+}
+
+// ---- phials: grains in one particular item ----
+
+fn size_of(item: str) -> i64 { for i in 0..5u64 { if PHIAL[i] == item { return PHIALS[i] } }; 0 }
+
+/// The parts of a bag slot: item, brand and count.
+fn parts(slot: str) -> (str, str, i32) {
+    let a = slot.split(":")
+    let b = a[0].split("#")
+    (b[0].clone(), if b.len() > 1 { b[1].clone() } else { "" }, if a.len() > 1 { whole(a[1]).to_i32() } else { 0 })
+}
+
+fn held_in(brand: str) -> i64 needs { sdk.Game } { if brand.len() == 0 { 0 } else { whole(sdk.kept_on(sdk.of_item(brand), "g")) } }
+
+fn pour(item: str, brand: str, n: i64) needs { sdk.Game } {
+    let _ = sdk.keep_on(sdk.of_item(brand), "g", "$n")
+    let _ = sdk.keep_on(sdk.of_item(brand), "size", "${size_of(item)}")
+    shown(brand, n, size_of(item))
+    let all = sdk.kept("phials")
+    if !" $all ".contains(" $brand ") { sdk.keep("phials", "$all $brand".trim().clone()) }
+}
+fn shown(brand: str, n: i64, size: i64) needs { sdk.Game } { sdk.gauge(brand, n.to_f32() / (if size > 0 { size } else { 1i64 }).to_f32(), "${said(n)} of ${said(size)} grains") }
+
+/// Gauges aren't saved, so every phial says again what is in it.
+fn show_phials() needs { sdk.Game } { for b in sdk.kept("phials").split(" ") { if b.len() > 0 { shown(b, held_in(b), whole(sdk.kept_on(sdk.of_item(b), "size"))) } } }
+
+/// How much the phials in a satchel hold together.
+fn carried(p: sdk.Player) -> i64 needs { sdk.Game } {
+    let t: i64 = 0
+    for s in p.bag { let (item, brand, _n) = parts(s); if brand.len() > 0 && size_of(item) > 0 { t += held_in(brand) } }
+    t
+}
+
+/// Pays from the phials someone carries: all of it, or nothing.
+fn drink(p: sdk.Player, n: i64) -> bool needs { sdk.Game } {
+    if p.creative || n <= 0 { return true }
+    if carried(p) < n { return false }
+    let left = n
+    for s in p.bag {
+        let (item, brand, _n) = parts(s)
+        if left == 0 || brand.len() == 0 || size_of(item) == 0 { continue }
+        let has = held_in(brand)
+        let sip = if has < left { has } else { left }
+        if sip > 0 { pour(item, brand, has - sip); left -= sip }
+    }
+    true
+}
+
+/// A click on the table with a phial in hand: fills it, or empties it when it is full.
+fn swap(p: sdk.Player) needs { sdk.Game } {
+    let item = p.tool()
+    let size = size_of(item)
+    let brand = p.brand()
+    if brand.len() == 0 {
+        if p.count(item) > 1 { p.tell("Hold one phial at a time."); return }
+        brand = p.number("purse")
+        if brand.len() == 0 { return }
+    }
+    let has = held_in(brand)
+    let mine = grains_of(p.name)
+    if has >= size || mine == 0 {
+        if has == 0 { p.tell("You have no grains to put in it. Feed the table first."); return }
+        pour(item, brand, 0)
+        credit(p.name, has)
+        p.tell("${said(has)} grains back on the table.")
+        return
+    }
+    let n = if size - has < mine { size - has } else { mine }
+    credit(p.name, -n)
+    pour(item, brand, has + n)
+    p.tell("${said(n)} grains into the phial.")
+    sdk.run("as ${p.name} journal done assay_phial")
+}
+
+/// The small panel in the corner. Sent only when it says something new.
+fn panel(p: sdk.Player) needs { sdk.Game } {
+    let mine = grains_of(p.name)
+    let with = carried(p)
+    let page = if !sdk.setting_on("panel") || mine == 0 && with == 0 { "" } else { "page width=150\ntext \"${said(mine)} grains\" size=9 color=8af0dc${if with > 0 { "\ntext \"${said(with)} with you\" size=8 color=d8c8c0" } else { "" }}" }
+    if page == p.kept("panel") { return }
+    p.keep("panel", page)
+    let _ = sdk.pin(p.name, "purse", "bottom-right", page)
+}

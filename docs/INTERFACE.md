@@ -3,7 +3,7 @@
 One material, two themes. Panes of thick glass with ichor in them stand before a blurred world, dark or milky.
 The same places, shapes and sizes in both: light is the same room with the lamp on.
 
-`.build/bloodcraft --shot OUT.png --kit 1` (controls) and `--kit 2` (things) show every part in every state, `--kit 3` some do and don't;
+`.build/bloodcraft --shot OUT.png --kit 1` (controls) and `--kit 2` (things) show every part in every state, `--kit 3` some do and don't, `--kit 4` the buttons of controllers;
 add `--light` for the other theme, and `--frames 90` to hear what it costs. Look there before making anything.
 
 | Dark | Light |
@@ -23,7 +23,10 @@ add `--light` for the other theme, and `--frames 90` to hear what it costs. Look
 6. **No words on the bare world.** Give them glass, or `shadow_text` for a name over somebody's head.
 7. **Panes fit what is in them.** Measure first (`text_width`, `wrap`, `para`), then draw the pane. No half-empty boxes.
 8. **Say what happens next**, in plain words and sentence case: "Delete Red Hollow?", not "Confirm". No dashes, no jargon.
-9. **Nothing yet** is a page too: `u.nothing` says what would be here and how to get it. **Waiting** says for what, and how long so far.
+9. **Every page works from a sofa, by controller alone.** What can be pressed can be reached by going to it, what is pointed at is never
+   the only way to see something, and keys are named by `u.keycap`, `u.hints` or, inside a sentence, `u.told_as`, so they turn into the
+   buttons of whatever is in the player's hands. [INPUT.md](INPUT.md) says how little a page has to do for that.
+10. **Nothing yet** is a page too: `u.nothing` says what would be here and how to get it. **Waiting** says for what, and how long so far.
 
 ![Do on the left of each pair, don't on the right](shots/kit-3-dark.png)
 
@@ -78,6 +81,9 @@ Pressing something that is off answers with `.No`, so nothing is ever silently d
 | `game/glass.blood` | Colors and shapes: `pane`, `well`, `drop_of`, `lit`, `chosen`, `etch`, `rule`, `wash`, `heading`, `strong`, `para` |
 | `game/widgets.blood` | `button`, `row`, `toggle`, `tick`, `slider`, `choice`, `tabs`, `field`, `secret`, `scroll`, `tooltip`, `confirm`, `prompt` |
 | `game/parts.blood` | `press` (icons, busy, not now), `slot`, `count`, `tube`, `keycap`, `hints`, `search`, `menu` with `hang`, `nothing`, `notice`, `spin` |
+| `game/glyphs.blood` | The buttons of a controller, in three styles: `glyph`, `in_hand`, `pad_foot` |
+| `game/letters.blood` | The keyboard on the screen |
+| `game/telling.blood` | `told_as`: sentences that name a key, for whoever reads them |
 | `game/signs.blood` | The icons, by name; how to add one is in [TYPE.md](TYPE.md) |
 | `game/veil.blood` | The one blurred copy of the picture that all glass shares |
 | `game/ui_shader.blood` | How each of them is drawn |

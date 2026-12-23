@@ -1,6 +1,6 @@
 # Settings
 
-Everything is in the main menu and in the pause menu, by mouse and by keyboard, and most of it is also a command: type it in the console, or `bcraft display ...` from a terminal. A page asks for the same command, so the two can't disagree.
+Everything is in the main menu and in the pause menu, by mouse, by keyboard and by controller, and most of it is also a command: type it in the console, or `bcraft display ...` from a terminal. A page asks for the same command, so the two can't disagree.
 
 | Page | What | Command | Kept in |
 | --- | --- | --- | --- |
@@ -11,6 +11,7 @@ Everything is in the main menu and in the pause menu, by mouse and by keyboard, 
 | Shaders | a picture of each file in `shaders/`, and its knobs | `shader ...` | `shader.txt` |
 | Sound | volumes, what plays now, how often and which music, speakers, silence behind other windows | `volume ...`, `music ...`, `sound device ...` | `volume`, `settings` |
 | Keys | every key | | `settings` |
+| Controller | how its buttons are drawn, its sticks and triggers, rumble, aim help, and what each button does pressed and held | | `settings`, lines beginning with `pad.` |
 
 ## Display
 
@@ -29,9 +30,15 @@ A mode that could leave a black screen, or move the picture to another screen, a
 
 Sizes are real pixels, also on a screen the desktop enlarges.
 
+## Controller
+
+The picture at the top shows what the controller says right now, and beside it where the dead middle of each stick ends and where a trigger begins to count. So a stick that drifts is seen at once, and the slider that cures it is on the same page.
+
+Giving a button something that another one had makes the two change places, and the page says so. It also says when something one can't play without, such as jumping, is on no button any more. "As it says" draws the buttons of the brand the controller reports; most copies report an Xbox one.
+
 ## What a machine without a screen can't check
 
-Tests cover reading screens and modes, choosing the nearest, the question and its countdown, the limits, the automatic scale and what is written down. In a test the window is hidden and never fills a screen. So these need a person at a monitor: real mode switching, more than one screen, borderless and full on X11 and on Wayland (where the desktop may refuse a mode or a place), adaptive V-sync, screens the desktop enlarges, and sound moving between devices.
+Tests cover reading screens and modes, choosing the nearest, the question and its countdown, the limits, the automatic scale and what is written down. In a test the window is hidden and never fills a screen. So these need a person at a monitor: real mode switching, more than one screen, borderless and full on X11 and on Wayland (where the desktop may refuse a mode or a place), adaptive V-sync, screens the desktop enlarges, sound moving between devices, and how a real controller feels in the hand: its rumble, its drift and its triggers.
 
 ## Adding one
 

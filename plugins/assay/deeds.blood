@@ -1,0 +1,125 @@
+/// What people do with Assay's things: sway blocks into their neighbors, burst, fly, mend.
+namespace assay
+
+/// Blocks that turn into one another, in a ring.
+const RINGS: str = """
+    bonestone ashsand loam frostloam nightshale driftstone
+    ribwood goldwood duskwood rustwood frostwood charwood huskwood coralwood
+    petal goldpetal coilleaf shadeleaf weepleaf coralfrond huskleaf clawleaf lampleaf ringleaf gourdleaf
+    bonebrick mossbrick dusktile fretwork chalkwall oldbone
+    clearglass veilglass gloam_glass cinder_glass
+    copper_block bronze_block lead_block iron_block silver_block
+    gloam_block gloam_brick gloam_tile
+    cinder_block cinder_brick cinder_tile
+    threadgrass barbgrass goldtuft frostblade bellwort hookrose inkstar veilbloom palecup
+    """
+const FORMS: [str; 5] = ["ball", "wall", "floor", "line", "box"]
+
+fn ring_step(block: str, back: bool) -> str {
+    for l in RINGS.lines() {
+        let w = l.trim().split(" ")
+        for i in 0..w.len() { if w[i] == block { return w[(i + (if back { w.len() - 1 } else { 1 })) % w.len()].clone() } }
+    }
+    ""
+}
+
+fn rod_aim(p: sdk.Player) -> str needs { sdk.Game } {
+    let n = whole(p.kept("charge"))
+    let f = FORMS[(whole(p.kept("form")) % 5).to_u64()].clone()
+    "$f:${if f == "line" { n * 3 } else { n }},same"
+}
+
+fn rod_key(who: str, form: bool) needs { sdk.Game } {
+    let .Some(p) = sdk.player(who) else { return }
+    if p.tool() == "burst_rod" && !form { p.keep("charge", "${(whole(p.kept("charge")) + 1) % 4}"); p.tell("Burst ${whole(p.kept("charge")) + 1} of 4."); return }
+    if p.tool() != "swayrod" { return }
+    if form { p.keep("form", "${(whole(p.kept("form")) + 1) % 5}") } else { p.keep("charge", "${(whole(p.kept("charge")) + 1) % 4}") }
+    p.set_aim(rod_aim(p))
+    p.tell("${FORMS[(whole(p.kept("form")) % 5).to_u64()]}, ${whole(p.kept("charge"))} around")
+}
+
+/// Turns every block in the outline into the next of its ring. Each costs what it gains in worth.
+fn sway(who: str, block: str) needs { sdk.Game } {
+    let .Some(p) = sdk.player(who) else { return }
+    let to = ring_step(block, p.sneaking)
+    if to.len() == 0 || sdk.id_of(to) <= 0 { p.tell("${block.replace("_", " ")} has no neighbors."); return }
+    let .Some(a) = p.aimed() else { return }
+    let book = sdk.kept("book")
+    let from = look(book, block)
+    let c = look(book, to).costs - (if from.gives > 0 { from.gives } else { 0 })
+    let each: i64 = if c > 1 { c } else { 1 }
+    let done: i64 = 0
+    let is = sdk.id_of(block)
+    let purse = if p.creative { MOST } else { carried(p) }
+    for (x, y, z) in a.cells {
+        if sdk.block_at(x, y, z) != is { continue }
+        if (done + 1) * each > purse { break }
+        // As the player, so other people's ground stays as it is.
+        let _ = sdk.get("as $who set $x $y $z $to")
+        if sdk.block_at(x, y, z) != is { done += 1 }
+    }
+    if done == 0 { p.tell(if purse < each { "That takes ${said(each)} grains from a phial you carry." } else { "This ground isn't yours to change." }); return }
+    let _ = drink(p, each * done)
+    chime(p, "sway")
+    sdk.run("burst ${a.x.to_f32() + 0.5} ${a.y.to_f32() + 0.5} ${a.z.to_f32() + 0.5} 8af0dc ${10 + done}")
+    let n = whole(p.kept("swayed")) + done
+    p.keep("swayed", "$n")
+    if n >= 20 { sdk.run("as $who journal done assay_sway") }
+}
+
+/// Whether someone may use the strong things here.
+fn strong(who: str) -> bool needs { sdk.Game } {
+    let least = sdk.setting("strong")
+    rank(sdk.role(who)) >= rank(least)
+}
+fn rank(r: str) -> i32 { match r { "guest" => 0, "operator" => 1, "admin" => 2, "owner" => 3, "nobody" => 9, _ => 0 } }
+
+fn burst(who: str) needs { sdk.Game } {
+    let .Some(p) = sdk.player(who) else { return }
+    if !strong(who) { p.tell("Only ${sdk.setting("strong")}s may use this here."); return }
+    let k = whole(p.kept("charge"))
+    let cost = 300i64 * (k + 1) * (k + 1)
+    let .Some(h) = p.aim(48.0) else { p.tell("Too far."); return }
+    if h.far < 4.0 + k.to_f32() * 2.0 { p.tell("Too close."); return }
+    if !drink(p, cost) { p.tell("That takes ${said(cost)} grains from a phial you carry."); return }
+    let from = p.eye().add(p.look.mul(0.8)).add(sdk.v(0.0, -0.3, 0.0))
+    chime(p, "burst")
+    sdk.run("fx beam ${from.text()} ${h.at.text()} ff7a3a size=0.12 secs=0.35")
+    sdk.run("as $who explode ${h.at.text()} ${3 + k}")
+}
+
+/// `CHARM GIFTS GRAINS`: what each lends while it is carried, and what two seconds of it cost.
+const CHARMS: str = """
+    loft_charm fly:1.3,soft 20
+    stride_charm fast:1.6 4
+    ledge_charm step:1 1
+    reed_charm tread 2
+    lode_charm pull:8 2
+    calm_charm ward:6 8
+    """
+
+fn sleeps(p: sdk.Player, charm: str) -> bool needs { sdk.Game } { " ${p.kept("asleep")} ".contains(" $charm ") }
+
+/// Lends every charm's gift for a little longer than the next beat, so it never flickers and soon ends.
+fn wear(p: sdk.Player) needs { sdk.Game } {
+    let dry = false
+    for l in CHARMS.lines() {
+        let w = l.trim().split(" ")
+        if w.len() != 3 || p.count(w[0]) == 0 || sleeps(p, w[0]) { continue }
+        if w[0] == "loft_charm" && !strong(p.name) { continue }
+        if drink(p, whole(w[2])) { p.gift(w[1], 3.0) } else { dry = true }
+    }
+    if p.count("mender_charm") > 0 && p.health < 99.0 && p.health > 0.0 && !sleeps(p, "mender_charm") {
+        if drink(p, 30) { p.mend(4.0); sdk.run("particle grain ${p.at.x} ${p.at.y + 1.0} ${p.at.z} n=5 color=7af0a0") } else { dry = true }
+    }
+    if dry != (p.kept("dry") == "yes") { p.keep("dry", if dry { "yes" } else { "no" }); if dry { chime(p, "dry"); p.tell("Your charms are still. They drink from a filled phial you carry.") } }
+}
+
+/// A click with a charm in hand puts it to sleep or wakes it.
+fn nudge(who: str, charm: str) needs { sdk.Game } {
+    let .Some(p) = sdk.player(who) else { return }
+    let on = sleeps(p, charm)
+    let rest = std.text.join([w.clone() for w in p.kept("asleep").split(" ") if w != charm && w.len() > 0], " ")
+    p.keep("asleep", if on { rest } else { "$rest $charm".trim().clone() })
+    p.tell("The ${charm.replace("_", " ")} ${if on { "wakes" } else { "sleeps" }}.")
+}

@@ -382,7 +382,7 @@ def stroll():
         until(lambda: (ask("s1", "say everything is ready"), time.sleep(1.5), "see everything is ready" in log(who) or p.poll() is not None)[2], 60)
         try:
             during(lambda what: until(lambda: what in log(who) or p.poll() is not None))
-            code = p.wait(90)
+            code = p.wait(240)    # fifty pictures take two minutes when other games share the graphics card
         except (Exception, SystemExit) as e:
             code = e
         for l in log(who).splitlines():

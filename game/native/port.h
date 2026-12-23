@@ -99,4 +99,15 @@ static inline long port_resident_mb(void) {
   b[n] = 0; char *p = strchr(b, ' '); return p ? strtol(p, NULL, 10) * (sysconf(_SC_PAGESIZE) / 1024) / 1024 : 0;
 #endif
 }
+// How long a thread has worked, in nanoseconds, not how long it has waited for its turn: on a crowded machine
+// those differ. 0 when unknown.
+static inline int64_t port_worked_ns(pthread_t t) {
+#ifdef __APPLE__
+  struct thread_basic_info i; mach_msg_type_number_t n = THREAD_BASIC_INFO_COUNT;
+  if (thread_info(pthread_mach_thread_np(t), THREAD_BASIC_INFO, (thread_info_t)&i, &n)) return 0;
+  return ((int64_t)i.user_time.seconds + i.system_time.seconds) * 1000000000ll + ((int64_t)i.user_time.microseconds + i.system_time.microseconds) * 1000ll;
+#else
+  clockid_t c; struct timespec s; return pthread_getcpuclockid(t, &c) || clock_gettime(c, &s) ? 0 : s.tv_sec * 1000000000ll + s.tv_nsec;
+#endif
+}
 #endif

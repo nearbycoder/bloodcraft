@@ -63,12 +63,12 @@ enum { NO_PROGRAM = 1 << 20 }; // the number of a helper that could not be start
 static volatile sig_atomic_t inside; static volatile int64_t since; static volatile int lives; static volatile pthread_t runner; static volatile sig_atomic_t greedy;
 static int64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ll + t.tv_nsec; }
 static void *watch(void *x) {
-  int64_t seen = 0; long had = 0; (void)x;
+  int64_t seen = 0, did = 0; long had = 0; (void)x;
   for (;;) {
     struct timespec t = {0, lives ? 20000000 : 200000000}; nanosleep(&t, NULL); if (!inside) { seen = 0; continue; }
-    int64_t s = since; if (s != seen) { seen = s; had = port_resident_mb(); }
+    int64_t s = since; if (s != seen) { seen = s; had = port_resident_mb(); did = port_worked_ns(runner); }
     greedy = port_resident_mb() - had > MOST_MB;
-    if (inside && since == s && (greedy || now_ns() - s > SLOW_NS)) pthread_kill(runner, SIGALRM);
+    if (inside && since == s && (greedy || port_worked_ns(runner) - did > SLOW_NS || now_ns() - s > 12 * SLOW_NS)) pthread_kill(runner, SIGALRM);
   }
   return NULL;
 }
@@ -269,6 +269,7 @@ int32_t hp_compiler(void) {
   for (const char *p = path; p && *p;) { size_t n = strcspn(p, ":"); snprintf(f, sizeof f, "%.*s/blood", (int)n, p); if (n && !access(f, X_OK)) return 1; p += n; if (*p) p++; }
   return 0;
 }
+uint64_t hp_toil(void) { return (uint64_t)port_worked_ns(pthread_self()); }
 // -1 still running, otherwise the exit code
 int32_t hp_built(int32_t pid) { if (pid <= 0) return 253; int s; pid_t r = waitpid(pid, &s, WNOHANG); if (r == 0) return -1; return r < 0 ? 255 : WIFEXITED(s) ? WEXITSTATUS(s) : 254; }
 

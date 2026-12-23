@@ -89,6 +89,11 @@ static int compiler(char *o, size_t n) {
   for (int i = 0; i < 2; i++) { wchar_t name[32], w[2048]; char dir[4096]; swprintf(name, 32, L"%hs", at[i][0]); DWORD k = GetEnvironmentVariableW(name, w, 2048); if (k && k < 2048 && port_narrow(w, dir, sizeof dir)) { snprintf(o, n, "%s/%s", dir, at[i][1]); if (!access(o, X_OK)) return 1; } }
   return port_find("blood", ".exe", o, n);
 }
+// How long this thread has worked, in nanoseconds, waiting for its turn left out.
+uint64_t hp_toil(void) {
+  FILETIME a, b, k, u; if (!GetThreadTimes(GetCurrentThread(), &a, &b, &k, &u)) return 0;
+  return ((((uint64_t)k.dwHighDateTime + u.dwHighDateTime) << 32) + k.dwLowDateTime + u.dwLowDateTime) * 100;
+}
 int32_t hp_compiler(void) { char p[8300]; return compiler(p, sizeof p); }
 int32_t hp_build(B dir, size_t dn, B name, size_t nn, B so, size_t sn, B log, size_t ln, int32_t quick) {
   char d[4096], a[128], o[4096], l[4096], prog[8300]; cstr(d, sizeof d, dir, dn); cstr(a, sizeof a, name, nn); cstr(o, sizeof o, so, sn); cstr(l, sizeof l, log, ln);

@@ -139,6 +139,9 @@ ssize_t port_recvfrom(int f, void *b, size_t n, int how, struct sockaddr *a, soc
 int port_fcntl(int f, int what, ...);
 struct port_pollfd { int fd; short events, revents; };
 int port_poll(struct port_pollfd *p, int n, int ms); // sockets, and 0 for what is typed at a console
+// Looking a name up needs Windows' sockets begun, and for somebody who only joins it is the first thing asked of them.
+int port_getaddrinfo(const char *host, const char *port, const struct addrinfo *want, struct addrinfo **out);
+#define getaddrinfo port_getaddrinfo
 #define socket port_socket
 #define accept4 port_accept4
 #define accept(l, a, n) port_accept4(l, a, n, 0)

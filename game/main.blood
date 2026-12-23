@@ -173,7 +173,7 @@ fn capture(path: str, w: i32, h: i32) -> bool needs { Gl, std.sys.Fs } {
 }
 
 /// The window's side of things: texture packs and pictures.
-struct Shell { skins: Skins, set: Settings, root: str, wardrobe: Wardrobe, art: Painter, gfx: Gfx, look: Guise = Guise {}, feel: Comfort = Comfort {}, w: i32, h: i32, live: bool = true, sight: u32 = 0, bob: bool = true, book: MapBook, gallery: Gallery, sound: Sound, maker: Maker }
+struct Shell { skins: Skins, set: Settings, root: str, wardrobe: Wardrobe, art: Painter, gfx: Gfx, look: Guise = Guise {}, feel: Comfort = Comfort {}, w: i32, h: i32, live: bool = true, clear: bool = false, sight: u32 = 0, bob: bool = true, book: MapBook, gallery: Gallery, sound: Sound, maker: Maker }
 
 /// Commands that concern only this player's screen. `.None` means the server should have it.
 fn Shell.perform(mut sh: Shell, mut g: core.Game, line: str) -> Option<str> needs { Gl, std.sys.Fs, std.sys.Random } {
@@ -196,6 +196,7 @@ fn Shell.perform(mut sh: Shell, mut g: core.Game, line: str) -> Option<str> need
         return .Some("ok ${sh.set.shade.line()}")
     }
     if a[0] == "display" { return .Some(sh.set.screen.command(a, mut sh.gfx, sh.root)) }
+    if a[0] == "gfx" && arg == "loaded" { return .Some(if sh.clear { "ok yes" } else { "ok no" }) }    // is the land around the player there and drawn, with no crossing before it?
     if a[0] == "gfx" { return .Some(sh.gfx.command(a, sh.root)) }
     if a[0] == "packs" { return .Some("ok ${std.text.join(list_packs(sh.wardrobe.dir), ", ")}") }
     if a[0] == "heard" { return .Some("ok\n${std.text.join([m.text.clone() for m in g.msgs], "\n")}") }
@@ -207,7 +208,7 @@ fn Shell.perform(mut sh: Shell, mut g: core.Game, line: str) -> Option<str> need
     }
     if a[0] == "art" {
         if arg == "" { return .Some("ok ${sh.art.looks.len()} textures at ${sh.art.made} pixels, ${sh.art.shelves.count().0} in use with room for ${sh.art.shelves.count().1}, ${sh.art.last} painted last time") }
-        let .Some(n) = art_size(arg) else { return .Some("error: art 128, art 256 or art 512; it is ${sh.art.size}") }
+        let .Some(n) = art_size(arg) else { return .Some("error: art 128, art 256 or art 512 (or art 32, for a computer with no graphics chip); it is ${sh.art.size}") }
         sh.set.art = n
         return .Some("ok textures at $n pixels")
     }
@@ -403,7 +404,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             let q = j.poll(0.01)
             if q is .Refused(_) { std.sys.Stdio.eprintln("bloodcraft: ${core.far_hush(o.join)}: ${j.why()}"); return 1 }
             if q is .Ready { if place is .Code(_) { std.sys.Stdio.eprintln("bloodcraft: ${j.progress()}") }; break }
-            if Net.quitting() != 0 { j.cancel(); return 1 }
+            if Net.quitting() != 0 { j.cancel(); return 0 } // asked to, so nothing went wrong: on Windows a 1 brings up a message
             if j.progress() != doing { doing = j.progress(); if place is .Code(_) { std.sys.Stdio.eprintln("bloodcraft: $doing") } }
             std.sys.Clock.sleep(std.time.millis(10))
         }
@@ -484,6 +485,10 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
     let trim_t: f32 = 0.0
     let input = core.Input {}
     let pad = Desk.new()
+    let letters = Letters {}
+    let tremor = Tremor {}
+    let unseen = false
+    let told_for = (Device.Touch, Brand.Xbox, Screen.Console)
     let stick = Pad {}
     let front = Front.new()
     front.about = thinker(root)
@@ -530,8 +535,9 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
         // A controller left plugged in has no say in a game played by a script.
         sh.set.deeds.next()
         sh.set.deeds.hear(hits, m)
-        if !hidden { stick.poll(mut sh.set, if at_menu || face.screen is .Paused { .Choosing } else if face.screen is .Play { .Playing } else { .Pointing }, m, dt) }
+        stick.poll(mut sh.set, if letters.open { .Writing } else if invites.open || keep.is_some() { .Choosing } else { hands_at(at_menu, face, leaves, gates) }, if at_menu { Plight {} } else { plight_of(c, gates.v.asks(c)) }, hidden, m, dt)
         let typed = sh.set.deeds.deal(mut keys, mut hits, mut m, mut text, typed, dt)
+        typed = letters.take(mut keys, mut hits, mut m, mut text, typed, sh.set.deeds.device)
         if robot.over || m[9] > 0.0 || Net.quitting() != 0 || (o.hidden > 0.0 && (now - start).to_f32() / 1000000000.0 > o.hidden) { break }
         if me.name != sh.set.name { me.name = sh.set.name.clone() }
         let gated = !at_menu && gates.hear(mut c, mut line, mut h, me, face.screen is .Paused || c.ended.len() > 0, face.screen is .Play, sh.set, keys, mut hits, mut m, std.text.from_utf8_lossy(text.view_of()[0..typed.to_u64()]), dt)
@@ -617,8 +623,9 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
                 if leaves.steer(mut c, face, conf, keys, hits, m, std.text.from_utf8_lossy(text.view_of()[0..typed.to_u64()]), dt) { input = core.Input {} } else {
                 steer(mut c, mut sh, mut face, mut pad, mut input, keys, hits, m, mut held_t, mut space_t, mut shut_t, dt, std.text.from_utf8_lossy(text.view_of()[0..typed.to_u64()]))
                 // The arrows move a scripted player's pointer too.
-                if robot.on { if face.grip.goal is .Some((x, y)) { robot.px = x / sh.w.to_f32(); robot.py = y / sh.h.to_f32() } }
+                if robot.on && !robot.pad.on { if face.grip.goal is .Some((x, y)) { robot.px = x / sh.w.to_f32(); robot.py = y / sh.h.to_f32() } }
                 let usual = sh.set.usual(hits)
+                if sh.set.deeds.device == .Pad && face.screen is .Map { let (side, up) = sh.set.walk(keys); sh.book.slide(side, up, dt); if fresh_deed(hits, "more") { sh.book.follow = true } }
                 sh.book.steer(mut c, mut face, keys, usual, m, std.text.from_utf8_lossy(text.view_of()[0..typed.to_u64()]), dt)
                 sh.gallery.steer(mut face, keys, usual, m, dt)
                 if face.asked.len() > 0 {
@@ -633,7 +640,8 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
                 }
             }
             // The press that opened a screen isn't also a press on it.
-            if face.screen != was { pad.hits[KEY_ESC] = 0; pad.click = false }
+            // Pages with a desk of their own still have what closed them last time in it.
+            if face.screen != was { pad.unpress(); crew_panel.desk.unpress(); picker.desk.unpress(); plaque.desk.unpress() }
             bench.drive(mut c, mut input)
             lag = core.clampf(lag + dt, 0.0, 0.1)
             if gated { input = core.Input {} }
@@ -740,6 +748,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             if c.panel.is_some() && face.screen is .Play && shut_t <= 0.0 { face.screen = .Machine; face.browse = Browse {}; face.grip.renew(); face.scroll = 0; Win.grab(0) }
             if c.panel.is_none() && face.screen is .Machine { face.screen = .Play; Win.grab(1) }
             let undressed = c.g.art_dirty
+            sh.art.spread = true
             if c.g.art_dirty || sh.art.again { sh.wardrobe.put_on(c.g.r, mut sh.art); sh.wardrobe.join(mut c.g); ui.icons = sh.wardrobe.icons.clone(); ui.packed = sh.wardrobe.extras; gpu.packs.wear(sh.wardrobe); c.g.art_dirty = false; sh.book.dress(c.g.r, sh.wardrobe.tones); sh.sound.wear(sh.wardrobe) }
             if undressed { wear_rails(mut c.g, sh.wardrobe.dressed); ui.flat_rails = c.g.w.flat_rails.clone() }
             sh.wardrobe.animate(cam.clock, mut sh.art)
@@ -803,6 +812,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             if timing && gpu.lab.gfx.scale != fine { Gl.timing(1) }
             let out = gates.v.view(c, cam.eye)
             if out.is_some() { gpu.glance(c, gates.v.joins[0].c.g, gates.v.joins[0].c.others, out, cam, mut sh.art, sh.w, sh.h) } else { gpu.glance(c, c.g, c.others, out, cam, mut sh.art, sh.w, sh.h) }
+            c.g.outline = if face.screen is .Play { c.outline() } else { [] }
             gpu.frame(c.g, c.others, cam, mut sh.art, sh.w, sh.h)
             // Taken as the pause screen opens, before anything is drawn over the world and with no hand in it.
             let rests = h.live && line.peer != 0 && !at_menu && face.screen is .Paused
@@ -814,6 +824,10 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             c.g.p.yaw = true_look.0
             c.g.p.pitch = true_look.1
             ui.still = sh.set.still
+            ui.hand = sh.set.deeds.device
+            ui.brand = sh.set.pad.brand(sh.set.deeds.brand)
+            // Buttons and keys change hands on a page of settings, so leaving one is soon enough.
+            if told_for != (ui.hand, ui.brand, face.screen) { told_for = (ui.hand, ui.brand, face.screen); ui.told = sh.set.tellings() }
             // Less movement holds for the controls of every page, not only for what moves by itself.
             pad.calm = sh.set.still
             asked.calm = sh.set.still
@@ -840,7 +854,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
                 let eye = c.g.p.body.p
                 c.g.p.body.p = true_p
                 let shut = !curtain.open
-                curtain.lift(c.settled(near) && gpu.shown(c.g, near - 1) && gpu.land.full(), dt)
+                curtain.lift(c.settled(near) && gpu.shown(c.g, near - 1) && gpu.land.full() && sh.art.behind() == 0, dt)
                 // The land is not empty when it comes into view.
                 if shut && curtain.open && h.live { h.s.g.enliven() }
                 c.g.p.body.p = eye
@@ -873,6 +887,16 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             gpu.crossing(smoke, c.cover(), c, cam.clock, sh.w, sh.h)
             if !at_menu { gates.show(mut ui, mut c, mut h, me, sh.set) }
             if at_menu { sh.skins.attend(mut c, mut front.screens.character, mut ui, dt) } else { sh.skins.attend(mut c, mut pause.screens.character, mut ui, dt) }
+            // With a controller in hand the mouse pointer only gets in the way, and pages say what its buttons do.
+            if (ui.hand == .Pad) != unseen { unseen = !unseen; if unseen { Win.cursor(0) } else if at_menu || !(face.screen is .Play) { Win.cursor(1) } }
+            if ui.hand == .Pad {
+                let where_to = if invites.open || keep.is_some() { Hands.Choosing } else { hands_at(at_menu, face, leaves, gates) }
+                if where_to == .Choosing && !(face.screen is .Console && !at_menu) && !letters.open { ui.pad_foot(pad.flips || face.screen is .Journal && !at_menu) }
+                if where_to == .Roaming || where_to == .Pointing && face.grip.over == NOWHERE { ui.pointer(m[3], m[4]) }
+                if !at_menu { if tremor.feel(c.g) is .Some((low, high, ms)) { let k = sh.set.pad.rumble; if k > 0.0 { Win.rumble(low * k, high * k, ms) } } }
+            }
+            letters.mind(ui)
+            letters.draw(mut ui)
             robot.saw(mut ui)
             // Behind a world at rest hardly anything moves, so its blur is made twice a second and not every frame.
             ui.same = rests && h.alone() && ui.panes && ui.clock - blurred < 0.5 && ui.clock >= blurred
@@ -882,7 +906,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             line.give(mut c, mut h)
             bench.lap(5)
             Plug.lap("screen")
-            if bench.on { if bench.close(gpu.shown(c.g, 1), c.settled(near) && gpu.shown(c.g, near - 1) && gpu.land.full(), bench.pending(c, gpu.shown(c.g, 1)), gpu.megabytes()) { break } }
+            if bench.on { if bench.close(gpu.shown(c.g, 1), c.settled(near) && gpu.shown(c.g, near - 1) && gpu.land.full() && sh.art.behind() == 0, bench.pending(c, gpu.shown(c.g, 1)), gpu.megabytes()) { break } }
             else if !hidden { Gl.present(sh.w, sh.h); Win.swap(); sh.set.screen.wait() }
             else { let spent = std.perf.now_ns() - now; std.sys.Clock.sleep(if spent < 15600000 { std.time.nanos(16600000 - spent) } else { std.time.millis(1) }) }    // no screen to wait for: still 60 a second, so many can share a graphics chip
             sh.maker.tick(mut sh.sound, dt)
@@ -932,6 +956,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             if !(face.screen is .Paused) { pause.spent += dt.to_f64() }
             pause.wish = .None
         }
+            sh.clear = !at_menu && c.trip_t <= -1.0 && c.settled(if near < 3 { near } else { 3 }) && gpu.shown(c.g, if near < 3 { near - 1 } else { 2 })
             robot.beyond = if gates.v.ready() || gpu.far.seen { "ready" } else { "closed" }
             robot.hour = if gates.v.joins.len() > 0 { (gates.v.joins[0].c.g.time * 100.0).round().to_i32() } else { -1 }
             robot.watch(gpu.troupe, c)
@@ -974,7 +999,7 @@ fn fresh_eyes(mut gpu: Gpu, mut desk: core.Desk, mut cam: Cam, mut face: Face, m
 
 /// A server with no window, until interrupted.
 fn serve(mut h: Hall, mut sh: Shell, mut c: core.Client, crew: core.Crew, mut desk: core.Desk) -> u8 needs { agents.Procs, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, Gl, Plug, Ctl, Net, std.sys.Env, std.sys.Process } {
-    if h.hosting() is .None && !h.far.live() { if h.far.state is .Failed(w) { std.sys.Stdio.eprintln("bloodcraft: ${w.text()}") }; return 1 }
+    if h.hosting() is .None && !h.far.live() { if h.far.state is .Failed(w) { std.sys.Stdio.eprintln("bloodcraft: ${w.advice()}") }; return 1 }
     let told = false
     let lost = false
     let req: Vec<u8> = Vec.zeroed_u8(1 << 20)
@@ -998,7 +1023,7 @@ fn serve(mut h: Hall, mut sh: Shell, mut c: core.Client, crew: core.Crew, mut de
             // The code goes to a person at a terminal, never into a log.
             std.sys.Stdio.eprintln(if Net.tube_tty() != 0 { "Friends anywhere can join with this invite code. Treat it like a password.\n${h.far.code}" } else { "Open by invite code. `bcraft far code` shows it." })
         }
-        if h.far.state is .Failed(w) && h.hosting() is .None { std.sys.Stdio.eprintln("bloodcraft: ${w.text()}"); lost = true; break }
+        if h.far.state is .Failed(w) && h.hosting() is .None { std.sys.Stdio.eprintln("bloodcraft: ${w.advice()}"); lost = true; break }
         std.sys.Clock.sleep(std.time.millis(5))
         Plug.lap("rest")
     }
@@ -1010,6 +1035,18 @@ fn serve(mut h: Hall, mut sh: Shell, mut c: core.Client, crew: core.Crew, mut de
     std.sys.Stdio.eprintln(if ok { "Saved ${h.save_path}." } else { "bloodcraft: could not save ${h.save_path}" })
     Ctl.close()
     if ok && !lost { 0 } else { 1 }
+}
+
+/// What a controller's buttons are for just now.
+fn hands_at(at_menu: bool, face: Face, leaves: Leaves, gates: GateDesk) -> Hands {
+    if at_menu || gates.open() || leaves.up { return .Choosing }
+    match face.screen { .Play => .Playing, .Map => .Roaming, .Satchel | .Machine => .Pointing, _ => .Choosing }
+}
+
+/// What matters to a controller about the moment.
+fn plight_of(c: core.Client, asked: bool) -> Plight {
+    let held = c.g.held()
+    Plight { asked, wand: c.g.wields_wand(), rails: held.n > 0 && held.item < core.ITEM_BASE && core.is_rail(held.item) && c.g.p.perch.seat < 0, near: near_aim(c.g) }
 }
 
 /// Turns keys and mouse into controls, and runs whichever screen is open.
@@ -1058,19 +1095,20 @@ fn steer(mut c: core.Client, mut sh: Shell, mut face: Face, mut pad: Desk, mut i
             let one = c.drag(use_now, using, wheel, esc || strike_now)
             if drew || c.g.fleet.track.on || one { input.place = one; input.hold = false; input.hit = false }
             if drew && c.g.fleet.track.far && wheel != 0 { m2 = 0.0 }
-            if hits[29] == 1 && c.g.held().item < core.ITEM_BASE && core.is_rail(c.g.held().item) { c.lay((0, 0, 0), (0, 0, 0), 255) }
+            if (hits[29] == 1 || fresh_deed(hits, "unlay")) && c.g.held().item < core.ITEM_BASE && core.is_rail(c.g.held().item) { c.lay((0, 0, 0), (0, 0, 0), 255) }
             space_t += dt
             if sh.set.hit(hits, "jump") { if space_t < 0.3 && c.g.may_fly() { input.lift = true }; space_t = 0.0 }
             for i in 0..8u64 { if hits[30 + i] == 1 { c.g.p.held = i } }
             if m2 > 0.0 { c.g.p.held = (c.g.p.held + 7) % 8 } else if m2 < 0.0 { c.g.p.held = (c.g.p.held + 1) % 8 }
+            if sh.set.hit(hits, "pick") { if picked(mut c.g) is .Some((what, a)) { c.act(what, a, false) } }
             if sh.set.hit(hits, "toss") { c.act(core.ACT_TOSS, 0, false) }
             if sh.set.hit(hits, "sight") { sh.sight = (sh.sight + 1) % 3 }
             if sh.set.hit(hits, "satchel") { face.screen = .Satchel; face.browse = Browse { shelf: face.browse.shelf }; face.grip.renew(); face.scroll = 0; Win.grab(0) }
             if sh.set.hit(hits, "journal") { face.screen = .Journal; Win.grab(0) }
             if sh.set.hit(hits, "console") || sh.set.hit(hits, "talk") { face.screen = .Console; face.con.open(mut pad, sh.set.hit(hits, "talk"), "") }
             // C opens a line to your companion.
-            // Held a moment, it opens everything about them.
-            if sh.set.hit(hits, "companion") { face.held_c = 0.001 }
+            // Held a moment, it opens everything about them. On a controller it is a held button to begin with, so that opens at once.
+            if sh.set.hit(hits, "companion") { face.held_c = if sh.set.deeds.device == .Pad { 1.0 } else { 0.001 } }
             if face.held_c > 0.0 {
                 if !sh.set.held(keys, "companion") { face.held_c = 0.0; face.screen = .Console; face.con.open(mut pad, false, "@ivo ") }
                 else { face.held_c += dt; if face.held_c > 0.28 { face.held_c = 0.0; face.screen = .Crew; Win.grab(0) } }
@@ -1097,9 +1135,9 @@ fn steer(mut c: core.Client, mut sh: Shell, mut face: Face, mut pad: Desk, mut i
             let browsing = face.screen is .Satchel || (if c.panel is .Some(p) { p.block == core.FORGE } else { false })
             let used = (browsing || c.g.p.mode is .Creative && !desk) && face.browse.keys(hits, typed)
             face.grip.feel(pad, desk || used)
-            if face.grip.goal is .Some((x, y)) { Win.warp(x, y); face.mx = x; face.my = y }
+            if face.grip.goal is .Some((x, y)) { if sh.set.deeds.device == .Pad { sh.set.deeds.point(x, y) } else { Win.warp(x, y) }; face.mx = x; face.my = y }
             // Enter is a click for whoever steers with the arrows.
-            if face.grip.keyed && hits[KEY_ENTER] == 1 && !face.browse.typing { face.click = true; face.browse.go = false }
+            if face.grip.keyed && hits[KEY_ENTER] == 1 && !face.browse.typing && !held_deed(keys, "letters") { face.click = true; face.browse.go = false }
             if !used && !desk && sh.set.hit(hits, "toss") { face.grip.toss = true }
             if face.grip.attic.fresh { face.grip.attic.fresh = false; let _ = keep_private("${sh.root}/attic", face.grip.attic.lines()) }
             let right = (browsing || c.g.p.mode is .Creative && !desk) && m[3] > sh.w.to_f32() * 0.5
@@ -1109,7 +1147,12 @@ fn steer(mut c: core.Client, mut sh: Shell, mut face: Face, mut pad: Desk, mut i
         }
         .Journal => {
             face.click = click & 2 != 0
-            if m[2] < 0.0 || hits[81] == 1 { face.book.turn(c.g, 1) } else if m[2] > 0.0 || hits[82] == 1 { face.book.turn(c.g, -1) }
+            if sh.set.deeds.device == .Pad {
+                // The shoulders turn the chapters, up and down go along the goals, and choosing one follows it.
+                for (name, by) in [("tab_next", 1i32), ("tab_prev", -1)] { if begun_deed(hits, name) { face.book.turn(c.g, by) } }
+                for (name, by) in [("to_down", 1i32), ("to_up", -1)] { if begun_deed(hits, name) { face.book.step(c.g, by) } }
+                if fresh_deed(hits, "confirm") { face.book.keep_to(c.g) }
+            } else if m[2] < 0.0 || hits[81] == 1 { face.book.turn(c.g, 1) } else if m[2] > 0.0 || hits[82] == 1 { face.book.turn(c.g, -1) }
             if esc || sh.set.hit(hits, "journal") || sh.set.hit(hits, "satchel") { face.screen = .Play; Win.grab(1) }
         }
         .Packs | .Crew => {}
@@ -1168,6 +1211,7 @@ fn shoot(mut hall: Hall, mut line: Line, mut c: core.Client, mut sh: Shell, mut 
         cam.sight = o.sight
         cam.follow(c.g, core.STEP)
         if phase == 2 { gpu.feel.step(mut c.g, cam, core.STEP) }
+        c.g.outline = c.outline()
         if phase == 2 { if left > 0 { left -= 1 } else if calm > 8 { break } }
     }
     let ta = std.perf.now_ns()

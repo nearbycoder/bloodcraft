@@ -18,6 +18,14 @@ One step a line, `#` for comments. A first line like `# options: --creative` add
 - `expect COMMAND = TEXT` asks the game; `until SECS COMMAND = TEXT` waits for it.
 - `run COMMAND` skips the player's hands. Use it only to set a scene.
 
+## By controller
+
+`plug xbox` (or `playstation`, `nintendo`) puts a made-up controller into the game that plays, and nowhere else on the computer. After `with pad`, `walk`, `aim` and `dig` push its sticks and pull its trigger, `on TEXT` steps to the words with the pad alone and fails if there is no way there, and `type TEXT` writes on the keyboard on the screen. `button a`, `button rt 0.8`, `stick right 1 0 0.3` and `unplug` do what they say, and `expect rumble` holds when it has shaken since the last time that was asked. The steps are listed at the top of [script_pad.blood](../game/script_pad.blood).
+
+`HANDS=pad tests/play/menus.py solo friends` goes through the menus the same way: whatever a mouse reaches there has to be reached by controller too.
+
+## Adding one
+
 When you add a screen, a key or a thing to do, add a short `.play` file for it in `tests/play/`. For plays that must react, `tools/play.py` is also a Python module: `Game("name")` starts a game with `--script -`, `do("walk 10 4; dig 10 32 5")` plays steps and waits, `scan()` and `near()` look at the blocks around.
 
 A line `# pack NAME block/grass_block_top 90 180 60` puts a picture of that color in a tiny texture pack for the play to wear.

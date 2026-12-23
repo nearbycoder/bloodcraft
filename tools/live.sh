@@ -2,12 +2,13 @@
 # Starts a hidden game and proves plugins load, reload with state, talk to each other, and fail without
 # taking it down. Plugins that don't depend on each other are tried at the same time.
 # BLOODCRAFT_GAME and BLOODCRAFT_BCRAFT try others than the ones built here.
+# BLOODCRAFT_LIGHT is the size of the picture and what else makes it cheap: "320,180 --gfx low --radius 3 --art 32" where there is no graphics chip.
 # live.sh [edits|bad|talk|hands]: one part, in a game of its own, so the parts can run side by side. Without a name, all in turn.
 if [ $# = 0 ]; then r=0; for p in edits bad talk hands; do bash "$0" $p || r=1; done; exit $r; fi
 part=$1; slack=${BLOODCRAFT_SLACK:-1}    # how many times longer to wait, on a slow computer
 cd "$(dirname "$0")/.."; R=$PWD; T=$(mktemp -d "$R/.build/live.XXXX"); mkdir "$T/plugins"; C=${BLOODCRAFT_BCRAFT:-$R/.build/bcraft}; bad=0
 export BLOODCRAFT_HOME=$T BLOODCRAFT_SOCKET=$T/g.sock; ln -s "$R/sdk" "$T/sdk"; ln -s "$R/docs" "$T/docs"; [ $part != talk ] || cp -r plugins/* "$T/plugins/"
-"${BLOODCRAFT_GAME:-$R/.build/bloodcraft}" --solo --fresh --builds ${BLOODCRAFT_BUILDS:-6} --hidden $((300 * slack)) --size 640,400 --script - > "$T/log" 2>&1 & G=$!
+"${BLOODCRAFT_GAME:-$R/.build/bloodcraft}" --solo --fresh --builds ${BLOODCRAFT_BUILDS:-6} --hidden $((300 * slack)) --size ${BLOODCRAFT_LIGHT:-640,400} --script - > "$T/log" 2>&1 & G=$!
 # Windows has no such signal; there the game waits for an event with its number, see port_win.c.
 ends() { if [ -e /proc/$G/winpid ]; then powershell -NoProfile -Command "[void][Threading.EventWaitHandle]::OpenExisting('Local\\Bloodcraft-ends-$(cat /proc/$G/winpid)').Set()"; else kill -INT $G; fi; }
 trap 'ends 2>/dev/null' EXIT

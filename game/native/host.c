@@ -48,6 +48,7 @@ static int32_t no_window(const char *what, int32_t hidden) {
 #endif
   (void)hidden; return 0;
 }
+void pad_event(const SDL_Event *e); // in pad.c
 int32_t hs_open(int32_t w, int32_t h, int32_t hidden) {
 #ifdef __APPLE__
   if (hidden) SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1"); // no icon in the Dock; its windows stay hidden
@@ -57,6 +58,7 @@ int32_t hs_open(int32_t w, int32_t h, int32_t hidden) {
   if (hidden) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
 #endif
   SDL_SetAppMetadata("Bloodcraft", NULL, "bloodcraft");    // so the desktop finds the entry and icon of tools/desktop, and the volume mixer the name
+  SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0"); // the game brings its own: see letters.blood
   if (!SDL_Init(hidden ? SDL_INIT_VIDEO : SDL_INIT_VIDEO | SDL_INIT_AUDIO)) return no_window("SDL", hidden);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3); SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
@@ -87,6 +89,7 @@ int32_t hs_pump(uint8_t *keys, size_t kn, uint8_t *hits, size_t hn, float *m, si
   memset(pressed, 0, 512); wheel = 0; clicks = 0; typed_n = 0;
   SDL_Event e;
   while (SDL_PollEvent(&e)) {
+    pad_event(&e);
     if (e.type == SDL_EVENT_QUIT) quit = 1;
     else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode < 512) pressed[e.key.scancode] = e.key.repeat ? 2 : 1;
     else if (e.type == SDL_EVENT_MOUSE_WHEEL) wheel += e.wheel.y;
@@ -101,6 +104,7 @@ int32_t hs_pump(uint8_t *keys, size_t kn, uint8_t *hits, size_t hn, float *m, si
   size_t c = typed_n < tn ? typed_n : tn; memcpy(text, typed, c); return (int32_t)c;
 }
 void hs_grab(int32_t on) { SDL_SetWindowRelativeMouseMode(win, on != 0); }
+void hs_cursor(int32_t on) { if (on) SDL_ShowCursor(); else SDL_HideCursor(); }
 void hs_swap(void) { SDL_GL_SwapWindow(win); }
 void hs_close(void) { SDL_Quit(); }
 // Time this thread has really worked, which a busy machine does not stretch.
@@ -196,8 +200,8 @@ void hg_stream(int32_t kind, const float *d, size_t n) {
   if (kind == 2) { body_va = va[k]; return; }
   glDrawElements(GL_TRIANGLES, (GLsizei)(n / st / 4 * 6), GL_UNSIGNED_INT, 0);
 }
-// Draws the first n numbers of the last bodies streamed, without sending them again.
-void hg_again(uint32_t n) { if (n && body_va) { glBindVertexArray(body_va); glDrawElements(GL_TRIANGLES, (GLsizei)(n / 40 * 6), GL_UNSIGNED_INT, 0); } }
+// Draws numbers `from` to `to` of the last bodies streamed, without sending them again.
+void hg_again(uint32_t from, uint32_t to) { if (to > from && body_va) { glBindVertexArray(body_va); glDrawElements(GL_TRIANGLES, (GLsizei)((to - from) / 40 * 6), GL_UNSIGNED_INT, (void *)(uintptr_t)(from / 40 * 24)); } }
 void hg_fullscreen(void) { static GLuint v; if (!v) glGenVertexArrays(1, &v); glBindVertexArray(v); glDrawArrays(GL_TRIANGLES, 0, 3); }
 // Targets: 0 shadow, 1 scene (HDR), 2 and 3 blur, 4 finished frame.
 static struct { GLuint fb, tex, depth; int w, h; } tg[5];

@@ -2,7 +2,7 @@
 
 Every recording in `audio/` was made for this game on one computer, with two open models. No recording, sample or song by anyone else went in.
 
-They add 10.6 MB to the game: 9 pieces of music, 9.9 MB, and 79 effect files, 0.7 MB.
+They add 10.8 MB to the game: 9 pieces of music, 9.9 MB, and 100 effect files, 0.8 MB.
 
 | | Music | Effects |
 | --- | --- | --- |
@@ -47,14 +47,20 @@ Each run gives several, which are cut apart. The model made them four at a time,
 | `chest_open` | MOSS-SoundEffect 2.0, Apache-2.0 | 2 | 520, 3 of 4 | 2026-12-23 | single wooden treasure chest lid creaking open, close dry recording, each one separate with silence between, no music, no voices |
 | `break_soil` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 520, 1 of 4 | 2026-12-23 | single shovels of earth being dug out and thrown, close dry recording, each one separate with silence between, no music, no voices |
 | `door_close` | MOSS-SoundEffect 2.0, Apache-2.0 | 2 | 520, 2 of 4 | 2026-12-23 | single heavy wooden door closing with a thud, close dry recording, each one separate with silence between, no music, no voices |
+| `pickup` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 5840, 2 of 4 | 2026-12-23 | short light bubble pops, one quick soft pop each, close dry recording, each one separate with silence between, no music, no voices |
 | `place_stone` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 5500, 3 of 4 | 2026-12-23 | single heavy stone blocks being set down onto stone, close dry recording, each one separate with silence between, no music, no voices |
 | `place_wood` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 5500, 4 of 4 | 2026-12-23 | single wooden planks being set down and knocked into place, close dry recording, each one separate with silence between, no music, no voices |
 | `step_snow` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 600, 4 of 4 | 2026-12-23 | single slow footsteps crunching in deep snow, close dry recording, each one separate with silence between, no music, no voices |
 | `break_leaves` | MOSS-SoundEffect 2.0, Apache-2.0 | 4 | 1960, 4 of 4 | 2026-12-23 | single handfuls of leafy branches being torn off a bush, close dry recording, each one separate with silence between, no music, no voices |
+| `tap_stone` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 5840, 4 of 4 | 2026-12-23 | short dull knocks of a wooden mallet on a big solid rock, no ringing, close dry recording, each one separate with silence between, no music, no voices |
 | `tap_wood` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 600, 3 of 4 | 2026-12-23 | single chops of an axe into a tree trunk, close dry recording, each one separate with silence between, no music, no voices |
 | `chest_close` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 600, 2 of 4 | 2026-12-23 | single wooden chest lid closing with a knock, close dry recording, each one separate with silence between, no music, no voices |
+| `hit` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 5840, 1 of 4 | 2026-12-23 | short sharp punches landing on a leather jacket, a dry smack each, close dry recording, each one separate with silence between, no music, no voices |
 | `place_soil` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 1960, 1 of 4 | 2026-12-23 | single clods of damp earth being patted down firmly by hand, close dry recording, each one separate with silence between, no music, no voices |
+| `place_leaves` | MOSS-SoundEffect 2.0, Apache-2.0 | 4 | 5780, 3 of 4 | 2026-12-23 | short quick handfuls of dry leaves dropped on the ground, crisp crunch, close dry recording, each one separate with silence between, no music, no voices |
 | `hit_heavy` | MOSS-SoundEffect 2.0, Apache-2.0 | 4 | 550, 4 of 4 | 2026-12-23 | single very heavy blows of a wooden club on a padded leather armour, close dry recording, each one separate with silence between, no music, no voices |
+| `splash_in` | MOSS-SoundEffect 2.0, Apache-2.0 | 2 | 830, 4 of 4 | 2026-12-23 | single big splashes of a person jumping into deep water, close dry recording, each one separate with silence between, no music, no voices |
+| `land` | MOSS-SoundEffect 2.0, Apache-2.0 | 4 | 830, 2 of 4 | 2026-12-23 | single heavy landings of a person jumping onto the ground, close dry recording, each one separate with silence between, no music, no voices |
 
 ## Notices
 

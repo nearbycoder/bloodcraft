@@ -1,0 +1,88 @@
+/// The table's screen: feed it, search what it knows, take things out.
+namespace assay
+
+const PER_PAGE: u64 = 27
+
+fn open_table(who: str) needs { sdk.Game } {
+    let .Some(p) = sdk.player(who) else { return }
+    let mine = grains_of(who)
+    let book = sdk.kept("book")
+    let find = p.kept("find")
+    let all: Vec<(i64, str)> = []
+    for i in knows(who).split(" ") {
+        if i.len() == 0 || find.len() > 0 && !i.replace("_", " ").contains(find) { continue }
+        let c = look(book, i).costs
+        if c >= 0 && (p.kept("mine") != "yes" || c <= mine) { all.push((c, i.clone())) }
+    }
+    all.sort()
+    let pages = (all.len() + PER_PAGE - 1) / PER_PAGE
+    let at = whole(p.kept("page")).to_u64()
+    if at >= pages { at = if pages > 0 { pages - 1 } else { 0 } }
+    let l: Vec<str> = ["page width=460", "title \"Assay table\"", "text \"${said(mine)} grains\" size=14 color=8af0dc"]
+    l.push("row")
+    l.push("  input find \"Search what it knows\" value=${sdk.quote(find)}")
+    l.push("  toggle mine \"Only what I can pay for\" value=${if p.kept("mine") == "yes" { "yes" } else { "no" }}")
+    l.push("text ${sdk.quote(if all.len() > 0 { "It knows ${all.len()} thing${if all.len() == 1 { "" } else { "s" }}${if find.len() > 0 { " called that" } else { "" }}. Hover one for its worth." } else if find.len() > 0 { "Nothing it knows is called that." } else { "It knows nothing yet. Feed it something from your satchel." })} size=9 color=cfae9a")
+    l.push("slots 9")
+    for k in at * PER_PAGE..(at + 1) * PER_PAGE { if k < all.len() { l.push("  slot take.${all[k].1} ${all[k].1}:1") } else { l.push("  slot none -") } }
+    l.push("row")
+    l.push("  text \"Left click takes one, right click a stack.\" size=8 color=a89088")
+    if pages > 1 { l.push("  button back \"<  ${at + 1} of $pages\" tone=quiet"); l.push("  button next \">\" tone=quiet") }
+    l.push("line")
+    l.push("text \"Your satchel: left click feeds a stack, right click one.\" size=8 color=a89088")
+    l.push("slots 9")
+    for k in 0..p.bag.len() { l.push("  slot feed.$k ${p.bag[k]}") }
+    let r = sdk.show(who, "table", std.text.join(l, "\n"))
+    if r.starts_with("error") { p.tell(r) }
+}
+
+/// Something happened on the screen.
+fn on_table(who: str, act: str, id: str, value: str) needs { sdk.Game } {
+    let .Some(p) = sdk.player(who) else { return }
+    if act == "close" { return }
+    if id == "find" { p.keep("find", small(value.trim())); p.keep("page", "0") }
+    else if id == "mine" { p.keep("mine", value); p.keep("page", "0") }
+    else if id == "back" { let n = whole(p.kept("page")); p.keep("page", "${if n > 0 { n - 1 } else { n }}") }
+    else if id == "next" { p.keep("page", "${whole(p.kept("page")) + 1}") }
+    else if id.starts_with("take.") { take_out(p, id[5..id.len()].clone(), value == "right") }
+    else if id.starts_with("feed.") { let k = whole(id[5..id.len()].clone()).to_u64(); if k < p.bag.len() { let (item, brand, n) = parts(p.bag[k]); feed(p, item, brand, if value == "right" { 1 } else { n }) } }
+    else { return }
+    open_table(who)
+}
+
+/// One of our sounds, where someone stands.
+fn chime(p: sdk.Player, what: str) needs { sdk.Game } { sdk.run("sound assay_$what ${p.at.x} ${p.at.y + 1.0} ${p.at.z}") }
+
+fn feed(p: sdk.Player, item: str, brand: str, n: i32) needs { sdk.Game } {
+    if n <= 0 { return }
+    if brand.len() > 0 { p.tell(if size_of(item) > 0 { "Click the table with the phial in hand to fill or empty it." } else { "It is one of a kind. The table won't take it." }); return }
+    let w = look(sdk.kept("book"), item)
+    if w.gives < 0 { p.tell("${item.replace("_", " ")} has no worth."); return }
+    if !p.take_unworn(item, n) { p.tell("The table wants it unused."); return }
+    credit(p.name, w.gives * n.to_i64())
+    let new = teach(p.name, item)
+    chime(p, if new { "learn" } else { "feed" })
+    if new { p.tell("Learned: ${item.replace("_", " ")}, ${said(w.gives)} grains.") }
+}
+
+fn take_out(p: sdk.Player, item: str, many: bool) needs { sdk.Game } {
+    let c = look(sdk.kept("book"), item).costs
+    if c < 0 || !knows(p.name).contains(" $item ") { return }
+    let mine = grains_of(p.name)
+    let n: i64 = if many { 64 } else { 1 }
+    if c > 0 && mine / c < n { n = mine / c }
+    if n <= 0 { p.tell("${item.replace("_", " ")} costs ${said(c)} grains."); return }
+    credit(p.name, -(c * n))
+    let left = missed(p.give(item, n.to_i32()), n)
+    if left > 0 { credit(p.name, c * left) }
+    if left == n { p.tell("Your satchel is full.") } else { chime(p, "give") }
+}
+
+/// How many of `n` a `give` could not fit: `ok, but 3 did not fit`.
+fn missed(answer: str, n: i64) -> i64 {
+    if answer == "ok" { return 0 }
+    for w in answer.split(" ") { let k = whole(w); if k > 0 { return if k < n { k } else { n } } }
+    n
+}
+
+fn small(s: str) -> str { let b: [u8] = s; let out: Vec<u8> = []; for c in b { out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }; std.text.from_utf8_lossy(out) }

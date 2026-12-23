@@ -1,0 +1,118 @@
+/// The scripted player's other pair of hands: a made-up controller that SDL reports like a real one, so everything from
+/// native/pad.c up is exercised. Nothing is made outside the game that plays, and a game with a window never listens to it.
+///
+///     plug xbox|playstation|nintendo     puts one in; `unplug` takes the last one out
+///     with pad | with keys               which hands walk, aim, dig, `on` and `type` use from here on
+///     button NAME [SECS]                 a b x y view menu l3 r3 lb rb up down left right lt rt share touch,
+///                                        named by what an Xbox controller has printed on them, or a Nintendo one
+///                                        if that is what is drawn; `button NAME down` and `up` keep and let go
+///     stick left|right X Y [SECS]        pushes it, -1 to 1, down is 1; without SECS it stays there
+///     expect rumble                      it has shaken since this was last asked
+///
+/// With the controller, `on TEXT` steps to whatever holds the words, by the pad alone, and fails if there is no way there.
+/// `type TEXT` writes with the keyboard on the screen, which has to be open.
+namespace game
+
+pub struct PadHands {
+    pub on: bool = false
+    at: i32 = -1
+    /// Where a step is: 0 nothing pressed, then pressed and let go for a few frames each.
+    phase: u32 = 0
+    down: i32 = -1
+    /// Ways already tried from each place the focus was, for the words looked for.
+    tried: Vec<(i32, u32)> = []
+    steps: u32 = 0
+    letter: u64 = 0
+    big: bool = false
+    turned: bool = false
+    shakes: i32 = 0
+}
+
+const WAYS: [(i32, i32, i32); 4] = [(11, 0, -1), (12, 0, 1), (13, -1, 0), (14, 1, 0)]
+
+fn PadHands.plug(mut q: PadHands, brand: str) -> bool needs { Win } {
+    let k: i32 = match brand { "xbox" | "" => 0, "playstation" => 1, "nintendo" => 2, _ => { return false } }
+    q.at = Win.pad_make(k)
+    q.on = q.at >= 0
+    q.on
+}
+fn PadHands.unplug(mut q: PadHands) needs { Win } { Win.pad_unplug(q.at); q.at -= 1; if q.at < 0 { q.on = false } }
+fn PadHands.set(q: PadHands, b: i32, on: bool) needs { Win } {
+    if b == 26 || b == 27 { Win.pad_move(q.at, b - 22, if on { 1.0 } else { 0.0 }) } else { Win.pad_move(q.at, 100 + b, if on { 1.0 } else { 0.0 }) }
+}
+fn PadHands.lean(q: PadHands, stick: i32, x: f32, y: f32) needs { Win } { Win.pad_move(q.at, stick * 2, x); Win.pad_move(q.at, stick * 2 + 1, y) }
+/// Lets go of everything, before the next line.
+fn PadHands.fresh(mut q: PadHands) { q.phase = 0; q.tried.clear(); q.steps = 0; q.letter = 0 }
+
+/// Presses a button for a few frames and lets it go for a few. True once that is done.
+fn PadHands.tap(mut q: PadHands, b: i32) -> bool needs { Win } {
+    q.phase += 1
+    if q.phase == 1 { q.down = b; q.set(b, true) }
+    if q.phase == 4 { q.set(q.down, false) }
+    if q.phase >= 7 { q.phase = 0; return true }
+    false
+}
+
+/// One frame on the way to `to`, from where the focus is. True once it is there; none when there is no way.
+fn PadHands.seek(mut q: PadHands, from: Option<Box>, to: Option<Box>) -> Option<bool> needs { Win } {
+    if q.phase > 0 { let _ = q.tap(0); return .Some(false) }
+    let .Some(f) = from else { q.steps += 1; return if q.steps > 240 { .None } else { .Some(false) } }
+    let want = Box { x: f.x, y: f.y + 100000.0, w: f.w, h: f.h }
+    // What isn't in sight yet is most likely further down.
+    let t = to ?? want
+    let (cx, cy) = (t.x + t.w * 0.5, t.y + t.h * 0.5)
+    if cx > f.x - 3.0 && cx < f.x + f.w + 3.0 && cy > f.y - 3.0 && cy < f.y + f.h + 3.0 { return .Some(true) }
+    q.steps += 1
+    if q.steps > 90 { return .None }
+    let key = (f.x + f.w * 0.5).to_i32() * 8192 + (f.y + f.h * 0.5).to_i32()
+    let i = q.tried.find_index({ v => v.0 == key }) ?? q.tried.len()
+    if i == q.tried.len() { q.tried.push((key, 0)) }
+    let (dx, dy) = (cx - f.x - f.w * 0.5, cy - f.y - f.h * 0.5)
+    // On one line with it, only the way along the line makes sense.
+    let level = cy > f.y && cy < f.y + f.h
+    let above = cx > f.x && cx < f.x + f.w
+    let best: i32 = -1
+    let most: f32 = -1.0e9
+    for k in 0..4u32 {
+        if q.tried[i].1 & (1u32 << k) != 0 { continue }
+        let (_b, wx, wy) = WAYS[k.to_u64()]
+        let v = dx * wx.to_f32() * (if above { 0.02 } else { 1.0 }) + dy * wy.to_f32() * (if level { 0.02 } else { 1.0 })
+        if v > most { most = v; best = k.to_i32() }
+    }
+    // Everything was tried from here once: around again.
+    if best < 0 { q.tried[i] = (key, 0); return .Some(false) }
+    q.tried[i] = (key, q.tried[i].1 | (1u32 << best.to_u32()))
+    let _ = q.tap(WAYS[best.to_u64()].0)
+    .Some(false)
+}
+
+/// `@X,Y`, a point of the picture.
+fn spot_at(s: str) -> Option<Box> {
+    let n: Vec<f32> = []
+    for q in s.split("@") { for w in q.split(",") { if w.len() > 0 { n.push(real(w)) } } }
+    if n.len() < 2 { return .None }
+    .Some(Box { x: n[0], y: n[1], w: 0.0, h: 0.0 })
+}
+
+/// How far to push a stick for the view to turn at `rate` of its fastest.
+fn stick_for(p: PadPrefs, rate: f32) -> f32 {
+    let far = core.clampf(rate.abs(), 0.0, 0.93)
+    if far < 0.0005 { return 0.0 }
+    let v = p.dead_look + (0.96 - p.dead_look) * far.pow(1.0 / p.curve)
+    if rate < 0.0 { -v } else { v }
+}
+
+/// The push of the right stick that turns the view toward a point. True once it is there.
+fn PadHands.turn(q: PadHands, c: core.Client, p: PadPrefs, to: core.V3, flat: bool) -> bool needs { Win } {
+    let d = to.sub(c.g.eye())
+    let dy = around(d.x.atan2(-d.z) - c.g.p.yaw)
+    let dp = (if flat { -0.1 } else { d.y.atan2((d.x * d.x + d.z * d.z).sqrt()) }) - c.g.p.pitch
+    let there = dy.abs() < 0.014 && dp.abs() < 0.014
+    if there { q.lean(1, 0.0, 0.0); return true }
+    let (a, b) = (dy * 5.0 / (PAD_YAW * p.speed), -dp * 5.0 / (PAD_PITCH * p.speed * p.tall))
+    // The dead zone and the curve hold for the length of the push, not for each side of it.
+    let far = (a * a + b * b).sqrt()
+    let k = if far < 0.0001 { 0.0 } else { stick_for(p, far) / far }
+    q.lean(1, core.clampf(a * k, -1.0, 1.0), core.clampf(b * k, -1.0, 1.0))
+    false
+}
