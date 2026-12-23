@@ -118,7 +118,7 @@ class Climb:
             name = what.replace("_", " ")
             g.do("aim %f %f %f; wait 0.1; click right; wait 0.4" % (at[0][0] + .5, at[0][1] + .5, at[0][2] + .5),
                  f"tap /; type {name[:-1]}; wait 0.2; tap enter; wait 0.1", *[f"on {name}; click left; wait 0.3"] * times, *look,
-                 f"wait {5 + times * 5}", "point 0.742 0.251; click left; wait 0.2", self.spot(31), "tap escape; wait 0.2", limit=30 + times * 6)
+                 f"wait {5 + times * 5}", "on #forge 4; click left; wait 0.2", self.spot(31), "tap escape; wait 0.2", limit=30 + times * 6)
         self.clear(at[0])
         g.do(f"walk {at[0][0] + .5} {at[0][2] + .5} 1.5", limit=4)
         return self.has(item) > 0

@@ -20,6 +20,7 @@
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include "port.h"
 
 extern const int32_t hg_at_work; // the list of units is in gfx.c
 
@@ -32,7 +33,11 @@ static float wheel; static uint8_t pressed[512]; static uint32_t clicks; static 
 static char typed[256]; static size_t typed_n;
 
 int32_t hs_open(int32_t w, int32_t h, int32_t hidden) {
+#ifdef __APPLE__
+  if (hidden) SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1"); // no icon in the Dock; its windows stay hidden
+#else
   if (hidden) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
+#endif
   if (!SDL_Init(hidden ? SDL_INIT_VIDEO : SDL_INIT_VIDEO | SDL_INIT_AUDIO)) { fprintf(stderr, "SDL: %s\n", SDL_GetError()); return 0; }
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3); SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
@@ -264,7 +269,7 @@ int32_t hc_poll(uint8_t *b, size_t n) {
   hc_push(); if (lfd < 0) return 0;
   while (asks < 16) {
     int f = accept4(lfd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK); if (f < 0) break;
-    struct ucred u; socklen_t l = sizeof u; if (getsockopt(f, SOL_SOCKET, SO_PEERCRED, &u, &l) || u.uid != getuid()) { close(f); continue; }
+    pid_t pid; uid_t uid; if (port_peer(f, &pid, &uid) || uid != getuid()) { close(f); continue; }
     ask[asks].fd = f; ask[asks].b = NULL; ask[asks].n = ask[asks].cap = 0; ask[asks++].at = ms_now();
   }
   for (int i = 0; i < asks; i++) {

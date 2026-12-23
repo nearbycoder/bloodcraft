@@ -28,7 +28,8 @@ int32_t hk_hang(int32_t at, int32_t w, int32_t h, const uint8_t *px, size_t n) {
   }
   glActiveTexture(GL_TEXTURE0 + hg_at_wall);
   if (!wall) {
-    glGenTextures(1, &wall); glBindTexture(GL_TEXTURE_2D_ARRAY, wall); glTexStorage3D(GL_TEXTURE_2D_ARRAY, 6, GL_RGBA8, W, H, LAYERS);
+    glGenTextures(1, &wall); glBindTexture(GL_TEXTURE_2D_ARRAY, wall); for (int i = 0; i < 6; i++) glTexImage3D(GL_TEXTURE_2D_ARRAY, i, GL_RGBA8, W >> i, H >> i, LAYERS, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, 5);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR); glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
   }

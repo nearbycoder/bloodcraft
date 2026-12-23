@@ -4,6 +4,10 @@
 
     tools/x play tests/play/first.play     or tools/play.py FILE, which also takes game options
     python3 tests/play/ladder.py [SEED]    empty hands to a hemite pick, timing each rung
+    python3 tests/play/underworld.py       makes a gate by hand, walks to the underworld and home again
+    python3 tests/play/newcomer.py         somebody new, in the menus only: a first world, then one with a friend
+    python3 tests/play/keeps.py            leaves a world and quits, and checks that everything is still there
+    tools/download_test.sh FILE.tar.gz     unpacks a package as a stranger would and plays it
     tools/play.py survival                 a longer play that looks at the world and decides what to do
 
 Pictures land in `.build/play/NAME/shots/`. Look at them: a script only notices what it was told to check.
