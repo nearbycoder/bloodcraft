@@ -34,17 +34,22 @@ static SDL_Window *win; static SDL_GLContext ctx; static SDL_AudioStream *audio;
 static float wheel; static uint8_t pressed[512]; static uint32_t clicks; static int quit;
 static char typed[256]; static size_t typed_n;
 
+void hs_icon(SDL_Window *win);    // in icon.c
 int32_t hs_open(int32_t w, int32_t h, int32_t hidden) {
 #ifdef __APPLE__
   if (hidden) SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1"); // no icon in the Dock; its windows stay hidden
 #else
   if (hidden) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
 #endif
+  SDL_SetAppMetadata("Bloodcraft", NULL, "bloodcraft");    // so the desktop finds the entry and icon of tools/desktop, and the volume mixer the name
   if (!SDL_Init(hidden ? SDL_INIT_VIDEO : SDL_INIT_VIDEO | SDL_INIT_AUDIO)) { fprintf(stderr, "SDL: %s\n", SDL_GetError()); return 0; }
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3); SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
   win = SDL_CreateWindow("Bloodcraft", w, h, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (hidden ? SDL_WINDOW_HIDDEN : 0));
   if (!win || !(ctx = SDL_GL_CreateContext(win))) { fprintf(stderr, "window: %s\n", SDL_GetError()); return 0; }
+#ifndef __APPLE__    // there the app has its own, assets/icon.icns
+  if (!hidden) hs_icon(win);
+#endif
   SDL_GL_SetSwapInterval(hidden ? 0 : 1);
   SDL_StartTextInput(win);
   if (!hidden) {
