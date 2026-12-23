@@ -28,6 +28,9 @@ static GLuint array_of(int s, int k, int size, int layers, int levels) {
   glGenTextures(1, &t); glActiveTexture(GL_TEXTURE0 + hg_at_paint); glBindTexture(GL_TEXTURE_2D_ARRAY, t);
   for (int l = 0; l < levels; l++) { int w = size >> l; glTexImage3D(GL_TEXTURE_2D_ARRAY, l, k ? GL_RGBA8 : GL_SRGB8_ALPHA8, w, w, layers, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL); }
   GLfloat an = 0; glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &an); if (an > 16) an = 16;
+  // Where the processor draws, looking along a surface costs a picture seconds: Mesa 23 took 26 s for one of 320x200.
+  const char *who = (const char *)glGetString(GL_RENDERER); static const char *slow[] = {"llvmpipe", "softpipe", "SwiftShader", "Software", "Basic Render"};
+  for (int i = 0; who && i < 5; i++) if (strstr(who, slow[i])) an = 1;
   if (an >= 1) glTexParameterf(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_ANISOTROPY_EXT, k ? (an > 4 ? 4 : an) : an);
   glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAX_LEVEL, levels - 1);
   glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR); glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
