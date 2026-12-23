@@ -562,19 +562,20 @@ def gifts():
         g.clear()
 
 
-def seeds():
-    """The same words give the same land wherever they are typed, and the seed is in sight to type and to share."""
-    def land(g, like=None, other=None):
-        """The map as it is once it has been painted, which takes a busy machine a while."""
-        end = time.time() + 30
-        while True:
-            g.do("wait 0.3; shot map")
-            q = patch(f"{g.home}/shots/map.png", 100, 345, 330, 440)
-            # Bare paper is one tone; a whole row of it is still to be painted.
-            done = max(q.count(k) for k in range(10, 22)) < 230
-            if (done and (q == like if like else q != other)) or time.time() > end:
-                return q
+def land(g, like=None, other=None):
+    """The map as it is once it has been painted, which takes a busy machine a while."""
+    end = time.time() + 30
+    while True:
+        g.do("wait 0.3; shot map")
+        q = patch(f"{g.home}/shots/map.png", 100, 345, 330, 440)
+        # Bare paper is one tone; a whole row of it is still to be painted.
+        done = max(q.count(k) for k in range(10, 22)) < 230
+        if (done and (q == like if like else q != other)) or time.time() > end:
+            return q
 
+
+def seeds():
+    """The same words give the same land wherever they are typed, and the seed is in sight to type."""
     with Menu("seeda") as a, Menu("seedb") as b:
         for g in (a, b):
             g.press("New world")
@@ -605,27 +606,35 @@ def seeds():
         a.check(all(q[1] < 570 for q in a.words("Friends on my network")[:1]) and a.words("Friends on my network"), "who can play is in sight once unfolded")
         a.shot("unfolded")
         a.clear()
-        b.write("#seed", "old oak")
-        b.write("#name", "Oak")
-        b.press("Make it and play")
-        b.do("wait 1")
-        n = b.cmd("seed").split()[1]
-        b.do("tap escape; wait 0.2")
-        b.sees(f"Seed {n}")
-        b.shot("seed-pause")
-        b.clear()
-        b.press("Save and leave")
-        b.sees("Continue", 10)
-        b.press("Worlds")
-        b.sees(f"Seed {n}")
-        b.shot("seed-worlds")
-        b.clear()
-        b.press("New world with this seed")
-        b.sees("You start here")
-        b.sees(n)
-        b.check(land(b, like=one) == one, "a world begun with that number lies on the same land")
+
+
+def sown():
+    """A world's seed can be read while playing and on Worlds, and brings the same land again from there and from the command line."""
+    with Menu("sown") as g:
+        g.press("New world")
+        g.sees("You start here")
+        g.write("#seed", "old oak")
+        g.write("#name", "Oak")
+        one = land(g)
+        g.press("Make it and play")
+        g.do("wait 1")
+        n = g.cmd("seed").split()[1]
+        g.do("tap escape; wait 0.2")
+        g.sees(f"Seed {n}")
+        g.shot("seed-pause")
+        g.clear()
+        g.press("Save and leave")
+        g.sees("Continue", 10)
+        g.press("Worlds")
+        g.sees(f"Seed {n}")
+        g.shot("seed-worlds")
+        g.clear()
+        g.press("New world with this seed")
+        g.sees("You start here")
+        g.sees(n)
+        g.check(land(g, like=one) == one, "a world begun with that number lies on the same land")
         with Game("seedc", "--seed", "old oak") as c:
-            b.check(c.cmd("seed").strip() == f"ok {n}", "--seed takes the same words")
+            g.check(c.cmd("seed").strip() == f"ok {n}", "--seed takes the same words")
 
 
 def rounds():
@@ -1015,10 +1024,10 @@ for f in (press_last, words, at, row_press, play_row, do_ask, memory):
     setattr(Menu, f.__name__, f)
 Menu.w, Menu.h = 1280, 720
 
-PARTS = {"solo": solo, "friends": friends, "doors": doors, "rounds": rounds, "plugins": plugins, "gifts": gifts, "seeds": seeds, "keen": keen, "strangers": strangers, "wear": wear, "display": display, "looks": looks, "pictures": pictures, "pictures-light": lambda: pictures("light"), "sound": sound, "tunes": tunes, "comfort": comfort, "look": lambda: look("1280,720", "720"), "look4k": lambda: (setattr(Menu, "w", 3840), setattr(Menu, "h", 2160), look("3840,2160", "4k"))}
+PARTS = {"solo": solo, "friends": friends, "doors": doors, "rounds": rounds, "plugins": plugins, "gifts": gifts, "seeds": seeds, "sown": sown, "keen": keen, "strangers": strangers, "wear": wear, "display": display, "looks": looks, "pictures": pictures, "pictures-light": lambda: pictures("light"), "sound": sound, "tunes": tunes, "comfort": comfort, "look": lambda: look("1280,720", "720"), "look4k": lambda: (setattr(Menu, "w", 3840), setattr(Menu, "h", 2160), look("3840,2160", "4k"))}
 
 if __name__ == "__main__":
-    todo = sys.argv[1:] or ["solo", "friends", "doors", "rounds", "strangers", "plugins", "gifts", "seeds", "keen", "wear", "display", "looks", "pictures", "sound", "tunes", "comfort"]
+    todo = sys.argv[1:] or ["solo", "friends", "doors", "rounds", "strangers", "plugins", "gifts", "seeds", "sown", "keen", "wear", "display", "looks", "pictures", "sound", "tunes", "comfort"]
     if len(todo) > 1:
         runs = [(t, subprocess.Popen([sys.executable, __file__, t], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for t in todo]
         code = 0
