@@ -1,0 +1,305 @@
+/// Land out to the horizon. A tract is 64 by 64 cells of 4, 8, 16 or more blocks each, worked out
+/// straight from the chart without making a single chunk: how high the ground stands, what it is made
+/// of, how much of it lies under trees, and what liquid it would hold. game/horizon.blood lays tracts
+/// over each other from coarse to fine and draws them under everything that is known better.
+///
+/// Four words for each of the 65 by 65 corners:
+///     height in 256ths of a block, and in the upper half the height the next coarser tract has here
+///     the block on top, and the block its sides show
+///     leaves over it, how much of it they cover (8 bits), slope along x (8 bits)
+///     the liquid that would stand here, spare (8 bits), slope along z (8 bits)
+namespace core
+
+pub const TRACT: i32 = 64
+pub const TRACT_ROW: u64 = 65
+pub const TRACT_WORDS: u64 = 65 * 65 * 4
+/// Blocks to a cell of the finest tracts. Each level above doubles it.
+pub const TRACT_FINE: i32 = 4
+
+/// Crowns seen from above: blocks of ground one covers, how high it stands on average, and what it is
+/// mostly made of. A test measures them again.
+@derive(Copy) struct Crown { area: f32, up: f32, leaf: u32 }
+
+/// In the order of ALL_SPECIES.
+const CROWNS: [Crown; 16] = [
+    Crown { area: 35.0, up: 9.3, leaf: PETAL }, Crown { area: 78.0, up: 12.4, leaf: GOLDPETAL }, Crown { area: 56.0, up: 11.4, leaf: COILLEAF }, Crown { area: 214.0, up: 14.5, leaf: SHADELEAF },
+    Crown { area: 133.0, up: 12.5, leaf: WEEPLEAF }, Crown { area: 19.0, up: 8.6, leaf: CORALFROND }, Crown { area: 105.0, up: 18.9, leaf: CAP_FLESH }, Crown { area: 448.0, up: 24.9, leaf: HUSKLEAF },
+    Crown { area: 98.0, up: 9.9, leaf: CLAWLEAF }, Crown { area: 22.0, up: 3.3, leaf: SHARDSTEM }, Crown { area: 16.0, up: 6.1, leaf: REEDPLUME }, Crown { area: 131.0, up: 11.9, leaf: LAMPLEAF },
+    Crown { area: 50.0, up: 13.6, leaf: RINGLEAF }, Crown { area: 21.0, up: 10.3, leaf: CHARWOOD }, Crown { area: 53.0, up: 13.2, leaf: RIMENEEDLE }, Crown { area: 60.0, up: 10.4, leaf: GOURDLEAF },
+]
+
+/// Grows a few of one kind on nothing and looks down on them.
+fn crown_of(s: Species) -> Crown {
+    let area: f32 = 0.0
+    let up: f32 = 0.0
+    let ids: Map<u32, u32> = Map.new()
+    for k in 0..12i32 {
+        // Nine chunks, as one tree may stand in all of them.
+        for cz in -1..=1i32 { for cx in -1..=1i32 {
+            let c: Vec<u32> = Vec.filled<u32>(CELLS, AIR)
+            grow_one(mut c, s, 8 - cx * 16, 60, 8 - cz * 16, hash3(0x11, k, 0, 0))
+            for z in 0..16i32 { for x in 0..16i32 {
+                let y = CH - 1
+                while y >= 60 && c[cell_at(x, y, z)] == AIR { y -= 1 }
+                if y < 60 { continue }
+                area += 1.0
+                up += (y - 59).to_f32()
+                let b = c[cell_at(x, y, z)] & ID
+                let _ = ids.insert(b, (ids.lookup(b) ?? 0) + 1)
+            } }
+        } }
+    }
+    let best: u32 = 0
+    let leaf: u32 = AIR
+    for i in 0..ids.len() { if ids.values_view()[i] > best { best = ids.values_view()[i]; leaf = ids.keys_view()[i] } }
+    Crown { area: area / 12.0, up: up / (area + 0.001), leaf }
+}
+
+/// The woods of one biome, seen from above: how much of the ground they would cover where they stand thickest,
+/// as the exponent of how much stays bare.
+@derive(Copy) struct Canopy { thick: f32 = 0.0, up: f32 = 0.0, leaf: [u32; 3] = [AIR; 3], part: [f32; 3] = [0.0; 3] }
+
+fn canopy_of(b: u64) -> Canopy {
+    let k = BIOMES[b]
+    if k.trees == 0 { return Canopy {} }
+    let sum: f32 = 0.0
+    let up: f32 = 0.0
+    let o = Canopy {}
+    for i in 0..3u64 {
+        // As `generate` draws them: four in eight, three and one.
+        let q = CROWNS[ALL_SPECIES.find_index({ s => s == k.woods[i] }) ?? 0]
+        let a = q.area * k.woods[i].takes() * (if i == 0 { 0.5 } else if i == 1 { 0.375 } else { 0.125 })
+        sum += a
+        up += a * q.up
+        o.leaf[i] = q.leaf
+        o.part[i] = sum
+    }
+    for i in 0..3u64 { o.part[i] /= sum + 0.001 }
+    // A crown is roundish and hollow at its rim, so from afar it stands lower than it is.
+    o.up = up / (sum + 0.001) * 0.72
+    o.thick = sum * k.trees.to_f32() * 0.95 / 256.0
+    o
+}
+
+/// One corner as it is found: the top of its ground, and the woods on it.
+@derive(Copy) struct Corner { h: i32, b: u64, skin: u64, cover: f32 = 0.0, clump: f32 = 0.0, pool: bool = false }
+
+/// How much single crowns still stand out where cells are this wide. Beyond that a wood is an even roof.
+fn lumps(step: i32) -> f32 { if step <= 4 { 1.0 } else if step <= 8 { 0.8 } else if step <= 16 { 0.45 } else if step <= 32 { 0.2 } else { 0.0 } }
+
+/// The rock at one height of a bare face, as `Beds` has it.
+@inline fn bed(skin: u64, x: i32, y: i32, z: i32) -> u32 { BIOMES[skin].rock[(hash3(0x5a1, (y + ((x + z * 2) >> 5)) >> 1, 0, 0) & 3).to_u64()] }
+
+/// A tract with its corner at (x0, z0), a multiple of its width. `known` are blocks that differ from what the seed
+/// gives, packed by `far_change` and sorted.
+pub fn make_tract(seed: u32, x0: i32, z0: i32, step: i32, r: Registry, known: [u64]) -> Vec<u32> {
+    let changes: Vec<u64> = known.to_vec()
+    let row = TRACT + 3
+    let chart = Chart.new(seed, x0 - step, z0 - step, x0 + (TRACT + 1) * step, z0 + (TRACT + 1) * step)
+    let woods = [canopy_of(b) for b in 0..BIOME_COUNT]
+    let at: Vec<Corner> = Vec.with_capacity<Corner>((row * row).to_u64())
+    for j in 0..row { for i in 0..row {
+        let x = x0 + (i - 1) * step
+        let z = z0 + (j - 1) * step
+        let q = chart.column(x, z)
+        let s = Corner { h: q.h, b: q.b, skin: q.skin, pool: q.h > SEA && hollow(q) }
+        if woods[q.b].thick > 0.0 && q.h > SEA && q.h < 104 && !s.pool {
+            let w = woods_at(seed, x, z)
+            if w > 0.3 {
+                s.cover = 1.0 - (-woods[q.b].thick * w).exp()
+                // Bumps as wide as crowns are.
+                let blob = clampf(0.5 + noise2(seed ^ 0xc20, x.to_f32() / 6.3, z.to_f32() / 6.3) * 1.5, 0.0, 1.0)
+                s.clump = clampf((blob - (1.0 - s.cover)) * 4.0 + 0.5, 0.0, 1.0)
+            }
+        }
+        at.push(s)
+    } }
+    // What stands high enough to be seen from afar is raised as it is in its chunks, and its tops count as built.
+    let tops = if step <= 8 { ruin_tops(seed, x0, z0, step) } else { [] }
+    if tops.len() > 0 { tops.append_copy(changes); tops.sort(); changes = tops }
+    // What was built or dug, as so much more or less ground on the corner nearest to it.
+    let delta: Vec<f32> = []
+    let worn: Vec<u32> = []
+    if changes.len() > 0 { delta = Vec.filled<f32>(at.len(), 0.0); worn = Vec.filled<u32>(at.len(), AIR); weigh_changes(mut delta, mut worn, chart, x0, z0, step, TRACT, r, changes) }
+    let up = [ground_y(at[k], woods, lumps(step), if delta.len() > 0 { delta[k] } else { 0.0 }) for k in 0..at.len()]
+    // The same as the coarser tract finds it, over cells twice as wide: that is the shape this one takes on far away.
+    let less: Vec<f32> = []
+    let half = TRACT / 2 + 3
+    let heard = if step * 2 <= 8 { changes } else { known.to_vec() }
+    if heard.len() > 0 { less = Vec.filled<f32>((half * half).to_u64(), 0.0); let _c: Vec<u32> = Vec.filled<u32>(less.len(), AIR); weigh_changes(mut less, mut _c, chart, x0, z0, step * 2, TRACT / 2, r, heard) }
+    let far: Vec<f32> = Vec.filled<f32>(at.len(), 0.0)
+    for j in 0..=(TRACT / 2) { for i in 0..=(TRACT / 2) {
+        let k = ((j * 2 + 1) * row + i * 2 + 1).to_u64()
+        far[k] = ground_y(at[k], woods, lumps(step * 2), if less.len() > 0 { less[((j + 1) * half + i + 1).to_u64()] } else { 0.0 })
+    } }
+    let out: Vec<u32> = Vec.with_capacity<u32>(TRACT_WORDS)
+    for j in 1..=(TRACT + 1) { for i in 1..=(TRACT + 1) {
+        let k = (j * row + i).to_u64()
+        let line = row.to_u64()
+        let q = at[k]
+        // Where the coarser tract has no corner, its surface runs straight between those it has.
+        let (ox, oz) = ((i & 1) == 0, (j & 1) == 0)
+        let p = if ox && oz { (far[k - line - 1] + far[k + line + 1]) * 0.5 } else if ox { (far[k - 1] + far[k + 1]) * 0.5 } else if oz { (far[k - line] + far[k + line]) * 0.5 } else { far[k] }
+        // Only the ground itself says how steep it is; crowns are rough all over.
+        let low = at[k - 1].h
+        for n in [at[k + 1].h, at[k - line].h, at[k + line].h] { if n < low { low = n } }
+        let steep = (q.h - low).to_f32() / step.to_f32()
+        let x = x0 + (i - 1) * step
+        let z = z0 + (j - 1) * step
+        let y = BIOMES[q.skin]
+        let top = if q.h <= SEA + 1 { y.beach } else if q.pool { BIOMES[q.b].pool } else if steep > 1.5 { bed(q.skin, x, q.h, z) } else if q.h > 100 && y.at[0] < 0.7 { FROSTLOAM } else { y.top }
+        let side = if q.h <= SEA + 1 { y.beach } else if steep > 1.0 { bed(q.skin, x, q.h - 5, z) } else if steep > 0.6 { y.under } else { top }
+        if worn.len() > 0 && worn[k] != AIR { top = worn[k]; side = worn[k] }
+        let kind = unit(hash3(seed ^ 0xc21, x >> 3, 0, z >> 3))
+        let k3 = woods[q.b]
+        let leaf = if kind <= k3.part[0] { k3.leaf[0] } else if kind <= k3.part[1] { k3.leaf[1] } else { k3.leaf[2] }
+        let cover = mix(q.cover, q.clump, lumps(step))
+        out.push(fixed(up[k]) | (fixed(p) << 16))
+        out.push((top & ID) | ((side & ID) << 16))
+        out.push(leaf | ((cover * 255.0).to_u32() << 16) | (tilt_word(up[k + 1] - up[k - 1], step) << 24))
+        out.push(BIOMES[q.b].sea | (tilt_word(up[k + line] - up[k - line], step) << 24))
+    } }
+    out
+}
+
+/// The top of the ground with its woods. The bed of a lake stays below its liquid: what draws it knows where that stands.
+@inline fn ground_y(q: Corner, woods: Vec<Canopy>, clear: f32, more: f32) -> f32 { clampf((q.h + 1).to_f32() + (if q.cover > 0.0 { woods[q.b].up * mix(q.cover, q.clump, clear) } else { 0.0 }) + more, 0.0, 250.0) }
+@inline fn fixed(y: f32) -> u32 { (y * 256.0).to_u32() }
+/// A rise over two cells as sixteenths of a block a block, around 128.
+@inline fn tilt_word(d: f32, step: i32) -> u32 { (clampf(d * 8.0 / step.to_f32(), -127.0, 127.0) + 128.0).to_u32() }
+
+/// A block at (x, y, z) counted from a tract's corner, for `make_tract`. Sorts by column, then upward.
+pub fn far_change(x: i32, y: i32, z: i32, b: u32) -> u64 { ((z + 512).to_u64() << 48) | ((x + 512).to_u64() << 32) | (y.to_u64() << 24) | (b & ID).to_u64() }
+
+fn weigh_changes(mut delta: Vec<f32>, mut worn: Vec<u32>, chart: Chart, x0: i32, z0: i32, step: i32, side: i32, r: Registry, changes: [u64]) {
+    let most: Vec<f32> = Vec.filled<f32>(delta.len(), 0.0)
+    let k: u64 = 0
+    while k < changes.len() {
+        let end = k
+        while end < changes.len() && changes[end] >> 32 == changes[k] >> 32 { end += 1 }
+        let x = ((changes[k] >> 32) & 0xffff).to_i32() - 512
+        let z = (changes[k] >> 48).to_i32() - 512
+        let h = chart.column(x0 + x, z0 + z).h
+        // The highest block put there, or else how deep the ground was dug from its top.
+        let top = h
+        let b: u32 = AIR
+        let i = end
+        while i > k {
+            i -= 1
+            let y = ((changes[i] >> 24) & 255).to_i32()
+            let id = (changes[i] & 0xffff).to_u32()
+            let hard = r.blocks[id.to_u64()].shape is .Cube || r.blocks[id.to_u64()].dim
+            if hard && (y > h || b == AIR && y == top) { top = y; b = id; break }
+            if y == top && !hard { top -= 1; b = AIR }
+        }
+        k = end
+        let ci = (x + step / 2 + 64 * step) / step - 63
+        let cj = (z + step / 2 + 64 * step) / step - 63
+        if ci < 0 || cj < 0 || ci > side + 2 || cj > side + 2 { continue }
+        let n = (cj * (side + 3) + ci).to_u64()
+        // Half a cell full of it is enough to show at its whole height, or nothing slender would.
+        let d = (top - h).to_f32()
+        delta[n] += d * 2.0 / (step * step).to_f32()
+        if d.abs() >= most[n].abs() { most[n] = d; worn[n] = if b == AIR { BONESTONE } else { b } }
+    }
+    for n in 0..delta.len() {
+        if delta[n] == 0.0 { worn[n] = AIR; continue }
+        if delta[n].abs() > most[n].abs() { delta[n] = most[n] }
+        if delta[n].abs() < 0.5 { worn[n] = AIR }
+    }
+}
+
+/// Every change this world knows of within a tract, unsorted, as `far_change` packs them.
+pub fn World.changes_in(w: World, x0: i32, z0: i32, step: i32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if w.built.len() == 0 { return out }
+    // One corner more on every side, and what is nearer to that than to the next.
+    let (ax, az) = ((x0 - step * 2) >> 4, (z0 - step * 2) >> 4)
+    let (bx, bz) = ((x0 + (TRACT + 2) * step) >> 4, (z0 + (TRACT + 2) * step) >> 4)
+    for sz in (az >> 4)..=(bz >> 4) { for sx in (ax >> 4)..=(bx >> 4) {
+        let .Some(all) = w.built.get_view(chunk_key(sx, sz)) else { continue }
+        for i in 0..all.len() {
+            let (cx, cz) = key_chunk(all[i])
+            if cx < ax || cx > bx || cz < az || cz > bz { continue }
+            let .Some(m) = w.edits.get_view(all[i]) else { continue }
+            let cells = m.keys_view()
+            let put = m.values_view()
+            for k in 0..m.len() {
+                let c = cells[k].to_i32()
+                out.push(far_change(cx * 16 + (c & 15) - x0, c >> 8, cz * 16 + ((c >> 4) & 15) - z0, put[k]))
+            }
+        }
+    } }
+    out
+}
+
+/// Added to the width of a tract's cells: it is of the realm below, and it is that realm's roof and not its floor.
+pub const IN_DEN: i32 = 256
+pub const IS_ROOF: i32 = 512
+
+/// The realm below, floor or roof, in the same form. The two meet where there are walls.
+pub fn make_den_tract(seed: u32, x0: i32, z0: i32, step: i32, roof: bool) -> Vec<u32> {
+    let row = TRACT + 3
+    let up: Vec<f32> = Vec.with_capacity<f32>((row * row).to_u64())
+    let of: Vec<Organ> = Vec.with_capacity<Organ>((row * row).to_u64())
+    for j in 0..row { for i in 0..row {
+        let l = under_lie(seed, (x0 + (i - 1) * step - REALM_WIDTH).to_f32(), (z0 + (j - 1) * step).to_f32())
+        up.push(clampf(if roof { l.roof } else { l.floor + 1.0 }, 1.0, U_SHELL.to_f32()))
+        of.push(organ_of(l.a, l.b))
+    } }
+    let out: Vec<u32> = Vec.with_capacity<u32>(TRACT_WORDS)
+    for j in 1..=(TRACT + 1) { for i in 1..=(TRACT + 1) {
+        let k = (j * row + i).to_u64()
+        let line = row.to_u64()
+        let (ox, oz) = ((i & 1) == 0, (j & 1) == 0)
+        let p = if ox && oz { (up[k - line - 1] + up[k + line + 1]) * 0.5 } else if ox { (up[k - 1] + up[k + 1]) * 0.5 } else if oz { (up[k - line] + up[k + line]) * 0.5 } else { up[k] }
+        let (skin, _, over) = u_ground_of(of[k])
+        if roof { skin = over }
+        // The skin is a block thick: a low step shows nothing else, a wall is bare rock.
+        let steep = ((up[k + 1] - up[k - 1]).abs() + (up[k + line] - up[k - line]).abs()) / (2 * step).to_f32()
+        out.push(fixed(up[k]) | (fixed(p) << 16))
+        out.push((skin & ID) | (((if steep > 1.2 { HUSKROCK } else { skin }) & ID) << 16))
+        out.push(tilt_word(up[k + 1] - up[k - 1], step) << 24)
+        out.push(GALL | (tilt_word(up[k + line] - up[k - line], step) << 24))
+    } }
+    out
+}
+
+/// The plans that rise well over the woods.
+const LOOMING: [u32; 5] = [RIB_CATHEDRAL, WATCH_CHAIN, TITAN_FOSSIL, BROKEN_AQUEDUCT, MOORED_CHAIN]
+
+/// The highest block of every column of the great ruins in a tract, as `far_change` packs them.
+fn ruin_tops(seed: u32, x0: i32, z0: i32, step: i32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let wide: i32 = 64
+    let (ax, az, bx, bz) = (x0 - step * 3 / 2, z0 - step * 3 / 2, x0 + (TRACT + 1) * step + step / 2, z0 + (TRACT + 1) * step + step / 2)
+    for s in ruins_touching(seed, ax, az, bx, bz) {
+        if !LOOMING.any({ k => k == s.kind }) { continue }
+        let z = s.z - s.half
+        while z <= s.z + s.half {
+            let x = s.x - s.half
+            while x <= s.x + s.half {
+                if x <= bx && z <= bz && x + wide > ax && z + wide > az {
+                    let c = draw_ruins(Vec.filled<u32>((wide * wide * CH).to_u64(), AIR), seed, [s], x, z, wide)
+                    // From the top down, a layer at a time, as they lie in memory. Rubble and floors look like the
+                    // ground they lie on.
+                    let seen: Vec<bool> = Vec.filled<bool>((wide * wide).to_u64(), false)
+                    let y = CH - 1
+                    while y > s.y + 4 {
+                        let at = (y * wide * wide).to_u64()
+                        for k in 0..seen.len() {
+                            if c[at + k] == AIR || seen[k] { continue }
+                            seen[k] = true
+                            let (i, j) = (x + (k & 63).to_i32(), z + (k >> 6).to_i32())
+                            if i >= ax && i <= bx && j >= az && j <= bz { out.push(far_change(i - x0, y, j - z0, c[at + k])) }
+                        }
+                        y -= 1
+                    }
+                }
+                x += wide
+            }
+            z += wide
+        }
+    }
+    out
+}

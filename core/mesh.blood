@@ -101,7 +101,8 @@ const DIM: u8 = 128
 }
 
 pub struct Scratch {
-    b: Vec<u32>, sky: Vec<u8>, lamp: Vec<u8>, open: Vec<bool>, glow: Vec<u8>, dim: Vec<bool>, kind: Vec<u8>, worn: Vec<bool>
+    /// Bare ids, filled in only where `raw` is, which has the state bits as well.
+    b: Vec<u32>, raw: Vec<u32>, sky: Vec<u8>, lamp: Vec<u8>, open: Vec<bool>, glow: Vec<u8>, dim: Vec<bool>, kind: Vec<u8>, worn: Vec<bool>
     rows: Strips
     /// Kinds of block in this mesh, and for each id its place in `wear`.
     known: Vec<u32>
@@ -111,6 +112,12 @@ pub struct Scratch {
     /// 1 if the cell can be seen past, sky from bit 8, lamp from bit 16; all nought if it can't.
     glim: Vec<u32>
     nine: Nine
+    /// The last chunk worked out, and for each id which one last had it.
+    sheaf: Sheaf
+    met: Vec<u32>
+    turn: u32 = 0
+    /// How many layers the area has.
+    layers: i32 = 0
     /// Where the chunk being meshed starts, for pictures that repeat over several blocks.
     spot: [i32; 2] = [0, 0]
     /// For packing light. See lightvol.blood.
@@ -118,7 +125,7 @@ pub struct Scratch {
     /// Looks at every block instead of skipping buried ones, for tests.
     pub plain: bool = false
 }
-pub fn Scratch.new() -> Scratch { Scratch { b: [], sky: [], lamp: [], open: [], glow: [], dim: [], kind: [], worn: [], rows: Strips.new(), known: [], slot: [], wear: [], glim: [], nine: Nine { cells: [] }, cold: Cold.new() } }
+pub fn Scratch.new() -> Scratch { Scratch { b: [], raw: [], sky: [], lamp: [], open: [], glow: [], dim: [], kind: [], worn: [], rows: Strips.new(), known: [], slot: [], wear: [], glim: [], nine: Nine { cells: [] }, sheaf: Sheaf.new(), met: [], cold: Cold.new() } }
 
 fn Registry.paint_of(r: Registry, t: u32) -> Paint { if t.to_u64() < r.texs.len() { r.texs[t.to_u64()].paint } else { .Stone } }
 
@@ -198,19 +205,34 @@ pub fn build_mesh(w: World, r: Registry, cx: i32, cz: i32, mut s: Scratch) -> Me
 
 /// The same, from a copy. It reads nothing else, so it can run anywhere.
 pub fn mesh_nine(n: Nine, r: Registry, mut s: Scratch) -> Mesh {
-    let m = Mesh { solid: Vec.with_capacity<u32>(24000), liquid: [] }
-    if s.kind.len() == 0 { s.kind = Vec.zeroed_u8(IDS); s.glow = Vec.zeroed_u8(IDS); s.open = Vec.filled<bool>(IDS, false); s.dim = Vec.filled<bool>(IDS, false); s.slot = Vec.filled<u32>(IDS, 0) }
+    s.clear_area(r, n.tall, n.cx, n.cz)
+    let part = (n.tall * 256).to_u64()
+    let p = std.mem.replace(mut s.sheaf, Sheaf.new())
+    for k in 0..9u64 { if n.have[k] { 
+        // Of the outer ones only some rows are looked at.
+        let (z0, z1): (u64, u64) = if k < 3 { (3, 16) } else if k < 6 { (0, 16) } else { (0, 13) }
+        s.bind(n.cells.view_of()[k * part..(k + 1) * part], r, z0, z1, mut p)
+        s.lay(k, n.cells.view_of()[k * part..(k + 1) * part], p, r)
+    } else { s.lay_none(k) } }
+    s.sheaf = move p
+    s.mesh_area(r)
+}
+
+/// Makes the scratch ready for the nine chunks around one, `top` layers of each. Then `lay` or `lay_none` each of them.
+fn Scratch.clear_area(mut s: Scratch, r: Registry, top: i32, cx: i32, cz: i32) {
+    if s.kind.len() == 0 { s.kind = Vec.zeroed_u8(IDS); s.glow = Vec.zeroed_u8(IDS); s.open = Vec.filled<bool>(IDS, false); s.dim = Vec.filled<bool>(IDS, false); s.slot = Vec.filled<u32>(IDS, 0); s.met = Vec.filled<u32>(IDS, 0) }
     // Another mesh may be of another world, so nothing about a block is kept from the last one.
     for id in s.known { s.kind[id.to_u64()] = 0; s.open[id.to_u64()] = false; s.dim[id.to_u64()] = false; s.glow[id.to_u64()] = 0 }
     s.known.clear()
     s.wear.clear()
     let _ = s.learn(r, AIR)
-    s.spot = [n.cx * 16, n.cz * 16]
-    let top = n.tall
+    s.spot = [cx * 16, cz * 16]
+    s.layers = top
     let used = (SPAN * SPAN * top).to_u64()
     if s.b.len() < used {
         let full = (SPAN * SPAN * CH).to_u64()
         s.b = Vec.filled<u32>(full, AIR)
+        s.raw = Vec.filled<u32>((18 * 18 * CH).to_u64(), AIR)
         s.sky = Vec.with_capacity<u8>(full)
         s.lamp = Vec.with_capacity<u8>(full)
         s.glim = Vec.filled<u32>((18 * 18 * (CH + 2)).to_u64(), 0)
@@ -220,7 +242,20 @@ pub fn mesh_nine(n: Nine, r: Registry, mut s: Scratch) -> Mesh {
     s.lamp.clear()
     s.lamp.resize_u8(used, 0)
     s.rows.begin(top)
-    s.unpack(n, r)
+}
+
+/// A cell of the chunk or of the one around it with its state bits, from -1 to 16 along x and z.
+@inline
+fn Scratch.cell(s: Scratch, x: i32, y: i32, z: i32) -> u32 {
+    if y < 0 { return ROOTBED }
+    if y >= s.layers { return AIR }
+    s.raw[((x + 1) + (z + 1) * 18 + y * 324).to_u64()]
+}
+
+/// Meshes what was laid out.
+fn Scratch.mesh_area(mut s: Scratch, r: Registry) -> Mesh {
+    let m = Mesh { solid: Vec.with_capacity<u32>(24000), liquid: [] }
+    let top = s.layers
     s.rows.daylight(mut s.sky, top)
     s.rows.lamplight(mut s.lamp, top)
     lend_light(mut s, top)
@@ -251,11 +286,11 @@ pub fn mesh_nine(n: Nine, r: Registry, mut s: Scratch) -> Mesh {
                 let shape = s.wear[s.slot[id.to_u64()].to_u64()].shape
                 if shape is .Cube {
                     let faces = ((up >> k) & 1) | (((down >> k) & 1) << 1) | (((east >> k) & 1) << 2) | (((west >> k) & 1) << 3) | (((south >> k) & 1) << 4) | (((north >> k) & 1) << 5)
-                    cube(mut m, n, r, s, id, faces, x, y, z)
+                    cube(mut m, r, s, id, faces, x, y, z)
                     continue
                 }
                 if shape is .Air | .Rig || ((bare >> k) & 1 == 0 && !(shape is .Liquid)) { continue }
-                if shape is .Model { model_mesh(mut m, n, r, s, x, y, z) } else if shape is .Plant { if s.wear[s.slot[id.to_u64()].to_u64()].crop { crop_mesh(mut m.solid, n, r, s, id, x, y, z) } else { plant(mut m.solid, r, s, id, x, y, z) } } else { pour(mut m.liquid, n, r, s, id, x, y, z) }
+                if shape is .Model { model_mesh(mut m, r, s, x, y, z) } else if shape is .Plant { if s.wear[s.slot[id.to_u64()].to_u64()].crop { crop_mesh(mut m.solid, r, s, id, x, y, z) } else { plant(mut m.solid, r, s, id, x, y, z) } } else { pour(mut m.liquid, r, s, id, x, y, z) }
             }
         }
     }
@@ -268,62 +303,129 @@ pub fn mesh_nine(n: Nine, r: Registry, mut s: Scratch) -> Mesh {
     m
 }
 
-/// Lays the nine chunks out as one area of bare ids, and as rows.
-fn Scratch.unpack(mut s: Scratch, n: Nine, r: Registry) {
-    let part = (n.tall * 256).to_u64()
+/// The part of the area that chunk `k` of the nine covers along one side: where it begins there and in the chunk, and how long it is.
+const COVERS: [(u64, u64, u64); 3] = [(0, 3, 13), (13, 0, 16), (29, 0, 13)]
+
+/// What light and sight ask of a chunk, worked out once for all nine meshes it takes part in.
+struct Sheaf {
+    /// For each row of each layer, z first: 16 bits each of cells that aren't air, that can be seen past, that let light
+    /// through and that only borrow it, as in `Strips`.
+    rows: Vec<u64>
+    /// Cells that glow. `row` counts as `rows` does.
+    glow: Vec<Spring>
+    /// Every kind of block in it.
+    kinds: Vec<u32>
+}
+
+fn Sheaf.new() -> Sheaf { Sheaf { rows: [], glow: [], kinds: [] } }
+
+/// Works a chunk out as far as `layers`, rows `z0` until `z1` of each. The others stay empty.
+fn Scratch.bind(mut s: Scratch, cells: [u32], r: Registry, z0: u64, z1: u64, mut p: Sheaf) {
+    p.glow.clear()
+    p.kinds.clear()
+    p.rows.clear()
+    s.turn = s.turn.wrapping_add(1)
+    let turn = s.turn
     let bare = std.simd.u32x8.splat(ID)
-    for y in 0..n.tall.to_u64() {
-        for z in 0..42u64 {
-            // Rows run through three chunks: 13 cells of one, 16 of the next, 13 of the last.
-            let gz = z + 3
-            let row = y * 1764 + z * 42
-            let from = y * 256 + (gz & 15) * 16
-            let k = (gz >> 4) * 3
-            let j = (y + 1) * ACROSS + z + 1
-            let (some, past, open, dim): (u64, u64, u64, u64) = (0, 0, 0, 0)
-            for g in 0..3u64 {
-                let (at, a, len): (u64, u64, u64) = if g == 0 { (0, from + 3, 13) } else if g == 1 { (13, from, 16) } else { (29, from, 13) }
-                let run = ((1u64 << len.to_u32()) - 1) << at.to_u32()
-                if !n.have[k + g] {
-                    for i in 0..len { s.b[row + at + i] = AIR }
-                    past |= run
-                    open |= run
-                    continue
-                }
-                let c = (k + g) * part + a
-                let p = std.simd.u32x8.load_slice(n.cells, c) & bare
-                let q = std.simd.u32x8.load_slice(n.cells, c + len - 8) & bare
-                std.simd.u32x8.store_slice(p, mut s.b, row + at)
-                std.simd.u32x8.store_slice(q, mut s.b, row + at + len - 8)
-                let was = s.b[row + at]
-                let w = std.simd.u32x8.splat(was)
-                let v = s.kind[was.to_u64()]
-                if v == 0 { v = s.learn(r, was) }
-                if ((p ^ w) | (q ^ w)).reduce_max() == 0 {
-                    // Most rows are all one thing.
-                    if was != AIR { some |= run }
-                    if v & PAST != 0 { past |= run }
-                    if v & OPEN != 0 { open |= run }
-                    if v & DIM != 0 { dim |= run }
-                    if v & 60 != 0 { s.rows.springs[((v >> 2) & 15).to_u64()].push(Spring { row: j.to_u32(), bits: run }) }
-                    continue
-                }
-                for i in at..at + len {
-                    let id = s.b[row + i]
-                    if id != was { was = id; v = s.kind[id.to_u64()]; if v == 0 { v = s.learn(r, id) } }
-                    let e = i.to_u32()
-                    some |= (if id != AIR { 1u64 } else { 0 }) << e
-                    past |= ((v >> 6) & 1).to_u64() << e
-                    open |= (v & 1).to_u64() << e
-                    dim |= (v >> 7).to_u64() << e
-                    if v & 60 != 0 { s.rows.springs[((v >> 2) & 15).to_u64()].push(Spring { row: j.to_u32(), bits: 1u64 << e }) }
-                }
+    for y in 0..cells.len() / 256 {
+        for z in 0..16u64 {
+            if z < z0 || z >= z1 { p.rows.push(0); continue }
+            let c = (y * 16 + z) * 16
+            let a = std.simd.u32x8.load_slice(cells, c) & bare
+            let b = std.simd.u32x8.load_slice(cells, c + 8) & bare
+            let was = cells[c] & ID
+            let v = s.kind[was.to_u64()]
+            if v == 0 { v = s.learn(r, was) }
+            if s.met[was.to_u64()] != turn { s.met[was.to_u64()] = turn; p.kinds.push(was) }
+            let w = std.simd.u32x8.splat(was)
+            if ((a ^ w) | (b ^ w)).reduce_max() == 0 {
+                // Most rows are all one thing.
+                p.rows.push((if was != AIR { 0xffffu64 } else { 0 }) | (if v & PAST != 0 { 0xffff0000u64 } else { 0 }) | (if v & OPEN != 0 { 0xffff00000000u64 } else { 0 }) | (if v & DIM != 0 { 0xffff000000000000u64 } else { 0 }))
+                if v & 60 != 0 { p.glow.push(Spring { row: (y * 16 + z).to_u32(), id: was, bits: 0xffff }) }
+                continue
             }
-            s.rows.some[j] = some
-            s.rows.past[j] = past
-            s.rows.open[j] = open
-            s.rows.dim[j] = dim
+            let row: u64 = 0
+            for i in 0..16u64 {
+                let id = cells[c + i] & ID
+                if id != was {
+                    was = id
+                    v = s.kind[id.to_u64()]
+                    if v == 0 { v = s.learn(r, id) }
+                    if s.met[id.to_u64()] != turn { s.met[id.to_u64()] = turn; p.kinds.push(id) }
+                }
+                let e = i.to_u32()
+                let bits = (if id != AIR { 1u64 } else { 0 }) | (((v >> 6) & 1).to_u64() << 16) | ((v & 1).to_u64() << 32) | ((v >> 7).to_u64() << 48)
+                row |= bits << e
+                if v & 60 != 0 { p.glow.push(Spring { row: (y * 16 + z).to_u32(), id, bits: 1u64 << e }) }
+            }
+            p.rows.push(row)
         }
+    }
+}
+
+/// Lays a chunk out as its part of the area: its rows, and the cells in or right beside the chunk being meshed. Layers it lacks are air.
+fn Scratch.lay(mut s: Scratch, k: u64, cells: [u32], p: Sheaf, r: Registry) {
+    for id in p.kinds { if s.kind[id.to_u64()] == 0 { let _ = s.learn(r, id) } }
+    let (at, a, len) = COVERS[k % 3]
+    let (z0, g0, deep) = COVERS[k / 3]
+    let ones = (1u64 << len.to_u32()) - 1
+    let (to, off) = (at.to_u32(), a.to_u32())
+    let layers = s.layers.to_u64()
+    let have = if cells.len() / 256 < layers { cells.len() / 256 } else { layers }
+    for g in p.glow {
+        let y = (g.row >> 4).to_u64()
+        let z = (g.row & 15).to_u64()
+        let bits = ((g.bits >> off) & ones) << to
+        if y >= have || z < g0 || z >= g0 + deep || bits == 0 { continue }
+        s.rows.springs[((s.kind[g.id.to_u64()] >> 2) & 15).to_u64()].push(Spring { row: ((y + 1) * ACROSS + z0 + z - g0 + 1).to_u32(), id: g.id, bits })
+    }
+    for y in 0..have {
+        let j = (y + 1) * ACROSS + z0 + 1
+        let i = y * 16 + g0
+        for z in 0..deep {
+            let w = p.rows[i + z]
+            s.rows.some[j + z] |= (((w & 0xffff) >> off) & ones) << to
+            s.rows.past[j + z] |= ((((w >> 16) & 0xffff) >> off) & ones) << to
+            s.rows.open[j + z] |= ((((w >> 32) & 0xffff) >> off) & ones) << to
+            s.rows.dim[j + z] |= (((w >> 48) >> off) & ones) << to
+        }
+    }
+    let bare = std.simd.u32x8.splat(ID)
+    // Rows of the ring: all of the middle chunks, and the nearest one of the others.
+    let (n0, n1): (u64, u64) = if k / 3 == 0 { (15, 16) } else if k / 3 == 1 { (0, 16) } else { (0, 1) }
+    for y in 0..have { for z in n0..n1 {
+        let c = (y * 16 + z) * 16
+        let row = z0 + z - g0
+        let ring = y * 324 + (row - 12) * 18
+        let full = y * 1764 + row * 42
+        if k % 3 == 1 {
+            let u = std.simd.u32x8.load_slice(cells, c)
+            let v = std.simd.u32x8.load_slice(cells, c + 8)
+            std.simd.u32x8.store_slice(u, mut s.raw, ring + 1)
+            std.simd.u32x8.store_slice(v, mut s.raw, ring + 9)
+            std.simd.u32x8.store_slice(u & bare, mut s.b, full + 13)
+            std.simd.u32x8.store_slice(v & bare, mut s.b, full + 21)
+        } else {
+            let (i, from): (u64, u64) = if k % 3 == 0 { (0, 15) } else { (17, 0) }
+            s.raw[ring + i] = cells[c + from]
+            s.b[full + 12 + i] = cells[c + from] & ID
+        }
+    } }
+    for y in have..layers { s.lay_air(k, y) }
+}
+
+/// The same for a chunk that isn't there.
+fn Scratch.lay_none(mut s: Scratch, k: u64) { for y in 0..s.layers.to_u64() { s.lay_air(k, y) } }
+
+fn Scratch.lay_air(mut s: Scratch, k: u64, y: u64) {
+    let (at, _a, len) = COVERS[k % 3]
+    let (z0, _g, deep) = COVERS[k / 3]
+    let run = ((1u64 << len.to_u32()) - 1) << at.to_u32()
+    for z in z0..z0 + deep {
+        let j = (y + 1) * ACROSS + z + 1
+        s.rows.past[j] |= run
+        s.rows.open[j] |= run
+        if z >= 12 && z < 30 { for i in at..at + len { if i >= 12 && i < 30 { s.raw[y * 324 + (z - 12) * 18 + i - 12] = AIR; s.b[y * 1764 + z * 42 + i] = AIR } } }
     }
 }
 
@@ -360,15 +462,15 @@ const TWELFTH: [u32; 5] = [0, 12, 6, 4, 3]
 
 /// The faces of a cube that `faces` names. What it looks into is open, or it wouldn't be named.
 @overflow(wrap)
-fn cube(mut m: Mesh, n9: Nine, r: Registry, s: Scratch, id: u32, faces: u32, x: i32, y: i32, z: i32) {
+fn cube(mut m: Mesh, r: Registry, s: Scratch, id: u32, faces: u32, x: i32, y: i32, z: i32) {
     let w = s.wear[s.slot[id.to_u64()].to_u64()]
     let host: u32 = 0
     let turned = false
     if w.turns {
-        let nose = (n9.cell(x, y, z) >> STATE).to_u64() & 7
+        let nose = (s.cell(x, y, z) >> STATE).to_u64() & 7
         if nose < 6 { w = w.facing(r, id, nose); turned = true }
-        if nose == 7 && w.ore { host = n9.cell(x, y, z) >> STATE }
-    } else if w.ore { host = n9.cell(x, y, z) >> STATE }
+        if nose == 7 && w.ore { host = s.cell(x, y, z) >> STATE }
+    } else if w.ore { host = s.cell(x, y, z) >> STATE }
     // The rock an ore lies in: see HOSTS.
     if host > 0 && host < 15 { m.rocks |= 1u32 << host }
     let place = x.to_u32() | (y.to_u32() << 5) | (z.to_u32() << 13)
@@ -473,9 +575,9 @@ fn floating_leaf(mut out: Vec<u32>, s: Scratch, wears: u32, x: i32, y: i32, z: i
 
 /// A newer crop, by the state of its cell. What stands on another part of the plant moves with it, and
 /// what clings to a pole hardly moves at all.
-fn crop_mesh(mut out: Vec<u32>, n: Nine, r: Registry, s: Scratch, id: u32, x: i32, y: i32, z: i32) {
+fn crop_mesh(mut out: Vec<u32>, r: Registry, s: Scratch, id: u32, x: i32, y: i32, z: i32) {
     let q = r.breeds[r.blocks[id.to_u64()].crop.to_u64() - 1]
-    let at = sprout_of(n.cell(x, y, z))
+    let at = sprout_of(s.cell(x, y, z))
     let first = r.blocks[id.to_u64()].side
     leaves(mut out, s, first + q.picture(at), x, y, z, y, if q.way is .Climb && !at.wild { 0 } else if at.up > 0 { 3 } else { 2 })
     if q.way is .Pool && at.up == 0 && y > 0 { leaves(mut out, s, first + q.pictures() - 1 - (if q.pad { q.stages } else { 0 }), x, y - 1, z, y, 0) }

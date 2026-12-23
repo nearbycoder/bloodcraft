@@ -1,0 +1,143 @@
+namespace core
+
+test "crowns in the table are as wide and as high as the trees that grow" {
+    for i in 0..ALL_SPECIES.len() {
+        let c = crown_of(ALL_SPECIES[i])
+        assert (c.area - CROWNS[i].area).abs() < 1.0 && (c.up - CROWNS[i].up).abs() < 0.1 && c.leaf == CROWNS[i].leaf
+    }
+}
+
+test "a tract stands where the land stands, at every width" {
+    let r = Registry.standard()
+    for step in [4i32, 16, 64] {
+        let side = TRACT * step
+        let t = make_tract(77, -side, side, step, r, [])
+        assert t.len() == TRACT_WORDS
+        for j in 0..=(TRACT / 8) { for i in 0..=(TRACT / 8) {
+            let k = ((j * 8 * 65 + i * 8) * 4).to_u64()
+            let h = height_at(77, -side + i * 8 * step, side + j * 8 * step) + 1
+            let y = (t[k] & 0xffff).to_f32() / 256.0
+            // Woods stand on it; nothing lies below it.
+            assert y >= h.to_f32() - 0.01 && y <= h.to_f32() + 26.0
+            if (t[k + 2] >> 16) & 255 == 0 { assert (y - h.to_f32()).abs() < 0.01 }
+        } }
+    }
+}
+
+test "a tract meets the next one, and its coarse shape is that of the next coarser" {
+    let r = Registry.standard()
+    let a = make_tract(5, 0, 0, 8, r, [])
+    let b = make_tract(5, 512, 0, 8, r, [])
+    let c = make_tract(5, 0, 0, 16, r, [])
+    for j in 0..65u64 { for n in 0..4u64 { assert a[(j * 65 + 64) * 4 + n] == b[j * 65 * 4 + n] } }
+    for j in 0..33u64 { for i in 0..33u64 { assert a[(j * 2 * 65 + i * 2) * 4] >> 16 == c[(j * 65 + i) * 4] & 0xffff } }
+    // Between two corners of the coarser one, halfway.
+    for j in 0..33u64 { for i in 0..32u64 {
+        let mid = (a[(j * 2 * 65 + i * 2 + 1) * 4] >> 16).to_i32() * 2
+        assert (mid - (c[(j * 65 + i) * 4] & 0xffff).to_i32() - (c[(j * 65 + i + 1) * 4] & 0xffff).to_i32()).abs() <= 3
+    } }
+}
+
+test "a tower and a pit show from afar" {
+    let r = Registry.standard()
+    let plain = make_tract(9, 0, 0, 8, r, [])
+    let all: Vec<u64> = []
+    let (x, z) = (160i32, 80i32)
+    let h = height_at(9, x, z)
+    for dz in -4..4i32 { for dx in -4..4i32 { for y in (h + 1)..120 { all.push(far_change(x + dx, y, z + dz, BONEBRICK)) } } }
+    let q = height_at(9, x + 80, z)
+    for dz in -8..8i32 { for dx in -8..8i32 { for y in 5..100i32 { all.push(far_change(x + 80 + dx, y, z + dz, AIR)) } } }
+    all.sort()
+    let t = make_tract(9, 0, 0, 8, r, all)
+    let k = ((z / 8 * 65 + x / 8) * 4).to_u64()
+    assert (t[k] & 0xffff) >= 118 * 256 && t[k + 1] & 0xffff == BONEBRICK
+    let p = ((z / 8 * 65 + (x + 80) / 8) * 4).to_u64()
+    assert (t[p] & 0xffff).to_i32() < (q - 20) * 256 && (plain[p] & 0xffff).to_i32() >= q * 256
+}
+
+test "what the world knows was built is found from afar, once, and only there" {
+    let w = World.new(9)
+    for (x, y, z) in [(-300i32, 70i32, 40i32), (-300, 71, 40), (5, 60, 5), (260, 64, 1000), (3000, 64, 0)] { w.remember(x >> 4, z >> 4, cell_at(x & 15, y, z & 15).to_u32(), BONEBRICK) }
+    w.remember(0, 0, cell_at(5, 60, 5).to_u32(), AIR)
+    assert w.take_stirred().len() == 4
+    assert w.take_stirred().len() == 0
+    let near = w.changes_in(0, 0, 4)
+    assert near.len() == 1
+    assert near[0] == far_change(5, 60, 5, AIR)
+    let tower = [far_change(212, 70, 40, BONEBRICK), far_change(212, 71, 40, BONEBRICK)]
+    let left = w.changes_in(-512, 0, 4)
+    left.sort()
+    assert left == tower.to_vec()
+    // Twice as wide it also reaches what stands just beyond its edge, which its last corners show.
+    let wide = w.changes_in(-512, 0, 8)
+    assert wide.len() == 3
+    for q in tower { assert wide.contains(q) }
+    assert wide.contains(far_change(512 + 5, 60, 5, AIR))
+    assert w.changes_in(0, 0, 32).len() == 2
+    // Changing the same place again is heard of again.
+    w.remember(0, 0, cell_at(5, 61, 5).to_u32(), BONEBRICK)
+    assert w.take_stirred().len() == 1
+}
+
+test "floor and roof of the realm below are where its chunks have them" {
+    let (cx, cz) = ((REALM_WIDTH >> 4) + 20, -9i32)
+    let (x0, z0) = (REALM_WIDTH + 256, -256i32)
+    let floor = make_den_tract(31, x0, z0, 4, false)
+    let roof = make_den_tract(31, x0, z0, 4, true)
+    let (near, all): (u32, u32) = (0, 0)
+    for k in 0..6i32 { for m in 0..6i32 {
+        let c = generate_under(31, cx + k, cz + m)
+        let (x, z) = ((cx + k) * 16 + 8, (cz + m) * 16 + 8)
+        let at = (((z - z0) / 4).to_u64() * TRACT_ROW + ((x - x0) / 4).to_u64()) * 4
+        let (lo, hi) = ((floor[at] & 65535).to_i32() / 256, (roof[at] & 65535).to_i32() / 256)
+        if hi - lo < 24 { continue }
+        all += 1
+        // The middle is open, and there is rock a little beyond both.
+        let seen = [c[cell_at(8, y, 8)] & ID for y in [(lo + hi) / 2, if lo > 14 { lo - 12 } else { 1 }, if hi < 114 { hi + 12 } else { 125 }]]
+        if (seen[0] == AIR || seen[0] == GALL) && seen[1] != AIR && seen[1] != GALL && seen[2] != AIR { near += 1 }
+    } }
+    assert all > 8
+    assert near * 10 >= all * 8
+}
+
+test "a great ruin stands on the horizon as high as it does up close" {
+    let r = Registry.standard()
+    let found = find_ruin(2026, .Some(WATCH_CHAIN), 600, 600)
+    assert found.is_some()
+    let .Some(s) = found else { return }
+    let side = 256i32
+    let (x0, z0) = ((s.x >> 8) * side, (s.z >> 8) * side)
+    let t = make_tract(2026, x0, z0, 4, r, [])
+    // The tallest corner near its middle against the tallest block of the chunks there.
+    let far: i32 = 0
+    let near: i32 = 0
+    for z in (s.z - s.half)..=(s.z + s.half) { for x in (s.x - s.half)..=(s.x + s.half) {
+        if x < x0 || z < z0 || x >= x0 + side || z >= z0 + side || (x - x0) % 4 != 0 || (z - z0) % 4 != 0 { continue }
+        let y = (t[((((z - z0) / 4) * 65 + (x - x0) / 4) * 4).to_u64()] & 65535).to_i32() / 256 - ground_at(2026, x, z)
+        if y > far { far = y }
+    } }
+    for q in ruin_tops(2026, x0, z0, 4) { let y = ((q >> 24) & 255).to_i32() - ground_at(2026, x0 + ((q >> 32) & 0xffff).to_i32() - 512, z0 + (q >> 48).to_i32() - 512); if y > near { near = y } }
+    assert near > 12
+    assert far * 10 >= near * 6
+    assert far <= near + 24
+}
+
+test "with towers and ruins on it too, a tract takes on the very shape of the coarser one" {
+    let r = Registry.standard()
+    let found = find_ruin(2026, .Some(RIB_CATHEDRAL), 600, 600)
+    assert found.is_some()
+    let .Some(s) = found else { return }
+    for step in [4i32, 8, 16] {
+        let wide = step * 128
+        let (x0, z0) = (floor_to(s.x, wide), floor_to(s.z, wide))
+        // A tower of its own beside the ruin, on both of them.
+        let all: Vec<u64> = []
+        for dz in 0..9i32 { for dx in 0..9i32 { for y in 60..110i32 { let (x, z) = (s.x - x0 - s.half + dx, s.z - z0 + dz); all.push(far_change(x, y, z, BONEBRICK)) } } }
+        all.sort()
+        let a = make_tract(2026, x0, z0, step, r, all)
+        let c = make_tract(2026, x0, z0, step * 2, r, all)
+        for j in 0..=32i32 { for i in 0..=32i32 { assert a[((j * 2 * 65 + i * 2) * 4).to_u64()] >> 16 == c[((j * 65 + i) * 4).to_u64()] & 65535 } }
+    }
+}
+
+fn floor_to(v: i32, wide: i32) -> i32 { v - ((v % wide) + wide) % wide }

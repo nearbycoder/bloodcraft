@@ -22,6 +22,14 @@ static int64_t queued(void) {
   ssize_t k = pread(f, b, sizeof b - 1, 0); if (k <= 0) return 0; b[k] = 0; char *p = strchr(b, ' '); return p ? atoll(p) : 0;
 }
 static void start(void) { const char *e = getenv("BLOODCRAFT_SLOW"); most = e ? atoll(e) * 1000000 : 0; on = most > 0; stall = getenv("BLOODCRAFT_STALL"); first = at(CLOCK_MONOTONIC); }
+// How starting and opening worlds goes, for BLOODCRAFT_START=1: each moment with the milliseconds since the program began
+// and those this thread has worked. Off, a stamp is one test. `hs_stamping` is for C that says more than a name.
+static int64_t born; __attribute__((constructor)) static void birth(void) { born = at(CLOCK_MONOTONIC); }
+int hs_stamping(void) { static int told = -1; if (told < 0) told = getenv("BLOODCRAFT_START") != NULL; return told; }
+void hs_stamp(const uint8_t *s, size_t sn) {
+  if (!hs_stamping()) return;
+  dprintf(2, "start: %8.1f ms, worked %7.1f: %.*s\n", (at(CLOCK_MONOTONIC) - born) / 1e6, at(CLOCK_THREAD_CPUTIME_ID) / 1e6, (int)sn, (const char *)s);
+}
 // The part called `s` just ended.
 void hs_lap(const uint8_t *s, size_t sn) {
   if (on <= 0) return;

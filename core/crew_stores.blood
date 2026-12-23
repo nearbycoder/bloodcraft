@@ -1,0 +1,179 @@
+/// What the crew shares. The larder holds the blocks of chunks that are about to be meshed, so the main
+/// thread sends a list of nine marks for a mesh and copies nothing; the board holds what is waiting to
+/// be made, and whoever is free takes what is most wanted.
+namespace core
+
+/// What a chunk holds, under a mark that no other contents ever had.
+/// `rows` is what a mesh asks of it, once somebody has worked that out, and `key` for which blocks that holds.
+linear struct Loaf { stamp: u64, cells: std.sync.Shared<Vec<u32>>, rows: std.sync.Shared<Sheaf>, key: u64 }
+
+fn Loaf.of(stamp: u64, move cells: Vec<u32>) -> Loaf { Loaf { stamp, cells: std.sync.Shared.new(move cells), rows: std.sync.Shared.new(Sheaf.new()), key: 0 } }
+
+/// It keeps so many at most, fewer where fewer work. The oldest goes first: it is of land somebody left
+/// behind, and if not, whoever misses it says so and gets it again.
+pub linear struct Larder { list: Vec<Loaf>, keeps: u64 }
+
+/// A chore that waits. The smallest rank goes first.
+struct Waiting { rank: i32, chore: Chore }
+pub struct Board { list: Vec<Waiting> = [] }
+
+pub linear struct Stores { board: std.sync.Shared<std.sync.Mutex<Board>>, larder: std.sync.Shared<std.sync.Mutex<Larder>> }
+
+/// Made apart, for only such a handle may be given to a new worker.
+pub fn new_board() -> std.sync.Shared<std.sync.Mutex<Board>> { std.sync.Shared.new_mutex(Board {}) }
+pub fn new_larder(hands: u64) -> std.sync.Shared<std.sync.Mutex<Larder>> { std.sync.Shared.new_mutex(Larder { list: Vec.new_linear<Loaf>(), keeps: 128 + hands * 40 }) }
+
+pub fn Stores.of(board: std.sync.Shared<std.sync.Mutex<Board>>, larder: std.sync.Shared<std.sync.Mutex<Larder>>) -> Stores { Stores { board: board.share(), larder: larder.share() } }
+
+pub fn Stores.close(move s: Stores) {
+    let Stores { board, larder } = move s
+    release_stores(move board, move larder)
+}
+
+pub fn release_stores(move board: std.sync.Shared<std.sync.Mutex<Board>>, move larder: std.sync.Shared<std.sync.Mutex<Larder>>) {
+    std.sync.Shared.release_mutex(move board)
+    std.sync.Shared.release_mutex_with(move larder, { move l => l.empty() })
+}
+
+fn Larder.empty(move l: Larder) {
+    let Larder { list, keeps: _ } = move l
+    std.Vec.drain_with(move list, { move f => f.toss() })
+}
+
+fn Loaf.toss(move f: Loaf) {
+    let Loaf { stamp: _, cells, rows, key: _ } = move f
+    std.sync.Shared.release(move cells)
+    std.sync.Shared.release(move rows)
+}
+
+/// Puts a chunk's blocks where every worker finds them. `cells` may end above the highest block.
+fn Stores.stow(s: Stores, stamp: u64, move cells: Vec<u32>) {
+    let f = Loaf.of(stamp, move cells)
+    // What had to make room is let go of outside, so nobody waits for that.
+    let old = s.larder.with_mutex({ mut l => l.put(move f) })
+    std.Vec.drain_with(move old, { move f => f.toss() })
+}
+
+fn Larder.put(mut l: Larder, move f: Loaf) -> Vec<Loaf> {
+    let old = Vec.new_linear<Loaf>()
+    if l.list.len() >= l.keeps { l.hand_over(0, mut old) }
+    l.list.push_linear(move f)
+    old
+}
+
+fn Larder.hand_over(mut l: Larder, i: u64, mut to: Vec<Loaf>) {
+    let f = l.list.remove(i) catch { std.NotFound { .. } => return }
+    to.push_linear(move f)
+}
+
+/// Everything there is of these nine. They are shared, so reading them needs no lock.
+fn Larder.fetch(mut l: Larder, parts: [u64; 9]) -> Vec<Loaf> {
+    let out = Vec.new_linear<Loaf>()
+    for stamp in parts {
+        if stamp == 0 { continue }
+        let at = TABLE
+        for i in 0..l.list.len() { if l.list[i].stamp == stamp { at = i; break } }
+        if at == TABLE { continue }
+        out.push_linear(Loaf { stamp, cells: l.list[at].cells.share(), rows: l.list[at].rows.share(), key: l.list[at].key })
+    }
+    out
+}
+
+/// Keeps what was worked out about a chunk, and gives back what that replaces.
+fn Larder.add_rows(mut l: Larder, stamp: u64, key: u64, move rows: std.sync.Shared<Sheaf>) -> std.sync.Shared<Sheaf> {
+    let .Some(i) = l.list.find_index({ f => f.stamp == stamp }) else { return rows }
+    l.list[i].key = key
+    std.mem.replace(mut l.list[i].rows, move rows)
+}
+
+/// Meshes a chunk from the larder, or gives nothing when something it needs is no longer there.
+fn Stores.mesh(q: Stores, c: Chore, r: Registry, mut s: Scratch) -> Option<Mesh> {
+    let parts = c.parts
+    let have = q.larder.with_mutex({ mut l => l.fetch(parts) })
+    let need: u64 = 0
+    for p in parts { if p != 0 { need += 1 } }
+    let whole = have.len() == need
+    let key = ((c.shelf + 1) << 32) | c.lore.to_u64()
+    if whole {
+        s.clear_area(r, c.tall, c.cx, c.cz)
+        let n: u64 = 0
+        for k in 0..9u64 {
+            if parts[k] == 0 { s.lay_none(k); continue }
+            if have[n].key != key {
+                let p = Sheaf.new()
+                have[n].cells.with({ cells => s.bind(cells, r, 0, 16, mut p) })
+                let rows = std.sync.Shared.new(move p)
+                have[n].cells.with({ cells => rows.with({ p => s.lay(k, cells, p, r) }) })
+                // The other eight who need this chunk find it done.
+                let old = q.larder.with_mutex({ mut l => l.add_rows(parts[k], key, move rows) })
+                std.sync.Shared.release(move old)
+            } else { have[n].cells.with({ cells => have[n].rows.with({ p => s.lay(k, cells, p, r) }) }) }
+            n += 1
+        }
+    }
+    std.Vec.drain_with(move have, { move f => f.toss() })
+    if whole { .Some(s.mesh_area(r)) } else { .None }
+}
+
+/// Takes everything out: with nothing left to make it would only take up memory.
+fn Larder.bare(mut l: Larder) -> Vec<Loaf> { std.mem.replace(mut l.list, Vec.new_linear<Loaf>()) }
+
+/// Adds what a frame thought of to the larder and the board. A worker may have been stopped by the system
+/// just while holding a lock, and a frame can't wait for that: then what is left is tried in the next one.
+/// Answers how many chores went up.
+fn Stores.post(s: Stores, mut loaves: Vec<(u64, Vec<u32>)>, mut list: Vec<Waiting>) -> u64 {
+    while loaves.len() > 0 {
+        let (stamp, cells) = loaves.pop() ?? (0, [])
+        let f = Loaf.of(stamp, move cells)
+        let old = s.larder.with_mutex({ mut l => l.put(move f) })
+        std.Vec.drain_with(move old, { move f => f.toss() })
+    }
+    let n = list.len()
+    if n == 0 { return 0 }
+    if s.board.try_with_mutex({ mut b => b.list.append_move(std.mem.take(mut list)) }) is .Some(_) { n } else { 0 }
+}
+
+/// The chore most wanted now, if any is left.
+pub fn Stores.pick(s: Stores) -> Option<Chore> { s.board.with_mutex({ mut b => b.best() }) }
+
+fn Board.best(mut b: Board) -> Option<Chore> {
+    if b.list.len() == 0 { return .None }
+    let at: u64 = 0
+    for i in 1..b.list.len() { if b.list[i].rank < b.list[at].rank { at = i } }
+    let .Some(w) = (try b.list.swap_remove(at)).ok() else { return .None }
+    let Waiting { rank: _, chore } = move w
+    .Some(move chore)
+}
+
+/// Ranks what waits afresh for where the player is now. It takes away and answers what is of land
+/// farther off than `most`, or behind somebody who is gone before it could be shown.
+fn Board.sort_out(mut b: Board, era: u32, at: V3, h: Heading, beyond: Option<V3>, most: i32) -> Vec<Chore> {
+    let gone: Vec<Chore> = []
+    let i: u64 = 0
+    while i < b.list.len() {
+        let c = b.list[i].chore
+        if c.era != era || c.fixed { i += 1; continue }
+        let off = far(at, c.cx, c.cz)
+        if beyond is .Some(g) { let e = far(g, c.cx, c.cz); if e < off { off = e } }
+        if (off > most || h.left(c.cx, c.cz)) && c.work is .Ground | .Mesh {
+            if (try b.list.swap_remove(i)).ok() is .Some(w) { let Waiting { rank: _, chore } = move w; gone.push(move chore) }
+            continue
+        }
+        b.list[i].rank = c.rank(h, beyond)
+        i += 1
+    }
+    gone
+}
+
+/// The same for a chore. A tract counts in blocks, and comes after the land that can be walked on.
+fn Chore.rank(c: Chore, h: Heading, beyond: Option<V3>) -> i32 {
+    if c.work is .Tract { rank_at(h, beyond, c.cx >> 4, c.cz >> 4) + 400 } else { rank_at(h, beyond, c.cx, c.cz) }
+}
+
+/// How soon a chunk is wanted, less being sooner: how far off it is, squared, in chunks, and what lies
+/// ahead of somebody fast counts as near. What lies beyond a gate counts as a little farther than it is.
+fn rank_at(h: Heading, beyond: Option<V3>, cx: i32, cz: i32) -> i32 {
+    let d = h.cost(cx, cz).to_i32()
+    if beyond is .Some(b) { let e = far(b, cx, cz) + 9; if e < d { d = e } }
+    d
+}

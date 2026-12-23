@@ -1,0 +1,456 @@
+/// Land out to the horizon: which tracts (core/tract.blood) are wanted, which are drawn, and how.
+///
+/// Tracts form a tree: one of the finest covers 256 blocks, and four of any size make one of the next. Far
+/// off a coarse one will do; nearer, its four take its place. They grow into the coarse shape towards the
+/// distance where that takes over, so the two meet without a crack and nothing jumps. A coarse one stays
+/// until all four of its finer ones are there, so there is always land, and never sky under it.
+///
+/// Chunks drawn as blocks lie on top of all this. Under those it sinks out of the way.
+namespace game
+
+/// The coarsest cover 256 << 5 blocks.
+const LEVELS: i32 = 6
+/// Farthest one can see, in chunks.
+pub const HORIZON: i32 = 512
+/// Chunk homes in `Terrain`, across.
+const HOMES: u64 = 128
+/// How far one ever sees in the realm below, in blocks.
+const DEN_FAR: i32 = 1024
+/// Seconds in which a chunk takes the place of what lay there, and a fine tract that of a coarse one.
+const DAWN: f32 = 0.35
+
+@derive(Copy) struct Bough { key: u64 = 0, seen: u32 = 0, born: f32 = 0.0, ready: bool = false, stale: bool = false }
+/// A tract in view: where it begins, seen from the eye, how wide its cells are, and where it is kept.
+@derive(Copy) struct Laid { d: f32, x: f32, z: f32, step: i32, slot: i32, reach: f32, ease: f32, roof: bool }
+
+pub struct Horizon {
+    boughs: Vec<Bough> = []
+    /// Place of each tract, by `bough_key`, plus one.
+    home: Map<u64, u32> = Map.new()
+    free: Vec<u32> = []
+    asked: Map<u64, u8> = Map.new()
+    seed: u32 = 0
+    epoch: u32 = 0
+    frame: u32 = 0
+    clock: f32 = 0.0
+    laid: Vec<Laid> = []
+    /// Where the player was when they were laid out.
+    from: core.V3 = core.V3 {}
+    flat: Vec<f32> = []
+    /// Laying out the realm below, and its roof.
+    den: bool = false
+    roof: bool = false
+    /// How far each chunk home has faded in, and which are still at it.
+    cover: Vec<u8> = []
+    fading: Vec<u32> = []
+    /// Colors, by block. Sent when they change.
+    tones: Vec<u32> = []
+    fresh: bool = false
+    wanting: bool = false
+    /// When one was last made anew because of what was built there, and whether more are due.
+    mended: f32 = 0.0
+    mending: bool = false
+    /// Times the width of a tract at which its four finer ones take over. Fewer pixels to a cell where it is larger.
+    pub grain: f32 = 4.0
+    /// Off, for comparing.
+    pub on: bool = true
+    pub drawn: u32 = 0
+}
+
+pub fn Horizon.new() -> Horizon { Horizon {} }
+
+@inline fn bough_key(level: i32, x: i32, z: i32) -> u64 { (level.to_u64() << 56) | ((x + 0x800000).to_u64() << 28) | (z + 0x800000).to_u64() }
+
+/// Its number among those of the realm and side being laid out.
+fn Horizon.key(h: Horizon, level: i32, x: i32, z: i32) -> u64 { bough_key(level | (if h.den { 16 } else { 0 }) | (if h.roof { 8 } else { 0 }), x, z) }
+
+/// How many tracts a view this wide can need at once, with some to spare for those just left. A test counts.
+fn room_for(far: i32, grain: f32) -> u64 {
+    let n: f32 = 8.0
+    let r = far.to_f32()
+    for l in 0..=top_level(far, grain) {
+        let wide = (256i32 << l).to_f32()
+        // Four at a time are sent for, a little before they are needed.
+        let out = if wide * grain * 1.12 < r { wide * grain * 1.12 } else { r }
+        let across = out * 2.0 / wide + 3.4
+        n += across * across * 0.8
+    }
+    ((n / 4.0).to_u64() + 1) * 4
+}
+
+/// The coarsest in use. A few are enough to have land everywhere, so they are here in no time.
+fn top_level(far: i32, grain: f32) -> i32 { let l: i32 = 0; while l + 1 < LEVELS && ((256i32 << l).to_f32() * grain < far.to_f32() || (256i32 << l) < far) { l += 1 }; l }
+
+/// Lets go of everything, for another world.
+pub fn Horizon.clear(mut h: Horizon) {
+    h.home = Map.new()
+    h.asked = Map.new()
+    h.free.clear()
+    for i in 0..h.boughs.len() { h.boughs[i] = Bough {}; h.free.push((h.boughs.len() - 1 - i).to_u32()) }
+    h.laid.clear()
+}
+
+/// What blocks look like from far off: `worn` are the averages of pictures from packs, by picture, or 0.
+pub fn Horizon.dress(mut h: Horizon, r: core.Registry, worn: Vec<u32>) {
+    h.tones = Vec.filled<u32>(core.TRACT_WORDS, 0)
+    for i in 0..r.blocks.len() {
+        if i * 4 + 3 >= h.tones.len() { break }
+        let b = r.blocks[i]
+        let top = far_tone(r, b.top, worn)
+        let side = far_tone(r, b.side, worn)
+        h.tones[i * 4] = top | (if r.texs[b.top.to_u64()].paint is .Clear { 1u32 << 24 } else { 0 })
+        h.tones[i * 4 + 1] = side | (b.glow.to_u32() << 24)
+    }
+    h.fresh = true
+}
+
+fn far_tone(r: core.Registry, pic: u32, worn: Vec<u32>) -> u32 {
+    let k = pic.to_u64()
+    if k < worn.len() && worn[k] != 0 { return worn[k] & 0xffffff }
+    let t = r.texs[k]
+    // How much light a finished picture gives back on average, of its first tone and its second. Measured over all
+    // that `--sheets` paints, so far land has the colour near land has.
+    let (x, y): (f32, f32) = match t.paint {
+        .Leaf => (0.33, 0.13), .Moss | .MossSide | .Stone | .Rings | .Tile => (0.61, 0.19), .Soil => (0.69, 0.52), .Bark => (0.44, 0.49),
+        .Sand | .Snow | .Marble => (0.86, 0.14), .Liquid | .Clear | .Glass | .Stain => (0.91, 0.06), .Mud => (0.70, 0.12), .Slate | .Ore | .Vein | .Weave | .Cobble | .Scales => (0.52, 0.15),
+        .Metal | .Ashlar | .Bone | .Vent | .Thatch => (0.76, 0.12), .Glow => (0.48, 0.26), .Coral => (0.38, 0.33), _ => (0.60, 0.18),
+    }
+    let o: u32 = 0
+    for i in 0..3u32 {
+        let (p, q) = (channel(t.base, i) / 255.0, channel(t.accent, i) / 255.0)
+        let l = p * p * x + q * q * y
+        o = (o << 8) | (core.clampf(l.sqrt(), 0.0, 1.0) * 255.0).to_u32()
+    }
+    o
+}
+
+/// Follows the eye: sends for tracts that are wanted, and works out which to draw. `far` in blocks. Without a crew
+/// it makes up to `alone` of them right here.
+pub fn Gpu.roam(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: core.Server, most_far: i32, alone: u32, clock: f32) needs { Gl } {
+    if !c.joined || !u.vast.on { return }
+    let eye = c.g.p.body.p
+    // Below there is a floor and a roof, and the haze closes in long before a thousand blocks.
+    let den = core.realm_of(eye.x.floor().to_i32()) == 1
+    let far = if den && most_far > DEN_FAR { DEN_FAR } else { most_far }
+    let room = room_for(far, u.vast.grain) * (if den { 2 } else { 1 })
+    if room != u.vast.boughs.len() {
+        u.vast.boughs = Vec.filled<Bough>(room, Bough {})
+        u.vast.clear()
+        Gl.horizon_room(room.to_i32() + 1)
+        u.vast.fresh = true
+        u.vast.cover = Vec.filled<u8>(HOMES * HOMES, 0)
+        Gl.horizon_cover(u.vast.cover)
+    }
+    if u.vast.seed != c.g.w.seed || u.vast.epoch != c.g.w.epoch { u.vast.seed = c.g.w.seed; u.vast.epoch = c.g.w.epoch; u.vast.clear() }
+    if u.vast.tones.len() == 0 { u.vast.dress(c.g.r, []) }
+    if u.vast.fresh { u.vast.fresh = false; Gl.horizon_put(room.to_i32(), u.vast.tones) }
+    let dt = core.clampf(clock - u.vast.clock, 0.0, 0.1)
+    u.vast.clock = clock
+    u.vast.frame += 1
+    u.sink(dt)
+    let made = std.mem.take(mut d.tracts)
+    for m in move made { u.vast.keep(m.cx, m.cz, m.step, m.tract) }
+    let wants: Vec<u64> = []
+    u.vast.laid.clear()
+    u.vast.den = den
+    u.vast.roof = false
+    u.vast.walk(eye, far, mut wants)
+    if den { u.vast.roof = true; u.vast.walk(eye, far, mut wants) }
+    u.vast.wanting = wants.len() > 0
+    // The coarsest first: they are all it takes to have land everywhere.
+    wants.sort_by({ a, b => if (a >> 56) & 7 > (b >> 56) & 7 { .Less } else if (a >> 56) & 7 < (b >> 56) & 7 { .Greater } else { .Equal } })
+    let most = if d.hands > 0 { d.hands * 8 } else { alone.to_u64() }
+    for k in wants {
+        if u.vast.asked.len() >= most { break }
+        if u.vast.asked.contains(k) { continue }
+        // A town takes a moment to list, so nothing else is listed in the same frame.
+        if u.send_tract(c, mut d, w, s, k) > 20000 { break }
+    }
+    // Where something was built since, one is made anew now and then.
+    u.vast.mending = false
+    for q in u.vast.laid {
+        let b = u.vast.boughs[q.slot.to_u64()]
+        if !b.stale || u.vast.asked.contains(b.key) { continue }
+        u.vast.mending = true
+        if d.hands > 0 && (clock - u.vast.mended).abs() < 0.5 || alone == 0 || u.vast.asked.len() >= most { break }
+        u.vast.mended = clock
+        u.vast.boughs[q.slot.to_u64()].stale = false
+        let _ = u.send_tract(c, mut d, w, s, b.key)
+        if d.hands > 0 { break }
+    }
+}
+
+/// Has one tract made. Says how many changes had to be listed for it.
+fn Gpu.send_tract(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: core.Server, k: u64) -> u64 needs { Gl } {
+    let level = (k >> 56 & 7).to_i32()
+    let step = core.TRACT_FINE << level
+    let how = step + (if k >> 60 & 1 == 1 { core.IN_DEN } else { 0 }) + (if k >> 59 & 1 == 1 { core.IS_ROOF } else { 0 })
+    let x = (((k >> 28) & 0xfffffff).to_i32() - 0x800000) * step * core.TRACT
+    let z = ((k & 0xfffffff).to_i32() - 0x800000) * step * core.TRACT
+    u.vast.asked.insert(k, 1)
+    if d.hands > 0 { return d.send_tract(w, c, s, x, z, how, level > 1) }
+    let m = core.do_chore(c.tract_chore(s, x, z, how), c.g.r, mut u.scratch)
+    u.vast.keep(x, z, how, m.tract)
+    0
+}
+
+/// Whether all that is wanted is here.
+pub fn Horizon.full(h: Horizon) -> bool { !h.on || !h.wanting && !h.mending }
+
+/// Finds room for a tract that has come and sends it to the GPU.
+fn Horizon.keep(mut h: Horizon, x: i32, z: i32, step: i32, t: Vec<u32>) needs { Gl } {
+    let level: i32 = 0
+    while (core.TRACT_FINE << level) < (step & 255) { level += 1 }
+    // Corners are multiples of the width, so shifting is dividing, below zero too.
+    let key = bough_key(level | (step >> 4 & 16) | (step >> 6 & 8), x >> (8 + level), z >> (8 + level))
+    let again = h.asked.remove(key) == .Some(2)
+    if t.len() == 0 { return }
+    if h.home.lookup(key) is .Some(n) { h.boughs[(n - 1).to_u64()].stale = again; Gl.horizon_put((n - 1).to_i32(), t); return }
+    let i: Option<u32> = if h.free.len() > 0 { .Some(h.free.pop() ?? 0) } else { .None }
+    if i is .None {
+        // Whichever was wanted longest ago makes room.
+        let old: u64 = 0
+        for k in 0..h.boughs.len() { if h.boughs[k].seen < h.boughs[old].seen { old = k } }
+        if h.boughs[old].seen + 1 >= h.frame { return }
+        let _ = h.home.remove(h.boughs[old].key)
+        i = .Some(old.to_u32())
+    }
+    let .Some(at) = i else { return }
+    h.boughs[at.to_u64()] = Bough { key, seen: h.frame, born: -1.0, ready: true, stale: again }
+    let _ = h.home.insert(key, at + 1)
+    Gl.horizon_put(at.to_i32(), t)
+}
+
+/// Whether a tract is here. Being asked about is being wanted.
+fn Horizon.has(mut h: Horizon, key: u64) -> bool {
+    let .Some(i) = h.home.lookup(key) else { return false }
+    h.boughs[(i - 1).to_u64()].seen = h.frame
+    true
+}
+
+/// How far a point is from a square, along the ground.
+@inline fn off(x: f32, z: f32, x0: f32, z0: f32, wide: f32) -> f32 {
+    let dx = if x < x0 { x0 - x } else if x > x0 + wide { x - x0 - wide } else { 0.0 }
+    let dz = if z < z0 { z0 - z } else if z > z0 + wide { z - z0 - wide } else { 0.0 }
+    (dx * dx + dz * dz).sqrt()
+}
+
+/// Notes where something was built or dug, by squares of 16 x 16 chunks. See `World.stirred`.
+pub fn Horizon.stir(mut h: Horizon, squares: Vec<u64>) {
+    for q in squares {
+        let (x, z) = core.key_chunk(q)
+        if core.realm_of(x * 256) != 0 { continue }
+        for l in 0..LEVELS {
+            let key = bough_key(l, x >> l, z >> l)
+            if h.asked.contains(key) { h.asked.insert(key, 2) }
+            if h.home.lookup(key) is .Some(n) { h.boughs[(n - 1).to_u64()].stale = true }
+        }
+    }
+}
+
+fn Horizon.walk(mut h: Horizon, eye: core.V3, far: i32, mut wants: Vec<u64>) {
+    h.from = eye
+    let level = top_level(far, h.grain)
+    let wide = 256i32 << level
+    let ex = eye.x.floor().to_i32()
+    let ez = eye.z.floor().to_i32()
+    for z in ((ez - far) >> (8 + level))..=((ez + far) >> (8 + level)) { for x in ((ex - far) >> (8 + level))..=((ex + far) >> (8 + level)) {
+        if off(eye.x, eye.z, (x * wide).to_f32(), (z * wide).to_f32(), wide.to_f32()) > far.to_f32() { continue }
+        if h.has(h.key(level, x, z)) { h.visit(level, x, z, eye, far, mut wants, true) } else { wants.push(h.key(level, x, z)) }
+    } }
+}
+
+/// One tract that is here: drawn itself, or left to its four finer ones.
+fn Horizon.visit(mut h: Horizon, level: i32, x: i32, z: i32, eye: core.V3, far: i32, mut wants: Vec<u64>, fresh: bool) {
+    let wide = 256i32 << level
+    let d = off(eye.x, eye.z, (x * wide).to_f32(), (z * wide).to_f32(), wide.to_f32())
+    let reach = (wide / 2).to_f32() * h.grain
+    if level > 0 && d < reach * 1.12 {
+        let all = true
+        for k in 0..4i32 {
+            let q = h.key(level - 1, x * 2 + (k & 1), z * 2 + (k >> 1))
+            if !h.has(q) { wants.push(q); all = false }
+        }
+        if all && d < reach { for k in 0..4i32 { h.visit(level - 1, x * 2 + (k & 1), z * 2 + (k >> 1), eye, far, mut wants, false) }; return }
+    }
+    if d > far.to_f32() { return }
+    let .Some(i) = h.home.lookup(h.key(level, x, z)) else { return }
+    let at = (i - 1).to_u64()
+    // What takes a coarser one's place begins in its shape. The coarsest have nothing to begin from.
+    if h.boughs[at].born < 0.0 { h.boughs[at].born = if fresh { h.clock - 9.0 } else { h.clock } }
+    let ease = 1.0 - core.clampf((h.clock - h.boughs[at].born) / DAWN, 0.0, 1.0)
+    h.laid.push(Laid { d, x: (x * wide).to_f32() - eye.x, z: (z * wide).to_f32() - eye.z, step: core.TRACT_FINE << level, slot: at.to_i32(), reach: wide.to_f32() * h.grain, ease, roof: h.roof })
+}
+
+/// Notes which chunks are drawn as blocks now, and lets them fade in.
+fn Gpu.sink(mut u: Gpu, dt: f32) needs { Gl } {
+    if u.land.shifted.len() == 0 && u.vast.fading.len() == 0 { return }
+    for k in u.land.shifted {
+        let at = k.to_u64()
+        // Gone means gone: there must be land there now.
+        if u.land.grid[at] == 0 { u.vast.cover[at] = 0 } else if u.vast.cover[at] == 0 { u.vast.cover[at] = 1; u.vast.fading.push(k) }
+    }
+    u.land.shifted.clear()
+    let more = core.clampf(dt / DAWN * 255.0, 1.0, 255.0).to_u32()
+    let left: Vec<u32> = []
+    for k in u.vast.fading {
+        let c = u.vast.cover[k.to_u64()].to_u32()
+        if c == 0 { continue }
+        if c + more >= 255 { u.vast.cover[k.to_u64()] = 255 } else { u.vast.cover[k.to_u64()] = (c + more).to_u8(); left.push(k) }
+    }
+    u.vast.fading = move left
+    Gl.horizon_cover(u.vast.cover)
+}
+
+/// Whether every chunk a tract touches, and those around it, are drawn as blocks: then none of it shows.
+fn Horizon.hidden(h: Horizon, t: Terrain, x0: i32, z0: i32, wide: i32) -> bool {
+    let x = x0 >> 4
+    let z = z0 >> 4
+    let n = wide >> 4
+    if (x - t.px).abs() > 60 || (z - t.pz).abs() > 60 || (x + n - t.px).abs() > 60 || (z + n - t.pz).abs() > 60 { return false }
+    for j in (z - 1)..=(z + n) { for i in (x - 1)..=(x + n) { if h.cover[spot(i, j)] != 255 { return false } } }
+    true
+}
+
+/// Draws what `roam` laid out, as far as it is in view, nearest first. After the land made of blocks, so that hides it.
+fn Gpu.horizon(mut u: Gpu, eye: core.V3, cam: [f32; 16]) needs { Gl } {
+    u.vast.drawn = 0
+    if !u.vast.on || u.vast.laid.len() == 0 { return }
+    // The eye may stand elsewhere than the player the tracts were laid out around.
+    u.vast.flat.clear()
+    u.vast.laid.sort_by_key({ q => q.d.to_i32() })
+    let base = core.v3(u.vast.from.x - eye.x, 0.0, u.vast.from.z - eye.z)
+    for q in u.vast.laid {
+        let wide = q.step * core.TRACT
+        let x = q.x + base.x
+        let z = q.z + base.z
+        if !boxed(cam, x, -eye.y - 30.0, z, x + wide.to_f32(), 150.0 - eye.y, z + wide.to_f32()) { continue }
+        if u.vast.hidden(u.land, (q.x + u.vast.from.x).round().to_i32(), (q.z + u.vast.from.z).round().to_i32(), wide) { continue }
+        for v in [x, z, q.step.to_f32(), (if q.roof { -1.0 - q.slot.to_f32() } else { 1.0 + q.slot.to_f32() }), q.reach, q.ease, base.x, base.z] { u.vast.flat.push(v) }
+        u.vast.drawn += 1
+    }
+    if u.vast.drawn == 0 { return }
+    Gl.use_program(u.lab.vast)
+    Gl.mat("vp", cam)
+    Gl.vec("mid", u.land.px.to_f32(), u.land.pz.to_f32(), u.vast.boughs.len().to_f32(), 0.0)
+    Gl.horizon_draw(u.vast.flat)
+}
+
+/// Whether any of a box, measured from the eye, may be in view.
+fn boxed(m: [f32; 16], x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) -> bool {
+    for i in 0..5u64 {
+        let s: f32 = if i == 4 { 0.0 } else if i & 1 == 0 { 1.0 } else { -1.0 }
+        let r = i / 2 % 2
+        let a = m[3] + m[r] * s
+        let b = m[7] + m[4 + r] * s
+        let c = m[11] + m[8 + r] * s
+        let d = m[15] + m[12 + r] * s
+        if a * (if a > 0.0 { x1 } else { x0 }) + b * (if b > 0.0 { y1 } else { y0 }) + c * (if c > 0.0 { z1 } else { z0 }) + d < 0.0 { return false }
+    }
+    true
+}
+
+const VAST_VS: str = """
+    #define SEA_AT (den.w > 0.5 ? den_sea.w + 0.875 : SEA_TOP)
+    layout(location=0) in vec4 a; layout(location=1) in vec4 b;
+    // a: the corner from the eye (x, z), blocks to a cell, place. b: where the coarser shape takes over, how much of it at least, from the eye to the player.
+    uniform mat4 vp; uniform vec4 mid; uniform highp usampler2DArray tracts; uniform sampler2D covered;
+    out vec3 from; out float ground; out vec2 rise; out vec3 top_c; out vec3 side_c; out vec4 sea_c; out vec2 glows;
+    uvec4 tone(uint id) { int i = min(int(id), 4224); return texelFetch(tracts, ivec3(ivec2(i % 65, i / 65) + ivec2(int(mid.z) & 1, (int(mid.z) >> 1) & 1) * 65, int(mid.z) >> 2), 0); }
+    vec3 rgb(uint c) { vec3 v = vec3(float((c >> 16) & 255u), float((c >> 8) & 255u), float(c & 255u)) / 255.0; return v * v; }
+    float cover(vec2 w) { ivec2 c = ivec2(floor(w / 16.0)); ivec2 d = abs(c - ivec2(mid.xy)); return max(d.x, d.y) > 61 ? 0.0 : texelFetch(covered, c & 127, 0).r; }
+    void main() {
+        int v = CORNER; bool hem = v >= 4225; ivec2 c = ivec2(v % 65, v / 65);
+        if (hem) { int k = v - 4225, n = k % 65, s = k / 65; c = s == 0 ? ivec2(n, 0) : s == 1 ? ivec2(n, 64) : s == 2 ? ivec2(0, n) : ivec2(64, n); }
+        bool roof = a.w < 0.0; float way = roof ? -1.0 : 1.0; int slot = int(abs(a.w)) - 1; uvec4 q = texelFetch(tracts, ivec3(c + ivec2(slot & 1, (slot >> 1) & 1) * 65, slot >> 2), 0);
+        vec2 p = a.xy + vec2(c) * a.z, w = p + eye.xz;
+        float m = max(clamp((length(p - b.zw) / b.x - 0.74) / 0.22, 0.0, 1.0), b.y);
+        ground = mix(float(q.x & 65535u), float(q.x >> 16), m) / 256.0; float y = roof ? ground : max(ground, SEA_AT);
+        // Under chunks made of blocks it dips, and well inside them it is out of the way altogether.
+        float c1 = min(min(cover(w + vec2(-1, -1)), cover(w + vec2(1, -1))), min(cover(w + vec2(-1, 1)), cover(w + vec2(1, 1))));
+        if (c1 > 0.0) {
+            y -= way * c1 * (6.0 + a.z);
+            float c2 = min(min(cover(w + vec2(-15, -15)), cover(w + vec2(15, -15))), min(cover(w + vec2(-15, 15)), cover(w + vec2(15, 15))));
+            if (min(c1, c2) > 0.99) y -= way * 400.0;
+        }
+        // Where nothing sharp has arrived yet, coarse land is still never a wall before one's face.
+        float room = 2.5 - max(length(p) - 14.0, 0.0) * 0.7; y = roof ? max(y, eye.y + room) : min(y, eye.y - room);
+        if (hem) y -= way * (6.0 + a.z * 1.5);
+        from = vec3(p.x, y - eye.y, p.y); gl_Position = vp * vec4(from, 1.0);
+        rise = (vec2(float(q.z >> 24), float(q.w >> 24)) - 128.0) / 16.0 * way;
+        uvec4 t = tone(q.y & 65535u), s = tone(q.y >> 16), l = tone(q.z & 65535u), k = tone(q.w & 65535u); float leaf = float((q.z >> 16) & 255u) / 255.0;
+        top_c = mix(rgb(t.x), rgb(l.x), leaf); side_c = mix(rgb(s.y), rgb(l.y), leaf); sea_c = vec4(rgb(k.x), float((k.x >> 24) & 1u)); glows = vec2(float(t.y >> 24) / 15.0, roof ? -1.0 : leaf);
+    }
+    """
+
+const VAST_FS: str = """
+    #define SEA_AT (den.w > 0.5 ? den_sea.w + 0.875 : SEA_TOP)
+    in vec3 from; in float ground; in vec2 rise; in vec3 top_c; in vec3 side_c; in vec4 sea_c; in vec2 glows; out vec4 o;
+    vec3 lit_by(vec3 n, float shade) {
+        if (den.w > 0.5) return den_fill.rgb * (0.62 + 0.20 * n.y + 0.10 * n.x + 0.06 * n.z) * 0.86 + den_sea.rgb * (0.5 - 0.5 * n.y) * exp(-max(from.y + eye.y - den_sea.w, 0.0) / 26.0) + den_lamp.rgb * 0.012;
+        return ambient(n) + vec3(0.9, 1.0, 1.4) * clock.w + vec3(0.0050, 0.0042, 0.0062) + key.rgb * max(dot(n, sun.xyz), 0.0) * shade;
+    }
+    vec2 ripple(vec2 p) {
+        float t = clock.x; vec2 a = textureLod(noise, p * 0.041 + vec2(t * 0.0060, t * 0.0041), 0.0).rb, b = textureLod(noise, p.yx * 0.093 - vec2(t * 0.0083, -t * 0.0067), 0.0).br;
+        return ((a - 0.5) * 0.13 + (b - 0.5) * 0.11) * 0.35;
+    }
+    void main() {
+        vec3 world = from + eye.xyz, v = normalize(-from); bool roof = glows.y < -0.5; float way = roof ? -1.0 : 1.0; openness = 1.0; soft_share = 0.0;
+        float sunny = sun.y > 0.0 || key.r + key.g > 0.0 ? cloud_shade(world) : 1.0;
+        // Blocks have level tops and upright sides however the land slopes. This is how much of each one would see.
+        vec3 see = max(vec3(-sign(rise.x) * v.x, v.y * way, -sign(rise.y) * v.z), 0.0) * vec3(abs(rise.x), 1.0, abs(rise.y)); see /= see.x + see.y + see.z + 1e-4;
+        // Where blocks are large enough to see, each step of the slope shows for itself; farther off they blend.
+        float side = see.x + see.z, tall = fwidth(world.y), upright = mix(clamp((side - fract(world.y)) / max(tall, 1e-3) + 0.5, 0.0, 1.0), side, clamp(tall * 1.6 - 0.2, 0.0, 1.0));
+        if (side < 0.02) upright = side;
+        vec3 up = lit_by(vec3(0, way, 0), sunny), across = (lit_by(vec3(-sign(rise.x), 0, 0), sunny) * see.x + lit_by(vec3(0, 0, -sign(rise.y)), sunny) * see.z) / max(side, 1e-3);
+        vec3 c = mix(top_c, side_c, upright) + 1e-5, l = mix(top_c * up, side_c * 0.82 * across, upright) / c;
+        c *= mix(1.0, 0.68, air.y);
+    #ifdef HAS_PAINT
+        c = paint(c, vec3(0, 1, 0), world, vec2(0.5));
+    #endif
+        // Single crowns, light on top and dark between, until they are too small to tell apart.
+        float px = max(length(dFdx(world.xz)), length(dFdy(world.xz))), crown = texture(noise, world.xz / 170.0).g - 0.34;
+        c *= 1.0 + max(glows.y, 0.0) * crown * 1.5 * smoothstep(14.0, 4.0, px);
+        vec3 col = c * l + c * glows.x * 2.0;
+        float deep_w = roof ? 0.0 : SEA_AT - ground;
+        if (deep_w > 0.3) {
+            // The same light as in liquid_shader.blood, without what only shows up close.
+            vec2 s = ripple(world.xz); vec3 n = normalize(vec3(s.x, 1.0, s.y)), tone = sea_c.rgb, pure = tone / max(max(tone.r, max(tone.g, tone.b)), 0.02); float thick = mix(1.0, 0.28, sea_c.a);
+            vec3 T = exp(-deep_w / max(v.y, 0.03) * 0.42 * thick * (1.22 - pure)), body = (tone * (up * 0.55 + 0.055) + tone * tone * (0.10 + 0.25 * lum(up))) * mix(vec3(1.0), up * 0.35 + 0.04, sea_c.a);
+            float fr = 0.03 + 0.97 * pow(clamp(1.0 - dot(v, n), 0.0, 1.0), 5.0); vec3 k = reflect(-v, n); k.y = abs(k.y);
+            c = tone; col = mix(top_c * up, body, 1.0 - T); col = mix(col, sky(k) + key.rgb * sunny * pow(max(dot(normalize(reflect(-v, normalize(n * vec3(1.0, 1.4, 1.0)))), sun.xyz), 0.0), 420.0) * 26.0, fr);
+        }
+    #ifdef HAS_LIGHT
+        col = shade(col, c, vec3(0, 1, 0), world);
+    #endif
+        o = vec4(haze(col, world), 0.0);
+    }
+    """
+
+test "there is room for every tract a view needs, wherever the eye is" {
+    for grain in [2.5f32, 4.0] { for far in [768i32, 1536, 2048, 4096, 8192] { for k in 0..5i32 {
+        let h = Horizon.new()
+        h.grain = grain
+        let room = room_for(far, grain)
+        h.boughs = Vec.filled<Bough>(4096, Bough {})
+        let eye = core.v3((k * 777 - 1500).to_f32(), 60.0, (k * 1313 - 2000).to_f32())
+        // Brings whatever is asked for until nothing is.
+        let n: u64 = 0
+        loop {
+            let wants: Vec<u64> = []
+            h.laid.clear()
+            h.walk(eye, far, mut wants)
+            if wants.len() == 0 { break }
+            for w in wants { if !h.home.contains(w) { n += 1; let _ = h.home.insert(w, n.to_u32()) } }
+        }
+        assert n <= room
+        // What is drawn covers all the land in sight exactly once.
+        for z in -8..=8i32 { for x in -8..=8i32 {
+            let px = x.to_f32() * far.to_f32() / 12.0
+            let pz = z.to_f32() * far.to_f32() / 12.0
+            let over: u32 = 0
+            for q in h.laid { let w = (q.step * core.TRACT).to_f32(); if px >= q.x && pz >= q.z && px < q.x + w && pz < q.z + w { over += 1 } }
+            assert over == 1
+        } }
+    } } }
+}

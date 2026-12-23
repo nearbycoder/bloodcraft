@@ -131,6 +131,7 @@ static int look(HANDLE h, struct port_stat *s) {
   }
   s->st_mode = (link ? t.ReparseTag == 0x80000023 /* a local socket */ ? 0140000 : 0120000 : t.FileAttributes & FILE_ATTRIBUTE_DIRECTORY ? 0040000 : 0100000) | (only ? 0600 : 0644);
   s->st_uid = owner && trusted(owner) ? getuid() : 0; if (GetFileSizeEx(h, &n)) s->st_size = n.QuadPart; else s->st_size = 0;
+  FILETIME w; s->st_changed = GetFileTime(h, NULL, NULL, &w) ? (int64_t)(((uint64_t)w.dwHighDateTime << 32 | w.dwLowDateTime) / 10000000) - 11644473600 : 0;
   LocalFree(d); return 0;
 }
 int port_lstat(const char *p, struct port_stat *s) {

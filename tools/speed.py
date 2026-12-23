@@ -16,17 +16,18 @@ GAME = os.environ.get('BLOODCRAFT_GAME', str(ROOT / '.build/bloodcraft'))
 SCENE = ['--bench', '--blind', '--counts', '--radius', '12', '--size', '640,360']
 
 
-def run(args):
+def run(args, older=False):
     with tempfile.TemporaryDirectory(dir=ROOT / '.build') as home:
-        env = {**os.environ, 'BLOODCRAFT_HOME': home, 'BLOODCRAFT_SOCKET': home + '/s'}
+        env = {**os.environ, 'BLOODCRAFT_HOME': home, 'BLOODCRAFT_SOCKET': home + '/s', **({'BLOODCRAFT_GL': '41'} if older else {})}
         done = subprocess.run([GAME, *args], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=110)
     found = dict((n, int(v)) for n, v in re.findall(r'^count (\S+) (\d+)$', done.stdout, re.M))
     if done.returncode or not found: sys.exit(f'speed: FAIL {" ".join(args)} ended with {done.returncode}\n{done.stdout[-2000:]}')
-    return found
+    # A Mac's OpenGL can't draw many pieces of land with one order, so what goes to the driver is counted there too.
+    return {'mac-' + n: v for n, v in found.items() if n.split('.')[1] in ('draws', 'bytes')} if older else found
 
 
 def measure():
-    with ThreadPoolExecutor() as both: return {k: v for part in both.map(run, [SCENE, ['--pieces', '--seed', '2026']]) for k, v in part.items()}
+    with ThreadPoolExecutor() as pool: return {k: v for part in pool.map(run, [SCENE, ['--pieces', '--seed', '2026'], SCENE], [False, False, True]) for k, v in part.items()}
 
 
 def kept():

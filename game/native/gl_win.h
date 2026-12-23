@@ -13,8 +13,8 @@
 #define GL_CALLS(X) \
   X(glActiveTexture) X(glAttachShader) X(glBeginQuery) X(glBindBuffer) X(glBindBufferBase) X(glBindFramebuffer) X(glBindSampler) X(glBindVertexArray) \
   X(glBlendColor) X(glBlendFuncSeparate) X(glBlitFramebuffer) X(glBufferData) X(glBufferSubData) X(glCheckFramebufferStatus) X(glClientWaitSync) X(glCompileShader) \
-  X(glCopyBufferSubData) X(glCreateProgram) X(glCreateShader) X(glDeleteBuffers) X(glDeleteFramebuffers) X(glDeleteProgram) X(glDeleteSync) X(glDeleteVertexArrays) \
-  X(glDisableVertexAttribArray) X(glDrawArraysInstanced) X(glDrawBuffers) X(glDrawElementsBaseVertex) X(glEnableVertexAttribArray) X(glEndQuery) X(glFenceSync) \
+  X(glCopyBufferSubData) X(glCreateProgram) X(glCreateShader) X(glDeleteBuffers) X(glDeleteFramebuffers) X(glDeleteProgram) X(glDeleteShader) X(glDeleteSync) X(glDeleteVertexArrays) \
+  X(glDetachShader) X(glDisableVertexAttribArray) X(glDrawArraysInstanced) X(glDrawElementsInstanced) X(glDrawBuffers) X(glDrawElementsBaseVertex) X(glEnableVertexAttribArray) X(glEndQuery) X(glFenceSync) \
   X(glFramebufferTexture2D) X(glFramebufferTextureLayer) X(glGenBuffers) X(glGenFramebuffers) X(glGenQueries) X(glGenSamplers) X(glGenVertexArrays) \
   X(glGenerateMipmap) X(glGetProgramInfoLog) X(glGetProgramiv) X(glGetQueryObjectiv) X(glGetQueryObjectui64v) X(glGetQueryObjectuiv) X(glGetShaderInfoLog) X(glGetShaderiv) \
   X(glGetUniformBlockIndex) X(glGetUniformLocation) X(glIsProgram) X(glLinkProgram) X(glMapBuffer) X(glMapBufferRange) X(glMultiDrawElementsBaseVertex) X(glQueryCounter) X(glSamplerParameteri) \
@@ -48,10 +48,13 @@ const char *gl_ready(void);
 #define glDeleteBuffers win_glDeleteBuffers
 #define glDeleteFramebuffers win_glDeleteFramebuffers
 #define glDeleteProgram win_glDeleteProgram
+#define glDeleteShader win_glDeleteShader
 #define glDeleteSync win_glDeleteSync
+#define glDetachShader win_glDetachShader
 #define glDeleteVertexArrays win_glDeleteVertexArrays
 #define glDisableVertexAttribArray win_glDisableVertexAttribArray
 #define glDrawArraysInstanced win_glDrawArraysInstanced
+#define glDrawElementsInstanced win_glDrawElementsInstanced
 #define glDrawBuffers win_glDrawBuffers
 #define glDrawElementsBaseVertex win_glDrawElementsBaseVertex
 #define glEnableVertexAttribArray win_glEnableVertexAttribArray

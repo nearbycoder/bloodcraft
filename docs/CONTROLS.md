@@ -35,7 +35,7 @@ This is the one list of keys. `tools/keys.py` compares it with the code on every
 | `f2` | save a picture in `shots/` |
 | `f6` | next shader |
 | `f4` | look at the pictures you saved |
-| `f3` | frame rate, place and world details |
+| `f3` | frame rate, the slowest frame of the last seconds, place and world details |
 | `f1` | hide the interface |
 | `tab` | who is here, while held |
 

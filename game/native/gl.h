@@ -54,6 +54,7 @@ static inline const char *gl_ready(void) { return 0; }
 #include <stdint.h>
 
 extern int hg_es; // 1 when what draws is OpenGL ES
+extern int es_tiles; // whether the chip draws in tiles, as phones and newer Macs do
 extern int es_two;  // whether a shader may answer two colors for one place, as glass does
 extern int es_firsts; // whether a draw may count its corners from another than the first
 GLint es_float(GLint in); // the format to ask for when a picture of whole floats is drawn into
@@ -96,13 +97,14 @@ int es_timed(void); // whether the card can say how long it took
 #endif
 // What goes to the graphics chip, counted for `--bench` and the performance test: calls that draw, the pieces in them, bytes for
 // its buffers and for its pictures. Each step costs an addition. A call through a pointer of its own adds itself: see arena.c.
-typedef struct { uint64_t draws, pieces, bytes, dots; } Tally;
+// `dry` leaves the drawing itself out, for measuring the rest where a processor would have to draw.
+typedef struct { uint64_t draws, pieces, bytes, dots; int dry; } Tally;
 extern Tally hg_tally;
 #if !defined(ES_ITSELF) && !defined(GL_ASK)
-static inline void tally_elements(GLenum m, GLsizei n, GLenum t, const void *p) { hg_tally.draws++; hg_tally.pieces++; glDrawElements(m, n, t, p); }
-static inline void tally_from(GLenum m, GLsizei n, GLenum t, const void *p, GLint b) { hg_tally.draws++; hg_tally.pieces++; glDrawElementsBaseVertex(m, n, t, p, b); }
-static inline void tally_arrays(GLenum m, GLint a, GLsizei n) { hg_tally.draws++; hg_tally.pieces++; glDrawArrays(m, a, n); }
-static inline void tally_many(GLenum m, GLint a, GLsizei n, GLsizei k) { hg_tally.draws++; hg_tally.pieces++; glDrawArraysInstanced(m, a, n, k); }
+static inline void tally_elements(GLenum m, GLsizei n, GLenum t, const void *p) { hg_tally.draws++; hg_tally.pieces++; if (!hg_tally.dry) glDrawElements(m, n, t, p); }
+static inline void tally_from(GLenum m, GLsizei n, GLenum t, const void *p, GLint b) { hg_tally.draws++; hg_tally.pieces++; if (!hg_tally.dry) glDrawElementsBaseVertex(m, n, t, p, b); }
+static inline void tally_arrays(GLenum m, GLint a, GLsizei n) { hg_tally.draws++; hg_tally.pieces++; if (!hg_tally.dry) glDrawArrays(m, a, n); }
+static inline void tally_many(GLenum m, GLint a, GLsizei n, GLsizei k) { hg_tally.draws++; hg_tally.pieces++; if (!hg_tally.dry) glDrawArraysInstanced(m, a, n, k); }
 static inline void tally_data(GLenum t, GLsizeiptr n, const void *d, GLenum u) { if (d) hg_tally.bytes += (uint64_t)n; glBufferData(t, n, d, u); }
 static inline void tally_part(GLenum t, GLintptr at, GLsizeiptr n, const void *d) { hg_tally.bytes += (uint64_t)n; glBufferSubData(t, at, n, d); }
 static inline void tally_dots(GLenum t, GLint l, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d, GLenum f, GLenum k, const void *p) { hg_tally.dots += (uint64_t)w * (uint64_t)h * (uint64_t)d; glTexSubImage3D(t, l, x, y, z, w, h, d, f, k, p); }

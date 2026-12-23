@@ -77,6 +77,9 @@ void hg_into(int32_t c0, int32_t c1, int32_t d, int32_t layer) {
     glEnable(GL_SCISSOR_TEST); glScissor(x, y, (int)(crop[2] * (float)sf[s].w) - x + 1, (int)(crop[3] * (float)sf[s].h) - y + 1);
   } else glDisable(GL_SCISSOR_TEST);
 }
+// Draws into one color that is about to be painted over whole. A chip that draws in tiles would fetch what was there first,
+// unless it is told that nothing of it is wanted. Others only lose time by being told.
+void hg_over(int32_t i) { hg_into(i, -1, -1, 0); if (es_tiles) { glClearColor(0, 0, 0, 0); glClear(GL_COLOR_BUFFER_BIT); } }
 // Reads a surface through a texture unit. `plain` reads depth as numbers instead of comparisons.
 void hg_tex(int32_t unit, int32_t i, int32_t plain) {
   i = banked(i);
@@ -107,11 +110,11 @@ void hg_shared(const float *d, size_t n) {
   static GLuint b; if (!b) glGenBuffers(1, &b);
   glBindBuffer(GL_UNIFORM_BUFFER, b); glBufferData(GL_UNIFORM_BUFFER, (GLsizeiptr)(n * 4), d, GL_STREAM_DRAW); glBindBufferBase(GL_UNIFORM_BUFFER, 0, b);
 }
-// Called for each new program, so nobody has to set which unit a texture is on.
+// The first ones draw before there is a frame. A shader that names `Frame` and finds nothing there ends the game on some
+// computers (Apple's software renderer does), even if it never reads it. So it finds zeros.
+void hg_zeros(void) { static int done; if (!done) { static const float none[1024]; done = 1; hg_shared(none, 1024); } }
+// Called for each new program (programs.c), so nobody has to set which unit a texture is on.
 void hg_wire_up(uint32_t p) {
-  // The first ones draw before there is a frame. A shader that names `Frame` and finds nothing there ends the game on some
-  // computers (Apple's software renderer does), even if it never reads it. So it finds zeros.
-  static int first = 1; if (first) { static const float none[1024]; first = 0; hg_shared(none, 1024); }
 #define X(name, unit, sampler) {sampler, unit},
   static const struct { const char *n; int u; } at[] = {UNITS(X)};
 #undef X
@@ -119,8 +122,6 @@ void hg_wire_up(uint32_t p) {
   for (size_t i = 0; i < sizeof at / sizeof *at; i++) if (at[i].n[0]) { GLint l = glGetUniformLocation(p, at[i].n); if (l >= 0) glUniform1i(l, at[i].u); }
   GLuint b = glGetUniformBlockIndex(p, "Frame"); if (b != GL_INVALID_INDEX) glUniformBlockBinding(p, b, 0); glUseProgram(glIsProgram((GLuint)was) ? (GLuint)was : 0); // it may have been freed while in use
 }
-extern void hg_forget(void); // in host.c
-void hg_program_free(uint32_t p) { if (p) glDeleteProgram(p); hg_forget(); }
 
 // ---- light volume: sky and lamp light for each cell, wrapped around the player ----
 static GLuint vols[2]; static int vws[2], vhs[2], which;

@@ -6,9 +6,11 @@ namespace game
 struct Calling { plan: Plan, join: Join, t: f32 = 0.0, known: bool = false }
 
 /// Opens a world on this computer. `host` carries the plugins over from the last one, `bind` the
-/// address to host on, and `card` comes back as the world now is.
-fn open_world(mut p: Plan, root: str, sock: str, bind: str, move host: Host) -> Hall needs { Net, Ctl, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
-    let h = Hall.new(root, world_path(root, p.card.slug), sock, p.card.seed, p.scenery || p.card.fresh || p.trial, if p.scenery || p.card.creative { .Creative } else { .Survival })
+/// address to host on, `wake` what may not be on the disk yet, and `card` comes back as the world now is.
+fn open_world(mut p: Plan, root: str, sock: str, bind: str, wake: Wake, move host: Host) -> Hall needs { Net, Ctl, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let path = world_path(root, p.card.slug)
+    let fresh = p.scenery || p.card.fresh || p.trial
+    let h = Hall.from(root, path, sock, p.card.seed, fresh, if p.scenery || p.card.creative { .Creative } else { .Survival }, if fresh { [] } else { wake.read(path) })
     h.stir_up()
     h.host = move host
     if !p.scenery && !p.trial { h.far = Far.new(root, world_of(h.save_path)) }
@@ -16,7 +18,7 @@ fn open_world(mut p: Plan, root: str, sock: str, bind: str, move host: Host) -> 
     h.out.at = bind.clone()
     h.out.call_to = bind.clone()
     h.s.title = p.card.title.clone()
-    if p.scenery { h.s.g.time = 0.07; h.borrow_world(root, p.card.slug); return h }
+    if p.scenery { h.s.g.time = 0.07; h.borrow_world(root, p.card.slug, wake); return h }
     let who = p.card.who.clone()
     if p.solo { p.card.who = ALONE.clone() }
     if h.obey(mut p.card) is .Err(why) { h.s.g.say("$why Friends can't join yet; press Escape, then Friends, to change that.") }
@@ -45,16 +47,23 @@ pub fn Hall.obey(mut h: Hall, mut c: Card) -> Result<bool, str> needs { Net } {
     match h.host(c.port) { .Ok(_) => .Ok(true), .Err(_) => .Err("Another program is using port ${c.port}.") }
 }
 
-/// Saves and closes whatever is open. Answers what went wrong, if anything, and hands the plugins on.
-fn put_away(mut h: Hall, mut line: Line, mut c: core.Client, card: Card, root: str) -> (str, Host) needs { Net, Plug, Ctl, Win, std.sys.Fs, std.sys.Clock } {
-    let trouble = ""
+/// Saves and closes whatever is open. Answers what went wrong, if anything, and hands the plugins on. The save goes to the
+/// disk behind the player's back, in `wake`, whose end has to be asked for: `Wake.tell`.
+fn put_away(mut h: Hall, mut line: Line, mut c: core.Client, card: Card, root: str, mut wake: Wake) -> (str, Host) needs { Net, Plug, Ctl, Win, std.sys.Fs, std.sys.Clock } {
+    // One at a time: the world left before this one has long been written, or the disk is in trouble.
+    let trouble = if !wake.over() { "Couldn't save ${wake.path}. Is the disk full?" } else { "" }
     h.host.leave(mut h.s)
     line.leave(mut c, mut h)
     if h.live {
         h.close()
         h.live = false
         if !h.quiet {
-            if !h.save() { trouble = "Couldn't save ${h.save_path}. Is the disk full?" }
+            h.host.settle_numbers(mut h.s)
+            let data = h.s.save()
+            wake = Wake { path: h.save_path.clone(), file: Plug.keep(h.save_path, data), data: move data }
+            h.saving = 0
+            // A world with no file yet would be missing from the list.
+            if !((try std.sys.Fs.exists(h.save_path)).ok() ?? false) { if wake.tell(true) is .Some(false) { trouble = "Couldn't save ${h.save_path}. Is the disk full?" } }
             let k = card.clone()
             k.played = now_secs()
             // It may have been set from the console.

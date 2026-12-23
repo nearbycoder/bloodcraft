@@ -6,7 +6,7 @@
 #include <string.h>
 #include "gl.h"
 
-int hg_es, es_two = 1, es_firsts = 1;
+int hg_es, es_two = 1, es_firsts = 1, es_tiles;
 static int apple, cuts = 1, whole = 1, srgb_off = 1, timed = 1;
 typedef void (SDLCALL *FromFn)(GLenum, GLsizei, GLenum, const void *, GLint);
 typedef void (SDLCALL *StampFn)(GLuint, GLenum);
@@ -24,6 +24,7 @@ void es_begin(void) {
     apple = has("GL_APPLE_clip_distance"); cuts = apple || has("GL_EXT_clip_cull_distance"); whole = a * 10 + b >= 32 || has("GL_EXT_color_buffer_float"); es_two = has("GL_EXT_blend_func_extended"); srgb_off = has("GL_EXT_sRGB_write_control"); timed = has("GL_EXT_disjoint_timer_query");
     if (SDL_getenv("BLOODCRAFT_ES") && SDL_atoi(SDL_getenv("BLOODCRAFT_ES")) > 1) cuts = es_two = srgb_off = timed = whole = es_firsts = 0; // the least a phone can have
   }
+  { const char *card = (const char *)glGetString(GL_RENDERER); es_tiles = hg_es || (card && strstr(card, "Apple")); }
   // A card may name something it then refuses, as the one in an emulated phone does. So it is asked.
   while (glGetError()) {}
   if (srgb_off) { glIsEnabled(GL_FRAMEBUFFER_SRGB); if (glGetError()) srgb_off = 0; }

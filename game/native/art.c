@@ -96,9 +96,10 @@ static void first(GLuint prog, int done) {
   int ms = (int)(SDL_GetTicks() - t); seen[prog >> 3] |= (uint8_t)(1 << (prog & 7)); ha_firsts++; ha_first_ms += ms;
   if (ms > 500) fprintf(stderr, "paint: program %u took %d ms\n", prog, ms);
 }
+uint32_t hg_there(uint32_t p); // in programs.c
 void ha_draw(int32_t s, uint32_t prog, uint32_t fit, int32_t layer, int32_t seed, int32_t stand) {
   static GLuint wfb, wtex[2]; static int wsize;
-  if (layer < 0 || layer >= set[s].layers) return;
+  if (layer < 0 || layer >= set[s].layers || !(fit = hg_there(fit))) return; // hg_use sees to `prog`, but nobody to this one
   int n = set[s].size * 2;
   if (wsize != n) {
     if (!wfb) { glGenFramebuffers(1, &wfb); glGenTextures(2, wtex); }

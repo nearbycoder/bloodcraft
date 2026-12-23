@@ -19,19 +19,20 @@ fn litter(mut g: Game, cx: i32, cz: i32, mut q: Rng, n: u32) {
 
 /// Light by repeated relaxation: each open cell takes its brightest neighbour less one, until still.
 /// Shaped blocks stop light, then borrow it for themselves, which is not looked at here.
-fn clear_at(s: Scratch, i: u64) -> bool { s.open[s.b[i].to_u64()] && !s.dim[s.b[i].to_u64()] }
+/// `b` is the area as the world has it.
+fn clear_at(s: Scratch, b: Vec<u32>, i: u64) -> bool { s.open[b[i].to_u64()] && !s.dim[b[i].to_u64()] }
 
-fn slow_light(s: Scratch, top: i32, sky: bool) -> Vec<u8> {
+fn slow_light(s: Scratch, b: Vec<u32>, top: i32, sky: bool) -> Vec<u8> {
     let layer = (SPAN * SPAN).to_u64()
     let o: Vec<u8> = Vec.zeroed_u8(layer * top.to_u64())
-    for i in 0..o.len() { o[i] = if sky { 0 } else { s.glow[s.b[i].to_u64()] } }
-    if sky { for z in 0..SPAN { for x in 0..SPAN { let y = top - 1; while y >= 0 && clear_at(s, at3(x, y, z)) { o[at3(x, y, z)] = 15; y -= 1 } } } }
+    for i in 0..o.len() { o[i] = if sky { 0 } else { s.glow[b[i].to_u64()] } }
+    if sky { for z in 0..SPAN { for x in 0..SPAN { let y = top - 1; while y >= 0 && clear_at(s, b, at3(x, y, z)) { o[at3(x, y, z)] = 15; y -= 1 } } } }
     let moved = true
     while moved {
         moved = false
         for y in 0..top { for z in 0..SPAN { for x in 0..SPAN {
             let i = at3(x, y, z)
-            if !clear_at(s, i) { continue }
+            if !clear_at(s, b, i) { continue }
             let best: u8 = 0
             if x > 0 && o[i - 1] > best { best = o[i - 1] }
             if x + 1 < SPAN && o[i + 1] > best { best = o[i + 1] }
@@ -53,10 +54,21 @@ test "quick meshing gives exactly what slow meshing gives" {
         litter(mut g, cx, cz, mut q, mess)
         let fast = build_mesh(g.w, g.r, cx, cz, mut s)
         let top = s.nine.tall
-        let sky = slow_light(s, top, true)
-        let lamp = slow_light(s, top, false)
-        for i in 0..sky.len() { if !s.dim[s.b[i].to_u64()] { assert s.sky[i] == sky[i] && s.lamp[i] == lamp[i] } }
-        for y in 0..top { for z in 0..SPAN { for x in 0..SPAN { assert s.b[at3(x, y, z)] == g.w.get(cx * 16 + x - PAD, y, cz * 16 + z - PAD) } } }
+        let b: Vec<u32> = []
+        for y in 0..top { for z in 0..SPAN { for x in 0..SPAN { b.push(g.w.get(cx * 16 + x - PAD, y, cz * 16 + z - PAD)) } } }
+        let sky = slow_light(s, b, top, true)
+        let lamp = slow_light(s, b, top, false)
+        // The mesher looks at light in the chunk and up to two cells beside it, and works out no more.
+        for y in 0..top { for z in (PAD - 2)..(PAD + 18) { for x in (PAD - 2)..(PAD + 18) { let i = at3(x, y, z); if !s.dim[b[i].to_u64()] { assert s.sky[i] == sky[i] && s.lamp[i] == lamp[i] } } } }
+        for y in 0..top { for z in 0..SPAN { for x in 0..SPAN {
+            let id = b[at3(x, y, z)]
+            let j = row_at(y, z)
+            let e = x.to_u32()
+            assert ((s.rows.some[j] >> e) & 1 == 1) == (id != AIR) && ((s.rows.past[j] >> e) & 1 == 1) == s.open[id.to_u64()]
+            assert ((s.rows.open[j] >> e) & 1 == 1) == clear_at(s, b, at3(x, y, z)) && ((s.rows.dim[j] >> e) & 1 == 1) == s.dim[id.to_u64()]
+            // Cells themselves are kept only for the chunk and one around it.
+            if x >= PAD - 1 && z >= PAD - 1 && x < PAD + 17 && z < PAD + 17 { assert s.b[at3(x, y, z)] == id && s.cell(x - PAD, y, z - PAD) == g.w.cell(cx * 16 + x - PAD, y, cz * 16 + z - PAD) }
+        } } }
         s.plain = true
         let slow = build_mesh(g.w, g.r, cx, cz, mut s)
         s.plain = false

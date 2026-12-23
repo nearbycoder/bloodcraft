@@ -67,12 +67,21 @@ pub struct Painter {
     served: u64 = 0
     /// Off, everything asked for is painted at once, for single pictures.
     pub spread: bool = false
+    /// Layer 0 waits for its paint.
+    bare: bool = false
+    /// `get_ahead` has been here.
+    ahead: bool = false
+    /// Block pictures that wear only their colors, until the program that paints them is ready.
+    plain: Vec<bool>
 }
+
+/// Whether there is a picture to show where one is missing. Nothing should be drawn before that.
+pub fn Painter.based(p: Painter) -> bool { p.made != 0 && !p.bare }
 
 /// Pictures still to be painted.
 pub fn Painter.behind(p: Painter) -> u64 { p.later.len() }
 
-pub fn Painter.new() -> Painter { Painter { queued: Vec.filled<bool>(BOOK_SIZE, false), looks: [], stand: [], shelves: Shelves.new(), items: [], item_progs: Vec.filled<u32>(64, 0), progs: Vec.filled<u32>(100, 0), tried: Vec.filled<bool>(100, false) } }
+pub fn Painter.new() -> Painter { Painter { queued: Vec.filled<bool>(BOOK_SIZE, false), plain: Vec.filled<bool>(BOOK_SIZE, false), looks: [], stand: [], shelves: Shelves.new(), items: [], item_progs: Vec.filled<u32>(64, 0), progs: Vec.filled<u32>(100, 0), tried: Vec.filled<bool>(100, false) } }
 
 /// 1 drifts freely, 2 drifts sideways only, 3 is turned and mirrored by block, 4 is cut from
 /// a different place on each block, 5 is 1 for a liquid you can see through, 6 is ore, whose
@@ -105,10 +114,93 @@ fn sketch(q: Sitting) -> Vec<u8> {
 
 fn Painter.paint(mut p: Painter, k: Look, pic: u64) needs { Gl, Art } { p.paint_at(k, pic, p.shelves.layer(pic.to_u32()).to_i32()) }
 
+/// Sees to it that the program for a kind is on its way. True once painting with it holds nothing up.
+fn Painter.brush(mut p: Painter, kind: i32) -> bool needs { Gl } {
+    let at = kind.to_u64()
+    if !p.tried[at] { p.progs[at] = Gl.program(SCREEN_VS, "#version 330 core\n#define KIND $at\n$ART_NOISE\n$ART_EARTH\n$ART_MADE\n$ART_LODE\n$ART_UNDER\n$ART_MAIN"); p.tried[at] = true }
+    Gl.ready(p.progs[at]) != 0
+}
+
+/// The same for a drawing of items.
+fn Painter.pencil(mut p: Painter, kind: i32) -> bool needs { Gl } {
+    let at = kind.to_u64()
+    if p.item_progs[at] == 0 { p.item_progs[at] = Gl.program(SCREEN_VS, "#version 330 core\n#define KIND $at\n$ICON_KIT\n$ICON_SET") }
+    Gl.ready(p.item_progs[at]) != 0
+}
+
+/// The three that nearly everything needs, begun before anything asks: what fits a picture to its layer, what makes the
+/// smaller copies, and what hangs one drawn elsewhere. And stone, for layer 0.
+pub fn Painter.ready_up(mut p: Painter) needs { Gl } {
+    if p.fit != 0 { return }
+    p.fit = Gl.program(SCREEN_VS, ART_FIT)
+    p.mip = Gl.program(SCREEN_VS, ART_MIP)
+    let _ = p.brush(core.paint_index(.Stone).to_i32())
+    let _ = p.brush(PHOTO)
+}
+
+/// Begins the programs of all kinds that nothing has asked for yet, behind everything that has been, so that none is made
+/// while somebody plays.
+pub fn Painter.get_ahead(mut p: Painter, r: core.Registry) needs { Gl } {
+    if p.ahead { return }
+    p.ahead = true
+    for k in 0..core.PAINT_KINDS { if !p.tried[k] { let _ = p.brush(k.to_i32()); Gl.later(p.progs[k], 0) } }
+    for it in r.items { let k = icon_kind(it); if p.item_progs[k.to_u64()] == 0 { let _ = p.pencil(k); Gl.later(p.item_progs[k.to_u64()], 0) } }
+}
+
+/// Whether what a picture is painted with is there.
+fn Painter.at_hand(mut p: Painter, r: core.Registry, q: u32) -> bool needs { Gl } {
+    if Gl.ready(p.fit) == 0 || Gl.ready(p.mip) == 0 { return false }
+    if q >= BOOK_ITEMS { let i = (q - BOOK_ITEMS).to_u64(); return i >= r.items.len() || p.wants(p.pencil(icon_kind(r.items[i])), p.item_progs[icon_kind(r.items[i]).to_u64()]) }
+    if q.to_u64() >= r.texs.len() { return true }
+    if drawn(r.texs[q.to_u64()]) { return p.brush(PHOTO) }
+    let (k, _how) = p.look_of(r, q.to_u64())
+    p.wants(p.brush(k.kind), p.progs[k.kind.to_u64()])
+}
+
+/// Whether a picture that is up already has to keep what it shows for now, since the program that would paint it anew is still
+/// being made. That happens to whoever goes on from the title at once: the next world's blocks may look different. `serve` sees to it.
+fn Painter.put_off(mut p: Painter, r: core.Registry, q: u32) -> bool needs { Gl } {
+    let i = q.to_u64()
+    if q < BOOK_ITEMS {
+        let (k, _how) = p.look_of(r, i)
+        if p.shelves.pinned[i] || p.looks[i] == k { return false }
+    }
+    if !p.spread || p.at_hand(r, q) { return false }
+    p.plain[i] = true
+    if !p.queued[i] { p.queued[i] = true; p.later.push(q) }
+    true
+}
+
+/// Somebody looks at it, so its program goes before those that only may be needed.
+fn Painter.wants(p: Painter, there: bool, prog: u32) -> bool needs { Gl } { if !there { Gl.later(prog, 1) }; there }
+
+/// A picture's own colors, scattered over it, so that it is never seen as stone while its program is made. What stands by
+/// itself or hangs in the air stays clear, since its shape isn't known yet.
+fn Painter.undercoat(mut p: Painter, r: core.Registry, q: u32) needs { Gl, Art } {
+    let i = q.to_u64()
+    let t = r.texs[i]
+    let px: Vec<u8> = Vec.with_capacity(1024)
+    let clear: u8 = if i < p.stand.len() && p.stand[i] { 0 } else { 255 }
+    for k in 0..256u32 {
+        let c = blend(t.base, t.accent, ((k * 2654435 + (k >> 4) * 40503) >> 7 & 7).to_f32() * 0.07)
+        for j in 0..3u32 { px.push(((c >> (16 - j * 8) & 255) * 5 / 8).to_u8()) }
+        px.push(clear)
+    }
+    Art.photo(16, 16, px)
+    p.paint_at(Look { kind: PHOTO }, i, p.shelves.layer(q).to_i32())
+}
+
+/// Layer 0, for when there is no place left or a picture is still to come.
+fn Painter.base_coat(mut p: Painter) needs { Gl, Art } {
+    p.bare = false
+    p.paint_at(Look { kind: core.paint_index(.Stone).to_i32(), base: 0x8d8680, accent: 0x6f6864 }, 1, 0)
+    Gl.use_program(p.mip)
+    Art.mips(0, p.mip, [0u32])
+}
+
 fn Painter.paint_at(mut p: Painter, k: Look, pic: u64, layer: i32) needs { Gl, Art } {
     let at = k.kind.to_u64()
-    if p.progs[at] == 0 && !p.tried[at] { p.progs[at] = Gl.program(SCREEN_VS, "#version 330 core\n#define KIND $at\n$ART_NOISE\n$ART_EARTH\n$ART_MADE\n$ART_LODE\n$ART_UNDER\n$ART_MAIN"); p.tried[at] = true }
-    if p.progs[at] == 0 { return }
+    let _ = p.brush(k.kind)
     Gl.use_program(p.progs[at])
     Gl.vec("base", channel(k.base, 0) / 255.0, channel(k.base, 1) / 255.0, channel(k.base, 2) / 255.0, 1.0)
     Gl.vec("accent", channel(k.accent, 0) / 255.0, channel(k.accent, 1) / 255.0, channel(k.accent, 2) / 255.0, 1.0)
@@ -160,10 +252,7 @@ fn Painter.paint_all(mut p: Painter, r: core.Registry, list: Vec<u32>) -> u64 ne
 /// supply, which stay until the next change of packs. Returns how many were painted.
 pub fn Painter.refresh(mut p: Painter, r: core.Registry, worn: Vec<skin.Look>) -> u64 needs { Gl, Art, std.tasks.Tasks } {
     let n = r.texs.len()
-    if p.fit == 0 {
-        p.fit = Gl.program(SCREEN_VS, ART_FIT)
-        p.mip = Gl.program(SCREEN_VS, ART_MIP)
-    }
+    p.ready_up()
     let none = Stock.new()
     let px = if p.size > p.most { p.most } else { p.size }
     p.again = false
@@ -175,11 +264,8 @@ pub fn Painter.refresh(mut p: Painter, r: core.Registry, worn: Vec<skin.Look>) -
         p.made = px
         p.looks.clear()
         for q in had { if q >= core.PIC_OWN.to_u32() { lost.push(q) } else { let _ = p.shelves.place(q, none) } }
-        Art.begin(0)
-        // Layer 0, for when there is no place left.
-        p.paint_at(Look { kind: core.paint_index(.Stone).to_i32(), base: 0x8d8680, accent: 0x6f6864 }, 1, 0)
-        Gl.use_program(p.mip)
-        Art.mips(0, p.mip, [0u32])
+        p.bare = true
+        if !p.spread { Art.begin(0); p.base_coat() }
     }
     while p.looks.len() < n { p.looks.push(Look {}) }
     p.stand = Vec.filled<bool>(n, false)
@@ -202,10 +288,10 @@ pub fn Painter.refresh(mut p: Painter, r: core.Registry, worn: Vec<skin.Look>) -
     }
     if hung.len() > 0 { Gl.use_program(p.mip); Art.mips(0, p.mip, hung) }
     p.reset_own(lost)
-    let here = [i.to_u32() for i in 0..n if p.shelves.layer(i.to_u32()) != 0]
+    let here = [i.to_u32() for i in 0..n if p.shelves.layer(i.to_u32()) != 0 && !p.put_off(r, i.to_u32())]
     p.last = hung.len() + p.paint_all(r, here)
     while p.items.len() < r.items.len() { p.items.push(Look {}) }
-    p.paint_items(r, [i.to_u32() for i in 0..r.items.len() if p.shelves.layer(BOOK_ITEMS + i.to_u32()) != 0])
+    p.paint_items(r, [i.to_u32() for i in 0..r.items.len() if p.shelves.layer(BOOK_ITEMS + i.to_u32()) != 0 && !p.put_off(r, BOOK_ITEMS + i.to_u32())])
     Art.end()
     p.shelves.send(r)
     p.last
@@ -233,8 +319,24 @@ pub fn Painter.serve(mut p: Painter, r: core.Registry, stock: Stock, wants: Vec<
     let turn: Vec<u32> = []
     for k in 0..n { turn.push(p.later[k]) }
     if n > 0 { p.later = if n == p.later.len() { [] } else { let rest: Vec<u32> = []; for k in n..p.later.len() { rest.push(p.later[k]) }; rest } }
+    if p.bare && (!p.spread || Gl.ready(p.fit) != 0 && Gl.ready(p.mip) != 0 && p.brush(core.paint_index(.Stone).to_i32())) { Art.begin(0); p.base_coat(); Art.end() }
+    let under: Vec<u32> = []
     for q in turn {
-        p.queued[q.to_u64()] = false
+        // Its program is still being made: next frame, then.
+        let i = q.to_u64()
+        if p.spread && (p.shelves.layer(q) == 0 || p.plain[i]) && !p.at_hand(r, q) {
+            p.later.push(q)
+            if q < core.PIC_OWN.to_u32() && i < p.looks.len() && !p.plain[i] && !p.bare && Gl.ready(p.progs[PHOTO.to_u64()]) != 0 {
+                p.looks[i] = Look {}
+                if p.shelves.place(q, stock) != 0 { p.plain[i] = true; under.push(q) }
+            }
+            continue
+        }
+        p.queued[i] = false
+        if std.mem.replace(mut p.plain[i], false) && p.shelves.layer(q) != 0 {
+            if q < BOOK_ITEMS { p.looks[i] = Look {}; blocks.push(q) } else if (q - BOOK_ITEMS).to_u64() < p.items.len() { p.items[(q - BOOK_ITEMS).to_u64()] = Look {}; things.push(q - BOOK_ITEMS) }
+            continue
+        }
         if p.shelves.layer(q) != 0 { continue }
         if q < BOOK_ITEMS && q.to_u64() < p.looks.len() { p.looks[q.to_u64()] = Look {}; if p.shelves.place(q, stock) != 0 { blocks.push(q) } }
         else if q >= BOOK_ITEMS && (q - BOOK_ITEMS).to_u64() < p.items.len() { p.items[(q - BOOK_ITEMS).to_u64()] = Look {}; if p.shelves.place(q, stock) != 0 { things.push(q - BOOK_ITEMS) } }
@@ -247,9 +349,17 @@ pub fn Painter.serve(mut p: Painter, r: core.Registry, stock: Stock, wants: Vec<
             if q.to_u64() < p.looks.len() { p.looks[q.to_u64()] = Look {}; if p.shelves.place(q, stock) != 0 { blocks.push(q) } }
         }
     }
+    if under.len() > 0 {
+        Art.begin(0)
+        let coats: Vec<u32> = []
+        for q in under { p.undercoat(r, q); coats.push(p.shelves.layer(q)) }
+        Gl.use_program(p.mip)
+        Art.mips(0, p.mip, coats)
+        p.shelves.changed = true
+    }
     if blocks.len() > 0 { Art.begin(0); p.last = p.paint_all(r, blocks) }
     if things.len() > 0 { p.paint_items(r, things) }
-    if blocks.len() + things.len() > 0 { Art.end() }
+    if under.len() + blocks.len() + things.len() > 0 { Art.end() }
     if p.shelves.tight && p.made > 128 { p.most = p.made / 2; p.shelves.tight = false; p.again = true }
     p.shelves.send(r)
 }
@@ -264,8 +374,7 @@ fn Painter.paint_items(mut p: Painter, r: core.Registry, list: Vec<u32>) needs {
         if p.items[i] == k { continue }
         p.items[i] = k
         let at = k.kind.to_u64()
-        if p.item_progs[at] == 0 { p.item_progs[at] = Gl.program(SCREEN_VS, "#version 330 core\n#define KIND $at\n$ICON_KIT\n$ICON_SET") }
-        if p.item_progs[at] == 0 { continue }
+        let _ = p.pencil(k.kind)
         Gl.use_program(p.item_progs[at])
         Gl.vec("base", channel(k.base, 0) / 255.0, channel(k.base, 1) / 255.0, channel(k.base, 2) / 255.0, 1.0)
         let l = p.shelves.layer(BOOK_ITEMS + q)

@@ -7,15 +7,27 @@
 #include "gl.h"
 #include "port.h"
 #ifdef __APPLE__
+#include <pthread/qos.h>
 #include <sys/sysctl.h>
 #endif
 #if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
 #endif
 
+// What the calling thread is for: 0 draws, 1 makes what somebody waits for now, 2 makes land. An Apple chip has fast and slow cores and goes
+// by this in choosing one; a thread that says nothing may end up on a slow one. Other systems see for themselves who is busy.
+void hf_role(int32_t who) {
+#ifdef __APPLE__
+  pthread_set_qos_class_self_np(who == 2 ? QOS_CLASS_USER_INITIATED : QOS_CLASS_USER_INTERACTIVE, 0);
+#else
+  (void)who;
+#endif
+}
+
 Tally hg_tally;
 // Draw calls, pieces in them, bytes sent for buffers and pixels sent for pictures, since the start.
 void hf_tally(uint64_t *o, size_t n) { if (n >= 4) { o[0] = hg_tally.draws; o[1] = hg_tally.pieces; o[2] = hg_tally.bytes; o[3] = hg_tally.dots; } }
+void hf_dry(void) { hg_tally.dry = 1; }
 // Whether somebody reads what is printed as it comes.
 int32_t hf_watched(void) {
 #ifdef _WIN32

@@ -96,7 +96,7 @@ int32_t hs_pump(uint8_t *keys, size_t kn, uint8_t *hits, size_t hn, float *m, si
   SDL_Event e;
   while (SDL_PollEvent(&e)) {
     pad_event(&e);
-    if (e.type == SDL_EVENT_QUIT) quit = 1;
+    if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) quit = 1; // it has one window anybody sees
     else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_AC_BACK) pressed[SDL_SCANCODE_ESCAPE] = 1;    // a phone's own way back
     else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode < 512) pressed[e.key.scancode] = e.key.repeat ? 2 : 1;
     else if (e.type == SDL_EVENT_MOUSE_WHEEL) wheel += e.wheel.y;
@@ -118,7 +118,8 @@ void hs_swap(void) {
   static int missed; if (SDL_GL_SwapWindow(win)) { missed = 0; return; }
   if (!missed++) fprintf(stderr, "bloodcraft: a picture didn't reach the screen: %s\n", SDL_GetError());
 }
-void hs_close(void) { SDL_Quit(); }
+void hg_last(void); // in programs.c
+void hs_close(void) { hg_last(); SDL_Quit(); }
 // Time this thread has really worked, which a busy machine does not stretch.
 uint64_t hs_worked_ns(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
 // ---- which speakers ----
@@ -147,25 +148,7 @@ void hs_audio_put(const float *p, size_t n) { if (audio) SDL_PutAudioStreamData(
 
 // ---- OpenGL ----
 static GLuint quad_ib; static size_t quad_cap;
-static char wrong[1600]; // the first thing that went wrong since hg_calm
-void hg_calm(void) { wrong[0] = 0; }
-int32_t hg_trouble(uint8_t *o, size_t n) { size_t c = strlen(wrong); if (c > n) c = n; memcpy(o, wrong, c); return (int32_t)c; }
-static GLuint shader(GLenum k, B p, size_t n) {
-  // The first line says the version, and what stands in for it depends on what draws.
-  static const char first[] = "#version 330 core\n"; const size_t f = sizeof first - 1; const char *head = es_head(k == GL_FRAGMENT_SHADER);
-  while (n && (*p == ' ' || *p == '\n')) { p++; n--; }
-  int ours = n >= f && !memcmp(p, first, f); const char *c[2] = {ours ? head : "", (const char *)p + (ours ? f : 0)}; GLint l[2] = {ours ? (GLint)strlen(head) : 0, (GLint)(n - (ours ? f : 0))}, ok;
-  GLuint s = glCreateShader(k); glShaderSource(s, 2, c, l); glCompileShader(s);
-  glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-  if (!ok) { char b[2048]; glGetShaderInfoLog(s, sizeof b, NULL, b); fprintf(stderr, "shader: %s\n", b); if (!wrong[0]) snprintf(wrong, sizeof wrong, "%s", b); }
-  return s;
-}
-void hg_wire_up(uint32_t p); // in gfx.c
-uint32_t hg_program(B v, size_t vn, B f, size_t fn) {
-  GLuint p = glCreateProgram(); glAttachShader(p, shader(GL_VERTEX_SHADER, v, vn)); glAttachShader(p, shader(GL_FRAGMENT_SHADER, f, fn)); glLinkProgram(p);
-  GLint ok; glGetProgramiv(p, GL_LINK_STATUS, &ok); if (!ok) { char b[2048]; glGetProgramInfoLog(p, sizeof b, NULL, b); fprintf(stderr, "link: %s\n", b); if (!wrong[0]) snprintf(wrong, sizeof wrong, "%s", b); glDeleteProgram(p); return 0; }
-  hg_wire_up(p); return p;
-}
+uint32_t hg_there(uint32_t p); // in programs.c
 static GLuint cur;
 static struct { GLuint p; char n[24]; GLint l; } locs[1024];
 static GLint loc(B n, size_t c) {
@@ -174,7 +157,7 @@ static GLint loc(B n, size_t c) {
   return glGetUniformLocation(cur, b);
 }
 void hg_forget(void) { memset(locs, 0, sizeof locs); }
-void hg_use(uint32_t p) { es_refused("by the time another takes over"); cur = p; glUseProgram(p); }
+void hg_use(uint32_t p) { es_refused("by the time another takes over"); cur = p = hg_there(p); glUseProgram(p); }
 void hg_vec(B n, size_t c, float x, float y, float z, float w) { if (c == 6 && !memcmp(n, "origin", 6)) glVertexAttrib4f(1, x, y, z, w); else glUniform4f(loc(n, c), x, y, z, w); }
 void hg_int(B n, size_t c, int32_t v) { glUniform1i(loc(n, c), v); }
 void hg_mat(B n, size_t c, const float *m, size_t k) { if (k >= 16) glUniformMatrix4fv(loc(n, c), 1, GL_FALSE, m); }

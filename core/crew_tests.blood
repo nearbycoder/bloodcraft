@@ -15,7 +15,7 @@ fn yard() -> Yard {
 }
 
 /// One frame. The crew finishes at most `n` chores in it.
-fn Yard.frame(mut y: Yard, w: Crew, chores: std.sync.Channel<Chore>, rush: std.sync.Channel<Chore>, out: std.sync.Sink<Made>, n: u32) {
+fn Yard.frame(mut y: Yard, w: Crew, chores: std.sync.Channel<u8>, rush: std.sync.Channel<Chore>, out: std.sync.Sink<Made>, n: u32) {
     for _k in 0..2u32 {
         let .Some(i) = y.s.peer(y.id) else { return }
         y.s.peers[i].inb.append_copy(y.c.out)
@@ -29,22 +29,53 @@ fn Yard.frame(mut y: Yard, w: Crew, chores: std.sync.Channel<Chore>, rush: std.s
     y.c.seek(4, 64)
     y.d.turn(w, mut y.c, mut y.s, true, 4, std.u64.MAX)
     for k in 0..n {
-        let job = if k % 2 == 0 && rush.len() > 0 { rush.try_recv() } else { chores.try_recv() }
-        match move job { .Ok(j) => { let r = if j.shelf == 0 { y.c.g.r.clone() } else { y.s.g.r.clone() }; let _ = out.send(do_chore(move j, r, mut y.hands)) }, .Err(_) => {} }
+        let job: Option<Chore> = if k % 2 == 0 && rush.len() > 0 { (rush.try_recv()).ok() } else if chores.try_recv() is .Ok(_) { w.stores.pick() } else { .None }
+        match move job { .Some(j) => { let r = if j.shelf == 0 { y.c.g.r.clone() } else { y.s.g.r.clone() }; let _ = out.send(w.stores.make(move j, r, mut y.hands)) }, .None => {} }
     }
 }
 
-test "a crew builds the same world and the same meshes, whatever happens meanwhile" {
-    let chores = std.sync.Channel.unbounded<Chore>()
+test "a crew builds the same world and the same meshes, whatever happens meanwhile" { yard_day(false) }
+
+test "a crew that is left behind, and whose larder is robbed, still builds the same" { yard_day(true) }
+
+fn yard_day(rough: bool) {
+    let board = new_board()
+    let larder = new_larder(4)
+    let chores = std.sync.Channel.unbounded<u8>()
     let rush = std.sync.Channel.unbounded<Chore>()
     let made = std.sync.Channel.unbounded<Made>()
     let out = made.sink()
     let book = std.sync.Shared.new_mutex(blank_book())
-    let w = Crew.new(chores, rush, move made, book)
+    let w = Crew.new(chores, rush, move made, book, board, larder)
+    w.live_through(chores, rush, out, rough)
+    w.dismiss()
+    w.close()
+    release_stores(move board, move larder)
+    std.sync.Sink.release(move out)
+    std.sync.Channel.release(move chores)
+    std.sync.Channel.release(move rush)
+    std.sync.Shared.release_mutex(move book)
+}
+
+fn Crew.live_through(w: Crew, chores: std.sync.Channel<u8>, rush: std.sync.Channel<Chore>, out: std.sync.Sink<Made>, rough: bool) {
     let y = yard()
     let shown: Map<u64, Mesh> = Map.new()
+    let (lost, dropped): (u64, u64) = (0, 0)
     for i in 0..400u32 {
-        y.frame(w, chores, rush, out, if i < 40 { 3 } else { 40 })
+        y.frame(w, chores, rush, out, if i < 40 { 3 } else if rough && i < 170 { 1 } else { 40 })
+        if rough {
+            // Off over the land, faster than the crew can follow, and then to rest.
+            if i > 60 && i < 170 && y.s.g.seats.len() > 0 {
+                let p = y.c.g.p.body.p
+                p.x += 2.5
+                p.z += 1.5
+                y.c.g.p.body.put(p)
+                y.s.g.seats[0].p.body.put(p)
+            }
+            if i % 7 == 0 { let old = w.stores.larder.with_mutex({ mut l => l.bare() }); lost += old.len(); std.Vec.drain_with(move old, { move f => f.toss() }) }
+            let waits = w.stores.board.with_mutex({ mut b => b.list.len() })
+            if chores.len() > waits { dropped = chores.len() - waits }
+        }
         // Edits land while chunks are being made, and once all terrain is thrown away.
         if i > 10 && i < 200 && i % 5 == 0 {
             let p = y.c.g.p.body.p
@@ -60,6 +91,7 @@ test "a crew builds the same world and the same meshes, whatever happens meanwhi
     }
     assert y.d.idle() && y.c.settled(4)
     assert y.d.shared > 0
+    if rough { assert lost > 0 && dropped > 0 }
     let px = y.c.g.p.body.p.x.floor().to_i32() >> 4
     let pz = y.c.g.p.body.p.z.floor().to_i32() >> 4
     let plain = World.new(11)
@@ -74,14 +106,25 @@ test "a crew builds the same world and the same meshes, whatever happens meanwhi
         for q in 0..CELLS { let b = plain.cells[plain.base(k) + q]; assert y.c.g.w.cells[y.c.g.w.base(i) + q] == b && y.s.g.w.cells[y.s.g.w.base(j) + q] == b }
         if x.abs() < 3 && z.abs() < 3 {
             let m = build_mesh(y.c.g.w, y.c.g.r, px + x, pz + z, mut y.hands)
-            let .Some(have) = shown.get_view(chunk_key(px + x, pz + z)) else { assert false; return }
-            assert have.solid == m.solid && have.liquid == m.liquid
+            let good = if shown.get_view(chunk_key(px + x, pz + z)) is .Some(have) { have.solid == m.solid && have.liquid == m.liquid } else { false }
+            assert good
         }
     } }
-    w.dismiss()
-    w.close()
-    std.sync.Sink.release(move out)
-    std.sync.Channel.release(move chores)
-    std.sync.Channel.release(move rush)
-    std.sync.Shared.release_mutex(move book)
+}
+
+test "a page that held a tower is air above what comes to it next, however the tower was let go of" {
+    let tower = Vec.filled<u32>(CELLS, 1)
+    let low = Vec.filled<u32>(CELLS, AIR)
+    for i in 0..256u64 { low[i] = 1 }
+    let me = [v3(8.0, 60.0, 8.0)]
+    for way in 0..3u32 {
+        let w = World.new(1)
+        // Every slot the chunk could use, so that one has to go.
+        for k in 0..WAYS { assert w.settle(1000 + k.to_i32() * 128, 1000, tower, CH - 1, 0) }
+        if way == 0 { w.trim(me, 4) } else if way == 1 { w.trim_round(me, 4) } else { w.make_room(1000 + WAYS.to_i32() * 128, 1000, me) }
+        assert w.free.len() == (if way == 2 { 1 } else { WAYS })
+        assert w.settle(1000 + WAYS.to_i32() * 128, 1000, low, 0, 0)
+        let at = w.base(w.find(1000 + WAYS.to_i32() * 128, 1000))
+        for i in 0..CELLS { assert w.cells[at + i] == (if i < 256 { 1 } else { AIR }) }
+    }
 }

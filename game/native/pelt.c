@@ -61,13 +61,13 @@ void hg_herd_skins(uint32_t n) {
   if (n > many) n = (uint32_t)many;
   if (!va || !n) return;
   picture(); glBindVertexArray(va); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, lists);
-  if (all) { glBindBuffer(GL_DRAW_INDIRECT_BUFFER, orders); hg_tally.draws++; hg_tally.pieces += n; all(GL_TRIANGLES, GL_UNSIGNED_INT, 0, (GLsizei)n, 0); calls++; return; }
+  if (all) { glBindBuffer(GL_DRAW_INDIRECT_BUFFER, orders); hg_tally.draws++; hg_tally.pieces += n; if (!hg_tally.dry) all(GL_TRIANGLES, GL_UNSIGNED_INT, 0, (GLsizei)n, 0); calls++; return; }
 #if !PHONE
   if (!hg_es) {
     static GLsizei *c; static const void **at; static GLint *base; static uint32_t room;
     if (n > room) { room = n * 2; c = realloc(c, room * sizeof *c); at = realloc(at, room * sizeof *at); base = realloc(base, room * sizeof *base); }
     for (uint32_t i = 0; i < n; i++) { const uint32_t *o = held + i * ORDER; c[i] = (GLsizei)o[0]; at[i] = (const void *)((uintptr_t)o[2] * 4); base[i] = (GLint)o[3]; }
-    glMultiDrawElementsBaseVertex(GL_TRIANGLES, c, GL_UNSIGNED_INT, at, (GLsizei)n, base); calls++; hg_tally.draws++; hg_tally.pieces += n; return;
+    if (!hg_tally.dry) glMultiDrawElementsBaseVertex(GL_TRIANGLES, c, GL_UNSIGNED_INT, at, (GLsizei)n, base); calls++; hg_tally.draws++; hg_tally.pieces += n; return;
   }
 #endif
   calls += n;
