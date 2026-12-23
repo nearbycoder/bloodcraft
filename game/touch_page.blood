@@ -1,0 +1,211 @@
+/// Fingers on a page. A page only knows a pointer that presses, so this makes one of the finger: a tap presses as it lifts,
+/// a finger that slides scrolls, one that rests looks (what a pointer shows by hovering), and one on a slider or a stack
+/// takes hold of it. What there is to hit, `Ui.catches` says, as last drawn; a finger beside something small still hits it.
+namespace game
+
+const ON_PAGE: u32 = 20
+
+/// How a part of a page takes a finger. Tap: pressed as it lifts. Slide: held once it moves sideways, while up and down still
+/// scrolls. Grip: held from the moment it lands. Carry: picked up once it moves, looked at while it rests.
+@derive(Copy, Eq) pub enum Grab { Tap, Slide, Grip, Carry }
+
+@derive(Copy) pub struct Catch { pub at: Box, pub feel: Grab, pub deed: u32 = 0, pub cut: bool = false }
+
+/// What a button of ours on a page does, by its number less one.
+const PAGE_DEEDS: [str; 2] = ["close", "crew"]
+const LATCH_ACROSS: u32 = 100
+const LATCH_HALF: u32 = 101
+const LATCH_WHOLE: u32 = 102
+
+pub struct PageHand {
+    /// Where the pointer is, and whether it is there at all.
+    pub x: f32 = -10000.0
+    pub y: f32 = -10000.0
+    here: bool = false
+    pressed: bool = false
+    /// The finger landed on something still gliding: it only stops it.
+    caught: bool = false
+    feel: Grab = .Tap
+    deed: u32 = 0
+    /// Let the pointer stay for one frame after a press, so what was pressed hears it let go.
+    linger: u32 = 0
+    v: f32 = 0.0
+    vx: f32 = 0.0
+    /// What the page should move by this frame, in pixels, and the part of a notch not yet given to lists that count rows.
+    pub pan: f32 = 0.0
+    pub pan_x: f32 = 0.0
+    notch: f32 = 0.0
+    /// Sliding: nothing under the finger should light up.
+    pub sliding: bool = false
+    /// Two fingers: how much closer, and about where.
+    pub zoom: f32 = 1.0
+    pub zx: f32 = 0.0
+    pub zy: f32 = 0.0
+    pinched: bool = false
+    /// The cross in the corner was tapped: that leaves the page, whatever is open on it. Whoever reads it takes it back.
+    pub crossed: bool = false
+    /// The way to the companions was tapped, beside the line one talks in.
+    pub to_crew: bool = false
+    /// It rested long enough to mean the other button, where there is such a thing.
+    long: bool = false
+    /// Every tap sends a stack across, or takes half and puts one, until another way is chosen.
+    pub across: bool = false
+    pub half: bool = false
+}
+
+/// What a finger at a point is on: the uppermost thing under it, else the nearest that a fingertip there would cover. With
+/// where the pointer should then be.
+pub fn caught_at(all: Vec<Catch>, x: f32, y: f32, pt: f32) -> Option<(u64, f32, f32)> {
+    // Something as wide as a map is the ground the rest lies on, and gets only what misses all of that.
+    let ground: Option<(u64, f32, f32)> = .None
+    for k in 0..all.len() {
+        let i = all.len() - 1 - k
+        let b = all[i].at
+        if x < b.x || x >= b.x + b.w || y < b.y || y >= b.y + b.h { continue }
+        if all[i].feel == .Grip && std.f32.min(b.w, b.h) > TARGET * pt * 5.0 { ground = .Some((i, x, y)); break }
+        return .Some((i, x, y))
+    }
+    let best: Option<(u64, f32, f32)> = .None
+    let far: f32 = 1.0e9
+    for i in 0..all.len() {
+        let b = all[i].at
+        if ground is .Some((g, _x, _y)) { if g == i { continue } }
+        let (nx, ny) = (core.clampf(x, b.x + 1.0, b.x + b.w - 1.0), core.clampf(y, b.y + 1.0, b.y + b.h - 1.0))
+        // Grown to a fingertip about its middle.
+        let (mx, my) = (std.f32.max(TARGET * pt - b.w, 0.0) * 0.5, std.f32.max(TARGET * pt - b.h, 0.0) * 0.5)
+        if (x - nx).abs() > mx || (y - ny).abs() > my { continue }
+        let d = hypot(x - nx, y - ny)
+        if d < far { far = d; best = .Some((i, nx, ny)) }
+    }
+    if best.is_some() { best } else { ground }
+}
+
+fn PageHand.leave(mut h: PageHand) { h.x = -10000.0; h.y = -10000.0; h.here = false; h.pressed = false; h.sliding = false }
+
+/// Nothing is held or gliding any more, as when another page opens.
+pub fn Touch.turn_page(mut t: Touch) {
+    for i in 0..t.f.all.len() { t.f.all[i].role = ON_NOTHING }
+    t.page = PageHand {}
+}
+
+/// Turns fingers into a pointer. `notch` is how far a wheel's step goes, in pixels.
+pub fn Touch.leaf(mut t: Touch, mut q: Deeds, all: Vec<Catch>, notch: f32, dt: f32) {
+    let pt = t.f.pt
+    let h = std.mem.replace(mut t.page, PageHand {})
+    h.pan = 0.0
+    h.pan_x = 0.0
+    h.zoom = 1.0
+    if h.linger > 0 { h.linger -= 1; if h.linger == 0 { h.leave() } }
+    for i in 0..t.f.all.len() { if t.f.all[i].fresh { t.f.all[i].role = ON_PAGE; q.used(.Touch); t.on = true } }
+    if t.f.pinch(ON_PAGE) is .Some((k, x, y, dx, dy)) {
+        // The first finger's work is off: two mean something else.
+        if !h.pinched { h.leave(); h.v = 0.0; h.vx = 0.0 }
+        h.pinched = true
+        h.zoom = k
+        h.zx = x
+        h.zy = y
+        h.pan = dy
+        h.pan_x = dx
+    } else if t.f.of(ON_PAGE) is .Some(i) {
+        let p = t.f.all[i]
+        if p.fresh {
+            h.caught = h.v.abs() + h.vx.abs() > 60.0 * pt
+            h.v = 0.0
+            h.vx = 0.0
+            h.pinched = false
+            h.sliding = false
+            h.feel = .Tap
+            h.deed = 0
+            let (x, y) = (p.x0, p.y0)
+            if caught_at(all, x, y, pt) is .Some((k, nx, ny)) { h.feel = all[k].feel; h.deed = all[k].deed; x = nx; y = ny }
+            h.x = x
+            h.y = y
+            h.here = true
+            h.linger = 0
+            if h.feel == .Grip { h.pressed = true }
+            h.long = false
+        }
+        if h.here && !h.pinched {
+            if h.pressed { h.x = p.x; h.y = p.y }
+            else if p.strayed && !h.sliding {
+                // It took hold where it landed, not where it had got to.
+                if h.feel == .Carry || h.feel == .Slide && (p.x - p.x0).abs() > (p.y - p.y0).abs() { h.pressed = true } else { h.sliding = true; h.pan += p.y - p.y0 - p.dy; h.pan_x += p.x - p.x0 - p.dx }
+            }
+            if h.sliding { h.pan += p.dy; h.pan_x += p.dx }
+            // Also if it lifts before a slow frame has seen it rest.
+            if h.feel == .Grip && !p.strayed && !p.lost && !h.long && p.t > 0.5 { h.long = true; q.tap("use") }
+            if p.gone {
+                if h.sliding && !p.lost { h.v = p.vy; h.vx = p.vx } else { h.v = 0.0; h.vx = 0.0 }
+                // One that rested on a thing was only looking at it.
+                let tapped = !p.lost && !p.strayed && (p.t < 0.45 || h.feel != .Carry) && !h.caught && !h.pressed
+                if tapped && h.deed > 0 { if h.deed >= LATCH_ACROSS { h.across = h.deed == LATCH_ACROSS; h.half = h.deed == LATCH_HALF } else { h.crossed = h.deed == 1; h.to_crew = h.deed == 2; q.tap(PAGE_DEEDS[(h.deed - 1).to_u64()]) }; h.leave() }
+                else if tapped { h.pressed = true; h.linger = 2; if h.across { q.push("across", 1.0) }; let deed = if h.half { "use" } else { "strike" }; q.push(deed, 1.0); q.tap(deed) }
+                else if h.pressed { h.linger = 2 }
+                else if h.sliding { h.sliding = true; h.here = false }
+                else { h.leave() }
+            }
+            if h.pressed && !p.gone { if h.across { q.push("across", 1.0) }; q.push(if h.half { "use" } else { "strike" }, 1.0) }
+        }
+    }
+    if t.f.of(ON_PAGE).is_none() { h.pinched = false; if h.v == 0.0 && h.vx == 0.0 && h.sliding { h.leave() } }
+    if t.f.of(ON_PAGE).is_none() && (h.v != 0.0 || h.vx != 0.0) { h.pan += glide_on(mut h.v, dt); h.pan_x += glide_on(mut h.vx, dt) }
+    if h.pressed && h.linger == 1 { h.pressed = false }
+    // Lists that go by rows get whole ones.
+    h.notch += h.pan
+    if notch > 1.0 && h.notch.abs() >= notch { q.scroll(if h.notch > 0.0 { 1.0 } else { -1.0 }); h.notch -= way_of(h.notch) * notch }
+    if h.pan == 0.0 && !h.sliding { h.notch = 0.0 }
+    t.page = move h
+}
+
+/// Nothing moves by it any more.
+pub fn PageHand.rest(mut h: PageHand) { h.v = 0.0; h.vx = 0.0 }
+
+/// Where the pointer is for a page. It stays where a finger began while that scrolls, so the list under it knows it is meant.
+pub fn PageHand.at(h: PageHand) -> (f32, f32) { (h.x, h.y) }
+
+/// A control says first that it can be tapped, then perhaps that it can be held: the last word on the same place counts.
+fn note_catch(mut all: Vec<Catch>, c: Catch) {
+    let n = all.len()
+    if n > 0 { let b = all[n - 1].at; if b.x == c.at.x && b.y == c.at.y && b.w == c.at.w && b.h == c.at.h { all[n - 1] = c; return } }
+    all.push(c)
+}
+
+/// Notes something a finger can hit, cut to what shows of it.
+pub fn Ui.catch(mut u: Ui, x: f32, y: f32, w: f32, h: f32, feel: Grab) { u.catch_deed(x, y, w, h, feel, 0) }
+fn Ui.catch_deed(mut u: Ui, x: f32, y: f32, w: f32, h: f32, feel: Grab, deed: u32) {
+    if !u.touched { return }
+    let (x0, y0, x1, y1) = (x, y, x + w, y + h)
+    if u.held.len() > 0 { let c = u.held[u.held.len() - 1]; x0 = std.f32.max(x0, c.x); y0 = std.f32.max(y0, c.y); x1 = std.f32.min(x1, c.x + c.w); y1 = std.f32.min(y1, c.y + c.h) }
+    if x1 - x0 > 3.0 && y1 - y0 > 3.0 { note_catch(mut u.catches, Catch { at: Box { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }, feel, deed, cut: y1 - y0 < h - 1.0 || x1 - x0 < w - 1.0 }) }
+}
+
+/// Something of ours to press that is no control of the page: see `PAGE_DEEDS` and the latches.
+fn Ui.catch_ours(mut u: Ui, x: f32, y: f32, w: f32, h: f32, deed: u32) { u.catch_deed(x, y, w, h, .Tap, deed) }
+
+/// A round way out of a page, for hands with no Escape key.
+pub fn Ui.closer(mut u: Ui, x: f32, y: f32, r: f32) {
+    let q = u.look
+    u.disc(x, y, r, SHADE, 0.55)
+    u.ring(x, y, r - 0.5 * u.s, 1.6 * u.s, 1.0, q.on, 0.85)
+    u.sign("close", x, y, r * 0.95 / u.s, q.on, 1.0)
+    u.catch_ours(x - r, y - r, r * 2.0, r * 2.0, 1)
+    u.mark("close", x - r, y - r, r * 2.0, r * 2.0)
+}
+
+/// The way to the companions, left of the cross.
+pub fn Ui.to_crew(mut u: Ui) {
+    let (w, h) = (120.0 * u.pt, 40.0 * u.pt)
+    let x = u.w - 58.0 * u.pt - w
+    u.leaf(x, 8.0 * u.pt, w, h, 11.0 * u.s, 11.0 * u.s, SHADE, 0.55)
+    u.latch(x, 8.0 * u.pt, w, h, "Companions", false, 2)
+}
+
+/// A button that stays on until it is pressed again.
+fn Ui.latch(mut u: Ui, x: f32, y: f32, w: f32, h: f32, t: str, on: bool, deed: u32) {
+    let r = std.f32.min(11.0 * u.s, h * 0.5)
+    if on { u.lit(x, y, w, h, r, u.look.act, 0.0, 0.0) } else { u.wash(x, y, w, h, r, 0.35); u.etch(x, y, w, h, r, 0.55) }
+    let size: f32 = 9.0
+    let p = u.fit(t, size, w - 8.0 * u.s)
+    u.middle(x + w * 0.5, y + (h - size * u.s) * 0.5, p, size, if on { u.look.on } else { u.look.words }, 1.0)
+    u.catch_ours(x, y, w, h, deed)
+}

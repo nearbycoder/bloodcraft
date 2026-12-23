@@ -62,6 +62,11 @@ A unit is a pixel at 1280x720; multiply by `u.s`. Sizes of text are the height o
 | Inside a pane, between groups, between things | 28, 24, 8 |
 | Corners: pane, big button, control, slot | 16, 14, 11, 11 |
 
+## Fingers
+
+Rows of controls stand `u.line(34.0)` apart: the number itself for a mouse, and never less than a fingertip on a phone or tablet. `u.phone` says whether this is one, and decides how a page is laid out; `u.touched` says whether fingers were used last, and decides words only.
+The kit's controls feel fingers by themselves. A page that tests the pointer itself says what can be hit with `u.catch`; see [TOUCH.md](TOUCH.md).
+
 ## Movement
 
 `d.glide(id, from, to, secs)` moves a value and can turn back at any moment; `d.enter(id)` runs from 0 to 1 when something appears.

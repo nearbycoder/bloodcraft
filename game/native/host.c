@@ -23,6 +23,7 @@ static char *cstr(char *o, size_t cap, B p, size_t n) { if (n >= cap) n = cap - 
 static SDL_Window *win; static SDL_GLContext ctx; static SDL_AudioStream *audio;
 static float wheel; static uint8_t pressed[512]; static uint32_t clicks; static int quit;
 static char typed[256]; static size_t typed_n;
+void touch_begin(int hidden); void touch_frame(void); void touch_event(const SDL_Event *e);    // touch.c
 
 void hs_icon(SDL_Window *win);    // in icon.c
 #ifdef _WIN32
@@ -62,6 +63,7 @@ int32_t hs_open(int32_t w, int32_t h, int32_t hidden) {
   SDL_SetAppMetadata("Bloodcraft", NULL, "bloodcraft");    // so the desktop finds the entry and icon of tools/desktop, and the volume mixer the name
   if (!PHONE) SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0"); // the game brings its own: see letters.blood
   if (PHONE) hs_life();
+  touch_begin(hidden);
   if (!SDL_Init(hidden ? SDL_INIT_VIDEO : SDL_INIT_VIDEO | SDL_INIT_AUDIO)) return no_window("SDL", hidden);
   int es = PHONE || SDL_getenv("BLOODCRAFT_ES");
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3); SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, es ? 0 : 3);
@@ -90,15 +92,17 @@ int32_t hs_open(int32_t w, int32_t h, int32_t hidden) {
 // m: dx dy wheel x y held clicked width height quit
 int32_t hs_pump(uint8_t *keys, size_t kn, uint8_t *hits, size_t hn, float *m, size_t mn, uint8_t *text, size_t tn) {
   if (kn < 512 || hn < 512 || mn < 10) return -1;
-  memset(pressed, 0, 512); wheel = 0; clicks = 0; typed_n = 0;
+  memset(pressed, 0, 512); wheel = 0; clicks = 0; typed_n = 0; touch_frame();
   SDL_Event e;
   while (SDL_PollEvent(&e)) {
     pad_event(&e);
     if (e.type == SDL_EVENT_QUIT) quit = 1;
+    else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_AC_BACK) pressed[SDL_SCANCODE_ESCAPE] = 1;    // a phone's own way back
     else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode < 512) pressed[e.key.scancode] = e.key.repeat ? 2 : 1;
     else if (e.type == SDL_EVENT_MOUSE_WHEEL) wheel += e.wheel.y;
     else if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) clicks |= 1u << e.button.button;
     else if (e.type == SDL_EVENT_TEXT_INPUT) { size_t n = strlen(e.text.text); if (typed_n + n < sizeof typed) { memcpy(typed + typed_n, e.text.text, n); typed_n += n; } }
+    else touch_event(&e);
   }
   int n; const bool *k = SDL_GetKeyboardState(&n);
   for (int i = 0; i < 512; i++) { keys[i] = i < n && k[i]; hits[i] = pressed[i]; }
@@ -291,7 +295,11 @@ static int reel_write(void) {
 }
 int32_t hg_reel(const uint8_t *p, size_t n) {
   char path[1024]; int ok = 1; if (reel) { while (reel_out != reel_in) ok &= reel_write(); fclose(reel); reel = NULL; } if (!n) return ok; if (n >= sizeof path) return 0;
-  memcpy(path, p, n); path[n] = 0; signal(SIGPIPE, SIG_IGN); reel = fopen(path, "wb"); return reel != NULL;
+  memcpy(path, p, n); path[n] = 0;
+#ifndef _WIN32 // which has no such signal: a write to a closed pipe just fails
+  signal(SIGPIPE, SIG_IGN);
+#endif
+  reel = fopen(path, "wb"); return reel != NULL;
 }
 int32_t hg_reel_put(void) {
   int ok = 1; if (!reel) return 0; if (reel_in - reel_out == REELS) ok = reel_write();

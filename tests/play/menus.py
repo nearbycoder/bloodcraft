@@ -2,6 +2,7 @@
 """Goes through every menu by hand: real clicks, keys and typing, with no window.
 
     HANDS=pad tests/play/menus.py [...]        the same by controller alone: whatever a mouse reaches has to be reached by the pad
+    HANDS=touch tests/play/menus.py [...]      by fingers alone, on a computer with a touchscreen; HANDS=phone on a tablet, which writes with its own keyboard
     tests/play/menus.py [solo|friends|doors|rounds|strangers|plugins|gifts|seeds|keys|keen|wear|display|looks|pictures|sound|tunes|comfort|look|look4k ...]   all of them side by side, or only some
 
 Pictures land in .build/play/menu-*/shots. Exits 1 if anything didn't happen.
@@ -17,6 +18,8 @@ HERE = f"127.{40 + os.getpid() % 200}.{1 + os.getpid() // 200 % 250}.7"
 SECRET = "plum-Orchard 41"
 bad = []
 PAD = os.environ.get("HANDS") == "pad"
+PHONE = os.environ.get("HANDS") == "phone"
+TOUCH = PHONE or os.environ.get("HANDS") == "touch"
 
 
 def by_pad(step):
@@ -30,18 +33,47 @@ def by_pad(step):
     return [] if step.startswith("point ") else [step]
 
 
+def by_touch(step, at):
+    """The same step for a finger. `at` is where the pointer was sent last, since a finger is nowhere until it lands."""
+    if step.startswith("on "):
+        at[:] = [f"poke {step[3:]}"]
+        return []
+    if step.startswith("point "):
+        at[:] = step.split()[1:3]
+        # On its way somewhere while it is down.
+        return [f"finger 0 move {at[0]} {at[1]} 0.1"] if getattr(by_touch, "down", False) else []
+    if step in ("click", "click left") and at:
+        return at if len(at) == 1 else [f"finger 0 down {at[0]} {at[1]}", "wait 0.06", "finger 0 up"]
+    if step == "press left":
+        by_touch.down = True
+        return [f"finger 0 down {at[0]} {at[1]}"]
+    if step == "release left":
+        by_touch.down = False
+        return ["finger 0 up"]
+    if step.startswith("wheel "):
+        n = float(step[6:])
+        x, y = at if len(at) == 2 else (0.3, 0.6)
+        by = max(-0.3, min(0.3, n * 0.064))
+        y = max(0.35 - min(by, 0), min(0.85 - max(by, 0), float(y)))
+        return [f"swipe {x} {y:.3f} {x} {y + by:.3f} 0.2", "wait 0.6"] * (1 if abs(n) < 8 else 3)
+    return [step]
+
+
 class Menu(Game):
     """A game that opened on its main menu, driven the way a person would."""
     open = []
 
     def __init__(self, name, **k):
-        super().__init__(f"menu-{name}{os.environ.get('TAG', '')}", "--bind", HERE, menu=True, **k)
+        super().__init__(f"menu-{name}{os.environ.get('TAG', '')}", "--bind", HERE, *(["--touch", "1"] if PHONE else []), menu=True, **k)
+        self.finger = []
         Menu.open.append(self)
         self.sees("Settings", 20)
         if PAD:
             super().do("plug xbox; with pad; wait 0.2")
 
     def do(self, *steps, **k):
+        if TOUCH:
+            return self.do_by_touch([x.strip() for s in steps for x in s.split(";") if x.strip()], **k)
         if not PAD:
             return super().do(*steps, **k)
         # Whether the keyboard on the screen is there has to be seen on the way.
@@ -60,6 +92,17 @@ class Menu(Game):
     def said(self):
         """What the game wrote by itself: without this player's own steps, and the words on the screen it was asked to list."""
         return "\n".join(l for l in self.file("log").splitlines() if not re.match(r"script|  -?\d+,-?\d+ ", l))
+
+    def do_by_touch(self, steps, **k):
+        out, fine = [], True
+        for one in steps:
+            # A tablet's own keyboard sends what a real one would. A computer's touchscreen gets the game's.
+            if one != "tap enter" or PHONE:
+                out += by_touch(one, self.finger)
+                continue
+            fine = (super().do(*out, "wait 0.2", **k) if out else True) and fine
+            out = ["poke #key done" if self.words("#key q") else one]
+        return (super().do(*out, **k) if out else True) and fine
 
     def quit(self):
         if self in Menu.open:
@@ -80,6 +123,8 @@ class Menu(Game):
             raise Lost(what)
 
     def sees(self, text, secs=6):
+        if PHONE and text == "Quit":
+            text = "Servers"
         self.check(self.do(f"until {secs} see {text}"), f"sees `{text}`")
 
     def hides(self, text, secs=6):
@@ -95,11 +140,24 @@ class Menu(Game):
                     if t == "Cancel":
                         self.hides("Cancel")
                         continue
+            # On a phone or tablet a page of the pause menu has the screen to itself, and the others are behind Back. What a
+            # low screen has no room for comes by scrolling.
+            if PHONE and not self.words(t):
+                if t in ("Players", "Character", "World rules", "How to play", "Settings", "Friends", "Plugins", "Save and leave", "Save and quit", "Leave"):
+                    super().do("poke Back; wait 0.2")
+                elif not t.startswith("#"):
+                    self.find(t)
             # A line to write in is left by going to another one; choosing that would open its keyboard.
             self.check(self.do(f"wait 0.1; on {t}; wait 0.15" if PAD and t.startswith("#") and t[1:] in ("name", "seed") else f"wait 0.1; on {t}; click left; wait 0.15"), f"presses `{t}`")
 
     def ends(self, text):
-        """Presses something that quits the game."""
+        """Presses something that quits the game. A phone has no such thing: one leaves for another app."""
+        if PHONE:
+            if text == "Save and quit":
+                self.press("Save and leave")
+                self.sees("Continue", 10)
+            self.quit()
+            return
         try:
             self.do(f"wait 0.1; on {text}; click left; wait 0.15")
         except (Lost, OSError):
@@ -114,8 +172,15 @@ class Menu(Game):
             free = bool(self.words("#key q"))
             self.check(super().do("wait 0.1" if free else f"on {field}; button a; until 3 see #key q", "button x 3", f"type {text}", "wait 0.1" if free else "button menu", "wait 0.1", limit=240), f"writes in `{field}`")
             return
+        if TOUCH and not PHONE:
+            super().do("wait 0.3")
+            free = bool(self.words("#key q"))
+            self.check(super().do("wait 0.1" if free else f"poke {field}; until 3 see #key q; wait 0.3", "rest #key wipe 3; wait 0.1", f"type {text}", "wait 0.1" if free else "poke #key done", "wait 0.1"), f"writes in `{field}`")
+            return
         self.press(field)
-        self.do("hold ctrl; tap a; free ctrl; wait 0.05", f"type {text}", "wait 0.1")
+        if PHONE:
+            self.do(*["tap backspace"] * 40)
+        self.do("wait 0.05" if PHONE else "hold ctrl; tap a; free ctrl; wait 0.05", f"type {text}", "wait 0.1")
 
     def inside(self):
         """Waits for the ground to arrive after the server has let us in."""
@@ -187,7 +252,7 @@ def solo():
         g.sees("Survival, day 1")
         g.shot("pause")
         g.clear()
-        for page, words in [("Players", "owner, hosting, you"), ("Character", "Worlds use it"), ("World rules", "Difficulty"), ("How to play", "Dig and strike"), ("Settings", "Mouse speed"), ("Friends", "Who can play")]:
+        for page, words in [("Players", "owner, hosting, you"), ("Character", "Ready-made" if PHONE else "Worlds use it"), ("World rules", "Difficulty"), ("How to play", "Break something" if TOUCH else "Dig and strike"), ("Settings", "How far a swipe turns" if TOUCH else "Mouse speed"), ("Friends", "Who can play")]:
             g.press(page)
             if page != "World rules":
                 g.sees(words)

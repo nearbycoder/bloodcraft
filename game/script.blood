@@ -47,12 +47,14 @@
 ///     expect looks = NAME:LOOK      how someone was drawn in any frame since `time NAME`; `looks = steady` when
 ///                                   nobody changed. LOOK is the start of a skin's hash, or `plain` and a number
 ///     expect files = NAME#HASH+     a plugin's picture or sound has arrived; `expect not ...` turns any check about
+///     finger, poke, swipe, pinch ...  what fingers do: see script_touch.blood
 ///     words                         print every piece of text on the screen
 ///
 /// Steps for a controller, such as `plug xbox` and `button a`, are in script_pad.blood.
 namespace game
 
-@derive(Copy) pub struct Box { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+@derive(Copy, Eq) pub struct Box { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+pub fn Box.holds(b: Box, x: f32, y: f32) -> bool { x >= b.x && x < b.x + b.w && y >= b.y && y < b.y + b.h }
 pub struct Word { pub s: str, pub at: Box }
 
 pub struct Robot {
@@ -70,6 +72,10 @@ pub struct Robot {
     side: f32 = 1.0
     keys: Vec<u8> = []
     held: u32 = 0
+    /// See script_touch.blood.
+    digits: Digits = Digits {}
+    /// What a finger could hit in the last frame.
+    targets: Vec<Catch> = []
     px: f32 = -1.0
     py: f32 = -1.0
     pub pad: PadHands = PadHands {}
@@ -159,7 +165,7 @@ pub fn Robot.hear(mut r: Robot, line: str) -> Option<str> {
 }
 
 /// Notes what a frame showed.
-pub fn Robot.saw(mut r: Robot, mut u: Ui) { if r.on { r.words = std.mem.take(mut u.words) } }
+pub fn Robot.saw(mut r: Robot, mut u: Ui) { if r.on { r.words = std.mem.take(mut u.words); r.targets = u.catches.clone() } }
 
 fn Robot.find(r: Robot, s: str) -> Option<Box> {
     // Of two that show a focus, the one drawn last lies on top.
@@ -217,6 +223,7 @@ fn Robot.fail(mut r: Robot, why: str) needs { std.sys.Stdio } {
 
 /// `COMMAND = TEXT`, `see TEXT`, `hidden TEXT` or `clear`. Empty when it holds, else what was found.
 fn Robot.judge(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh: Shell, what: str) -> str needs { Win, agents.Procs, Net, Gl, Plug, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    if what == "big" { return too_small(r.targets, sh.glass.pt) }
     if what == "clear" { return if r.clash() is .Some(s) { "text overlaps: $s" } else { "" } }
     if what.starts_with("see ") { return if r.find(what[4..what.len()].trim()).is_some() { "" } else { "not on the screen" } }
     if what.starts_with("hidden ") { return if r.find(what[7..what.len()].trim()).is_some() { "it is on the screen" } else { "" } }
@@ -258,7 +265,7 @@ fn Robot.judge(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh
 }
 
 /// Adds the script's hands to this frame's input. Returns how many bytes were typed.
-pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh: Shell, mut keys: [u8], mut hits: [u8], mut m: [f32], mut text: [u8], typed: i32, dt: f32) -> i32 needs { Win, agents.Procs, Net, Plug, Gl, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
+pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh: Shell, mut keys: [u8], mut hits: [u8], mut m: [f32], mut text: [u8], typed: i32, dt: f32, cam: Cam) -> i32 needs { Win, agents.Procs, Net, Plug, Gl, std.sys.Fs, std.sys.Random, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if !r.on || r.over { return typed }
     let n = typed
     r.t += dt
@@ -275,6 +282,7 @@ pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut
             if got.starts_with("error") { r.failed += 1; std.sys.Stdio.eprintln("script: FAIL also $what: $got") }
         }
     }
+    r.digits.step(dt)
     let steps: u32 = 0
     while r.at < r.lines.len() && steps < 200 {
         steps += 1
@@ -544,7 +552,7 @@ pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut
             if r.t > arg(a, 1) { r.fail("got $bad"); continue }
             break
         }
-        r.fail("not a script step")
+        match r.touch_step(v, a, rest, c, sh, cam, dt) { .Next => r.next(), .Wait => break, .Fail(why) => r.fail(why), .Other => r.fail("not a script step") }
     }
     if r.at >= r.lines.len() && !r.open { r.over = true }
     for k in 0..512u64 { if r.keys[k] != 0 { keys[k] = 1 } }

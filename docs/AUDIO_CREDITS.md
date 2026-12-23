@@ -2,7 +2,7 @@
 
 Every recording in `audio/` was made for this game on one computer, with two open models. No recording, sample or song by anyone else went in.
 
-They add 11.0 MB to the game: 9 pieces of music, 9.9 MB, and 130 effect files, 1.1 MB.
+They add 11.5 MB to the game: 9 pieces of music, 9.9 MB, and 164 effect files, 1.6 MB.
 
 | | Music | Effects |
 | --- | --- | --- |
@@ -62,15 +62,27 @@ Each run gives several, which are cut apart. The model made them four at a time,
 | `splash_in` | MOSS-SoundEffect 2.0, Apache-2.0 | 2 | 830, 4 of 4 | 2026-12-23 | single big splashes of a person jumping into deep water, close dry recording, each one separate with silence between, no music, no voices |
 | `swing` | MOSS-SoundEffect 2.0, Apache-2.0 | 6 | 5830, 1 of 4 | 2026-12-23 | short quick whooshes of a wooden stick swung through the air, only air, no metal, close dry recording, each one separate with silence between, no music, no voices |
 | `land` | MOSS-SoundEffect 2.0, Apache-2.0 | 4 | 830, 2 of 4 | 2026-12-23 | single heavy landings of a person jumping onto the ground, close dry recording, each one separate with silence between, no music, no voices |
+| `step_metal` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 5530, 2 of 4 | 2026-12-23 | single heavy boot steps on a hollow metal plate, clear clank each, close dry recording, each one separate with silence between, no music, no voices |
+| `rain_roof` | MOSS-SoundEffect 2.0, Apache-2.0 | 1 | 5490, 2 of 3 | 2026-12-23 | heavy rain drumming evenly on a wooden roof without a pause, steady noise, continuous |
 | `lymph_run` | MOSS-SoundEffect 2.0, Apache-2.0 | 1 | 460, 3 of 4 | 2026-12-23 | small clear stream running over stones, continuous, close |
+| `break_glass` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 640, 4 of 4; 5530, 1 of 4 | 2026-12-23 | single glass bottles shattering, close dry recording, each one separate with silence between, no music, no voices / single glass window panes smashing to pieces on the floor, shards falling, close dry recording, each one separate with silence between, no music, no voices |
 | `break_metal` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 450, 4 of 4 | 2026-12-23 | single heavy metal sheets hit and falling, close dry recording, each one separate with silence between, no music, no voices |
 | `tap_metal` | MOSS-SoundEffect 2.0, Apache-2.0 | 2 | 370, 2 of 4 | 2026-12-23 | single hammer taps on iron, close dry recording, each one separate with silence between, no music, no voices |
 | `splash_out` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 640, 1 of 4 | 2026-12-23 | single small splashes and dripping of a person climbing out of water, close dry recording, each one separate with silence between, no music, no voices |
+| `swim` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 5530, 3 of 4 | 2026-12-23 | single arm strokes of a swimmer splashing through water, one splash each, close dry recording, each one separate with silence between, no music, no voices |
 | `drink` | MOSS-SoundEffect 2.0, Apache-2.0 | 4 | 640, 3 of 4 | 2026-12-23 | single gulps of a person drinking water, close dry recording, each one separate with silence between, no music, no voices |
 | `bow` | MOSS-SoundEffect 2.0, Apache-2.0 | 4 | 370, 3 of 4 | 2026-12-23 | single bow shots, string twang and arrow whoosh, close dry recording, each one separate with silence between, no music, no voices |
 | `dart_hit` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 370, 4 of 4 | 2026-12-23 | single arrows thudding into a wooden target, close dry recording, each one separate with silence between, no music, no voices |
 | `place_glass` | MOSS-SoundEffect 2.0, Apache-2.0 | 2 | 5830, 4 of 4 | 2026-12-23 | single panes of glass being set down gently on stone, short clink, close dry recording, each one separate with silence between, no music, no voices |
 | `place_metal` | MOSS-SoundEffect 2.0, Apache-2.0 | 2 | 450, 3 of 4 | 2026-12-23 | single iron blocks being set down on stone, short dull clank, close dry recording, each one separate with silence between, no music, no voices |
+| `step_bone` | MOSS-SoundEffect 2.0, Apache-2.0 | 2 | 410, 2 of 4 | 2026-12-23 | single slow footsteps on dry clattering bones, close dry recording, each one separate with silence between, no music, no voices |
+| `step_glass` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 410, 1 of 4 | 2026-12-23 | single slow footsteps on broken glass, close dry recording, each one separate with silence between, no music, no voices |
+| `ichor_flow` | MOSS-SoundEffect 2.0, Apache-2.0 | 1 | 760, 4 of 4 | 2026-12-23 | thick slow lava bubbling and gurgling, continuous, low |
+| `break_snow` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 560, 1 of 4 | 2026-12-23 | single chunks of packed snow breaking and crumbling, close dry recording, each one separate with silence between, no music, no voices |
+| `break_bone` | MOSS-SoundEffect 2.0, Apache-2.0 | 2 | 720, 4 of 4 | 2026-12-23 | single dry bones cracking and breaking, close dry recording, each one separate with silence between, no music, no voices |
+| `gate_open` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 560, 3 of 4 | 2026-12-23 | single heavy iron gate grinding open, close dry recording, each one separate with silence between, no music, no voices |
+| `gate_close` | MOSS-SoundEffect 2.0, Apache-2.0 | 2 | 560, 4 of 4 | 2026-12-23 | single heavy iron gate slamming shut, close dry recording, each one separate with silence between, no music, no voices |
+| `anvil` | MOSS-SoundEffect 2.0, Apache-2.0 | 4 | 720, 2 of 4 | 2026-12-23 | single blacksmith hammer strikes ringing on an anvil, close dry recording, each one separate with silence between, no music, no voices |
 
 ## Notices
 

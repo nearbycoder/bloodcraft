@@ -16,6 +16,7 @@ One step a line, `#` for comments. A first line like `# options: --creative` add
 - `on TEXT` puts the pointer on words the screen is showing, and `click` presses there, so a script keeps working when a layout moves.
 - `expect clear` fails when two pieces of text overlap. Use it after opening anything.
 - `expect COMMAND = TEXT` asks the game; `until SECS COMMAND = TEXT` waits for it.
+- `poke TEXT` taps with a finger instead, `reach X Y Z` a block (`reach X Y Z top` its upper side), `stroll X Z` walks there on the stick; more such steps are at the top of [script_touch.blood](../game/script_touch.blood). Give the game a screen for it: `--touch 2.75`.
 - `run COMMAND` skips the player's hands. Use it only to set a scene.
 
 ## By controller

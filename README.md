@@ -29,6 +29,8 @@ It builds the game the first time, which takes some minutes, then opens it. That
 
 Everything else happens in the menus.
 
+**Keys, controller or fingers.** Mouse and keyboard, a [controller](docs/CONTROLS.md) and a [touchscreen](docs/TOUCH.md) all play the whole game, and the screen shows the buttons of whichever you used last.
+
 **Start a world.** Choose *New world*, give it a name, pick *Survival* or *Creative*, and press *Make it and play*. That choice is for good: a world never changes from one to the other. *Continue* takes you back to the last one you played.
 
 **Play with friends.** Under *Who can play*, choose *Friends on my network*, with a password if you like. You can also open a world while you are in it: press `escape`, then *Friends*. That page shows the address to give them. Your friend chooses *Servers*, then *Add a server*, and types it; worlds on the same network are listed there by themselves.

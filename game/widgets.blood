@@ -269,9 +269,10 @@ fn Desk.pick(mut d: Desk, k: u64) { d.focus = d.kept[k].id.clone(); d.keyed = tr
 pub fn Desk.give_focus(mut d: Desk, id: str) { d.focus = id.clone(); d.caret = 1000000; d.all = false }
 
 /// What a control needs to know about itself: under the pointer, pressed this frame.
-fn Ui.sense(u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32) -> (bool, bool) {
+fn Ui.sense(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32) -> (bool, bool) {
     if d.mute || d.under_menu(id) { return (false, false) }
     d.spots.push(Spot { id: id.clone(), x, y, w, h, area: d.area.clone(), seen: u.in_sight(x, y, w, h) })
+    u.catch(x, y, w, h, .Tap)
     let on = d.over(x, y, w, h) && u.seen(d) && !d.keyed && (d.held.len() == 0 || d.held == id)
     if on && d.click { d.focus = id.clone(); d.held = id.clone() }
     (on, (on && d.click) || (d.focus == id && d.go && d.keyed))
@@ -342,6 +343,9 @@ pub fn Ui.row(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32, c
     hit
 }
 
+/// From one line of a list to the next, in pixels: as designed, or a fingertip on a phone or tablet.
+pub fn Ui.line(u: Ui, units: f32) -> f32 { let h = units * u.s; if u.phone { std.f32.max(h, 42.0 * u.pt) } else { h } }
+
 /// A switch with its label on the left. True when it changes.
 pub fn Ui.toggle(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, text: str, mut v: bool) -> bool {
     let s = u.s
@@ -380,6 +384,7 @@ pub fn Ui.slider(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, text: 
     let s = u.s
     let h = 38.0 * s
     let (on, _hit) = u.sense(mut d, id, x, y, w, h)
+    if !d.mute { u.catch(x, y, w, h, .Slide) }
     let was = v
     if d.spots.len() > 0 { let k = d.spots.len() - 1; if d.spots[k].id == id { d.spots[k].turns = true } }
     if d.held == id && d.down && !d.mute { v = (d.mx - x - 8.5 * s) / (w - 17.0 * s) }
@@ -435,6 +440,13 @@ pub fn Ui.tabs(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, names: [str], mu
         if d.flip != 0 { let n = names.len(); at = if d.flip > 0 { (at + 1) % n } else { (at + n - 1) % n }; d.flip = 0; d.give_focus("$id/$at"); d.cue(.Turn) }
     }
     let tx = x
+    // In a narrow window the row is longer than the page: it slides so that the chosen one has its neighbours beside it.
+    let (all, mid) = (0.0f32, 0.0f32)
+    for i in 0..names.len() { let w = u.text_width(names[i], 10.5); if i == at { mid = all + w * 0.5 }; all += w + 24.0 * s }
+    all -= 24.0 * s
+    let room = u.w - x - std.f32.min(x, 90.0 * s)
+    let slides = u.tight() && all > room
+    if slides { let to = core.clampf(mid - room * 0.5, 0.0, all - room); tx -= d.glide("$id/along", to, to, 0.16); u.clip(x - 6.0 * s, y - 2.0 * s, room + 12.0 * s, 32.0 * s) }
     for i in 0..names.len() {
         let w = u.text_width(names[i], 10.5)
         let (on, hit) = u.sense(mut d, "$id/$i", tx - 6.0 * s, y, w + 12.0 * s, 28.0 * s)
@@ -444,6 +456,7 @@ pub fn Ui.tabs(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, names: [str], mu
         u.focus_mark(d, "$id/$i", tx - 6.0 * s, y, w + 12.0 * s, 28.0 * s)
         tx += w + 24.0 * s
     }
+    if slides { u.unclip() }
     at != was
 }
 
@@ -468,6 +481,9 @@ fn Ui.entry(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32, hin
         enter = d.edit(mut text, most)
         // Without keys, choosing the field brings up the ones on the screen.
         if d.padded && !d.lettered && (enter || on && d.click) { enter = false; u.ask_keys = true; d.caret = 1000000 }
+        // A phone has a keyboard of its own; a computer's touchscreen may not.
+        if u.touched && !u.phone && !d.lettered && on && d.click { u.ask_keys = true }
+        u.typing = .Some(Box { x, y, w, h })
         u.writing = .Some(Writing { text: if dots { dotted(text) } else { text.clone() }, caret: if dots { dotted(text[0..text.floor_char_boundary(if d.caret < text.len() { d.caret } else { text.len() })]).len() } else { d.caret }, hint: hint.clone(), top: y, foot: y + h, free: false })
     }
     let r = std.f32.min(11.0 * s, h * 0.5)
@@ -525,7 +541,10 @@ pub fn Ui.scroll(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32
     let s = u.s
     let most = if full > h { full - h } else { 0.0 }
     let at = d.scrolls.lookup(id) ?? 0.0
-    if !d.mute && d.wheel != 0.0 && (if d.padded { most > 0.0 && d.scrolls_for(id) } else { d.over(x, y, w, h) }) { at -= d.wheel * 46.0 * s; d.wheel = 0.0 }
+    if !d.mute && d.wheel != 0.0 && u.pan == 0.0 && (if d.padded { most > 0.0 && d.scrolls_for(id) } else { d.over(x, y, w, h) }) { at -= d.wheel * 46.0 * s; d.wheel = 0.0 }
+    // A finger moves it by just as much as it moves itself.
+    let pushed = !d.mute && u.pan != 0.0 && d.over(x, y, w, h)
+    if pushed { at -= u.pan; u.pan = 0.0; d.wheel = 0.0; u.slid = at > 0.0 && at < most }
     if most > 0.0 {
         let bar = core.clampf(h * h / full, 24.0 * s, h)
         let bx = x + w - 6.0 * s
@@ -543,7 +562,7 @@ pub fn Ui.scroll(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32
     d.scrolls.insert(id.clone(), at)
     d.area = id.clone()
     u.clip(x, y, w, h)
-    if d.held == "$id/bar" { d.glides.insert("$id/at", Glide { at, seen: d.clock }) } else { at = core.clampf(d.glide("$id/at", at, at, 0.12), 0.0, most).round() }
+    if d.held == "$id/bar" || pushed { d.glides.insert("$id/at", Glide { at, seen: d.clock }) } else { at = core.clampf(d.glide("$id/at", at, at, 0.12), 0.0, most).round() }
     // Where more lies beyond an end, it fades there and no line is cut in half.
     u.soften(std.f32.min(at, 18.0 * s), std.f32.min(most - at, 18.0 * s))
     at
@@ -566,13 +585,14 @@ pub fn Ui.tooltip(mut u: Ui, d: Desk, title: str, lines: [str]) {
     let h = (if lines.len() > 0 { 33.0 + lines.len().to_f32() * 15.0 } else { 29.0 }) * s
     let x = if d.mx + 16.0 * s + w > u.w - 6.0 * s { d.mx - w - 10.0 * s } else { d.mx + 16.0 * s }
     let y = core.clampf(d.my - 8.0 * s, 6.0 * s, if u.h - h - 6.0 * s > 6.0 * s { u.h - h - 6.0 * s } else { 6.0 * s })
+    if u.touched { let q = u.clear_of(d.mx, d.my, w, h); x = q.0; y = q.1 }
     u.pane_of(x, y, w, h, 10.0 * s, 0.5)
     u.strong(x + 14.0 * s, y + 10.0 * s, title, 9.5, u.look.words)
     for i in 0..lines.len() { u.text(x + 14.0 * s, y + (28.5 + i.to_f32() * 15.0) * s, lines[i], 8.0, u.look.faint, 1.0) }
 }
 
 /// Dims everything behind a dialog.
-pub fn Ui.veil(mut u: Ui, a: f32) { u.rect(0.0, 0.0, u.w, u.h, 0x12070b, a) }
+pub fn Ui.veil(mut u: Ui, a: f32) { u.whole(0x12070b, a); u.catches.clear() }
 
 /// A question over everything else. `.Some(true)` when confirmed, `.Some(false)` when dismissed.
 /// Draw the rest with `mute` set, clear it, then call this.

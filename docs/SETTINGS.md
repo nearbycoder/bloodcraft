@@ -1,6 +1,6 @@
 # Settings
 
-Everything is in the main menu and in the pause menu, by mouse, by keyboard and by controller, and most of it is also a command: type it in the console, or `bcraft display ...` from a terminal. A page asks for the same command, so the two can't disagree.
+Everything is in the main menu and in the pause menu, by mouse, by keyboard, by controller and by touch, and most of it is also a command: type it in the console, or `bcraft display ...` from a terminal. A page asks for the same command, so the two can't disagree.
 
 | Page | What | Command | Kept in |
 | --- | --- | --- | --- |
@@ -11,6 +11,7 @@ Everything is in the main menu and in the pause menu, by mouse, by keyboard and 
 | Shaders | a picture of each file in `shaders/`, and its knobs | `shader ...` | `shader.txt` |
 | Sound | volumes, what plays now, how often and which music, speakers, silence behind other windows | `volume ...`, `music ...`, `sound device ...` | `volume`, `settings` |
 | Keys | every key | | `settings` |
+| Touch | where a tap aims, how far a swipe turns, the buttons' size, clearness and places, left hand, small knocks | | `settings`, lines beginning with `touch.` |
 | Controller | how its buttons are drawn, its sticks and triggers, rumble, aim help, and what each button does pressed and held | | `settings`, lines beginning with `pad.` |
 
 ## Display

@@ -39,6 +39,8 @@ This is the one list of keys. `tools/keys.py` compares it with the code on every
 | `f1` | hide the interface |
 | `tab` | who is here, while held |
 
+With fingers it is all different: [TOUCH.md](TOUCH.md).
+
 ## In boxes and lists
 
 | Key | What it does |

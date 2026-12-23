@@ -47,6 +47,8 @@ struct Opts {
     password: str = ""
     /// A quality preset for this run. See gfx.blood.
     gfx: str = ""
+    /// DENSITY[,LEFT,TOP,RIGHT,BOTTOM]: a hidden game takes its window for a phone's glass, this dense and with these edges taken.
+    touch: str = ""
     /// A file in shaders/ to wear. See looks.blood.
     shader: str = ""
     /// How many frames a picture is built from. Past 60, the time of each pass is printed too.
@@ -116,6 +118,7 @@ fn read_opts(a: Vec<str>) -> Opts {
         else if k == "--radius" { o.radius = core.clampf((std.num.parse_f64(v) ?? 10.0).to_f32(), 3.0, FARTHEST.to_f32()).to_i32() }
         else if k == "--shot" { o.shot = v }
         else if k == "--page" { o.page = v }
+        else if k == "--touch" { o.touch = v }
         else if k == "--film" { o.film = v }
         else if k == "--reel" { o.reel = v }
         else if k == "--run" { o.run = v }
@@ -179,7 +182,7 @@ fn capture(path: str, w: i32, h: i32) -> bool needs { Gl, std.sys.Fs } {
 }
 
 /// The window's side of things: texture packs and pictures.
-struct Shell { skins: Skins, set: Settings, root: str, wardrobe: Wardrobe, art: Painter, gfx: Gfx, look: Guise = Guise {}, feel: Comfort = Comfort {}, w: i32, h: i32, live: bool = true, clear: bool = false, sight: u32 = 0, bob: bool = true, book: MapBook, gallery: Gallery, sound: Sound, maker: Maker }
+struct Shell { skins: Skins, set: Settings, root: str, wardrobe: Wardrobe, art: Painter, gfx: Gfx, look: Guise = Guise {}, feel: Comfort = Comfort {}, w: i32, h: i32, live: bool = true, clear: bool = false, sight: u32 = 0, bob: bool = true, glass: Slate = Slate {}, touch: Touch = Touch { f: Fingers {} }, book: MapBook, gallery: Gallery, sound: Sound, maker: Maker }
 
 /// Commands that concern only this player's screen. `.None` means the server should have it.
 fn Shell.perform(mut sh: Shell, mut g: core.Game, line: str) -> Option<str> needs { Gl, std.sys.Fs, std.sys.Random } {
@@ -448,6 +451,10 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
 
     if Win.open(o.w, o.h, if hidden { 1 } else { 0 }) == 0 { std.sys.Stdio.eprintln("bloodcraft: could not open an OpenGL 3.3 window"); return 1 }
     if h.live { let (c2, l2) = enter(mut h, me); c = move c2; line = move l2 }
+    if hidden && o.touch.len() > 0 { let q = [(std.num.parse_f64(w) ?? 0.0).to_f32() for w in o.touch.split(",")]; while q.len() < 6 { q.push(0.0) }; Win.pretend(q[0], q[1], q[2], q[3], q[4], q[5].to_i32()) }
+    sh.touch = Touch.new()
+    sh.glass.look(0.0)
+    if sh.glass.small { sh.set.deeds.used(.Touch) }
     let gpu = Gpu.new()
     let dress = if o.shader.len() > 0 { o.shader.clone() } else if shooting { "" } else { std.text.from_utf8_lossy((try std.sys.Fs.read("$root/shader.txt")).ok() ?? []).trim().clone() }
     if dress.len() > 0 && !sh.look.wear(root, dress) { std.sys.Stdio.eprintln("bloodcraft: no shader named $dress in $root/shaders") }
@@ -552,24 +559,40 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
         if Win.away() != 0 {
             if h.live && !h.quiet { let _ = h.save() }
             let _ = sh.set.save(root)
-            if !at_menu && face.screen is .Play { face.screen = .Paused }
             // A screen being folded does this too, and is back at once: nobody wants the pause screen for that.
             let playing = !at_menu && face.screen is .Play
+            if playing { face.screen = .Paused }
             let gone = Win.rest()
             if gone < 1500 && playing { face.screen = .Play }
             // A line left alone that long is most likely dead: don't wait the whole time to find out.
             if gone > 5000 && line.quiet < 6.0 { line.quiet = 6.0 }
+            // Whatever fingers held before is held no longer.
+            sh.touch.f.let_go()
             last = std.perf.now_ns()
             continue
         }
         // Short of memory: what is far away goes first, until the world is opened anew.
         if Win.tight() != 0 { eased = if eased < 4 { eased + 2 } else { eased }; std.sys.Stdio.eprintln("bloodcraft: the phone wants memory back; seeing $eased chunks less far"); if h.live && !h.quiet { let _ = h.save_soon() } }
-        let typed = robot.play(mut h, line, mut c, mut sh, mut keys, mut hits, mut m, mut text, pumped, dt)
+        // Everything on screen is measured from where a notch leaves off.
+        sh.glass.look(dt)
+        m[3] -= sh.glass.edge[0]
+        m[4] -= sh.glass.edge[1]
+        sh.touch.f.pt = sh.glass.pt
+        sh.touch.f.poll(sh.glass.edge[0], sh.glass.edge[1], dt)
+        sh.touch.refold(m[7], m[8])
+        let typed = robot.play(mut h, line, mut c, mut sh, mut keys, mut hits, mut m, mut text, pumped, dt, cam)
         // A controller left plugged in has no say in a game played by a script.
         sh.set.deeds.next()
+        sh.set.deeds.glassy = sh.glass.small && (ui.typing.is_some() || hits[KEY_ESC] == 1)
         sh.set.deeds.hear(hits, m)
         stick.poll(mut sh.set, if letters.open { .Writing } else if invites.open || keep.is_some() { .Choosing } else { hands_at(at_menu, face, leaves, gates) }, if at_menu { Plight {} } else { plight_of(c, gates.v.asks(c)) }, hidden, m, dt)
+        if std.mem.replace(mut sh.set.touch.arrange, false) { sh.touch.arranging = true }
+        sh.set.touch.moving = sh.touch.arranging
+        let own = !at_menu && hands_at(at_menu, face, leaves, gates) == .Playing && keep.is_none() && !invites.open && !letters.open && !sh.touch.arranging
+        sh.touch.turn(mut sh.set, c, cam, ui, own, sh.book.mini, dt)
         let typed = sh.set.deeds.deal(mut keys, mut hits, mut m, mut text, typed, dt)
+        if sh.touch.on && !own { let (x, y) = sh.touch.page.at(); m[3] = x; m[4] = y }
+        letters.dt = dt
         typed = letters.take(mut keys, mut hits, mut m, mut text, typed, sh.set.deeds.device)
         if robot.over || m[9] > 0.0 || Net.quitting() != 0 || (o.hidden > 0.0 && (now - start).to_f32() / 1000000000.0 > o.hidden) { break }
         if me.name != sh.set.name { me.name = sh.set.name.clone() }
@@ -642,7 +665,8 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
         // The invite code sheet lies over the pause screen, so it gets keys and clicks first.
         if std.mem.replace(mut pause.far, false) { invites.open = true }
         invites.take(face, mut hits, keys, mut m, std.text.from_utf8_lossy(text.view_of()[0..typed.to_u64()]), dt)
-        if face.screen is .Packs | .Crew || invites.open || keep.is_some() { pad.rest() } else { pad.begin(keys, hits, m, std.text.from_utf8_lossy(text.view_of()[0..typed.to_u64()]), dt) }
+        if sh.touch.arranging { sh.touch.desk_begin(keys, hits, m, dt) }
+        if face.screen is .Packs | .Crew || invites.open || keep.is_some() || sh.touch.arranging { pad.rest() } else { pad.begin(keys, hits, m, std.text.from_utf8_lossy(text.view_of()[0..typed.to_u64()]), dt) }
         let was = face.screen
         // The player.
             if face.screen is .Crew { crew_panel.desk.begin(keys, hits, m, std.text.from_utf8_lossy(text.view_of()[0..typed.to_u64()]), dt) }
@@ -652,6 +676,10 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
                 if face.write_on is .Some(at) { face.write_on = .None; plaque.open(at, sign_text(c.g, at.0, at.1, at.2)); Win.grab(0) }
                 plaque.desk.begin(keys, hits, m, std.text.from_utf8_lossy(text.view_of()[0..typed.to_u64()]), dt)
             }
+            // What a finger means may lie beside the middle of the view: the body looks there for as long as the steps take.
+            let lean: Option<(f32, f32)> = if own { sh.touch.lean } else { .None }
+            if lean is .Some((dy, dp)) { c.g.p.yaw += dy; c.g.p.pitch += dp }
+            if std.mem.take(mut sh.touch.choose) is .Some(k) { c.g.p.held = k }
             if !at_menu {
                 if leaves.steer(mut c, face, conf, keys, hits, m, std.text.from_utf8_lossy(text.view_of()[0..typed.to_u64()]), dt) { input = core.Input {} } else {
                 steer(mut c, mut sh, mut face, mut pad, mut input, keys, hits, m, mut held_t, mut space_t, mut shut_t, dt, std.text.from_utf8_lossy(text.view_of()[0..typed.to_u64()]))
@@ -659,7 +687,8 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
                 if robot.on && !robot.pad.on { if face.grip.goal is .Some((x, y)) { robot.px = x / sh.w.to_f32(); robot.py = y / sh.h.to_f32() } }
                 let usual = sh.set.usual(hits)
                 if sh.set.deeds.device == .Pad && face.screen is .Map { let (side, up) = sh.set.walk(keys); sh.book.slide(side, up, dt); if fresh_deed(hits, "more") { sh.book.follow = true } }
-                sh.book.steer(mut c, mut face, keys, usual, m, std.text.from_utf8_lossy(text.view_of()[0..typed.to_u64()]), dt)
+                sh.book.steer(mut c, mut face, keys, usual, m, std.text.from_utf8_lossy(text.view_of()[0..typed.to_u64()]), std.mem.replace(mut sh.touch.page.crossed, false), dt)
+                if sh.touch.on && face.screen is .Map { sh.book.squeeze(sh.touch.page.zoom, sh.touch.page.zx, sh.touch.page.zy, sh.touch.page.pan_x, if sh.touch.page.zoom == 1.0 { 0.0 } else { sh.touch.page.pan }, ui) }
                 sh.gallery.steer(mut face, keys, usual, m, dt)
                 if face.asked.len() > 0 {
                     let l = std.mem.take(mut face.asked)
@@ -679,9 +708,13 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             lag = core.clampf(lag + dt, 0.0, 0.1)
             if gated { input = core.Input {} }
             if gates.v.scout.out > 0.0 { input.fwd = 1.0 }
+            if lean is .Some((dy, _dp)) { let (side, fwd) = steps_turned(input.side, input.fwd, dy); input.side = side; input.fwd = fwd }
+            if lag >= core.STEP { sh.touch.heard() }
             while lag >= core.STEP {
                 let was = c.g.p.body.p
-                c.step(input)
+                // Alone, the menu stops the world, and steps sent to a server that stands would only wait there and push out
+                // the first ones after it.
+                if h.live && h.alone() && line.peer != 0 && face.screen is .Paused { c.rest() } else { c.step(input) }
                 if gates.v.stride(mut c, mut line, mut h, me, was) {
                     // The far world was ready: what was behind the veil is all around now.
                     gates.v.scout.trade(mut desk)
@@ -701,6 +734,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
                 lag -= core.STEP
             }
             line.give(mut c, mut h)
+            if lean is .Some((dy, dp)) { c.g.p.yaw -= dy; c.g.p.pitch = core.clampf(c.g.p.pitch - dp, -1.55, 1.55) }
         let solo = h.alone() && line.peer != 0 && face.screen is .Paused
         bench.lap(0)
         if h.live {
@@ -866,6 +900,12 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             gpu.lab.gfx.scale = if timing { sh.set.screen.pace.step(real, chip, sh.set.screen.aim(), most) } else { most }
             // Times taken at the old size say nothing about the new one.
             if timing && gpu.lab.gfx.scale != fine { Gl.timing(1) }
+            face.touched = sh.touch.on
+            face.grip.across = sh.touch.page.across
+            face.grip.half = sh.touch.page.half
+            face.at_finger = sh.touch.on && !sh.touch.at_ring(sh.set.touch, situation_of(c.g, true))
+            cam.blank = face.at_finger && sh.touch.lean.is_none()
+            if sh.touch.lean is .Some((dy, dp)) { c.g.p.yaw += dy; c.g.p.pitch += dp }
             let out = gates.v.view(c, cam.eye)
             if out.is_some() { gpu.glance(c, gates.v.joins[0].c.g, gates.v.joins[0].c.others, out, cam, mut sh.art, sh.w, sh.h) } else { gpu.glance(c, c.g, c.others, out, cam, mut sh.art, sh.w, sh.h) }
             c.g.outline = if face.screen is .Play { c.outline() } else { [] }
@@ -896,8 +936,20 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             sh.book.desk.calm = sh.set.still
             ui.safe = sh.set.safe
             ui.begin(sh.w, sh.h, sh.set.scale)
+            ui.touched = sh.touch.on
+            ui.pt = sh.glass.pt
+            ui.phone = sh.glass.small
+            ui.open = sh.touch.on && sh.glass.open(sh.w.to_f32(), sh.h.to_f32())
+            ui.mirror = sh.set.touch.mirror
+            sh.set.touch.open = ui.open
+            ui.pan = if sh.touch.on && !own { sh.touch.page.pan } else { 0.0 }
+            let gliding = ui.pan != 0.0
+            // These go by rows, or go on for ever.
+            ui.slid = !at_menu && face.screen is .Map | .Gallery | .Console
+            ui.seat(sh.glass.edge, sh.glass.unit(sh.w.to_f32(), sh.h.to_f32(), sh.touch.on), sh.set.scale)
             face.prefer(sh.set, pause.card.title)
             if !at_menu { face.hints.keep(root) }
+            if sh.touch.on { face.hints.bag = sh.touch.where_is("satchel") }
             face.unsaved = h.unsaved
             face.address = if again.place is .Some(p) { p.text() } else { "" }
             // Below the ground there is no day.
@@ -938,6 +990,15 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
                 if ui.prompt(mut asked, mut q) is .Some(yes) { sh.set.screen.answer(yes); sh.set.screen.save(root) } else { keep = .Some(move q) }
             } else if std.mem.take(mut keep) is .Some(_) { if face.screen is .Play && !at_menu { Win.grab(1) } }
             if !at_menu && !(face.bare && face.screen is .Play) && !(face.screen is .Paused | .Console) { leaves.draw(mut ui, mut c, sh.book.mini) }
+            if own && sh.touch.on && face.screen is .Play {
+                sh.touch.belt = face.vitals.places
+                sh.touch.abreast = face.vitals.abreast
+                sh.touch.unit = ui.s
+                sh.touch.offers = std.mem.take(mut ui.taps)
+                sh.touch.round = if face.mini { let l = sh.book.small_lens(ui, c); Dot { x: l.cx, y: l.cy, r: l.r } } else { Dot {} }
+                sh.touch.draw(mut ui, c.g, sh.set.touch)
+            }
+            if sh.touch.on && !at_menu && face.screen is .Journal | .Map | .Gallery | .Console | .Sign { ui.closer(ui.w - 28.0 * ui.pt, 28.0 * ui.pt, 18.0 * ui.pt); if face.screen is .Console { ui.to_crew() } }
             invites.show(mut ui, mut h)
             smoke.follow(c, gates.v.state is .Going, sh.set.still, dt)
             gpu.crossing(smoke, c.cover(), c, cam.clock, sh.w, sh.h)
@@ -958,6 +1019,11 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
                 let place = if at_menu { "in the menu" } else if h.live { "own world" } else { "a server" }
                 tryout.draw(mut ui, face.fps, gpu.lab.gfx.scale, place, "seeing ${cam.radius} chunks, ${sh.gfx.name}, $place", at_menu || !(face.screen is .Play), if at_menu { front.page is .Home } else { face.screen is .Paused && pause.page.len() == 0 })
             }
+            if sh.touch.arranging { sh.touch.arrange(mut ui, mut sh.set, dt) }
+            if gliding && !ui.slid { sh.touch.page.rest() }
+            // A phone's own keyboard comes and goes with the line that is written in.
+            if sh.glass.small { let at = ui.typing ?? Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }; Win.typing(if ui.typing.is_some() && ui.hand != .Pad { 1 } else { 0 }, at.x + ui.ox, at.y + ui.oy, at.w, at.h) }
+            if sh.glass.upright(sh.w.to_f32(), sh.h.to_f32()) { ui.turn_me() }
             robot.saw(mut ui)
             // Behind a world at rest hardly anything moves, so its blur is made twice a second and not every frame.
             ui.same = rests && h.alone() && ui.panes && ui.clock - blurred < 0.5 && ui.clock >= blurred
@@ -1187,6 +1253,8 @@ fn steer(mut c: core.Client, mut sh: Shell, mut face: Face, mut pad: Desk, mut i
                 if l.len() == 0 || l.starts_with("say ") || l.starts_with("sign ") || l.starts_with("@") || l.starts_with("make ") || l.starts_with("/make ") { face.screen = .Play }
             }
             if esc { face.screen = .Play }
+            // With a finger there is no key to hold.
+            if std.mem.replace(mut sh.touch.page.to_crew, false) { face.screen = .Crew; Win.grab(0) }
         }
     }
     if sh.set.hit(hits, "details") { face.debug = !face.debug }
@@ -1299,6 +1367,7 @@ fn shoot(mut hall: Hall, mut line: Line, mut c: core.Client, mut sh: Shell, mut 
     for _i in 0..(if o.frames > 60 { 60u32 } else { 1 }) {
     let from = Fast.cpu()
     ui.begin(o.w, o.h, sh.set.scale)
+    if sh.glass.small { ui.touched = true; ui.phone = true; ui.open = sh.glass.open(o.w.to_f32(), o.h.to_f32()); ui.mirror = sh.set.touch.mirror; ui.pt = sh.glass.pt; ui.seat(sh.glass.edge, sh.glass.unit(o.w.to_f32(), o.h.to_f32(), true), sh.set.scale) }
     if o.page == "hud" { hud_sheet(mut ui, mut c.g, true) } else if o.kit > 0 { ui.kit(o.kit, c.g.r) } else if o.bare || bare {} else if o.title { front.draw(mut ui, mut pad, mut sh.set, sh.root) } else {
         sh.book.show_in(mut face, c)
         sh.book.draw(mut ui, mut c, mut face, gpu.vp)

@@ -25,7 +25,7 @@ fn MapBook.unroll(mut b: MapBook, c: core.Client) {
 }
 
 /// The keys and mouse that belong to the map. Runs each frame after the rest of the controls.
-pub fn MapBook.steer(mut b: MapBook, mut c: core.Client, mut f: Face, keys: [u8], hits: [u8], m: [f32], typed: str, dt: f32) needs { Win, std.sys.Fs } {
+pub fn MapBook.steer(mut b: MapBook, mut c: core.Client, mut f: Face, keys: [u8], hits: [u8], m: [f32], typed: str, crossed: bool, dt: f32) needs { Win, std.sys.Fs } {
     if b.want is .Some(s) {
         b.want = .None
         if s is .Map { b.unroll(c) }
@@ -57,6 +57,8 @@ pub fn MapBook.steer(mut b: MapBook, mut c: core.Client, mut f: Face, keys: [u8]
     let mine: Vec<u8> = hits.to_vec()
     if b.naming.is_none() { for k in 79..83u64 { mine[k] = 0 } }
     b.desk.begin(keys, mine, m, typed, dt)
+    // The cross leaves at once, and what was written so far is the name.
+    if crossed { if b.chosen(c) is .Some(i) { let key = c.marks[i].key.clone(); b.rename(mut c, key) }; b.naming = .None; b.picked = 0; b.want = .Some(.Play); return }
     if b.naming.is_some() { if hits[41] == 1 { b.naming = .None }; return }
     if hits[41] == 1 && b.picked != 0 { b.picked = 0; return }
     if hits[41] == 1 || hits[16] == 1 { b.want = .Some(.Play) }
@@ -75,6 +77,19 @@ pub fn MapBook.slide(mut b: MapBook, side: f32, up: f32, dt: f32) { if side == 0
 /// A list under a held trigger moves on by a row now and then, not in every frame.
 fn MapBook.wait_roll(mut b: MapBook, dt: f32) -> bool { b.roll -= dt; if b.roll > 0.0 { return true }; b.roll = 0.11; false }
 
+/// Two fingers: the land grows about their middle and goes along with it.
+pub fn MapBook.squeeze(mut b: MapBook, k: f32, x: f32, y: f32, dx: f32, dy: f32, u: Ui) {
+    if k == 1.0 && dx == 0.0 && dy == 0.0 { return }
+    if k == 1.0 && dy == 0.0 { return }
+    let was = b.k * u.s
+    let at = (b.x + (x - dx - u.w * 0.5) / was, b.z + (y - dy - u.h * 0.5) / was)
+    b.k = core.clampf(b.k * k, 0.08, 12.0)
+    b.follow = false
+    b.drag = false
+    b.x = at.0 - (x - u.w * 0.5) / (b.k * u.s)
+    b.z = at.1 - (y - u.h * 0.5) / (b.k * u.s)
+}
+
 fn MapBook.chosen(b: MapBook, c: core.Client) -> Option<u64> { if b.picked == 0 { .None } else { c.marks.find_index { m => m.id == b.picked } } }
 
 fn MapBook.fresh_name(b: MapBook, c: core.Client) -> str {
@@ -92,6 +107,7 @@ fn MapBook.big(mut b: MapBook, mut u: Ui, mut c: core.Client, mut f: Face, allow
         return
     }
     b.tiles.reads = 3
+    u.catch(-u.ox, -u.oy, u.fw, u.fh, .Grip)
     if b.follow && !(core.realm_of(b.x.to_i32()) != core.realm_of(me.x.to_i32())) { b.x = me.x; b.z = me.z }
     let l = Lens { x: b.x, z: b.z, k: b.k * s, cx: u.w * 0.5, cy: u.h * 0.5, layer: b.layer }
     // What lies on the map keeps the pointer from it. Where that is, the last frame knows.
@@ -122,26 +138,27 @@ fn MapBook.big(mut b: MapBook, mut u: Ui, mut c: core.Client, mut f: Face, allow
     b.last_y = f.my
     // The map ends where the realm does.
     let realm = core.realm_of(b.x.to_i32())
-    b.land(l, u.w, u.h)
+    b.land(l, [-u.ox, -u.oy, u.fw - u.ox, u.fh - u.oy])
     b.crowd(c, l, s * 1.2)
     let (ax, ay) = l.at(me.x, me.z)
     if realm == core.realm_of(me.x.to_i32()) { b.arrow(ax, ay, 14.0 * s, c.g.p.yaw, 0xfff2dc) }
     b.show(u, l, 0.0)
 
     let tip: Option<(f32, f32, str)> = .None
+    let near = if u.touched { 22.0 * u.pt } else { 9.0 * s }
     for p in b.places {
         let (x, y) = l.at(p.x.to_f32() + 0.5, p.z.to_f32() + 0.5)
         if core.realm_of(p.x) != realm || x < 0.0 || y < 0.0 || x > u.w || y > u.h { continue }
         // Never over the player's own arrow.
         let clear = (x - ax).abs() + (y - ay).abs() > 16.0 * s
         if clear { emblem(mut u, p.icon, x, y, 7.0 * s, LILAC, 0.95) }
-        if hover(f, x - 9.0 * s, y - 9.0 * s, 18.0 * s, 18.0 * s) { tip = .Some((x, y, p.name.clone())) }
+        if hover(f, x - near, y - near, near * 2.0, near * 2.0) { tip = .Some((x, y, p.name.clone())) }
     }
     let hit: u32 = 0
     for m in c.marks {
         let (x, y) = l.at(m.p.x, m.p.z)
         if core.realm_of(m.p.x.to_i32()) != realm || x < 0.0 || y < 0.0 || x > u.w || y > u.h { continue }
-        let on = !over && hover(f, x - 9.0 * s, y - 9.0 * s, 18.0 * s, 18.0 * s)
+        let on = !over && hover(f, x - near, y - near, near * 2.0, near * 2.0)
         if m.id == b.picked { u.ring(x, y, 14.0 * s, 1.6 * s, 1.0, m.color, 1.0) }
         emblem(mut u, m.icon, x, y, (if on { 9.0 } else { 7.5 }) * s, m.color, 1.0)
         if on { hit = m.id; tip = .Some((x, y, if m.mine || m.kind == core.MARK_SIGN { m.title() } else { "${m.title()}  from ${m.by}" })) }
@@ -187,18 +204,24 @@ fn MapBook.bar(mut b: MapBook, mut u: Ui, c: core.Client, f: Face, l: Lens, real
     let home = core.realm_of(me.x.to_i32())
     // Another realm can be looked at only once its map has something on it.
     let other = if realm == home { if home == 0 { 1 } else { 0 } } else { home }
+    // Fingers get a taller line.
+    let h = if u.phone { std.f32.max(28.0 * s, 36.0 * u.pt) } else { 28.0 * s }
     let tw = u.width_in(.Display, name, 15.0)
     let ow = u.text_width(realm_name(other), 9.5) + 30.0 * s
     let left = MAP_EDGE * s
-    b.lay(mut u, left, left, tw + ow + 312.0 * s, 46.0 * s)
-    u.heading(left + 16.0 * s, left + 14.5 * s, name, 15.0)
+    // Up to the cross: the name goes first, then the way to the other realm.
+    let room = u.w - left - 52.0 * u.pt
+    let named = !u.tight() || tw + ow + 312.0 * s < room
+    if !named { tw = -18.0 * s }
+    let far = !u.tight() || tw + ow + 312.0 * s < room
+    b.lay(mut u, left, left, tw + 302.0 * s + (if far { ow + 10.0 * s } else { 0.0 }), h + 18.0 * s)
+    if named { u.heading(left + 16.0 * s, left + 9.0 * s + h * 0.5 - 8.5 * s, name, 15.0) }
     let x = left + 34.0 * s + tw
     let y = left + 9.0 * s
-    let h = 28.0 * s
     let at: u64 = if b.layer == CAVES { 1 } else { 0 }
     if u.choice(mut b.desk, "layer", x, y, 144.0 * s, h, ["Above", "Caves"], mut at) { b.layer = if at == 1 { CAVES } else { SURFACE } }
     if u.button(mut b.desk, "me", x + 154.0 * s, y, 96.0 * s, h, "Follow me", if b.follow { .Ember } else { .Plain }) { b.follow = true; b.x = me.x; b.z = me.z }
-    if u.button(mut b.desk, "realm", x + 260.0 * s, y, ow, h, realm_name(other), .Plain) {
+    if far && u.button(mut b.desk, "realm", x + 260.0 * s, y, ow, h, realm_name(other), .Plain) {
         b.follow = other == home
         b.x = if other == home { me.x } else { me.x + ((other - home) * core.REALM_WIDTH).to_f32() }
         b.z = me.z
@@ -227,7 +250,7 @@ fn MapBook.bar(mut b: MapBook, mut u: Ui, c: core.Client, f: Face, l: Lens, real
     let kw = 14.0 * s
     for (k, what) in keys { kw += (if k == "Esc" { u.text_width(k, 8.2) + 12.0 * s } else if u.hand == .Pad { u.glyph_width(u.in_hand(k), 22.0) } else { 18.0 * s }) + 24.0 * s + u.text_width(what, 8.8) }
     let kx = left + w + 10.0 * s
-    if kx + kw < u.w - (MAP_SIDE + 10.0) * s { b.lay(mut u, kx, py, kw - 2.0 * s, 32.0 * s); let _ = u.hints(kx + 14.0 * s, my, keys) }
+    if !u.touched && kx + kw < u.w - (MAP_SIDE + 10.0) * s { b.lay(mut u, kx, py, kw - 2.0 * s, 32.0 * s); let _ = u.hints(kx + 14.0 * s, my, keys) }
 }
 
 /// The list of marks down the right side, and the card for the one that is picked.
@@ -238,9 +261,12 @@ fn MapBook.book(mut b: MapBook, mut u: Ui, mut c: core.Client) needs { std.sys.F
     let me = c.g.p.body.p
     let end = u.h - MAP_EDGE * s
     let y = MAP_EDGE * s
+    // Below the way out in the corner.
+    if u.touched { y = 54.0 * u.pt }
     // A narrow screen has the bar along the top; what is on the right goes below it.
-    if b.panes.len() > 0 { if b.panes[0].0 + b.panes[0].2 > x - 8.0 * s { y += 54.0 * s } }
-    let row = 30.0 * s
+    if b.panes.len() > 0 { if b.panes[0].0 + b.panes[0].2 > x - 8.0 * s { y = std.f32.max(y, b.panes[0].1 + b.panes[0].3 + 8.0 * s) } }
+    let row = u.line(30.0)
+    let foot = u.line(27.0) * 2.0 + 12.0 * s
     // The card comes first, so the list below it only shifts and never hides it.
     if b.chosen(c) is .Some(i) {
         let m = c.marks[i]
@@ -297,7 +323,7 @@ fn MapBook.book(mut b: MapBook, mut u: Ui, mut c: core.Client) needs { std.sys.F
     let order: Vec<(i32, u64)> = []
     for i in 0..c.marks.len() { if c.marks[i].id != b.picked { order.push((core.v3(c.marks[i].p.x - me.x, 0.0, c.marks[i].p.z - me.z).len().to_i32(), i)) } }
     order.sort()
-    let space = (end - y - 86.0 * s) / row
+    let space = (end - y - foot - 20.0 * s) / row
     let room = if space > 0.0 { space.to_u64() } else { 0 }
     if room > order.len() { room = order.len() }
     if b.scroll + room > order.len() { b.scroll = if order.len() > room { order.len() - room } else { 0 } }
@@ -316,18 +342,20 @@ fn MapBook.book(mut b: MapBook, mut u: Ui, mut c: core.Client) needs { std.sys.F
         y += row
     }
     if order.len() == 0 && b.picked == 0 {
-        let ls = u.wrap(u.told_as("No waypoints yet. Right click the map, or press B while walking."), 9.0, w - 28.0 * s)
+        let ls = u.wrap(if u.touched { "No waypoints yet. Rest a finger on the map to mark a place." } else { u.told_as("No waypoints yet. Right click the map, or press B while walking.") }, 9.0, w - 28.0 * s)
         b.lay(mut u, x, y, w, ls.len().to_f32() * 16.0 * s + 22.0 * s)
         for k in 0..ls.len() { u.text(x + 14.0 * s, y + (13.0 + k.to_f32() * 16.0) * s, ls[k], 9.0, u.look.words, 1.0) }
     }
     // How the small map behaves.
-    let by = end - 66.0 * s
+    let by = end - foot
     let bx = x + w * 0.5
-    b.lay(mut u, x, by, w, 66.0 * s)
-    let changed = u.tick(mut b.desk, "mini", x + 14.0 * s, by + 8.0 * s, "Minimap", mut b.mini)
-    changed = u.tick(mut b.desk, "turning", bx + 8.0 * s, by + 8.0 * s, "It turns", mut b.turning) || changed
-    changed = u.tick(mut b.desk, "compass", x + 14.0 * s, by + 35.0 * s, "Compass", mut b.compass) || changed
-    changed = u.tick(mut b.desk, "beacons", bx + 8.0 * s, by + 35.0 * s, "Beacons", mut b.beacons) || changed
+    let hi = by + (if u.touched { (u.line(27.0) - 10.0 * s) * 0.5 } else { 8.0 * s })
+    let low = hi + u.line(27.0)
+    b.lay(mut u, x, by, w, foot)
+    let changed = u.tick(mut b.desk, "mini", x + 14.0 * s, hi, "Minimap", mut b.mini)
+    changed = u.tick(mut b.desk, "turning", bx + 8.0 * s, hi, "It turns", mut b.turning) || changed
+    changed = u.tick(mut b.desk, "compass", x + 14.0 * s, low, "Compass", mut b.compass) || changed
+    changed = u.tick(mut b.desk, "beacons", bx + 8.0 * s, low, "Beacons", mut b.beacons) || changed
     if changed { b.keep() }
 }
 
