@@ -1,41 +1,35 @@
-# Which emulated Android 17 survives turning its screen.
+# Whether Android 17 stands on a newer build machine what it doesn't on the older one: the whole list, with an app built before.
 name: Phones
 on: { push: { branches: ["ci/phone-turn"] } }
-permissions: { contents: read }
+permissions: { contents: read, actions: read }
 defaults: { run: { shell: bash } }
 jobs:
-  turn:
-    name: Turn ${{ matrix.name }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 14
+  newer:
+    name: Android 17 on 26.04, ${{ matrix.name }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 32
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { name: beta-host, feature: "", screen: "540 1200", channel: 1, gpu: host }
-          - { name: dev-host, feature: "", screen: "540 1200", channel: 2, gpu: host }
-          - { name: canary-host, feature: "", screen: "540 1200", channel: 3, gpu: host }
-          - { name: canary-soft, feature: "", screen: "540 1200", channel: 3 }
-          - { name: canary-lava, feature: "", screen: "540 1200", channel: 3, gpu: lavapipe }
-          - { name: canary-auto, feature: "", screen: "540 1200", channel: 3, gpu: auto }
-          - { name: host-novulkan, feature: "-Vulkan", screen: "540 1200", gpu: host }
-    env: { PHONE_GPU: "${{ matrix.gpu || 'swiftshader_indirect' }}", PHONE_FEATURE: "${{ matrix.feature }}", PHONE_SCREEN: "${{ matrix.screen }}", PHONE_CHANNEL: "${{ matrix.channel }}" }
+          - { name: host-4k, kind: google_apis, gpu: host }
+          - { name: host-16k, kind: google_apis_ps16k, gpu: host }
+          - { name: soft-4k, kind: google_apis, gpu: swiftshader_indirect }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: { persist-credentials: false }
-      - run: timeout 420 tools/phone/emulator 37.0 google_apis
-      - name: Turn
-        run: |
-          set +e
-          a() { timeout 25 "$ANDROID_HOME/platform-tools/adb" "$@"; }
-          up() { p=$(a shell pidof system_server | tr -d '\r'); if [ -n "$p" ] && [ "$p" = "$was" ]; then echo "RESULT ok $1"; else echo "RESULT DIED $1 ($was -> $p)"; was=$p; fi; }
-          sleep 25; was=$(a shell pidof system_server | tr -d '\r'); echo "server $was"
-          [ -z "${{ matrix.still }}" ] || for s in window_animation_scale transition_animation_scale animator_duration_scale; do a shell settings put global $s 0; done
-          a shell settings put system accelerometer_rotation 0; a shell am start -a android.settings.SETTINGS; sleep 8; up "an app starts"
-          a shell settings put system user_rotation 1; sleep 8; up "turned"
-          a shell settings put system user_rotation 0; sleep 6; up "turned back"
-          a shell wm size 1224x924; sleep 8; up "another size"
-          a shell wm density 202; sleep 6; up "another density"
-          a exec-out screencap -p > cap.png; sleep 4; up "screencap $(stat -c %s cap.png)"
-          a logcat -d -s libc:F DEBUG:F | grep "Abort message" | sort | uniq -c
-          true
+        with: { persist-credentials: false, sparse-checkout: tools/phone }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: Bloodcraft-android-arm64, path: app, run-id: 51285717337, github-token: "${{ github.token }}" }
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: serve, path: serve, run-id: 51285717337, github-token: "${{ github.token }}" }
+      - name: Get a phone
+        env: { PHONE_GPU: "${{ matrix.gpu }}", PHONE_SCREEN: "540 1200" }
+        run: tools/phone/emulator 37.0 ${{ matrix.kind }}
+      - name: Play
+        timeout-minutes: 18
+        run: tools/phone/try-android app/*.apk tried serve
+      - if: ${{ !cancelled() }}
+        run: $ANDROID_HOME/platform-tools/adb logcat -d -s libc:F DEBUG:F | grep "Abort message" | sort | uniq -c || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with: { name: "tried-newer-${{ matrix.name }}", path: tried, retention-days: 7 }
