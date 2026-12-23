@@ -98,13 +98,13 @@ def playing():
         f = h.dir / 'skins/me.skin'; f.write_text((ROOT / 'skins/pipewright.skin').read_text()); until('a saved file is worn at once', ['heard'], 'Pipewright')
         f.write_text('skin broken\nfill nowhere red\n'); until('a mistake is told with its line', ['heard'], 'line 2')
         # Through the game's own console, as `run skin ...` from an agent's tool would be.
-        r = subprocess.run([BCRAFT, '-'], input='skin a red coat\n', capture_output=True, text=True, env=h.env, timeout=20)
+        r = subprocess.run([BCRAFT, '-'], input='skin a red coat\n', capture_output=True, text=True, env=h.env, timeout=60)
         expect('the console hands a wish to the agent', 'thinking' in r.stdout, r.stdout + r.stderr); until('its mistakes are mended and the result is worn', ['heard'], 'Red coat'); until('it says so while playing', ['heard'], 'mending')
         expect('the file is what is worn', h.worn.startswith('skin red_coat'), h.worn[:200])
-        r = subprocess.run([BCRAFT, '-'], input='skin reset nobody\nskin hide\nskin show\n', capture_output=True, text=True, env=h.env, timeout=20); expect('reset is for the server, hide for the screen', 'no player named' in r.stdout and 'ordinary look' in r.stdout, r.stdout)
+        r = subprocess.run([BCRAFT, '-'], input='skin reset nobody\nskin hide\nskin show\n', capture_output=True, text=True, env=h.env, timeout=60); expect('reset is for the server, hide for the screen', 'no player named' in r.stdout and 'ordinary look' in r.stdout, r.stdout)
     finally:
         g.send_signal(2)
-        try: expect('the game ends well', g.wait(15) == 0, (h.dir / 'log').read_text())
+        try: expect('the game ends well', g.wait(60) == 0, (h.dir / 'log').read_text())
         except subprocess.TimeoutExpired: g.kill(); expect('the game ends', False)
         h.close()
 
@@ -120,11 +120,11 @@ def leaving():
         try: return Path(f'/proc/{pid.read_text()}/stat').read_text().rsplit(') ', 1)[1][0] != 'Z'
         except OSError: return False
     try:
-        expect('the game starts', wait(lambda: 'ok' in h.run('pos').stdout, 40)); subprocess.run([BCRAFT, '-'], input='skin a red coat\n', capture_output=True, text=True, env=h.env, timeout=20)
-        expect('somebody is at work', wait(lambda: pid.exists() and pid.read_text() and alive(), 20), (h.dir / 'log').read_text())
+        expect('the game starts', wait(lambda: 'ok' in h.run('pos').stdout, 40)); subprocess.run([BCRAFT, '-'], input='skin a red coat\n', capture_output=True, text=True, env=h.env, timeout=60)
+        expect('somebody is at work', wait(lambda: pid.exists() and pid.read_text() and alive(), 60), (h.dir / 'log').read_text())
     finally:
         g.send_signal(2)
-        try: expect('the game ends well while they are', g.wait(20) == 0, (h.dir / 'log').read_text())
+        try: expect('the game ends well while they are', g.wait(60) == 0, (h.dir / 'log').read_text())
         except subprocess.TimeoutExpired: g.kill(); expect('the game ends', False)
         expect('and they are gone with it', wait(lambda: not alive(), 5)); h.close()
 

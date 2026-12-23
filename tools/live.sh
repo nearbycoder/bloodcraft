@@ -1,15 +1,18 @@
 #!/usr/bin/env bash
 # Starts a hidden game and proves plugins load, reload with state, talk to each other, and fail without
 # taking it down. Plugins that don't depend on each other are tried at the same time.
+# BLOODCRAFT_GAME and BLOODCRAFT_BCRAFT try others than the ones built here.
 # live.sh [edits|bad|talk|hands]: one part, in a game of its own, so the parts can run side by side. Without a name, all in turn.
 if [ $# = 0 ]; then r=0; for p in edits bad talk hands; do bash "$0" $p || r=1; done; exit $r; fi
-part=$1
-cd "$(dirname "$0")/.."; R=$PWD; T=$(mktemp -d "$R/.build/live.XXXX"); mkdir "$T/plugins"; C=$R/.build/bcraft; bad=0
+part=$1; slack=${BLOODCRAFT_SLACK:-1}    # how many times longer to wait, on a slow computer
+cd "$(dirname "$0")/.."; R=$PWD; T=$(mktemp -d "$R/.build/live.XXXX"); mkdir "$T/plugins"; C=${BLOODCRAFT_BCRAFT:-$R/.build/bcraft}; bad=0
 export BLOODCRAFT_HOME=$T BLOODCRAFT_SOCKET=$T/g.sock; ln -s "$R/sdk" "$T/sdk"; ln -s "$R/docs" "$T/docs"; [ $part != talk ] || cp -r plugins/* "$T/plugins/"
-"$R/.build/bloodcraft" --solo --fresh --builds 6 --hidden 300 --size 640,400 --script - > "$T/log" 2>&1 & G=$!
-trap 'kill -INT $G 2>/dev/null' EXIT
-for i in $(seq 900); do "$C" pos > /dev/null 2>&1 && break; sleep .05; done
-sees() { local end=$((SECONDS + 100)); while [ $SECONDS -lt $end ]; do "$C" $1 2>/dev/null | grep -q -- "$2" && { echo "ok   $3"; return; }; sleep .02; done; echo "FAIL $3"; "$C" plugins; bad=1; }
+"${BLOODCRAFT_GAME:-$R/.build/bloodcraft}" --solo --fresh --builds ${BLOODCRAFT_BUILDS:-6} --hidden $((300 * slack)) --size 640,400 --script - > "$T/log" 2>&1 & G=$!
+# Windows has no such signal; there the game waits for an event with its number, see port_win.c.
+ends() { if [ -e /proc/$G/winpid ]; then powershell -NoProfile -Command "[void][Threading.EventWaitHandle]::OpenExisting('Local\\Bloodcraft-ends-$(cat /proc/$G/winpid)').Set()"; else kill -INT $G; fi; }
+trap 'ends 2>/dev/null' EXIT
+for i in $(seq $((900 * slack))); do "$C" pos > /dev/null 2>&1 && break; sleep .05; done
+sees() { local end=$((SECONDS + 100 * slack)); while [ $SECONDS -lt $end ]; do "$C" $1 2>/dev/null | grep -q -- "$2" && { echo "ok   $3"; return; }; sleep .02; done; echo "FAIL $3"; "$C" plugins; bad=1; }
 wrap() { printf 'namespace %s\npub fn on_event(e: sdk.Event) needs { sdk.Game } {\n%s\n}\n' "$1" "$2"; }
 one() { wrap "$1" "$2" > "$T/plugins/$1.blood"; }
 put() { one zz "$1"; }
@@ -152,9 +155,10 @@ put 'if e.is("load") { sdk.run("defblock zz_b${sdk.load(3).to_i32()}") }'; sees 
 ( cd "$T/plugins"; : > zz.blood; sleep .6; wrap zz 'if e.is("load") { sdk.run("defblock zz_whole") }' > zz.blood ); sees blocks zz_whole "a file caught empty while it is saved is left alone"
 put 'let x: u32 = "no"'; sees plugins "zz v4: build error" "a compile error is shown"
 put 'if e.is("tick") { let v: Vec<u32> = [1]; sdk.run("say ${v[e.args.len() + 4]}") }'; sees plugins "zz v5: stopped: it trapped" "a trap stops only its plugin"
-s=$(date +%s%N); put 'if e.is("load") { sdk.run("defblock zz_c") }'; sees blocks zz_c "a stopped plugin comes back when saved"
-ms=$(( ($(date +%s%N) - s) / 1000000 )); echo "     edit to live: $ms ms"
+now() { perl -MTime::HiRes=time -e 'printf "%d", time * 1000'; }    # not every date knows more than seconds
+s=$(now); put 'if e.is("load") { sdk.run("defblock zz_c") }'; sees blocks zz_c "a stopped plugin comes back when saved"
+ms=$(($(now) - s)); echo "     edit to live: $ms ms"
 fi
 
-trap - EXIT; kill -INT $G; wait $G || { echo "FAIL the game exited badly"; tail -5 "$T/log"; bad=1; }
+trap - EXIT; ends; wait $G || { echo "FAIL the game exited badly"; tail -5 "$T/log"; bad=1; }
 [ $bad = 0 ] && rm -r "$T"; exit $bad

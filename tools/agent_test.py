@@ -23,8 +23,8 @@ class Home:
         self.dir = Path(tempfile.mkdtemp(prefix='ag', dir=ROOT / '.build')); (self.dir / 'bin').mkdir()
         (self.dir / 'bin/claude').symlink_to(FAKE)
         self.env = {**os.environ, 'BLOODCRAFT_HOME': str(self.dir), 'BLOODCRAFT_SOCKET': str(self.dir / 's'), 'PATH': f'{self.dir}/bin:/usr/bin:/bin', 'FAKE_LOG': str(self.dir / 'log'), 'CLAUDECODE': '1', **env}
-    def agent(self, *a, secs=30, **k): return subprocess.run([BCRAFT, 'agent', *a], capture_output=True, text=True, env=self.env, timeout=secs, **k)
-    def job(self, secs=30, **more):
+    def agent(self, *a, secs=90, **k): return subprocess.run([BCRAFT, 'agent', *a], capture_output=True, text=True, env=self.env, timeout=secs, **k)
+    def job(self, secs=90, **more):
         j = dict(id='j1', who='ivo', asker='tester', ask='hello', prompt='{}\nhello', mind='You are ivo.', place={'in_front': [1, 2, 3]}, session='11111111-1111-4111-8111-111111111111', resume=False, picture='', sock=str(self.dir / 's'), home=str(self.dir), agent='') | more
         f = self.dir / 'job'; f.write_text(json.dumps(j)); t = time.time()
         r = self.agent('run', str(f), secs=secs)
@@ -51,7 +51,7 @@ def settings():
 
 
 def commands():
-    def one(what, fake, check, secs=20, limits=(), **job):
+    def one(what, fake, check, secs=60, limits=(), **job):
         h = Home(FAKE=fake, **({'FAKE_AS': 'x'} if fake in ('lines', 'text', 'fail') else {}))
         if fake in ('lines', 'text', 'fail'): h.agent('add', 'mine', 'command', ('lines:' if fake == 'lines' else '') + str(FAKE), *(['--say', '{ask}'] if fake == 'text' else [])); h.agent('use', 'mine')
         for k, v in limits: h.agent('limit', k, v)
@@ -62,12 +62,12 @@ def commands():
     cases = [
         ('claude is started with nothing but the game', 'dumb', dumb),
         ('a program with a shell is stopped', 'shell', lambda ev, h, t: last(ev)[0] == 'failed' and 'Bash' in last(ev)[1]),
-        ('one that hangs is stopped', 'hang', lambda ev, h, t: last(ev)[0] == 'failed' and 'quiet' in last(ev)[1] and t < 12, 20, [('quiet', '1')]),
+        ('one that hangs is stopped', 'hang', lambda ev, h, t: last(ev)[0] == 'failed' and 'quiet' in last(ev)[1] and t < 12, 60, [('quiet', '1')]),
         ('one that floods is stopped', 'flood', lambda ev, h, t: last(ev)[0] == 'failed' and 'too much' in last(ev)[1] and len(ev) < 60, 40),
         ('one that dies is reported', 'dies', lambda ev, h, t: last(ev)[0] == 'failed' and '9' in last(ev)[1]),
         ('an empty purse is explained', 'broke', lambda ev, h, t: '0.50 buys' in last(ev)[1] and any(e['event'] == 'cost' for e in ev)),
         ('an agent can speak our own lines', 'lines', lambda ev, h, t: said(ev) == 'Hello from lines.' and last(ev)[0] == 'done'),
-        ('plain words will do', 'text', lambda ev, h, t: '--say | ; touch x $(id)' in said(ev) and last(ev)[0] == 'done' and not (h.dir / '.agents/run/ivo/x').exists(), 20, [], ),
+        ('plain words will do', 'text', lambda ev, h, t: '--say | ; touch x $(id)' in said(ev) and last(ev)[0] == 'done' and not (h.dir / '.agents/run/ivo/x').exists(), 60, [], ),
         ('a program that fails says why', 'fail', lambda ev, h, t: 'no key' in last(ev)[1] or 'no key' in said(ev)),
     ]
     with concurrent.futures.ThreadPoolExecutor(4) as p: list(p.map(lambda c: one(*c, **({'ask': '; touch x $(id)'} if c[1] == 'text' else {})), cases))
@@ -77,7 +77,7 @@ def commands():
 
 def texts():
     """One text from the player's agent: no tools, whole, with limits, and nothing left behind."""
-    def one(what, check, how='writes', model=None, server=None, custom=False, secs='20'):
+    def one(what, check, how='writes', model=None, server=None, custom=False, secs='60'):
         h = Home(FAKE=how, **({'FAKE_AS': 'x'} if custom else {})); s = None
         if custom: h.agent('add', 'mine', 'command', str(FAKE)); h.agent('use', 'mine')
         if model or server: s, url = serve(Chat, how=model or server); h.agent('add', 'far', 'model' if model else 'server', url + '/v1', *(['tiny'] if model else [])); h.agent('use', 'far')

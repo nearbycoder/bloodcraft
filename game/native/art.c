@@ -1,12 +1,10 @@
 // Painting textures on the graphics card. Set 0 is block art (color and relief), set 1 item pictures.
-#define GL_GLEXT_PROTOTYPES
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gl.h"
 
 // Relief, item pictures and the book stay bound; two are for work. The list is in gfx.c.
 extern const int32_t hg_at_relief, hg_at_icons, hg_at_book, hg_at_paint, hg_at_paint2;

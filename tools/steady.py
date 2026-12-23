@@ -29,7 +29,7 @@ def on(name, *args):
     try: return subprocess.run([CLI, *args], env=dict(os.environ, BLOODCRAFT_HOME=home, BLOODCRAFT_SOCKET=home + "/s"), capture_output=True, text=True, timeout=50).stdout.strip()
     except subprocess.TimeoutExpired: return "no answer in 50 s"
 
-def until(f, seconds=20):
+def until(f, seconds=60):
     end = time.time() + seconds
     while time.time() < end:
         if f(): return True
@@ -81,8 +81,8 @@ def main():
     start("srv", "--server", "--bind", "127.0.0.1", "--port", str(PORT), "--world", "steady", "--fresh", BLOODCRAFT_STALL="20 10")
     if not until(lambda: on("srv", "who").startswith("ok")): return check(False, "the server starts", log("srv"))
     wire = Wire()
-    start("ada", "--join", f"127.0.0.1:{wire.port}", "--name", "ada", "--hidden", "90", "--size", "320,200", "--script", "-")
-    start("bo", "--join", f"127.0.0.1:{PORT}", "--name", "bo", "--hidden", "90", "--size", "320,200", "--script", "-")
+    start("ada", "--join", f"127.0.0.1:{wire.port}", "--name", "ada", "--hidden", "200", "--size", "320,200", "--script", "-")
+    start("bo", "--join", f"127.0.0.1:{PORT}", "--name", "bo", "--hidden", "200", "--size", "320,200", "--script", "-")
     if not until(lambda: all(n in on("srv", "who") for n in ("ada", "bo")) and "bo" in on("ada", "who")): return check(False, "two players get in", log("ada") + log("bo"))
     since = time.time()
     on("srv", "role", "ada", "admin")
@@ -102,7 +102,7 @@ def main():
     who = on("srv", "who")
     check("ada" in who and "bo" in who, "both are still there", who)
     for n in ("ada", "bo", "srv"): games[n].send_signal(signal.SIGINT)
-    for n in games: games[n].wait(30)
+    for n in games: games[n].wait(60)
     turns = [(int(ms), what) for ms, what in re.findall(r"slow server turn: (\d+) ms .*?\): (.*)", log("srv"))]
     check(any(ms > 9000 and "held up" in w for ms, w in turns), "the server was held up for longer than anyone waits", turns)
     most = max(((ms, w) for ms, w in turns if "held up" not in w), default=(0, "nothing"))

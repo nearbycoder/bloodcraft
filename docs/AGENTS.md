@@ -42,6 +42,10 @@ change it. A token goes in with `bcraft agent token NAME` (typed, not in the com
 which must be private to you. It is sent only to that agent's address, never followed to another, never logged.
 Plain `http://` is refused for the internet and warned about on your own network.
 
+On Windows the folder is `%LOCALAPPDATA%\Bloodcraft\.agents`, which only you and Windows itself can open. A program
+that npm installed is a `.cmd` there. Such a file is never run, since it would read what players say as commands; the
+game starts the program behind it. Another `.cmd` or `.bat` is refused: name an `.exe`, or `node.exe` with a script.
+
 ## Asking for one text (for game code)
 
 The small way in, for when you want a piece of text back and nothing done in the world: a skin, a name, a page.

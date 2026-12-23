@@ -1,11 +1,9 @@
 // Creatures: a buffer of numbers a frame that the shaders in game/herd_shaders.blood grow skins from.
-#define GL_GLEXT_PROTOTYPES
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gl.h"
 
 void hg_quads(size_t q); // in host.c: binds the shared index buffer, long enough for q quads
 

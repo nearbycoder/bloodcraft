@@ -54,6 +54,8 @@ A cargo cart waits at a `loadrail` while anything still fills it, and at a `drop
 
 Everyone can change these at a machine's screen; the commands are for plugins.
 
+By hand, all of this is on a machine's **Setup** page (sides, on a small copy of it that turns) and its **Makes** page (what to make). **At work** shows what it is doing, or in plain words why it stands still.
+
 `side X Y Z east|west|up|down|south|north both|in|out|shut` · `gate X Y Z always|with|without` a signal · `filter X Y Z ITEM..` · `pin X Y Z ITEM` (make only this) · `plug X Y Z ITEM` · `turn X Y Z SIDE` · `learn X Y Z ITEM..` · `shelf X Y Z` · `order X Y Z ITEM N` · `fluid X Y Z NAME N` · `crank X Y Z`
 
 A machine has a signal while a nerve, a lever or a gate's front touches it. `signal X Y Z 0..15` puts one in any place by hand; in the engine that is `Game.set_signal`, and `Game.unit_level` says how full a machine is, 0 to 15. See docs/SIGNALS.md.

@@ -7,12 +7,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef __APPLE__
+#include <time.h>
+#if !defined __APPLE__ && !defined _WIN32
 #include <sys/random.h>
 #endif
-#include <sys/stat.h>
-#include <time.h>
-#include <unistd.h>
+#include "port.h"
 
 typedef const uint8_t *B;
 static int path_of(char *o, size_t cap, B p, size_t n) { if (n >= cap || memchr(p, 0, n)) return 0; memcpy(o, p, n); o[n] = 0; return 1; }

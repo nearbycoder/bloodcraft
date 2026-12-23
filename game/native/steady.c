@@ -3,16 +3,13 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
-#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <time.h>
-#include <unistd.h>
 #include "port.h"
 
 typedef const uint8_t *B;
@@ -64,9 +61,17 @@ void hn_rest(int32_t f) {
 struct job { struct job *next; char *path; uint8_t *data; size_t n; int64_t id; };
 static struct job *head, **tail = &head; static pthread_mutex_t desk = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t more = PTHREAD_COND_INITIALIZER, less = PTHREAD_COND_INITIALIZER;
 static int clerk; static int64_t given, done; static int64_t failed[16]; static unsigned nfailed;
+#ifdef _WIN32
+// A folder can't be flushed there; port_rename waits until its change is on the disk instead.
+static int flush_dir(const char *p) { (void)p; return 1; }
+// Only a file open for writing can be.
+enum { TO_FLUSH = O_RDWR };
+#else
+enum { TO_FLUSH = O_RDONLY };
 static int flush_dir(const char *p) { char d[4096]; snprintf(d, sizeof d, "%s", p); char *s = strrchr(d, '/'); if (s == d) s++; if (s) *s = 0; int f = open(s ? d : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (f < 0) return 0; int r = fsync(f); close(f); return !r; }
+#endif
 static int put(struct job *j) {
-  if (!j->data) { int f = open(j->path, O_RDONLY | O_CLOEXEC); if (f < 0) return errno == ENOENT; fsync(f); close(f); return flush_dir(j->path); }
+  if (!j->data) { int f = open(j->path, TO_FLUSH | O_CLOEXEC); if (f < 0) return errno == ENOENT; fsync(f); close(f); return flush_dir(j->path); }
   // Written beside the old one and then swapped in, so a crash can't leave half a file.
   char t[4096]; if (snprintf(t, sizeof t, "%s.new", j->path) >= (int)sizeof t) return 0;
   int f = open(t, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (f < 0) return 0;

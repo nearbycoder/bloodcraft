@@ -206,12 +206,14 @@ A page is one thing a line: what it is, an id if it can be used, a text in quote
 | `title "T"`, `text "T" size= color= align=center` | words, wrapped to fit |
 | `button ID "T" tone=ember\|quiet\|danger icon=ITEM` | `press` |
 | `row` | what is indented, side by side |
-| `slots 9` with `slot ID ITEM:COUNT` in it | a grid of items, `press` with `left` or `right` |
+| `slots 8` with `slot ID ITEM:COUNT` in it | items as in the satchel, that many across (they shrink to fit), with the game's own note beside the pointer; `press` with `left` or `right` |
 | `list ID height=160` with `item ID "T" icon= note= chosen=yes` | a list that scrolls, `pick` |
 | `bar 0.4 "T" color=` | how full something is |
 | `input ID "hint" value=` | a line to type in, `enter` |
 | `toggle ID "T" value=yes`, `slider ID "T" value= from= to= step=`, `choice ID "a\|b\|c" value=` | `change` |
 | `image PLUGIN/PICTURE w= h=`, `line`, `space 8` | |
+
+Pages take the player's theme, dark or light, by themselves: leave `color=` out unless it means something, since a color that would be hard to read on the glass is moved toward the color of words. One `tone=ember` button to a page, for the thing it is for.
 
 Text that came from a player goes through `sdk.quote`. The game writes above every page which plugin it is from.
 

@@ -1,13 +1,13 @@
 // Render surfaces, the block of values every shader shares, the light volume, and GPU timing.
 // Surfaces are named by number; game/frame.blood says what each one holds.
-#define GL_GLEXT_PROTOTYPES
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
+#define _GNU_SOURCE
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "gl.h"
+#include "port.h"
 
 // Every texture unit the game uses, and the one place that says so. The third word is the sampler that reads it: each new
 // program gets those set by name (hg_wire_up), so shaders and Blood code never say a number. C code writes
@@ -103,6 +103,9 @@ void hg_shared(const float *d, size_t n) {
 }
 // Called for each new program, so nobody has to set which unit a texture is on.
 void hg_wire_up(uint32_t p) {
+  // The first ones draw before there is a frame. A shader that names `Frame` and finds nothing there ends the game on some
+  // computers (Apple's software renderer does), even if it never reads it. So it finds zeros.
+  static int first = 1; if (first) { static const float none[1024]; first = 0; hg_shared(none, 1024); }
 #define X(name, unit, sampler) {sampler, unit},
   static const struct { const char *n; int u; } at[] = {UNITS(X)};
 #undef X

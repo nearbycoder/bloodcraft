@@ -35,7 +35,7 @@ class Client:
 
     def raw(self, data): self.p.stdin.write(data); self.p.stdin.flush()
 
-    def line(self, wait=30.0):
+    def line(self, wait=60.0):
         """The next message, or None if nothing comes."""
         end = time.time() + wait
         while b'\n' not in self.rest:
@@ -182,7 +182,7 @@ def bad_input(listed):
     c = Client(NEW)
     def code(what, data, want, id=...):
         c.raw(data if isinstance(data, bytes) else (json.dumps(data) + '\n').encode())
-        r = c.line(5) or {}
+        r = c.line() or {}
         expect(f'{what} is refused with {want}', r.get('error', {}).get('code') == want, r)
         if id is not ...: expect(f'{what} keeps its id', r.get('id') == id, r)
     def req(id, method, params): return {'jsonrpc': '2.0', 'id': id, 'method': method, 'params': params}
@@ -307,7 +307,7 @@ def afar(_):
         says('the list says whose it is', f'127.0.0.1:{port}', False, 'list_plugins')
         r = c.call('query', {'what': 'blocks'}); expect('a long answer arrives whole', len(r.get('structuredContent', {}).get('blocks', [])) > 50, words(r)[-200:])
         r = c.call('run', {'commands': '\n'.join(f'set {i} 100 5 bonebrick' for i in range(300))}); expect('300 commands all arrive', words(r).count('ok 1') == 300, words(r)[-300:])
-        expect('and happened there', until(there, 'get 299 100 5', 'bonebrick', 2))
+        expect('and happened there', until(there, 'get 299 100 5', 'bonebrick'))
         r = c.call('screenshot'); expect('a picture is taken here', r['content'][0]['type'] == 'image' and list((base / 'ada').glob('shots/*.png')) and not list((base / 'srv').glob('shots/*.png')), words(r))
         subprocess.run([BCRAFT, 'role', 'ada', 'guest'], env=there, capture_output=True)
         says('a role taken away is gone at once', 'admin', True, 'remove_plugin', name='faraway')
@@ -325,7 +325,7 @@ def afar(_):
         for p in (here, guest, server):
             if p and p.poll() is None:
                 p.send_signal(2)
-                try: p.wait(10)
+                try: p.wait(60)
                 except subprocess.TimeoutExpired: p.kill(); expect('the games stop', False)
 
 

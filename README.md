@@ -79,7 +79,7 @@ When you run it from this folder, worlds, packs, plugins and pictures are beside
 
 ## Limits
 
-- It runs on Linux, and needs OpenGL 3.3 and SDL3. Nobody has tried it on macOS or Windows.
+- It needs OpenGL 3.3. Nobody has played the Windows version on a real computer yet: machines tried it on GitHub's, without a graphics card. Tell us how it goes on yours. It isn't signed, so Windows may say "Windows protected your PC": press *More info*, then *Run anyway*, if you got it from here and its sum matches `SHA256SUMS.txt`.
 - Invite codes meet through Tailscale's free relays, which are slow when busy and not promised to be up. Two homes far apart haven't been tried yet.
 - Players who join by address aren't on an encrypted connection. A password keeps strangers out, but don't reuse one that matters.
 - It is young. It saves by itself every minute and when you leave. See [docs/ISSUES.md](docs/ISSUES.md) for what we know is wrong.

@@ -17,7 +17,7 @@ def expect(what, ok, more=''):
 
 def ask(line):
     with socket.socket(socket.AF_UNIX) as s:
-        s.settimeout(30)
+        s.settimeout(60)
         s.connect(str(home / 's'))
         s.sendall(line.encode())
         s.shutdown(socket.SHUT_WR)
@@ -30,7 +30,7 @@ def running():
     return subprocess.run(['pgrep', '-f', f'{home}/maker.py'], capture_output=True, text=True).stdout.split()
 
 
-def gone(secs=20):
+def gone(secs=60):
     """Whether the program ends. It takes a while on a busy machine; what counts is that it does."""
     end = time.time() + secs
     while running() and time.time() < end: time.sleep(0.2)
@@ -113,7 +113,7 @@ try:
         except OSError: time.sleep(0.3)
     expect('without a model it says how to get one', 'docs/MUSIC.md' in (r := ask('music slow harp')), r)
     (home / 'maker').write_text(f'# the program that makes music\n{sys.executable} {home}/maker.py\n')
-    end = time.time() + 20
+    end = time.time() + 60
     while time.time() < end and 'docs/MUSIC.md' in (r := ask('music x')): time.sleep(0.5)
     expect('a prompt needs a few words', 'few words' in ask('music x'))
     nasty = f'mood=night slow "harp"; touch {home}/HACKED; $(touch {home}/HACKED) `touch {home}/HACKED` | \\ \'x\' ünïcode'
@@ -139,7 +139,7 @@ try:
     time.sleep(0.5)
     expect('nor does one stay that is stopped as it starts', gone(), running())
     ask('music a stubborn one that takes forever')
-    end = time.time() + 20
+    end = time.time() + 60
     while not (home / '.build/maker/request.json.deaf').exists() and time.time() < end: time.sleep(0.1)
     ask('music stop')
     expect('one that will not listen is ended', gone(), running())

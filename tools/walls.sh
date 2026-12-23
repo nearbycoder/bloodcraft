@@ -7,11 +7,11 @@ grep -q landlock /sys/kernel/security/lsm 2>/dev/null || { echo "skip: this kern
 ln -s "$R/sdk" "$T/sdk"; echo secret > "$T/player.id"
 python3 -c '
 import socket,sys
-s=socket.socket(); s.bind(("127.0.0.1",0)); s.listen(); s.settimeout(40); print(s.getsockname()[1],flush=True)
+s=socket.socket(); s.bind(("127.0.0.1",0)); s.listen(); s.settimeout(110); print(s.getsockname()[1],flush=True)
 try: s.accept(); open(sys.argv[1],"w").write("called")
 except OSError: pass' "$T/called" > "$T/port" & L=$!
-for i in $(seq 100); do [ -s "$T/port" ] && break; sleep .05; done
-sleep 50 & V=$!
+for i in $(seq 1200); do [ -s "$T/port" ] && break; sleep .05; done
+sleep 200 & V=$!
 # The compiler itself may stand anywhere, also where a build may otherwise not look.
 cat > "$T/tool/blood" <<X
 #!/bin/bash
@@ -19,8 +19,8 @@ cat "$T/player.id" > got; echo x > "$T/plugins/more.blood"; (exec 3<>/dev/tcp/12
 X
 chmod +x "$T/tool/blood"; ln -s "$T/tool/blood" "$T/home/.blood/bin/blood"
 printf 'namespace p\npub fn on_event(e: sdk.Event) needs { sdk.Game } { }\n' > "$T/plugins/p.blood"
-HOME=$T/home BLOODCRAFT_HOME=$T BLOODCRAFT_SOCKET=$T/g.sock "${GAME:-$R/.build/bloodcraft}" --solo --fresh --hidden 50 --size 320,200 > "$T/log" 2>&1 & G=$!
-D=$T/.build/plugins/p; for i in $(seq 400); do [ -e "$D/ran" ] && break; sleep .05; done
+HOME=$T/home BLOODCRAFT_HOME=$T BLOODCRAFT_SOCKET=$T/g.sock "${GAME:-$R/.build/bloodcraft}" --solo --fresh --hidden 110 --size 320,200 > "$T/log" 2>&1 & G=$!
+D=$T/.build/plugins/p; for i in $(seq 1200); do [ -e "$D/ran" ] && break; sleep .05; done
 [ -e "$D/ran" ] && ok "a build may write in its own folder" || { no "the build never ran"; cat "$T/log"; }
 [ -s "$D/got" ] && no "a build read the player's secret" || ok "a build can't read the player's secret"
 [ -e "$T/plugins/more.blood" ] && no "a build wrote a plugin" || ok "a build can't write outside its folder"

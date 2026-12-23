@@ -1,10 +1,8 @@
 // Particles live on the GPU: each is written once, when it is born, and the vertex shader works out
 // where it is from its age. The buffer is a ring; game/particles.blood says what each word means.
-#define GL_GLEXT_PROTOTYPES
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "gl.h"
 
 enum { ROOM = 65536, WORDS = 20 };
 static GLuint va, vb;

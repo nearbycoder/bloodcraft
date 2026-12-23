@@ -33,7 +33,7 @@ What the game protects, what it doesn't, and how to host without regrets. A worl
 
 **World files from others.** A damaged file is refused. Roles in it count for nothing on your machine unless you made it.
 
-**Plugins.** The compiler refuses plugin code that reaches for files, the network, other programs or raw memory. On Linux 6.2 or newer the build is also walled in: it sees the compiler and its own folder, and from Linux 6.7 it can't open TCP connections. On macOS there is no such wall. A plugin that crashes, hangs for a second or takes over 512 MB is stopped.
+**Plugins.** The compiler refuses plugin code that reaches for files, the network, other programs or raw memory. On Linux 6.2 or newer the build is also walled in: it sees the compiler and its own folder, and from Linux 6.7 it can't open TCP connections. On macOS and Windows there is no such wall; on Windows only its time and memory are limited. A plugin that crashes, hangs for a second or takes over 512 MB is stopped.
 
 **Tools on this computer.** `bcraft` talks to the game through a socket that only your user can open. Any program you run as yourself can use it, with all of the host's powers.
 
@@ -83,3 +83,10 @@ What the game protects, what it doesn't, and how to host without regrets. A worl
     tools/x net           the sealed line, known servers, and full halls, over real sockets
 
 Found a hole? Tell whoever runs the project privately before you tell the world.
+
+## The Mac app
+
+The app is signed, looked over by Apple, and runs under the hardened runtime, which keeps other programs from putting code into it. There is one exception: it may load libraries signed by somebody else (`com.apple.security.cs.disable-library-validation`), since a plugin you write is compiled on your own Mac.
+
+- **What that opens.** Whoever can already write to `~/Library/Application Support/Bloodcraft` as you could put a library there that the game loads. They could as well start any program as you, so this gives them nothing new. What the game may do on your Mac is what you allowed it: the local network, and nothing else it has to ask for.
+- **What stays shut.** Other people's plugins never reach your Mac as libraries. A server runs its own, and a plugin's source is compiled with no access to files, the network or C code.

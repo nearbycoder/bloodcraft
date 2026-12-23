@@ -1,4 +1,7 @@
 // Starts and stops agent programs, follows their output, and says whether an address is a private one.
+#ifdef _WIN32
+#include "run_win.h"
+#else
 #define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <errno.h>
@@ -10,11 +13,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "../../game/native/port.h"
+extern char **environ;
 
 typedef const uint8_t *B;
 static int text(char *to, size_t room, B s, size_t n) { if (n >= room || memchr(s, 0, n)) { *to = 0; return -1; } memcpy(to, s, n); to[n] = 0; return 0; }
@@ -48,12 +53,22 @@ int32_t ha_start(B dir, size_t dn, B args, size_t an, B env, size_t en, B log, s
   for (int o = 0; o < m; o++) if (strchr(e[o], '=') && e[o][0] != '=') { with[w++] = e[o]; if (!strncmp(e[o], "PATH=", 5)) path = e[o] + 5; } with[w] = NULL;
   find(found, sizeof found, n ? v[0] : "", path);
   sigset_t all, old, none; sigfillset(&all); sigemptyset(&none); pthread_sigmask(SIG_SETMASK, &all, &old);    // no handler of ours may run in the child
-  pid_t me = getpid(), p = vfork();
+  pid_t me = getpid();
+#ifdef __APPLE__
+  pid_t p = fork(); // what ends it with us there needs memory of its own
+#else
+  pid_t p = vfork();
+#endif
   if (p == 0) {
-    if (group) setpgid(0, 0); prctl(PR_SET_PDEATHSIG, SIGTERM); if (getppid() != me) _exit(125);
+    if (group) setpgid(0, 0);
+#ifdef __APPLE__
+    port_tie(me);
+#else
+    prctl(PR_SET_PDEATHSIG, SIGTERM); if (getppid() != me) _exit(125);
+#endif
     struct sigaction plain; memset(&plain, 0, sizeof plain); plain.sa_handler = SIG_DFL; for (int k = 1; k < NSIG; k++) if (k != SIGKILL && k != SIGSTOP) sigaction(k, &plain, NULL);
     sigprocmask(SIG_SETMASK, &none, NULL);
-    dup2(from, 0); dup2(out, 1); dup2(out, 2); close_range(3, ~0U, 0);
+    dup2(from, 0); dup2(out, 1); dup2(out, 2); port_close_from(3);
     if (chdir(d)) _exit(126); execve(found, v, with); _exit(127);
   }
   pthread_sigmask(SIG_SETMASK, &old, NULL); close(from); close(out); free(with); free(a); free(q); return p;
@@ -84,6 +99,8 @@ int32_t ha_have(B name, size_t nn) {
   return 0;
 }
 int32_t ha_alone(void) { return getppid() == 1; }
+static void sockets(void) {}
+#endif
 
 static int private4(uint32_t a) { return a >> 24 == 127 || a >> 24 == 10 || a >> 20 == 0xAC1 || a >> 16 == 0xC0A8 || a >> 16 == 0xA9FE || (a >> 22) == (0x64400000u >> 22); }
 static int private6(const uint8_t *b) {
@@ -95,7 +112,7 @@ static int private6(const uint8_t *b) {
 // not. The address goes into `to`, so the connection can be made to exactly what was checked.
 int32_t ha_where(B host, size_t hn, uint8_t *to, size_t room) {
   char h[256], t[INET6_ADDRSTRLEN] = ""; if (text(h, sizeof h, host, hn)) return 0;
-  struct addrinfo q = {.ai_socktype = SOCK_STREAM}, *r, *i; if (getaddrinfo(h, NULL, &q, &r)) return 0; int all = 1, any = 0;
+  struct addrinfo q = {.ai_socktype = SOCK_STREAM}, *r, *i; sockets(); if (getaddrinfo(h, NULL, &q, &r)) return 0; int all = 1, any = 0;
   for (i = r; i; i = i->ai_next) {
     int ok = 0; const void *a = NULL;
     if (i->ai_family == AF_INET) { a = &((struct sockaddr_in *)i->ai_addr)->sin_addr; ok = private4(ntohl(((struct sockaddr_in *)i->ai_addr)->sin_addr.s_addr)); }

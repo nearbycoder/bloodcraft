@@ -1,6 +1,8 @@
 // Walls around a plugin build. The compiler already refuses plugin code that reaches for files, the
 // network or raw memory, even in code it runs while compiling. Plugins may come from another
 // machine, though, so a build also can't touch anything it has no use for if the compiler is wrong.
+// Windows has no such walls; plug_win.h starts its builds and limits their time and memory.
+#ifndef _WIN32
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -73,3 +75,6 @@ int hp_confine(const char *home) {
   return 0;
 #endif
 }
+#else
+typedef int confine_is_not_for_windows;
+#endif

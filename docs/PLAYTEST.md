@@ -9,7 +9,7 @@
     tools/download_test.sh FILE.tar.gz     unpacks a package as a stranger would and plays it
     tools/play.py survival                 a longer play that looks at the world and decides what to do
 
-Pictures land in `.build/play/NAME/shots/`. Look at them: a script only notices what it was told to check.
+Pictures land in `.build/play/NAME/shots/`. Look at them: a script only notices what it was told to check. To judge movement, `film NAME 12` takes twelve pictures a sixtieth of a second apart in the game, however long each takes to save.
 
 One step a line, `#` for comments. A first line like `# options: --creative` adds game options. The list of steps is at the top of [script.blood](../game/script.blood). The ones worth knowing:
 

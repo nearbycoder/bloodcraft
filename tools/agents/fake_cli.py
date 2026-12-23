@@ -66,7 +66,8 @@ pub fn on_event(e: sdk.Event) needs { sdk.Game } {
         use('deliver', what='frost_sword', where='hand')
     elif 'slow' in ask:
         x, y, z = place['in_front']
-        for i in range(60): use('run', commands=f'set {x} {y + i % 20} {z} ribplank'); time.sleep(.25)
+        # Longer than any test waits for it to be stopped, or ending by itself would look the same.
+        for i in range(600): use('run', commands=f'set {x} {y + i % 20} {z} ribplank'); time.sleep(.25)
     else:
         use('look_around'); speak('I looked around.')
 

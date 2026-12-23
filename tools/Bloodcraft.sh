@@ -20,7 +20,17 @@ tell() {
 mkdir -p "$BLOODCRAFT_HOME"/{worlds,packs,plugins,shaders,skins,.build,.shipped/{.shaders,.skins}} 2>/dev/null || { tell "Bloodcraft can't write to $BLOODCRAFT_HOME."; exit 1; }
 # Things that belong to the program are linked, and follow the folder when it moves.
 link() { if [ -L "$2" ] || [ ! -e "$2" ]; then ln -sfn "$1" "$2"; fi; }
-for d in sdk docs prebuilt audio assets; do link "$here/$d" "$BLOODCRAFT_HOME/$d"; done
+from=$here
+if [ -n "${APPIMAGE:-}" ] && [ "$here" = "${APPDIR:-}" ]; then
+  # An AppImage is gone once this game ends, while another may still be running. So it leaves a copy, one for each version.
+  from=$BLOODCRAFT_HOME/.program/$(stat -Lc %Y-%s "$APPIMAGE")
+  if [ ! -e "$from" ]; then
+    rm -rf "$from.$$"; mkdir -p "$from.$$"; cp -r "$here"/{sdk,docs,prebuilt,audio,assets} "$from.$$/"; chmod -R u+w "$from.$$"; mv -T "$from.$$" "$from" 2>/dev/null || rm -rf "$from.$$"
+    find "$BLOODCRAFT_HOME/.program" -mindepth 1 -maxdepth 1 ! -path "$from" -mtime +30 -exec rm -rf {} + 2>/dev/null
+  fi
+  touch "$from"
+fi
+for d in sdk docs prebuilt audio assets; do link "$from/$d" "$BLOODCRAFT_HOME/$d"; done
 link "$here/bin/bcraft" "$BLOODCRAFT_HOME/.build/bcraft"
 # The plugins, shaders and skins that come with the game are yours to change. New versions replace only those
 # you left alone, and ones you deleted stay deleted.
@@ -51,6 +61,8 @@ fi
 
 if [ "$(basename "$0")" = bcraft ]; then exec "$here/bin/bcraft" "$@"; fi
 log=$BLOODCRAFT_HOME/last-run.txt
+# A Mac watches the process it opened, so that one has to become the game. It has its own way to tell of a crash.
+if [ -n "$mac" ] && [ ! -t 2 ]; then exec "$here/bin/bloodcraft" "$@" 2> "$log"; fi
 # A server has nobody to show a message to, and whoever stops it means the game and not this script.
 case " $* " in *" --server "*) exec "$here/bin/bloodcraft" "$@";; esac
 if [ -t 2 ]; then exec "$here/bin/bloodcraft" "$@"; fi

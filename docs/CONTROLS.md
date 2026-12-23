@@ -43,19 +43,22 @@ This is the one list of keys. `tools/keys.py` compares it with the code on every
 
 | Key | What it does |
 | --- | --- |
-| left mouse | take or put all of a stack |
-| right mouse | take half, or put one |
+| left mouse | take or put all of a stack; drawn over places, share it out; twice, gather all of a kind; outside, drop it |
+| right mouse | take half, or put one; on a recipe or a part, look closer |
 | wheel | scroll |
 | `r` | in the satchel: how to make what is under the pointer |
 | `/` `tab` | in the satchel: search the recipes; `backspace` goes back |
 | `e` `j` `m` `f4` `escape` | close what that key opened |
 | arrows, `=` `-` | on the map: move, and closer or wider; `delete` removes the mark you picked |
-| `enter` | send, or accept |
+| `enter` | send, or accept; in the satchel: make what is chosen |
 | `pageup` `pagedown` | in the console: older and newer lines; `up` and `down` bring back what you sent |
-| `shift` with left mouse | in the satchel: move a stack across; on a recipe: make many |
+| `shift` with left mouse | in the satchel: move a stack across; on a recipe: make as many as you can; at a desk: straight into the satchel |
 | `1`-`8` | in the satchel: put what is under the pointer in that place on the belt |
+| `q` | in the satchel: throw out one of what is under the pointer; with `ctrl` all of it |
+| `ctrl`+`z` | in the satchel: take back what you threw out |
+| `ctrl` with left mouse | in a creative world: keep a thing among your favorites, or let it go |
 | `backspace` `delete` `home` `end` | edit text; `ctrl`+`a` takes all of it and `ctrl`+`v` pastes |
-| `up` `down` `left` `right` `tab` | move between things |
+| `up` `down` `left` `right` `tab` | move between things, places in the satchel too |
 
 ## Rails and trains
 

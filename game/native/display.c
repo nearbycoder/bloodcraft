@@ -28,6 +28,17 @@ int32_t hd_screens(uint8_t *o, size_t n) {
   }
   SDL_free(all); return (int32_t)at;
 }
+#ifdef _WIN32
+// Windows leaves a window as large as it is told and where it is, with its title above the edge of the screen if need be. One
+// that can't be seen whole fills the screen instead, and one that hangs over the edge comes back to the middle.
+static void whole(SDL_Window *win, int w, int h) {
+  SDL_DisplayID d = SDL_GetDisplayForWindow(win); SDL_Rect r; int t = 0, l = 0, b = 0, e = 0, x, y; if (!SDL_GetDisplayUsableBounds(d, &r)) return;
+  SDL_GetWindowBordersSize(win, &t, &l, &b, &e);
+  if (w + l + e > r.w || h + t + b > r.h) { SDL_SetWindowSize(win, SDL_min(w, r.w * 4 / 5), SDL_min(h, r.h * 4 / 5)); SDL_SetWindowPosition(win, SDL_WINDOWPOS_CENTERED_DISPLAY(d), SDL_WINDOWPOS_CENTERED_DISPLAY(d)); SDL_SyncWindow(win); SDL_MaximizeWindow(win); return; }
+  SDL_SyncWindow(win); SDL_GetWindowPosition(win, &x, &y);
+  if (x - l < r.x || y - t < r.y || x + w + e > r.x + r.w || y + h + b > r.y + r.h) SDL_SetWindowPosition(win, r.x + (r.w - w + l - e) / 2, r.y + (r.h - h + t - b) / 2);
+}
+#endif
 // how: 0 a window of w by h pixels, 1 over the whole screen as it is, 2 the screen itself switched to w by h at hz100.
 // 1 when it took. A desktop may refuse or bend any of this, so hd_now has the last word.
 int32_t hd_show(int32_t how, int32_t screen, int32_t w, int32_t h, int32_t hz100) {
@@ -40,6 +51,9 @@ int32_t hd_show(int32_t how, int32_t screen, int32_t w, int32_t h, int32_t hz100
     ok = SDL_SetWindowFullscreen(win, false); SDL_SyncWindow(win);
     float d = SDL_GetWindowPixelDensity(win); if (d <= 0) d = 1;
     if (w > 0 && h > 0) { SDL_RestoreWindow(win); ok = SDL_SetWindowSize(win, (int)(w / d + 0.5f), (int)(h / d + 0.5f)) && ok; }
+#ifdef _WIN32
+    if (w > 0 && h > 0) whole(win, w, h);
+#endif
     // Wayland lets no program choose its place, and says so; that is no failure.
     if (to && SDL_GetDisplayForWindow(win) != to) SDL_SetWindowPosition(win, SDL_WINDOWPOS_CENTERED_DISPLAY(to), SDL_WINDOWPOS_CENTERED_DISPLAY(to));
   } else {

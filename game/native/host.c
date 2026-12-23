@@ -1,13 +1,8 @@
 // Window, OpenGL, audio and the control socket. Sockets are in net.c, plugin loading in plug.c.
 // Everything crosses as numbers or (pointer, length) pairs. No game rules live here.
-#define GL_GLEXT_PROTOTYPES
 #define _GNU_SOURCE
 #include <time.h>
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
-#include <errno.h>
-#include <poll.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -15,13 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/resource.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/time.h>
-#include <time.h>
-#include <sys/un.h>
-#include <unistd.h>
+#include "gl.h"
 #include "port.h"
 
 extern const int32_t hg_at_work; // the list of units is in gfx.c
@@ -35,18 +24,49 @@ static float wheel; static uint8_t pressed[512]; static uint32_t clicks; static 
 static char typed[256]; static size_t typed_n;
 
 void hs_icon(SDL_Window *win);    // in icon.c
+#ifdef _WIN32
+// Windows asks before it shuts down or logs off. No, not yet, is the answer, with the reason on its screen: then the game
+// closes as if its window had been, saves, and is gone a moment later.
+static bool SDLCALL asked(void *x, MSG *m) {
+  (void)x; if (m->message != WM_QUERYENDSESSION) return true;
+  ShutdownBlockReasonCreate(m->hwnd, L"Saving your world"); quit = 1; return false;
+}
+static void win_begin(void) { SDL_SetWindowsMessageHook(asked, NULL); }
+// Windows counts a window in the screen's own dots and opens it as large as it is told. So what is asked for grows with the
+// screen's scale, as on a Mac, and where that doesn't fit, title and all, the window fills the screen.
+static SDL_WindowFlags fit(int32_t *w, int32_t *h) {
+  SDL_DisplayID d = SDL_GetPrimaryDisplay(); SDL_Rect r; float s = SDL_GetDisplayContentScale(d); if (s < 1) s = 1;
+  *w = (int32_t)((float)*w * s); *h = (int32_t)((float)*h * s); if (!SDL_GetDisplayUsableBounds(d, &r)) return 0;
+  int side = (int)(16 * s), top = (int)(40 * s); if (*w + side <= r.w && *h + top <= r.h) return 0;
+  *w = SDL_min(*w, r.w * 4 / 5); *h = SDL_min(*h, r.h * 4 / 5); return SDL_WINDOW_MAXIMIZED; // the size it has when it is made smaller again
+}
+#endif
+static int32_t no_window(const char *what, int32_t hidden) {
+  char why[256]; snprintf(why, sizeof why, "%s: %s", what, SDL_GetError()); fprintf(stderr, "%s\n", why);
+#ifdef __APPLE__    // elsewhere the launcher says it
+  if (!hidden) SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Bloodcraft can't open its window", why, NULL);
+#endif
+  (void)hidden; return 0;
+}
 int32_t hs_open(int32_t w, int32_t h, int32_t hidden) {
 #ifdef __APPLE__
   if (hidden) SDL_SetHint(SDL_HINT_MAC_BACKGROUND_APP, "1"); // no icon in the Dock; its windows stay hidden
+#elif defined(_WIN32)
+  win_begin();
 #else
   if (hidden) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
 #endif
   SDL_SetAppMetadata("Bloodcraft", NULL, "bloodcraft");    // so the desktop finds the entry and icon of tools/desktop, and the volume mixer the name
-  if (!SDL_Init(hidden ? SDL_INIT_VIDEO : SDL_INIT_VIDEO | SDL_INIT_AUDIO)) { fprintf(stderr, "SDL: %s\n", SDL_GetError()); return 0; }
+  if (!SDL_Init(hidden ? SDL_INIT_VIDEO : SDL_INIT_VIDEO | SDL_INIT_AUDIO)) return no_window("SDL", hidden);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3); SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
-  win = SDL_CreateWindow("Bloodcraft", w, h, SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (hidden ? SDL_WINDOW_HIDDEN : 0));
-  if (!win || !(ctx = SDL_GL_CreateContext(win))) { fprintf(stderr, "window: %s\n", SDL_GetError()); return 0; }
+  SDL_WindowFlags large = 0;
+#ifdef _WIN32
+  if (!hidden) large = fit(&w, &h);
+#endif
+  win = SDL_CreateWindow("Bloodcraft", w, h, large | SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | (hidden ? SDL_WINDOW_HIDDEN : 0));
+  if (!win || !(ctx = SDL_GL_CreateContext(win))) return no_window("window", hidden);
+  const char *lack = gl_ready(); if (lack) { SDL_SetError("this graphics driver has no %s, which OpenGL 3.3 promises", lack); return no_window("window", hidden); }
 #ifndef __APPLE__    // there the app has its own, assets/icon.icns
   if (!hidden) hs_icon(win);
 #endif
