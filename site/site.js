@@ -62,6 +62,14 @@
     v.addEventListener("playing", step);
   }
 
+  // On a phone the guide begins with a dozen; the button brings the others.
+  for (const g of all(".guide")) {
+    const more = document.createElement("button"), list = g.querySelector("ul"), n = list.children.length;
+    more.type = "button"; more.className = "act more"; more.textContent = `See all ${n}`;
+    more.addEventListener("click", () => { g.classList.remove("few"); const next = list.children[12]; next.tabIndex = -1; next.focus({ preventScroll: true }) });
+    list.after(more); g.classList.add("few");
+  }
+
   // A strip that a mouse can pull along. Touch, wheel and arrow keys do it by themselves.
   for (const el of all("[data-drag]")) {
     let from = null, speed = 0, last = 0;
