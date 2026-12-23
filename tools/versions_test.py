@@ -22,7 +22,7 @@ Not shown.
   spring comes.
 - **Louder thunder.**
 - **Doors** of every wood.
-- **A map** with your own marks.
+- **A map** with your own marks; see above.
 - **A sixth thing**, which is only in the full notes.
 
 ## Good to know
@@ -103,6 +103,7 @@ def main():
     want = {f"{V.AT}/download/{t}/{f}" for t in tags for f in ([*FILES, V.SUMS] if t != "v0.1.0" else ["Bloodcraft-linux-x86_64.tar.gz", V.SUMS])}
     is_({u for u in body.links if "/download/" in u} == want, f"{len(want)} downloads, each by its version")
     is_("until spring comes" in text and "a sixth thing" not in text.lower() and "Not shown" not in text and "@somebody" not in text and "never shown" not in text, "a few lines of what was new")
+    is_("with your own marks." in text and "see above" not in text, "no pointing at a part of the notes that isn't here")
     is_("not made for Mac, Windows or Linux on ARM" in text, "says for whom a version was not made")
     is_("Known faults" in text and "Boats don&#x27;t carry" in text, "faults kept by hand, or else what the notes say")
     # Where the list comes from

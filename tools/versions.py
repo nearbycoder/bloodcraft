@@ -53,6 +53,7 @@ def parts(body):
 
 
 def short(s, most=420):
+    s = re.sub(r"[;,] see (?:above|below)(?=[.;,]|$)", "", s)    # it points at a part of the notes that this page leaves out
     return s if len(s) <= most else s[:most].rsplit(" ", 1)[0] + " …"
 
 

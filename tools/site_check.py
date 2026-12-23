@@ -29,8 +29,8 @@ KINDS = {"AppImage": "AppImage", "gz": "as a .tar.gz", "dmg": "disk image", "exe
 STEPS = {
     "AppImage": "<li>Download it.</li>\n<li>Allow it to run: in your file manager, under Properties, or with <code>chmod +x {a}</code>.</li>\n<li>Double-click it.</li>",
     "gz": "<li>Unpack it anywhere: <code>tar xf {a}</code></li>\n<li>Start it: <code>{dir}/Bloodcraft</code></li>",
-    "dmg": "<li>Open it and drag Bloodcraft to Applications.</li>\n<li>Start it from there.</li>",
-    "exe": "<li>Run it and follow it through.</li>\n<li>Start Bloodcraft from the Start menu.</li>",
+    "dmg": "<li>Open it and drag Bloodcraft to Applications.</li>\n<li>Start it from there. The Mac asks once whether you want to.</li>",
+    "exe": "<li>Run it. It needs no administrator.</li>\n<li>The game isn’t signed on Windows, so you may see “Windows protected your PC”. If you downloaded it here, press <em>More info</em>, then <em>Run anyway</em>.</li>\n<li>Start Bloodcraft from the Start menu.</li>",
     "zip": "<li>Unpack it anywhere.</li>\n<li>Start <code>Bloodcraft.exe</code>.</li>",
 }
 
@@ -54,15 +54,13 @@ def server(d):
 
 
 def rows(d):
-    out, linux = [], 0
+    out = []
     for f, ready in machines(d):
         go = '<span class="wait">Not yet</span>'
         if ready:
             go = f'<a class="act" href="{d["from"]}{ready[0]["asset"]}">Download</a>' + "".join(f' <a class="or" href="{d["from"]}{g["asset"]}">or {KINDS[kind(g)]}</a>' for g in ready[1:])
-        linux = len(out) + 1 if f["os"] == "linux" else linux
         out.append(f'<li data-os="{f["os"]}" data-cpu="{f["cpu"]}"><h3>{html.escape(f["name"])}</h3><p class="quiet">{html.escape(f["for"])}</p>{go}</li>')
-    out[linux:linux] = server(d)
-    return "\n".join(out) + "\n"
+    return "\n".join(out + server(d)) + "\n"
 
 
 def steps(d):
@@ -79,6 +77,9 @@ def steps(d):
 
 
 def button(d):
+    """The way in for whoever has no script; site.js makes it the visitor's own download."""
+    if len({f["os"] for f, ready in machines(d) if ready}) > 1:
+        return '<a class="act" href="#download">Download</a>\n'
     for f, ready in machines(d):
         if ready:
             return f'<a class="act" href="{d["from"]}{ready[0]["asset"]}">Download for {html.escape(f["name"])}</a>\n'
