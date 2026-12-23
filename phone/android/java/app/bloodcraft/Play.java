@@ -9,6 +9,7 @@ import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.os.Bundle;
+import android.util.DisplayMetrics;
 import org.libsdl.app.SDLActivity;
 
 /** The one screen of the app. Everything on it is drawn by the game. */
@@ -27,6 +28,7 @@ public class Play extends SDLActivity {
         // was told to quit by then and has saved, and SDL ends the app at this point. So it is asked for once more.
         if (before) again(getApplicationContext());
         before = true;
+        turn(getResources().getConfiguration());
         super.onCreate(was);
         ears = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         AudioAttributes game = new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build();
@@ -45,8 +47,13 @@ public class Play extends SDLActivity {
 
     // ---- the shape of the screen ----
     // A phone is held sideways. On a tablet or an unfolded phone any way round will do, and Android would not be told otherwise.
+    // Asked for a sideways window, a large screen makes a small one with black beside it, and a window's own size then says
+    // "phone". So the screen behind it is measured as well.
     private void turn(Configuration c) {
-        int how = c.smallestScreenWidthDp >= 600 ? ActivityInfo.SCREEN_ORIENTATION_FULL_USER : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
+        DisplayMetrics m = new DisplayMetrics();
+        getWindowManager().getDefaultDisplay().getRealMetrics(m);
+        int whole = Math.min(m.widthPixels, m.heightPixels) * 160 / Math.max(m.densityDpi, 1);
+        int how = Math.max(c.smallestScreenWidthDp, whole) >= 600 ? ActivityInfo.SCREEN_ORIENTATION_FULL_USER : ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE;
         if (getRequestedOrientation() != how) setRequestedOrientation(how);
     }
     @Override public void setOrientationBis(int w, int h, boolean resizable, String hint) { turn(getResources().getConfiguration()); }

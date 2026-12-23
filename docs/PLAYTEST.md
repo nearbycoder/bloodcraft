@@ -11,7 +11,7 @@
 
 Pictures land in `.build/play/NAME/shots/`. Look at them: a script only notices what it was told to check. To judge movement, `film NAME 12` takes twelve pictures a sixtieth of a second apart in the game, however long each takes to save.
 
-One step a line, `#` for comments. A first line like `# options: --creative` adds game options. The list of steps is at the top of [script.blood](../game/script.blood). The ones worth knowing:
+One step a line, `#` for comments. A first line like `# options: --creative` adds game options, and `# env: BLOODCRAFT_ES=2` sets a variable. The list of steps is at the top of [script.blood](../game/script.blood). The ones worth knowing:
 
 - `on TEXT` puts the pointer on words the screen is showing, and `click` presses there, so a script keeps working when a layout moves.
 - `expect clear` fails when two pieces of text overlap. Use it after opening anything.
