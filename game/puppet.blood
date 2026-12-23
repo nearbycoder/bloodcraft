@@ -1,0 +1,121 @@
+/// Draws the bodies plugins make: see core/puppets.blood. Parts in plain colors go with the other
+/// creatures; parts with a picture go where textured things are drawn, and leave a slightly smaller
+/// copy of themselves among the creatures so that they cast a shadow.
+namespace game
+
+/// Where every part is right now. A frame here takes a point of the resting body, in blocks at size 1.
+fn puppet_frames(q: core.Puppet, a: Act) -> Vec<Frame> {
+    let out: Vec<Frame> = Vec.with_capacity<Frame>(q.limbs.len())
+    // Dead, it lies on its side. Asleep, it sinks onto its legs.
+    let root = if a.dying > 0.0 { a.f.roll(a.f.o, a.dying * 1.45) } else { a.f }
+    root.y = root.y.mul(1.0 - a.sleep * 0.22 - a.curl * 0.3)
+    for l in q.limbs {
+        let on = if l.on >= 0 { out[l.on.to_u64()] } else { root }
+        let turn = core.v3(l.rest.x, l.rest.y, l.rest.z)
+        let up: f32 = 0.0
+        let k = puppet_swing(l, a)
+        if l.motion is .Bob { up = k } else if l.axis == 0 { turn.x += k } else if l.axis == 1 { turn.y += k } else { turn.z += k }
+        // Ahead is toward lower z on the sheet and higher z in a frame.
+        let at = on.p(l.pivot.x, l.pivot.y + up, -l.pivot.z)
+        let f = on.at(at)
+        if turn.y != 0.0 { f = f.swing(turn.y) }
+        if turn.x != 0.0 { f = f.tip(at, turn.x) }
+        if turn.z != 0.0 { f = f.roll(at, turn.z) }
+        f.o = at.sub(f.x.mul(l.pivot.x)).sub(f.y.mul(l.pivot.y)).add(f.z.mul(l.pivot.z))
+        out.push(f)
+    }
+    out
+}
+
+/// How far a part has turned from rest, in radians, or risen, in blocks.
+fn puppet_swing(l: core.PuppetPart, a: Act) -> f32 {
+    let w = l.beat * 6.2831853
+    match l.motion {
+        // A stride as long as the leg can make it, so that feet keep up with the ground.
+        .Walk => { let leg = core.clampf(l.pivot.y - l.low.y, 0.1, 8.0); (a.gait / (4.0 * leg * core.clampf(l.swing.abs(), 0.1, 1.2).sin()) * 6.2831853 * l.pace + w).sin() * l.swing * a.go }
+        .Flap => { let side: f32 = if l.low.x + l.high.x < 0.0 { -1.0 } else { 1.0 }; let quick = 1.5 + 9.0 * (if a.fly > 0.3 { 1.0 } else { a.go * 0.5 }); (a.clock * quick * l.pace + w + a.off).sin() * l.swing * side * (0.15 + 0.85 * (if a.fly > a.go { a.fly } else { a.go })) }
+        .Nod => l.swing * (a.feed * 1.6 + a.sleep * 0.8 - a.alert * 0.5) + ((a.clock * 1.3 * l.pace + w + a.off).sin() * 0.08 + (a.gait * 2.4 + w).sin() * a.go * 0.18) * l.swing,
+        .Look => (((a.clock * 0.45 * l.pace + w + a.off).sin() * 1.4).tanh() * (1.0 - a.sleep) * (1.0 - a.go * 0.7) + core.clampf(a.bend * 0.25, -0.6, 0.6)) * l.swing,
+        .Wag => ((a.clock * (2.2 + a.go * 4.0) * l.pace + w + a.off).sin() * (0.35 + a.go * 0.65) * (1.0 - a.sleep * 0.8)) * l.swing,
+        .Jaw => (a.strike + a.feed * (0.5 + 0.5 * (a.clock * 7.0).sin()) * 0.6) * l.swing,
+        .Strike => -(a.strike) * l.swing,
+        .Spin => ((a.clock * l.pace * l.swing + w + a.off) % 6.2831853),
+        .Bob => (a.clock * 2.0 * l.pace + w + a.off).sin() * l.swing,
+        _ => 0.0,
+    }
+}
+
+fn puppet_color(l: core.PuppetPart, k: Ink) -> core.V3 {
+    match l.coat { .Base => k.base, .Accent => k.accent, .Belly => k.belly, .Dark => k.dark, .Own => rgb(l.color).mul(k.bright) }
+}
+
+/// The middle and half size of a part, its height shut by a blink.
+fn puppet_box(l: core.PuppetPart, a: Act) -> (core.V3, core.V3) {
+    let c = l.low.add(l.high).mul(0.5)
+    let h = l.high.sub(l.low).mul(0.5)
+    if l.motion is .Blink { h.y *= 0.06 + 0.94 * a.lids }
+    (core.v3(c.x, c.y, -c.z), h)
+}
+
+const PUPPET_SIDES: [[u64; 4]; 6] = [[7, 6, 5, 4], [0, 1, 2, 3], [2, 1, 5, 6], [0, 3, 7, 4], [3, 2, 6, 7], [1, 0, 4, 5]]
+const PUPPET_CORNERS: [[f32; 3]; 8] = [[-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [1.0, -1.0, 1.0], [-1.0, -1.0, 1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]]
+
+/// The parts in plain colors, and the shadows of the others.
+fn puppet(mut g: Clay, q: core.Puppet, a: Act, ink: Ink) {
+    let at = puppet_frames(q, a)
+    for i in 0..q.limbs.len() {
+        let l = q.limbs[i]
+        if l.gone { continue }
+        let f = at[i]
+        let (c, h) = puppet_box(l, a)
+        let glow = if l.glow > 0.0 { l.glow } else if l.coat is .Accent { ink.glow } else { 0.0 }
+        let color = puppet_color(l, ink)
+        if l.tex >= 0 { h = h.mul(0.97) }
+        if l.round && l.tex < 0 {
+            ball(mut g, f, c, h, Ink { base: color, accent: ink.accent, belly: tint(color, core.v3(1.0, 0.93, 0.86), 0.2), dark: ink.dark, glow, bright: ink.bright, hide: if l.coat is .Base { ink.hide } else { .Plain }, seed: ink.seed + i.to_u32(), fine: ink.fine }, glow)
+            continue
+        }
+        block(mut g, f, c, h, 0.0, 0.0, color, glow)
+    }
+}
+
+/// The parts with pictures, measured from the eye as all textured shapes are.
+fn puppet_skin(mut g: Vec<f32>, w: core.Game, k: core.Kind, m: core.Mob, clock: f32, far: f32, eye: core.V3) {
+    let q: view core.Puppet = w.puppets[(k.puppet - 1).to_u64()]
+    if !q.limbs.any({ l => l.tex >= 0 && !l.gone }) { return }
+    let (a, ink) = stance(w, k, m, clock, far)
+    let at = puppet_frames(q, a)
+    let c0 = tint(core.v3(1.0, 1.0, 1.0), core.v3(1.0, 0.45, 0.40), m.hurt * 0.6).mul(ink.bright)
+    for i in 0..q.limbs.len() {
+        let l = q.limbs[i]
+        if l.gone || l.tex < 0 { continue }
+        let f = at[i]
+        let (c, h) = puppet_box(l, a)
+        let ns = [f.y, f.y.mul(-1.0), f.x, f.x.mul(-1.0), f.z, f.z.mul(-1.0)]
+        let (bw, bh, bd) = ((l.high.x - l.low.x) * 16.0, (l.high.y - l.low.y) * 16.0, (l.high.z - l.low.z) * 16.0)
+        // Where each side lies on the sheet, as modelling tools unfold a box: top and bottom above, then right, front, left and back.
+        let on: [[f32; 4]; 6] = [[bd, 0.0, bw, bd], [bd + bw, 0.0, bw, bd], [0.0, bd, bd, bh], [bd + bw, bd, bd, bh], [bd, bd, bw, bh], [bd * 2.0 + bw, bd, bw, bh]]
+        for s in 0..6u64 {
+            for j in 0..4u64 {
+                let v = PUPPET_CORNERS[PUPPET_SIDES[s][j]]
+                // Seen from outside: how far right, and how far down.
+                let across = match s { 0 | 1 => v[0], 2 => v[2], 3 => -v[2], 4 => -v[0], _ => v[0] }
+                let down = match s { 0 => -v[2], 1 => v[2], _ => -v[1] }
+                let (uu, vv) = ((across + 1.0) * 0.5, (down + 1.0) * 0.5)
+                if l.u >= 0.0 { uu = (l.u + on[s][0] + uu * on[s][2]) / l.sheet; vv = (l.v + on[s][1] + vv * on[s][3]) / l.sheet }
+                stuff_point(mut g, f.p(c.x + v[0] * h.x, c.y + v[1] * h.y, c.z + v[2] * h.z).sub(eye), norm(ns[s]), c0, l.glow, uu, vv, l.tex.to_f32())
+            }
+        }
+    }
+}
+
+/// Asks for the pictures on the bodies that are about.
+fn want_puppets(mut wants: Vec<u32>, g: core.Game) {
+    let last: u32 = 0
+    for m in g.mobs {
+        let p = g.kinds[m.kind.to_u64()].puppet
+        if p == 0 || p == last { continue }
+        last = p
+        for l in g.puppets[(p - 1).to_u64()].limbs { if l.tex >= 0 && !l.gone { wants.push(l.tex.to_u32()) } }
+    }
+}

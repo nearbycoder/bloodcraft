@@ -2,7 +2,7 @@
 
 Every recording in `audio/` was made for this game on one computer, with two open models. No recording, sample or song by anyone else went in.
 
-They add 9.9 MB to the game: 9 pieces of music, 9.9 MB. There are no recorded effects yet; those are all synthesized.
+They add 10.4 MB to the game: 9 pieces of music, 9.9 MB, and 37 effect files, 0.5 MB.
 
 | | Music | Effects |
 | --- | --- | --- |
@@ -27,6 +27,22 @@ Both licences were read on the models' own pages on 22 December 2026. Neither mo
 | `under1.ogg` | ACE-Step 1.5, MIT | The red sea | from a sketch, strength 0.75, 104 s, 58 bpm, G minor | 4611 | 2026-12-22 | measurement | underworld ocean of ichor, low wordless choir, bowed bass, slow heavy heart-like drum, bone percussion, majestic and dark ambient, instrumental, no vocals, high quality studio recording, wide natural reverb, quiet and spacious, long pauses between phrases, gentle dynamics |
 | `danger1.ogg` | ACE-Step 1.5, MIT | Teeth | from a sketch, strength 0.75, 64 s, 120 bpm, D minor | 4711 | 2026-12-22 | measurement | being hunted, urgent low string ostinato, taiko and frame drums, bone clicks, dark cello stabs, tense action, driving rhythm, instrumental, no vocals, high quality studio recording, wide natural reverb, steady seamless loop |
 | `danger2.ogg` | ACE-Step 1.5, MIT | Closer | from a sketch, strength 0.75, 61 s, 126 bpm, D minor | 4721 | 2026-12-22 | measurement | close fight, pounding hand drums, plucked bass ostinato, short brass swells, scraping bowed metal, relentless action, instrumental, no vocals, high quality studio recording, wide natural reverb, steady seamless loop |
+
+## Effects
+
+Each run gives several, which are cut apart. The model made them four at a time, so a seed belongs to the group and the place in it. Stone and leaf steps, the door and breaking wood were chosen by ear over the synthesized ones; the others by measurement.
+
+| Sound | Model and licence | Takes | Seed, place | Date | Words |
+| --- | --- | --- | --- | --- | --- |
+| `step_stone` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 320, 1 of 4 | 2026-12-22 | single slow footsteps of leather boots on stone floor, close dry recording, each one separate with silence between, no music, no voices |
+| `door_open` | MOSS-SoundEffect 2.0, Apache-2.0 | 4 | 320, 2 of 4; 5660, 1 of 4 | 2026-12-22 | single old heavy wooden door creaking open, close dry recording, each one separate with silence between, no music, no voices / a wooden door pulled open briskly: latch click, short creak, soft thud, close dry recording, done several times with silence between, no music, no voices |
+| `step_leaves` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 320, 3 of 4 | 2026-12-22 | single slow footsteps on dry leaves and grass, close dry recording, each one separate with silence between, no music, no voices |
+| `break_wood` | MOSS-SoundEffect 2.0, Apache-2.0 | 6 | 320, 4 of 4; 5660, 2 of 4 | 2026-12-22 | single wooden planks being snapped and splintered, close dry recording, each one separate with silence between, no music, no voices |
+| `fire` | MOSS-SoundEffect 2.0, Apache-2.0 | 1 | 440, 1 of 4 | 2026-12-22 | campfire crackling and popping steadily, close, continuous |
+| `step_soil` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 440, 3 of 4 | 2026-12-22 | single slow footsteps on soft forest soil, close dry recording, each one separate with silence between, no music, no voices |
+| `step_wood` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 440, 4 of 4 | 2026-12-22 | single slow footsteps of boots on a wooden plank floor, close dry recording, each one separate with silence between, no music, no voices |
+| `rain` | MOSS-SoundEffect 2.0, Apache-2.0 | 1 | 440, 2 of 4 | 2026-12-22 | steady heavy rain falling on forest leaves, continuous, no thunder, no music |
+| `step_sand` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 5660, 3 of 4 | 2026-12-22 | single slow footsteps in dry sand, close dry recording, each one separate with silence between, no music, no voices |
 
 ## Notices
 

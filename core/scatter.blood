@@ -18,7 +18,7 @@ pub struct Form { pub name: str, parts: Vec<FormPart> = [] }
     form: str = ""
     /// The ground it needs; 0 is any.
     on: u32 = 0
-    lands: str = "any"
+    lands: u64 = 0
     /// The part of all chunks that have some, how many groups those get, and how many stand in one.
     chance: f32 = 1.0
     many: u32 = 1
@@ -33,9 +33,6 @@ pub struct Form { pub name: str, parts: Vec<FormPart> = [] }
 /// How far from its foot a form may reach.
 const FORM_REACH: i32 = 12
 const FORM_CELLS: u64 = 4096
-
-/// The region of a column, as `in=` spells it.
-pub fn region_word(seed: u32, x: i32, z: i32) -> str { match region_at(seed, x, z) { .Moor => "moor", .Goldwood => "goldwood", .Ash => "ash", .Rime => "rime" } }
 
 fn Registry.scatter_into(r: Registry, mut c: Vec<u32>, seed: u32, cx: i32, cz: i32) {
     for s in r.scatters {
@@ -70,9 +67,9 @@ fn Registry.strew(r: Registry, mut c: Vec<u32>, seed: u32, cx: i32, cz: i32, x: 
         let px = if n == 0 { x } else { x + (w % (2 * wide + 1).to_u32()).to_i32() - wide }
         let pz = if n == 0 { z } else { z + ((w >> 8) % (2 * wide + 1).to_u32()).to_i32() - wide }
         if px < 0 || pz < 0 || px > 15 || pz > 15 { continue }
-        if s.lands != "any" && !s.lands.contains(" ${region_word(seed, cx * 16 + px, cz * 16 + pz)} ") { continue }
         let y = ground_in(c, r, px, pz)
         if y < s.low || y > s.high || c[cell_at(px, y, pz)] & ID == s.b || (s.on != 0 && c[cell_at(px, y, pz)] & ID != s.on) { continue }
+        if !in_lands(s.lands, seed, cx * 16 + px, cz * 16 + pz) { continue }
         if s.sunk { c[cell_at(px, y, pz)] = s.b; continue }
         let up = 1 + ((w >> 16) % s.tall).to_i32()
         for k in 1..=up { put(mut c, px, y + k, pz, s.b, false) }
@@ -83,25 +80,32 @@ fn Registry.strew(r: Registry, mut c: Vec<u32>, seed: u32, cx: i32, cz: i32, x: 
 /// the finished chunk there, since that one may not exist yet: so it is where the bare land lies.
 fn Registry.stand(r: Registry, mut c: Vec<u32>, seed: u32, cx: i32, cz: i32, x: i32, z: i32, s: Scatter) {
     if realm_of(x) != 0 { return }
-    if s.lands != "any" && !s.lands.contains(" ${region_word(seed, x, z)} ") { return }
+    if !in_lands(s.lands, seed, x, z) { return }
     let y = height_at(seed, x, z)
     if y < s.low || y > s.high || y <= SEA { return }
     let .Some(f) = r.forms.find_index({ q => q.name == s.form }) else { return }
     for p in r.forms[f].parts { for m in p.cells { put(mut c, x + m.x - cx * 16, y + 1 + m.y, z + m.z - cz * 16, m.b, true) } }
 }
 
-/// Whether something that keeps to `lands` may be at a column.
-fn in_lands(lands: str, seed: u32, x: i32, z: i32) -> bool { lands == "any" || (realm_of(x) == 0 && lands.contains(" ${region_word(seed, x, z)} ")) }
+/// The underworld among lands; the biomes come before it, a bit each.
+const UNDERWORLD: u64 = 1u64 << 40
 
-/// `in=moor,rime` as it is searched: with a space on both sides of every word.
-fn lands_of(s: str) -> Option<str> {
-    if s == "any" { return .Some("any") }
-    for w in s.split(",") { if !" moor goldwood ash rime ".contains(" $w ") { return .None } }
-    .Some(" ${s.replace(",", " ")} ")
+/// Whether something that keeps to `lands` may be at a column.
+fn in_lands(lands: u64, seed: u32, x: i32, z: i32) -> bool {
+    if lands == 0 { return true }
+    match realm_of(x) { 0 => lands >> biome_at(seed, x, z) & 1 == 1, 1 => lands & UNDERWORLD != 0, _ => false }
 }
 
-const NO_LAND: str = "error: in= takes moor, goldwood, ash and rime, with commas"
-const SCATTER: str = "error: defscatter BLOCK|form:NAME [in=moor,goldwood,ash,rime] [on=BLOCK] [chance=0..1 of chunks] [many=groups] [size=blocks in one] [tall=] [low=] [high=] [sunk=yes]"
+/// `in=moor,singing_reef` as a set of bits, 0 for anywhere. `.None` if a word is no land.
+fn lands_of(s: str) -> Option<u64> {
+    if s == "any" { return .Some(0) }
+    let all: u64 = 0
+    for w in s.split(",") { all = all | (if w == "underworld" { UNDERWORLD } else { 1u64 << biome_named(w)? }) }
+    .Some(all)
+}
+
+const NO_LAND: str = "error: in= takes names of biomes with commas, like in=moor,singing_reef; `biome list` has them all"
+const SCATTER: str = "error: defscatter BLOCK|form:NAME [in=moor,singing_reef,...] [on=BLOCK] [chance=0..1 of chunks] [many=groups] [size=blocks in one] [tall=] [low=] [high=] [sunk=yes]"
 
 fn Game.exec_defscatter(mut g: Game, a: Vec<str>) -> str {
     if a.len() < 2 { return SCATTER }
@@ -115,6 +119,7 @@ fn Game.exec_defscatter(mut g: Game, a: Vec<str>) -> str {
     }
     if opt(a, "on") is .Some(n) { let .Some(b) = g.r.find_block(n) else { return "error: no block named $n" }; s.on = b }
     let .Some(l) = lands_of(opt(a, "in") ?? "any") else { return NO_LAND }
+    if l & UNDERWORLD != 0 { return "error: defscatter works on the surface only" }
     s.lands = l
     s.chance = clampf(optf(a, "chance", 1.0), 0.0, 1.0)
     s.many = clampf(optf(a, "many", 1.0), 1.0, if s.form.len() > 0 { 4.0 } else { 32.0 }).to_u32()
