@@ -62,6 +62,17 @@
     v.addEventListener("playing", step);
   }
 
+  // Whoever climbs down through the cut stays in the middle of the screen (style.css). Here are the hands, and how deep it is.
+  for (const m of all(".moth")) {
+    const deep = m.querySelector("[data-deep]"), cut = m.closest(".cut"); let asked = false;
+    const step = () => {
+      asked = false;
+      const block = cut.clientWidth / 24, n = Math.round((m.getBoundingClientRect().bottom - cut.getBoundingClientRect().top) / block - 10.4);
+      deep.hidden = n < 1; deep.textContent = `${n} down`; if (!calm.matches) m.classList.toggle("other", n % 2 !== 0);
+    };
+    addEventListener("scroll", () => { if (!asked) { asked = true; requestAnimationFrame(step) } }, { passive: true }); step();
+  }
+
   // On a phone the guide begins with a dozen; the button brings the others.
   for (const g of all(".guide")) {
     const more = document.createElement("button"), list = g.querySelector("ul"), n = list.children.length;

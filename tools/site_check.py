@@ -226,6 +226,15 @@ def main():
     if f"Sitemap: {HOME}/sitemap.xml" not in (SITE / "robots.txt").read_text():
         bad("robots.txt", "doesn't name the sitemap")
 
+    # The living piece of a world (site/live) fetches its own pictures: as many sheets as its list fills, and one for browsers that can't show it.
+    if (SITE / "live/pictures.json").exists():
+        p = json.loads((SITE / "live/pictures.json").read_text())
+        mine = {SITE / "live/still.webp", *(SITE / f"live/sheet-{i}.webp" for i in range(-(-len(p["tone"]) // p["tiles"])))}
+        used |= mine
+        for f in mine:
+            if not f.exists():
+                bad(f.relative_to(SITE), "is missing")
+
     total = 0
     for f in SITE.rglob("*"):
         if f.is_symlink():
