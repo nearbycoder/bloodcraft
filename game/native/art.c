@@ -1,12 +1,10 @@
 // Painting textures on the graphics card. Set 0 is block art (color and relief), set 1 item pictures.
-#define GL_GLEXT_PROTOTYPES
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gl.h"
 
 // Relief, item pictures and the book stay bound; two are for work. The list is in gfx.c.
 extern const int32_t hg_at_relief, hg_at_icons, hg_at_book, hg_at_paint, hg_at_paint2;
@@ -88,6 +86,16 @@ void ha_begin(int32_t s) {
   glDisable(GL_DEPTH_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE); glDepthMask(0); glEnable(GL_FRAMEBUFFER_SRGB); glBindVertexArray(blank_va);
 }
 // The painter in use draws at twice the size into a work target; `fit` then averages it into the layer.
+// How long the painter's programs take to get ready, most of which passes when each is first used. Only trial builds ask.
+int ha_firsts, ha_first_ms;
+static void first(GLuint prog, int done) {
+  static uint8_t seen[1 << 15]; static int on = -1; static Uint64 t;
+  if (on < 0) on = SDL_getenv("BLOODCRAFT_TRIAL") != NULL;
+  if (!on || prog >= sizeof seen * 8 || (seen[prog >> 3] >> (prog & 7) & 1)) return;
+  glFinish(); if (!done) { t = SDL_GetTicks(); return; }
+  int ms = (int)(SDL_GetTicks() - t); seen[prog >> 3] |= (uint8_t)(1 << (prog & 7)); ha_firsts++; ha_first_ms += ms;
+  if (ms > 500) fprintf(stderr, "paint: program %u took %d ms\n", prog, ms);
+}
 void ha_draw(int32_t s, uint32_t prog, uint32_t fit, int32_t layer, int32_t seed, int32_t stand) {
   static GLuint wfb, wtex[2]; static int wsize;
   if (layer < 0 || layer >= set[s].layers) return;
@@ -97,7 +105,7 @@ void ha_draw(int32_t s, uint32_t prog, uint32_t fit, int32_t layer, int32_t seed
     glBindFramebuffer(GL_FRAMEBUFFER, wfb); wsize = n;
     for (int k = 0; k < 2; k++) {
       glActiveTexture(GL_TEXTURE0 + (k ? hg_at_paint2 : hg_at_paint)); glBindTexture(GL_TEXTURE_2D, wtex[k]);
-      glTexImage2D(GL_TEXTURE_2D, 0, k ? GL_RGBA32F : GL_RGBA16F, n, n, 0, GL_RGBA, GL_FLOAT, NULL);
+      glTexImage2D(GL_TEXTURE_2D, 0, k ? es_float(GL_RGBA32F) : GL_RGBA16F, n, n, 0, GL_RGBA, GL_FLOAT, NULL);
       glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
       glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + k, GL_TEXTURE_2D, wtex[k], 0);
     }
@@ -105,7 +113,7 @@ void ha_draw(int32_t s, uint32_t prog, uint32_t fit, int32_t layer, int32_t seed
   }
   glBindFramebuffer(GL_FRAMEBUFFER, wfb); glViewport(0, 0, n, n);
   glActiveTexture(GL_TEXTURE0 + hg_at_paint2); glBindTexture(GL_TEXTURE_2D, 0); glActiveTexture(GL_TEXTURE0 + hg_at_paint); glBindTexture(GL_TEXTURE_2D, photo);
-  glUniform1i(glGetUniformLocation(prog, "photo"), hg_at_paint); glUniform1i(glGetUniformLocation(prog, "one"), 1); glUniform3i(glGetUniformLocation(prog, "what"), seed, stand, set[s].size); glDrawArrays(GL_TRIANGLES, 0, 3);
+  glUniform1i(glGetUniformLocation(prog, "photo"), hg_at_paint); glUniform1i(glGetUniformLocation(prog, "one"), 1); glUniform3i(glGetUniformLocation(prog, "what"), seed, stand, set[s].size); first(prog, 0); glDrawArrays(GL_TRIANGLES, 0, 3); first(prog, 1);
   glUseProgram(fit); glBindFramebuffer(GL_FRAMEBUFFER, fb); attach(s, layer, 0);
   for (int k = 0; k < 2; k++) { glActiveTexture(GL_TEXTURE0 + (k ? hg_at_paint2 : hg_at_paint)); glBindTexture(GL_TEXTURE_2D, wtex[k]); }
   glUniform1i(glGetUniformLocation(fit, "color"), hg_at_paint); glUniform1i(glGetUniformLocation(fit, "form"), hg_at_paint2); glDrawArrays(GL_TRIANGLES, 0, 3);

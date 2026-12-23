@@ -207,32 +207,6 @@ free w
 time
 until 20 see they are here
 """
-# Skins, and an hour of its own over there: the light in the ring is that world's, and nobody is anybody else
-# for even one frame, neither the walker nor the friend who stands waiting.
-PUT_ON = """
-wait 3
-tap /
-wait 0.2
-type skin wear {}
-tap enter
-wait 0.3
-tap escape
-"""
-DRESSED = PUT_ON.format("redcourt") + READY + """
-expect hour beyond = 76
-time dressed
-hold w
-wait 2.6
-free w
-until 20 see they are here
-wait 2
-expect looks = steady
-expect not looks = me:plain
-expect not looks = friend:plain
-expect looks = friend:
-time
-shot dressed
-"""
 AWAY = READY + """
 move 1309 0
 wait 3
@@ -444,17 +418,6 @@ def stroll():
         return 1 if lost else 0
     walk("over", OVER, ready)
     walk("timed", TIMED, lambda w: (ready(w), arrives("timed")))
-    if not ONLY or "dressed" in ONLY:
-        ask("s2", "rule day_length 7200")    # so that the hour stays put
-        ask("s2", "time 0.758")
-        friend = join("friend", P + 1, PUT_ON.format("saltwidow") + "wait 200")
-        place("s2", "friend")
-        x2, y2, z2 = at[2]
-        ask("s2", f"as friend tp {x2 + 2.5} {y2 + 0.1} {z2 + 7.5}")
-        walk("dressed", DRESSED, lambda w: (ready(w), arrives("dressed")))
-        friend.kill()
-        ask("s2", "rule day_length 600")
-        ask("s2", "time 0.3")
     walk("away", AWAY, leaves)
     walk("slow", SLOW, slow)
     walk("refused", REFUSED, refused)

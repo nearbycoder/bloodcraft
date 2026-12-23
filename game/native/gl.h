@@ -1,0 +1,86 @@
+// OpenGL 3.3 on a computer and OpenGL ES 3.0 on a phone, so the files beside this one read the same on both.
+// ES lacks a few calls and is stricter about others; those go through es.c, which passes them straight on on a computer.
+#pragma once
+#include <SDL3/SDL_platform_defines.h>
+#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
+#define PHONE 1
+#ifdef SDL_PLATFORM_IOS
+#include <OpenGLES/ES3/gl.h>
+#include <OpenGLES/ES3/glext.h>
+#else
+#include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>
+#endif
+#ifndef GL_APIENTRYP
+#define GL_APIENTRYP *
+#endif
+#ifndef GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
+#define GL_TEXTURE_MAX_ANISOTROPY_EXT 0x84FE
+#define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+#endif
+#ifndef GL_FRAMEBUFFER_SRGB
+#define GL_FRAMEBUFFER_SRGB 0x8DB9
+#endif
+#ifndef GL_CLIP_DISTANCE0
+#define GL_CLIP_DISTANCE0 0x3000
+#endif
+#ifndef GL_SRC1_COLOR
+#define GL_SRC1_COLOR 0x88F9
+#endif
+#define GL_WRITE_ONLY 0x88B9
+#define GL_TIMESTAMP 0x8E28
+#define GL_TIME_ELAPSED 0x88BF
+#define GL_DRAW_INDIRECT_BUFFER 0x8F3F
+#define GL_TEXTURE_BUFFER 0x8C2A
+typedef void (GL_APIENTRYP PFNGLCOPYIMAGESUBDATAPROC)(GLuint, GLenum, GLint, GLint, GLint, GLint, GLuint, GLenum, GLint, GLint, GLint, GLint, GLsizei, GLsizei, GLsizei);
+typedef void (GL_APIENTRYP PFNGLMULTIDRAWELEMENTSINDIRECTPROC)(GLenum mode, GLenum type, const void *indirect, GLsizei drawcount, GLsizei stride);
+#else
+#define PHONE 0
+#ifndef GL_GLEXT_PROTOTYPES
+#define GL_GLEXT_PROTOTYPES
+#endif
+#include <SDL3/SDL_opengl.h>
+#include <SDL3/SDL_opengl_glext.h>
+#endif
+#include <stddef.h>
+#include <stdint.h>
+
+extern int hg_es; // 1 when what draws is OpenGL ES
+extern int es_two;  // whether a shader may answer two colors for one place, as glass does
+extern int es_firsts; // whether a draw may count its corners from another than the first
+GLint es_float(GLint in); // the format to ask for when a picture of whole floats is drawn into
+void es_begin(void); // once the context is there
+// The text a shader starts with, in place of its first line.
+const char *es_head(int fragment);
+
+void es_image2(GLenum t, GLint l, GLint in, GLsizei w, GLsizei h, GLint b, GLenum f, GLenum k, const void *d);
+void es_image3(GLenum t, GLint l, GLint in, GLsizei w, GLsizei h, GLsizei z, GLint b, GLenum f, GLenum k, const void *d);
+void es_switch(GLenum what, int on);
+GLboolean es_is(GLenum what);
+void es_from(GLenum mode, GLsizei n, GLenum type, const void *at, GLint base);
+void es_onto(GLenum t, GLuint f);
+void es_stamp(GLuint q);
+void es_answer(GLuint q, uint64_t *o);
+int es_timed(void); // whether the card can say how long it took
+#ifndef ES_ITSELF
+#undef glTexImage2D
+#undef glTexImage3D
+#undef glEnable
+#undef glDisable
+#undef glIsEnabled
+#undef glDrawElementsBaseVertex
+#undef glQueryCounter
+#undef glGetQueryObjectui64v
+#undef glDrawBuffer
+#undef glBindFramebuffer
+#define glTexImage2D es_image2
+#define glTexImage3D es_image3
+#define glEnable(w) es_switch(w, 1)
+#define glDisable(w) es_switch(w, 0)
+#define glIsEnabled es_is
+#define glBindFramebuffer es_onto
+#define glDrawElementsBaseVertex es_from
+#define glQueryCounter(q, what) es_stamp(q)
+#define glGetQueryObjectui64v(q, what, o) es_answer(q, (uint64_t *)(o))
+#define glDrawBuffer(b) do { GLenum one_ = (b); glDrawBuffers(1, &one_); } while (0)
+#endif

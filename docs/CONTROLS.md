@@ -25,8 +25,7 @@ This is the one list of keys. `tools/keys.py` compares it with the code on every
 | `v` | look through your eyes, from behind, or from in front |
 | `/` | command line |
 | `t` | talk |
-| `c` | tapped: a line to your companion; held: the companion screen, with saved prompts, orders and who thinks for you |
-| `g` | free, like the other keys not listed here: a saved prompt of yours can have it (hold `c`) |
+| `c` | talk to your companion |
 | `p` | texture packs |
 | `y` | walking up to a gate to another server: yes, travel there |
 | `g` | the same, and always trust that gate |

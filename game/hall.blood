@@ -2,6 +2,8 @@
 /// is optional; `--server` runs exactly this and nothing else.
 namespace game
 
+pub struct Helper { pub name: str, pub peer: u32, pub pid: i32 = 0, pub log: str, pub tag: u32 = 0, pub boss: u32 = 0, pub session: str, pub talked: bool = false, pub queue: Vec<str> }
+
 /// Someone who asked for a save, and the write they wait for. `held` is a tool on this computer.
 pub struct Saver { file: i64, e: core.Errand, held: i32 = -1 }
 
@@ -15,7 +17,7 @@ pub struct Hall {
     pub out: Hosting = Hosting {}
     /// The other way in, for friends anywhere.
     pub far: Far = Far {}
-    pub steward: Steward = Steward {}
+    pub helpers: Vec<Helper>
     pub lag: f32 = 0.0
     pub save_t: f32 = 60.0
     /// The last try at saving failed.
@@ -44,9 +46,7 @@ pub fn Hall.new(root: str, save_path: str, sock: str, seed: u32, fresh: bool, mo
         std.sys.Stdio.eprintln("bloodcraft: $save_path is damaged; keeping it as $save_path.bad and starting fresh")
         let _ = try { std.sys.Fs.rename(save_path, "$save_path.bad")?; 0u8 } catch { std.sys.IoError { .. } => 1 }
     }
-    let hall = Hall { s: s ?? core.Server.make(seed, mode), host: Host.new(root), desk: Office { said: Map.new() }, root: root.clone(), save_path: save_path.clone(), sock: sock.clone(), buf: Vec.zeroed_u8(65536) }
-    if !fresh { hall.s.notes = read_notes(save_path) }
-    move hall
+    Hall { s: s ?? core.Server.make(seed, mode), host: Host.new(root), desk: Office { said: Map.new() }, root: root.clone(), save_path: save_path.clone(), sock: sock.clone(), helpers: [], buf: Vec.zeroed_u8(65536) }
 }
 
 /// Saves, and returns once it is safe: for the way out. While people play, `save_soon`.
@@ -144,8 +144,8 @@ pub fn Hall.run(mut h: Hall, dt: f32, paused: bool) needs { Net, Plug, std.sys.F
     Plug.lap("office")
     if !frozen { h.host.pulse(mut h.s, dt) }
     Plug.lap("pulse")
-    if h.live { h.keep_words() }
-    Plug.lap("words")
+    h.mind()
+    Plug.lap("mind")
     // Tool calls from players elsewhere, until something here can answer them.
     for q in std.mem.take(mut h.s.calls) { h.s.reply(q.id, q.ask, false, "error: this server has no tools to call") }
     h.flush()
@@ -158,7 +158,7 @@ pub fn Hall.run(mut h: Hall, dt: f32, paused: bool) needs { Net, Plug, std.sys.F
 /// Carries out a server-side errand. `.None` means it needs a screen, so it is someone else's job.
 pub fn Hall.errand(mut h: Hall, e: core.Errand) -> Option<str> needs { Net, Plug, std.sys.Fs, std.sys.Random } {
     let a = core.words(e.line)
-    if a[0].starts_with("@") || a[0] == "make" { return .Some(h.wish(e)) }
+    if a[0].starts_with("@") { return .Some(h.prompt(e)) }
     if h.exec_host(a) is .Some(r) { return .Some(r) }
     if h.s.offers.verbs.any({ v => v.name == a[0] }) { return .Some(h.host.hear(mut h.s, e, a)) }
     if a[0] == "plugin" { return .Some(h.office_hears(e)) }
@@ -173,31 +173,91 @@ pub fn Hall.errand(mut h: Hall, e: core.Errand) -> Option<str> needs { Net, Plug
     .None
 }
 
-/// What companions remember and who made what, kept beside the save where people can read them.
-fn Hall.keep_words(mut h: Hall) needs { std.sys.Fs } {
-    let base = h.save_path.replace(".blood-world", "")
-    if h.s.notes_new {
-        h.s.notes_new = false
-        put_words("$base.notes.md", "# What companions remember about this world\n\n${std.text.join(h.s.notes.clone(), "\n")}\n")
+const TEMPER: str = """
+    You are a companion inside Bloodcraft, an original voxel world, working beside the player who is talking to you. Act through the bloodcraft tools: they change the live world and your body flies to wherever you work, so the player watches you build. Coordinates written as ~N are relative to the player's feet and ^N to the block they are looking at; y is up. Look around with `run` (pos, look, get, blocks, kinds) before you build, build in a sensible order with fill, hollow, line, sphere and set, and prefer a few large commands to many small ones. New blocks, creatures, machines and items can be defined with def commands, and lasting behavior with write_plugin. Never bury the player. When you finish, reply with one or two short plain sentences: that reply is spoken aloud in the game. No markdown.
+    """
+
+/// `@name do something`: hands a request to an AI companion, calling it into the world if needed.
+fn Hall.prompt(mut h: Hall, e: core.Errand) -> str needs { Plug, std.sys.Fs, std.sys.Random } {
+    let line = e.line[1..e.line.len()].clone()
+    let cut = line.find(" ") ?? line.len()
+    let name = if cut == 0 { "ivo" } else { line[0..cut].clone() }
+    let ask = line[cut..line.len()].trim().clone()
+    if !plugin_name_ok(name) || name.len() > 16 { return "error: a companion's name is lowercase letters, digits and _" }
+    let at = h.helpers.find_index { q => q.name == name }
+    if ask == "leave" || ask == "stop" {
+        let .Some(i) = at else { return "error: nobody here is called $name" }
+        if h.helpers[i].pid != 0 { Plug.stop(h.helpers[i].pid) }
+        h.helpers[i].queue.clear()
+        if ask == "leave" { let id = h.helpers[i].peer; if h.s.peer(id) is .Some(k) { h.s.peers[k].gone = true }; let _ = h.helpers.remove(i) ?? Helper { name: "", peer: 0, log: "", session: "", queue: [] } }
+        return "ok"
     }
-    if h.s.made.len() == 0 { return }
-    let old: str = (try std.sys.Fs.read_text("$base.made.log")).ok() ?? ""
-    let rows = [l.clone() for l in old.lines()]
-    for l in std.mem.take(mut h.s.made) { rows.push(l.clone()) }
-    if rows.len() > 5000 { rows.drop_front(rows.len() - 5000) }
-    put_words("$base.made.log", "${std.text.join(rows, "\n")}\n")
+    let i = at ?? h.helpers.len()
+    if at is .None {
+        if h.helpers.len() >= 4 { return "error: four companions is the most this world will hold" }
+        for q in h.s.g.seats { if q.name == name { return "error: a player is already called $name" } }
+        let r: Vec<u8> = (try std.sys.Random.bytes(16)).ok() ?? []
+        if r.len() != 16 { return "error: no randomness" }
+        let near = if h.s.g.seats.len() > 0 { h.s.g.seats[0].p.body.p } else { h.s.g.p.spawn }
+        let peer = h.s.summon(name, near)
+        h.helpers.push(Helper { name: name.clone(), peer, log: "${h.root}/.build/agents/$name.log", session: uuid(r), queue: [] })
+    }
+    if ask.len() == 0 { return "ok $name is here" }
+    h.s.g.say("${h.s.name_of(e.id)} to $name: $ask")
+    h.helpers[i].queue.push(ask)
+    "ok"
 }
 
-fn put_words(path: str, t: str) needs { std.sys.Fs } { let _ = try { std.sys.Fs.write("$path.new", core.bytes_of(t))?; std.sys.Fs.rename("$path.new", path)?; 0u8 } catch { std.sys.IoError { .. } => 1 } }
-
-fn read_notes(save_path: str) -> Vec<str> needs { std.sys.Fs } {
-    let t: str = (try std.sys.Fs.read_text(save_path.replace(".blood-world", ".notes.md"))).ok() ?? ""
-    [l.clone() for l in t.lines() if l.starts_with("- ") && l.len() < 600]
+fn uuid(r: Vec<u8>) -> str {
+    let v: Vec<u8> = []
+    for i in 0..16u64 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { v.push('-') }
+        let x = if i == 6 { (r[i] & 15) | 64 } else if i == 8 { (r[i] & 63) | 128 } else { r[i] }
+        v.push_hex(x.to_u64(), 2, .Lower)
+    }
+    std.text.from_utf8_lossy(v)
 }
 
-pub fn Hall.close(mut h: Hall) needs { Net, Plug, std.sys.Fs } {
-    h.s.tuck_in()
-    h.keep_words()
+/// Starts queued requests and speaks finished ones.
+fn Hall.mind(mut h: Hall) needs { Plug, std.sys.Fs } {
+    for i in 0..h.helpers.len() {
+        if h.helpers[i].pid != 0 {
+            let code = Plug.built(h.helpers[i].pid)
+            if code == -1 { continue }
+            h.helpers[i].pid = 0
+            let raw: str = (try std.sys.Fs.read_text(h.helpers[i].log)).ok() ?? ""
+            let t = raw.trim()
+            let n = h.helpers[i].name.clone()
+            if code == 0 { h.helpers[i].talked = true }
+            let k: u32 = 0
+            for l in t.lines() { if l.trim().len() == 0 || k >= 4 { continue }; k += 1; h.s.g.say("$n: ${l.trim()[0..l.trim().floor_char_boundary(if l.trim().len() < 220 { l.trim().len() } else { 220 })]}") }
+            if k == 0 { h.s.g.say(if code == 0 { "$n is done." } else { "$n stopped." }) }
+        }
+        if h.helpers[i].queue.len() == 0 { continue }
+        let ask = h.helpers[i].queue.remove(0) ?? ""
+        let dir = "${h.root}/.build/agents"
+        let n = h.helpers[i].name.clone()
+        let cli = "${h.root}/.build/bcraft"
+        let mcp = "{\"mcpServers\":{\"bloodcraft\":{\"command\":${std.json.encode(cli)},\"args\":[\"mcp\",\"--as\",\"$n\"],\"env\":{\"BLOODCRAFT_SOCKET\":${std.json.encode(h.sock)},\"BLOODCRAFT_HOME\":${std.json.encode(h.root)}}}}}"
+        let ok = try { std.sys.Fs.make_dir_all(dir)?; let raw: [u8] = mcp; put_loose("$dir/$n.json", raw)?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { h.s.g.say("$n could not start: $dir is not writable."); continue }
+        let sep = "\u{1}"
+        let mine: str = (try std.sys.Fs.read_text("${h.root}/companion")).ok() ?? ""
+        let args = if mine.trim().len() > 0 { "sh$sep-c$sep${mine.trim()}$sep$n$sep$ask" } else {
+            // The game's own tools and nothing else: no shell, no files, no other servers.
+            let keep = if h.helpers[i].talked { "--resume" } else { "--session-id" }
+            std.text.join(["claude", "-p", ask, "--mcp-config", "$dir/$n.json", "--strict-mcp-config", "--tools", "", "--allowedTools", "mcp__bloodcraft", "--append-system-prompt", TEMPER, keep, h.helpers[i].session.clone()], sep)
+        }
+        let env = "BLOODCRAFT_AS=$n${sep}BLOODCRAFT_SOCKET=${h.sock}${sep}BLOODCRAFT_HOME=${h.root}"
+        h.helpers[i].pid = Plug.run(dir, args, env, h.helpers[i].log)
+    }
+}
+
+/// Companions working right now, for the HUD.
+pub fn Hall.thinking(h: Hall) -> str { std.text.join([q.name.clone() for q in h.helpers if q.pid != 0], ", ") }
+
+pub fn Hall.close(mut h: Hall) needs { Net, Plug } {
+    for q in h.helpers { if q.pid != 0 { Plug.stop(q.pid) } }
     h.far_off()
     h.unhost()
     for i in 0..h.s.peers.len() { h.s.peers[i].gone = true }

@@ -1,13 +1,11 @@
 // Render surfaces, the block of values every shader shares, the light volume, and GPU timing.
 // Surfaces are named by number; game/frame.blood says what each one holds.
-#define GL_GLEXT_PROTOTYPES
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include "gl.h"
 
 // Every texture unit the game uses, and the one place that says so. The third word is the sampler that reads it: each new
 // program gets those set by name (hg_wire_up), so shaders and Blood code never say a number. C code writes
@@ -49,7 +47,7 @@ int32_t hg_surface(int32_t i, int32_t w, int32_t h, int32_t layers, int32_t fmt)
   static const GLenum in[] = {GL_RGBA16F, GL_RGBA8, GL_R8, GL_R11F_G11F_B10F, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT24, GL_R16F, GL_RG16F, GL_R32F};
   int f = fmt & 15, near = fmt & 32 || f == 4; GLenum t = layers ? GL_TEXTURE_2D_ARRAY : GL_TEXTURE_2D, e = f == 4 || f == 5 ? GL_DEPTH_COMPONENT : GL_RGBA; if (f > 8) f = 0;
   glGenTextures(1, &sf[i].tex); glActiveTexture(GL_TEXTURE0 + hg_at_work); glBindTexture(t, sf[i].tex);
-  if (layers) glTexImage3D(t, 0, (GLint)in[f], w, h, layers, 0, e, GL_FLOAT, NULL); else glTexImage2D(t, 0, (GLint)in[f], w, h, 0, e, GL_FLOAT, NULL);
+  if (layers) glTexImage3D(t, 0, es_float((GLint)in[f]), w, h, layers, 0, e, GL_FLOAT, NULL); else glTexImage2D(t, 0, es_float((GLint)in[f]), w, h, 0, e, GL_FLOAT, NULL);
   glTexParameteri(t, GL_TEXTURE_MIN_FILTER, near ? GL_NEAREST : GL_LINEAR); glTexParameteri(t, GL_TEXTURE_MAG_FILTER, near ? GL_NEAREST : GL_LINEAR);
   GLint wrap = fmt & 16 ? GL_REPEAT : GL_CLAMP_TO_EDGE; glTexParameteri(t, GL_TEXTURE_WRAP_S, wrap); glTexParameteri(t, GL_TEXTURE_WRAP_T, wrap);
   if (f == 5) glTexParameteri(t, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
@@ -94,7 +92,7 @@ void hg_wipe(int32_t color, int32_t depth) { glDepthMask(1); glClearColor(0, 0, 
 void hg_mode(int32_t blend, int32_t test, int32_t write, int32_t cull, int32_t bias, float k) {
   (blend ? glEnable : glDisable)(GL_BLEND); (test ? glEnable : glDisable)(GL_DEPTH_TEST); glDepthFunc(test == 2 ? GL_LEQUAL : GL_LESS); glDepthMask(write != 0);
   (cull ? glEnable : glDisable)(GL_CULL_FACE); (bias ? glEnable : glDisable)(GL_POLYGON_OFFSET_FILL); glPolygonOffset(1.5f, 2.0f);
-  if (blend == 2) glBlendFunc(GL_ONE, GL_ONE); else if (blend == 4) glBlendFunc(GL_ONE, GL_SRC1_COLOR); else if (blend == 3) { glBlendColor(k, k, k, k); glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA); } else glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+  if (blend == 2) glBlendFunc(GL_ONE, GL_ONE); else if (blend == 4) glBlendFunc(GL_ONE, es_two ? GL_SRC1_COLOR : GL_SRC_ALPHA); else if (blend == 3) { glBlendColor(k, k, k, k); glBlendFunc(GL_CONSTANT_ALPHA, GL_ONE_MINUS_CONSTANT_ALPHA); } else glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 }
 // The values every shader shares, laid out as `Frame` in light_shaders.blood.
 void hg_shared(const float *d, size_t n) {
@@ -103,6 +101,9 @@ void hg_shared(const float *d, size_t n) {
 }
 // Called for each new program, so nobody has to set which unit a texture is on.
 void hg_wire_up(uint32_t p) {
+  // The first ones draw before there is a frame. A shader that names `Frame` and finds nothing there ends the game on some
+  // computers (Apple's software renderer does), even if it never reads it. So it finds zeros.
+  static int first = 1; if (first) { static const float none[1024]; first = 0; hg_shared(none, 1024); }
 #define X(name, unit, sampler) {sampler, unit},
   static const struct { const char *n; int u; } at[] = {UNITS(X)};
 #undef X
@@ -165,7 +166,7 @@ enum { RING = 5, MARKS = 24, KEEP = 180 };
 static GLuint tq[RING][MARKS]; static uint8_t used[RING][MARKS]; static int ring, timing; static float past[MARKS][KEEP]; static int np[MARKS];
 void hg_timing(int32_t on) { timing = on; memset(np, 0, sizeof np); }
 void hg_mark(int32_t k) {
-  if (bank || !timing || k < 0 || k >= MARKS) return;
+  if (bank || !timing || !es_timed() || k < 0 || k >= MARKS) return;
   if (!tq[0][0]) glGenQueries(RING * MARKS, &tq[0][0]);
   if (k == 0) {
     ring = (ring + 1) % RING; GLuint64 t0 = 0, last = 0;
@@ -186,10 +187,11 @@ int32_t hg_times(float *o, size_t n) {
 // How long the GPU last took between a start and an end, in milliseconds; below zero before the first answer.
 float hg_span(int32_t start) {
   enum { N = 6 }; static GLuint q[N][2]; static uint8_t live[N]; static int at; static float last = -1;
+  if (!es_timed()) return -1;
   if (!q[0][0]) glGenQueries(N * 2, &q[0][0]);
   if (start) {
-    at = (at + 1) % N; GLint done = 0;
-    if (live[at]) { glGetQueryObjectiv(q[at][1], GL_QUERY_RESULT_AVAILABLE, &done); if (done) { GLuint64 a, b; glGetQueryObjectui64v(q[at][0], GL_QUERY_RESULT, &a); glGetQueryObjectui64v(q[at][1], GL_QUERY_RESULT, &b); last = (float)(b - a) / 1e6f; } }
+    at = (at + 1) % N; GLuint done = 0;
+    if (live[at]) { glGetQueryObjectuiv(q[at][1], GL_QUERY_RESULT_AVAILABLE, &done); if (done) { GLuint64 a, b; glGetQueryObjectui64v(q[at][0], GL_QUERY_RESULT, &a); glGetQueryObjectui64v(q[at][1], GL_QUERY_RESULT, &b); last = (float)(b - a) / 1e6f; } }
     glQueryCounter(q[at][0], GL_TIMESTAMP); live[at] = 0;
   } else { glQueryCounter(q[at][1], GL_TIMESTAMP); live[at] = 1; }
   return last;
