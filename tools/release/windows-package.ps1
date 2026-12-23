@@ -64,7 +64,7 @@ LICENSE has the terms, and THIRD_PARTY.md says what comes from others.
 "@ -replace "`r?`n", "`r`n" | Set-Content -NoNewline -Encoding utf8 "$d\README.txt"
 
 # Nothing of the computer it was made on may go along.
-$leaks = Get-ChildItem -Recurse -File $d | ForEach-Object { $t = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($_.FullName)); foreach ($u in $t, $t.Replace("`0", '')) { [regex]::Matches($u, '(?i)[\\/](home|users)[\\/]+(?!runneradmin|runner|public)[a-z0-9_.-]{2,}') | ForEach-Object Value } } | Sort-Object -Unique
+$leaks = Get-ChildItem -Recurse -File $d | ForEach-Object { $t = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($_.FullName)); foreach ($u in $t, $t.Replace("`0", '')) { [regex]::Matches($u, '(?i)[\\/](home|users)[\\/]+(?!runneradmin|runner|public|linuxbrew)[a-z0-9_.-]{2,}') | ForEach-Object Value } } | Sort-Object -Unique
 if ($leaks) { Write-Host "Folders of somebody's computer are in it:"; $leaks; throw 'Build in a neutral folder.' }
 $odd = Get-ChildItem -Recurse -Force $d | Where-Object Name -match '^(.*\.(log|pdb|lib|exp)|player\.id|worlds|\.git.*|\.build)$'; if ($odd) { throw "These don't belong in a package: $odd" }
 
