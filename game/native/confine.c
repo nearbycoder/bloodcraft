@@ -17,10 +17,7 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sys/prctl.h>
-#endif
-// The server is built with an old C library, for which tools/old-libc writes this header.
-#if __has_include(<linux/landlock.h>)
-#include <linux/landlock.h>
+#include "landlock.h"
 #endif
 
 #ifdef LANDLOCK_ACCESS_NET_CONNECT_TCP

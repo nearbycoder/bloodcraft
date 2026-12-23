@@ -11,7 +11,7 @@ import atexit, os, random, re, shutil, signal, socket, subprocess, sys, tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SERVER = os.environ.get("BLOODCRAFT_SERVER", f"{ROOT}/.build/bloodcraft-server")
-GAME = f"{ROOT}/.build/bloodcraft"
+GAME = os.environ.get("BLOODCRAFT_GAME", f"{ROOT}/.build/bloodcraft")
 IMAGE = sys.argv[sys.argv.index("--root") + 1] if "--root" in sys.argv else None
 TMP = tempfile.mkdtemp(prefix="bcs-")
 ENV = {k: v for k, v in os.environ.items() if not k.startswith("BLOODCRAFT_")}

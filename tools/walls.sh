@@ -31,5 +31,7 @@ kill -INT $G 2>/dev/null; wait $G; kill $L $V 2>/dev/null; wait $L $V 2>/dev/nul
 # A build that is stopped as it starts really stops, or it would push the next one out.
 S=$(mktemp -d "$R/.build/stop.XXXX"); mkdir -p "$S/.blood/bin"; printf '#!/bin/sh\nexec sleep 20\n' > "$S/.blood/bin/blood"; chmod +x "$S/.blood/bin/blood"
 cc -w -o "$S/t" tools/stop_test.c game/native/confine.c game/native/limits.c -ldl -lm && "$S/t" "$S" && ok "a build stopped as it starts really stops" || no "a stopped build went on"
+# A plugin that crashes, hangs or eats memory is caught, by the same files the game is made of.
+cc -w -shared -fPIC -DPLUGIN -o "$S/bad.so" tools/release/crash_test.c && cc -w -o "$S/c" tools/release/crash_test.c -ldl -lpthread && "$S/c" "$S/bad.so" > "$S/log" 2>&1 && ok "whatever a plugin does, the game goes on" || { no "a bad plugin got through"; tail -5 "$S/log"; }
 rm -r "$S"
 [ $bad = 0 ] && rm -r "$T"; exit $bad

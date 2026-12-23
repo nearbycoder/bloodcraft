@@ -8,7 +8,7 @@ FROM debian:13-slim AS slim
 # Players' data and settings live in /data and nowhere else.
 RUN groupadd -g 10001 bloodcraft && useradd -u 10001 -g 10001 -d /data -s /usr/sbin/nologin bloodcraft \
  && mkdir /data && chown 10001:10001 /data
-COPY bloodcraft-server bcraft tailcat* /opt/bloodcraft/
+COPY bloodcraft-server bcraft tailcat* LICENSE THIRD_PARTY.md /opt/bloodcraft/
 COPY kit /opt/bloodcraft/kit
 COPY docs /opt/bloodcraft/docs
 ENV BLOODCRAFT_HOME=/data BLOODCRAFT_SOCKET=/data/server.sock HOME=/data PATH=/opt/bloodcraft:/usr/bin:/bin

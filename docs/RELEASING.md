@@ -2,19 +2,21 @@
 
 ## A release
 
-Push a tag such as `v0.2.0`. That is all: `.github/workflows/release.yml` builds every download, tries it, signs the Mac app, has Apple look it over, tries it again as a stranger would, and leaves a **draft** release with `SHA256SUMS.txt`. Look at the pictures kept with the run, read the draft, and publish it. A tag with a dash, such as `v0.2.0-rc.1`, goes the same way and is marked as a prerelease.
+Write `docs/release-notes/0.2.0.md` for the people who will play it: what is new, how to get it, what isn't tried. Then push a tag such as `v0.2.0`. That is all: `.github/workflows/release.yml` builds every download, tries it, signs the Mac app, has Apple look it over, tries it again as a stranger would, and leaves a **draft** release with `SHA256SUMS.txt`. Look at the pictures kept with the run, read the draft, and publish it. A tag with a dash, such as `v0.2.0-rc.1`, goes the same way with the same notes, and is marked as a prerelease. It takes about an hour and a half, mostly on Macs without a graphics chip. The first job looks for the notes and ends the run if they are missing. It also warns when the piece of a world on the website grows other land than this release; `tools/island build TAG` makes it anew.
 
 | Download | What it is |
 | --- | --- |
 | `Bloodcraft-linux-x86_64.AppImage`, `Bloodcraft-linux-arm64.AppImage` | One file. Make it executable and open it. |
 | `Bloodcraft-linux-x86_64.tar.gz`, `Bloodcraft-linux-arm64.tar.gz` | The same as a folder. |
 | `Bloodcraft-macos-arm64.dmg` | A disk image. Drag the app to Applications. |
+| `Bloodcraft-windows-x86_64-setup.exe`, `Bloodcraft-windows-x86_64.zip` | An installer, and the same as a folder. |
+| `Bloodcraft-server-linux-x86_64.tar.gz`, `Bloodcraft-server-linux-arm64.tar.gz` | The server alone, from `tools/package-server`: [SERVER.md](SERVER.md). |
 
 `ci.yml` does everything except signing, for pull requests and for `main`, and needs no secrets. What it makes can be fetched from the run for a week; its Mac app is sealed for nobody in particular, so a Mac asks its owner to allow it.
 
 ## How they are made
 
-`tools/package` makes a folder and a `.tar.gz` for the system it runs on. The rest starts from that folder: `tools/release/appimage` makes the AppImage, and `tools/release/mac-dmg` the disk image. `tools/release/try` takes any of them and plays it: a new world, building, plugins, a picture, stopping, starting again, and joining over real sockets. `tools/release/mac-prove` installs the Mac app and opens it with a window. It is for a computer nobody uses.
+`tools/package` makes a folder and a `.tar.gz` for the system it runs on. The rest starts from that folder: `tools/release/appimage` makes the AppImage, and `tools/release/mac-dmg` the disk image. `tools/release/try` takes any of them and plays it: a new world, building, plugins, a picture, stopping, starting again, and joining over real sockets. `tools/release/mac-prove` installs the Mac app and opens it with a window. It is for a computer nobody uses. `tools/release/try-server` starts the server's package with nothing of the build near it, joins it with the finished game, builds something, and sees that it is there after a restart.
 
 The Linux packages are built in Debian 11, set up by `tools/release/debian`, so they start on any system with glibc 2.31 (2020) or newer. SDL3 (`tools/release/sdl`), Blood (`tools/fetch-blood`), tailcat (`tools/fetch-tailcat`) and the AppImage runtime are downloaded from their makers' releases and checked against sums kept in those files. To move to a new version, change the number and the sum together.
 
