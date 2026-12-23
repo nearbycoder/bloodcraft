@@ -21,6 +21,8 @@ Copy-Item -Recurse assets\icon.svg, assets\icon, assets\title.png "$d\assets\"; 
 Copy-Item game\native\win\lib\SDL3.dll "$d\"; Copy-Item game\native\win\lib\LICENSE.txt "$d\docs\SDL3-license.txt"
 $b = Split-Path (Get-Command blood).Source; foreach ($n in @('LICENSE', 'Blood-license.txt'), @('THIRD-PARTY-NOTICES.md', 'Blood-notices.md')) { $f = @("$b\$($n[0])", "$(Split-Path $b)\$($n[0])") | Where-Object { Test-Path $_ } | Select-Object -First 1; if (-not $f) { throw "Blood's $($n[0]) is missing." }; Copy-Item $f "$d\docs\$($n[1])" }
 foreach ($f in 'OFL.txt', 'AUDIO_CREDITS.md') { if (-not (Test-Path "$d\docs\$f")) { throw "docs\$f is missing." } }
+# The helper that lets friends join by invite code, with its licence. A separate program, started only when somebody asks for it.
+& "$PSScriptRoot\windows-tailcat.ps1" .build; Copy-Item .build\tailcat.exe, .build\tailcat-LICENSE.txt "$d\"
 # Microsoft lets programs carry this file along, and not every computer has it.
 $vc = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -find 'VC\Redist\MSVC\14*\x64\Microsoft.VC*.CRT\vcruntime140.dll' | Select-Object -Last 1
 if (-not $vc) { throw "Visual Studio's vcruntime140.dll is missing." }; Copy-Item $vc "$d\"
@@ -53,7 +55,9 @@ Deleting the program leaves them alone.
 It needs a graphics driver with OpenGL 3.3, which any from the last ten years has. The Blood compiler is needed only if you
 write or change plugins: https://github.com/anomalyco/blood
 
-Hosting for friends elsewhere by invite code doesn't work on Windows yet; friends on your network can join.
+Friends anywhere can join by invite code: in a world, press Escape, then Friends. tailcat.exe does the connecting. It is a
+separate program by Tailscale, started only when you host or join that way. The firewall may ask about it the first time;
+either answer works, though allowing it finds a direct way more often.
 
 In a terminal, .\bcraft talks to a running game, and Bloodcraft.exe --help lists every option.
 LICENSE has the terms, and THIRD_PARTY.md says what comes from others.

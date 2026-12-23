@@ -18,6 +18,8 @@ Push a tag such as `v0.2.0`. That is all: `.github/workflows/release.yml` builds
 
 The Linux packages are built in Debian 11, set up by `tools/release/debian`, so they start on any system with glibc 2.31 (2020) or newer. SDL3 (`tools/release/sdl`), Blood (`tools/fetch-blood`), tailcat (`tools/fetch-tailcat`) and the AppImage runtime are downloaded from their makers' releases and checked against sums kept in those files. To move to a new version, change the number and the sum together.
 
+**tailcat** has no Mac download, so `tools/release/tailcat` builds it from one pinned commit, with one pinned version of Go and modules checked by Go's public list. The result is the same to the last byte on any computer, so its sum is pinned as well: a Linux computer with `tools/release/tailcat --for darwin/arm64 DIR` makes the very file the Mac job does. On Windows `tools/release/windows-tailcat.ps1` takes its makers' release. `tools/release/far-try` then hosts and joins by code on the finished download, with a relay of its own so that nothing leaves the computer; `far-try GAME BCRAFT OUT direct` goes through Tailscale's, and is for trying by hand.
+
 Build in a folder whose name says nothing about you. `tools/package` refuses to pack anything that has a home folder in it.
 
 **The AppImage** begins with a few lines of ours, `tools/release/appimage.c`. Where a computer has no FUSE, they unpack the game to a private temporary folder and remove it afterwards. `Bloodcraft.AppImage bcraft ...` is the command line tool, and `Bloodcraft.AppImage desktop` puts the game in the application menu.
@@ -62,7 +64,7 @@ Two downloads: `Bloodcraft-windows-x86_64.zip`, a folder that runs where it is, 
 
 **Plugins.** Each runs on a fiber, a stack of its own (`plug_win.h`). A crash is caught before anything else sees it, and an endless loop is ended by a second thread that points the game's thread elsewhere. That is done only while the thread is in the plugin's own code, because inside Windows it may hold a lock the game needs. A plugin stuck inside Windows for ten seconds ends the game with a message, and the world is as it was last saved.
 
-**What differs.** A helper of your own, such as a companion, is a program with arguments and not a line for a shell. Hosting by invite code isn't there yet. To end a server that has no window from a script, see `port_on_end` in `port_win.c`.
+**What differs.** A helper of your own, such as a companion, is a program with arguments and not a line for a shell. To end a server that has no window from a script, see `port_on_end` in `port_win.c`.
 
 ### Signing
 

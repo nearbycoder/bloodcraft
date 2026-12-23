@@ -13,6 +13,7 @@
 #undef unlink
 #undef rename
 #undef access
+#undef getaddrinfo
 #undef socket
 #undef accept
 #undef bind
@@ -231,8 +232,10 @@ static INIT_ONCE sockets_once = INIT_ONCE_STATIC_INIT;
 static BOOL CALLBACK sockets_begin(PINIT_ONCE o, void *x, void **y) { WSADATA d; (void)o; (void)x; (void)y; WSAStartup(MAKEWORD(2, 2), &d); return TRUE; }
 static int bad(void) { return fault((DWORD)WSAGetLastError()); }
 static void blocking(int f, int on) { u_long no = !on; if (!ioctlsocket(tab[f].s, FIONBIO, &no)) tab[f].blocks = on; }
+static void sockets(void) { InitOnceExecuteOnce(&sockets_once, sockets_begin, NULL, NULL); }
+int port_getaddrinfo(const char *host, const char *port, const struct addrinfo *want, struct addrinfo **out) { sockets(); return getaddrinfo(host, port, want, out); }
 int port_socket(int d, int t, int p) {
-  InitOnceExecuteOnce(&sockets_once, sockets_begin, NULL, NULL); int how = t; t &= ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
+  sockets(); int how = t; t &= ~(SOCK_CLOEXEC | SOCK_NONBLOCK);
   SOCKET s = WSASocketW(d, t, p, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT); if (s == INVALID_SOCKET) return bad();
   // Else a call that nobody heard makes the next one that did come look like an error.
   if (t == SOCK_DGRAM) { BOOL no = FALSE; DWORD k; WSAIoctl(s, _WSAIOW(IOC_VENDOR, 12), &no, sizeof no, NULL, 0, &k, NULL, NULL); }

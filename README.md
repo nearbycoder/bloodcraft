@@ -10,7 +10,13 @@ A sandbox made of blocks, in a world that is alive. You dig, build, farm, fight 
 
 ## Play
 
-It runs on Linux. To build it you need [Blood](https://github.com/anomalyco/blood) 0.0.19, a C compiler, and SDL3 and OpenGL with their headers. Then, in a terminal, once:
+The easy way is a [download](https://github.com/nearbycoder/bloodcraft/releases), with nothing to build. Those for macOS and Windows begin with v0.2.0.
+
+- **macOS** 15 or newer, on a Mac with an Apple chip: open the `.dmg` and drag Bloodcraft to Applications.
+- **Windows**, 64-bit: run the `-setup.exe`, or unpack the `.zip` and start Bloodcraft in it.
+- **Linux**, 64-bit Intel, AMD or ARM: make the `.AppImage` executable and start it, or unpack the `.tar.gz` and start Bloodcraft in it.
+
+To build it yourself you need [Blood](https://github.com/anomalyco/blood) 0.0.19, a C compiler, and SDL3 and OpenGL with their headers. On Linux and macOS, in a terminal, once:
 
     git clone https://github.com/nearbycoder/bloodcraft
     cd bloodcraft
@@ -19,7 +25,7 @@ It runs on Linux. To build it you need [Blood](https://github.com/anomalyco/bloo
 It builds the game the first time, which takes some minutes, then opens it. That first time needs the internet, for two small libraries Blood keeps in its own cache. It never installs anything: if something is missing, it tells you what and stops. After that you can start it like any other program:
 
 - `tools/desktop` adds Bloodcraft to your application menu. `tools/desktop --remove` takes it out.
-- `tools/package` makes a folder and a `.tar.gz` that start with a double-click on another Linux computer, with nothing to build.
+- `tools/package` makes a folder and a `.tar.gz` that start with a double-click on another computer of the same kind, with nothing to build.
 
 Everything else happens in the menus.
 
@@ -27,7 +33,7 @@ Everything else happens in the menus.
 
 **Play with friends.** Under *Who can play*, choose *Friends on my network*, with a password if you like. You can also open a world while you are in it: press `escape`, then *Friends*. That page shows the address to give them. Your friend chooses *Servers*, then *Add a server*, and types it; worlds on the same network are listed there by themselves.
 
-**Friends who live elsewhere** join with an invite code. In your world press `escape`, then *Friends*, then *Invite code*, and send them the code. They choose *Servers*, then *Add a server*, and paste it. They need no address and no account, and neither of you changes a router. What you send each other is encrypted from end to end. The code works like a password, so give it only to people you want there. This uses a small helper program, [tailcat](https://github.com/tailscale/tailcat): a packaged copy of the game may have it, and otherwise that page offers to download it. [docs/ONLINE.md](docs/ONLINE.md) says what else is good to know.
+**Friends who live elsewhere** join with an invite code. In your world press `escape`, then *Friends*, then *Invite code*, and send them the code. They choose *Servers*, then *Add a server*, and paste it. They need no address and no account, and neither of you changes a router. What you send each other is encrypted from end to end. The code works like a password, so give it only to people you want there. This uses a small helper program, [tailcat](https://github.com/tailscale/tailcat): every download of the game brings it, and it runs only when you host or join this way. [docs/ONLINE.md](docs/ONLINE.md) says what else is good to know.
 
 ### Your first day
 
@@ -79,7 +85,7 @@ When you run it from this folder, worlds, packs, plugins and pictures are beside
 
 ## Limits
 
-- It needs OpenGL 3.3. Nobody has played the Windows version on a real computer yet: machines tried it on GitHub's, without a graphics card. Tell us how it goes on yours. It isn't signed, so Windows may say "Windows protected your PC": press *More info*, then *Run anyway*, if you got it from here and its sum matches `SHA256SUMS.txt`.
+- It needs OpenGL 3.3. Nobody has played the Mac or Windows version on a real computer yet: machines tried them on GitHub's, without a graphics card. Tell us how it goes on yours. The Windows one isn't signed, so Windows may say "Windows protected your PC": press *More info*, then *Run anyway*, if you got it from here and its sum matches `SHA256SUMS.txt`.
 - Invite codes meet through Tailscale's free relays, which are slow when busy and not promised to be up. Two homes far apart haven't been tried yet.
 - Players who join by address aren't on an encrypted connection. A password keeps strangers out, but don't reuse one that matters.
 - It is young. It saves by itself every minute and when you leave. See [docs/ISSUES.md](docs/ISSUES.md) for what we know is wrong.

@@ -48,6 +48,7 @@ pub fn MapBook.steer(mut b: MapBook, mut c: core.Client, mut f: Face, keys: [u8]
     }
     if !(f.screen is .Map) { return }
     b.wheel = m[2]
+    b.smooth = held_deed(keys, "by_pad")
     b.hold = m[5].to_u32() & 2 != 0
     b.press = click & 2 != 0
     b.alt = click & 8 != 0
@@ -68,6 +69,11 @@ pub fn MapBook.steer(mut b: MapBook, mut c: core.Client, mut f: Face, keys: [u8]
     if hits[46] == 1 { b.wheel = 1.0 }
     if hits[45] == 1 { b.wheel = -1.0 }
 }
+
+/// Moves the land as a stick is pushed, a screen's height in about a second and a half.
+pub fn MapBook.slide(mut b: MapBook, side: f32, up: f32, dt: f32) { if side == 0.0 && up == 0.0 { return }; b.follow = false; b.x += side * dt * 480.0 / b.k; b.z -= up * dt * 480.0 / b.k }
+/// A list under a held trigger moves on by a row now and then, not in every frame.
+fn MapBook.wait_roll(mut b: MapBook, dt: f32) -> bool { b.roll -= dt; if b.roll > 0.0 { return true }; b.roll = 0.11; false }
 
 fn MapBook.chosen(b: MapBook, c: core.Client) -> Option<u64> { if b.picked == 0 { .None } else { c.marks.find_index { m => m.id == b.picked } } }
 
@@ -95,10 +101,11 @@ fn MapBook.big(mut b: MapBook, mut u: Ui, mut c: core.Client, mut f: Face, allow
     // The wheel zooms about the pointer.
     if b.wheel != 0.0 && !over {
         let (x, z) = l.back(f.mx, f.my)
-        b.k = core.clampf(b.k * (if b.wheel > 0.0 { 1.25992 } else { 0.7937 }), 0.08, 12.0)
+        // A trigger zooms smoothly, a wheel by notches.
+        b.k = core.clampf(b.k * (if b.smooth { 1.25992f32.pow(b.wheel) } else if b.wheel > 0.0 { 1.25992 } else { 0.7937 }), 0.08, 12.0)
         l.k = b.k * s
         if !b.follow { b.x = x - (f.mx - l.cx) / l.k; b.z = z - (f.my - l.cy) / l.k; l.x = b.x; l.z = b.z }
-    } else if b.wheel != 0.0 && listed { if b.wheel < 0.0 { b.scroll += 1 } else if b.scroll > 0 { b.scroll -= 1 } }
+    } else if b.wheel != 0.0 && listed && !(b.smooth && b.wait_roll(u.dt)) { if b.wheel < 0.0 { b.scroll += 1 } else if b.scroll > 0 { b.scroll -= 1 } }
     // Dragging pans. A press that never moves is a click.
     if b.press && !over { b.drag = true; b.moved = 0.0 }
     let dropped = false
@@ -216,8 +223,9 @@ fn MapBook.bar(mut b: MapBook, mut u: Ui, c: core.Client, f: Face, l: Lens, real
     u.stroke(x0, my, x1, my, 1.4 * s, u.look.words, 1.0)
     for q in [x0, x1] { u.stroke(q, my - 4.0 * s, q, my + 4.0 * s, 1.4 * s, u.look.words, 1.0) }
     let keys: [(str, str); 4] = [("Left mouse", "moves the map"), ("Wheel", "zooms"), ("Right mouse", "marks a place"), ("Esc", "closes")]
+    if u.hand == .Pad { keys = [("pad/41", "moves the map"), ("pad/27", "zooms"), ("pad/2", "marks a place"), ("Escape", "closes")] }
     let kw = 14.0 * s
-    for (k, what) in keys { kw += (if k == "Esc" { u.text_width(k, 8.2) + 12.0 * s } else { 18.0 * s }) + 24.0 * s + u.text_width(what, 8.8) }
+    for (k, what) in keys { kw += (if k == "Esc" { u.text_width(k, 8.2) + 12.0 * s } else if u.hand == .Pad { u.glyph_width(u.in_hand(k), 22.0) } else { 18.0 * s }) + 24.0 * s + u.text_width(what, 8.8) }
     let kx = left + w + 10.0 * s
     if kx + kw < u.w - (MAP_SIDE + 10.0) * s { b.lay(mut u, kx, py, kw - 2.0 * s, 32.0 * s); let _ = u.hints(kx + 14.0 * s, my, keys) }
 }
@@ -254,6 +262,7 @@ fn MapBook.book(mut b: MapBook, mut u: Ui, mut c: core.Client) needs { std.sys.F
                 let now = t.clone()
                 let kept = u.field(mut b.desk, "name", ix, y + 44.0 * s, iw, 28.0 * s, "Name it", 24, mut now)
                 b.naming = .Some(plain(now))
+                if u.writing is .Some(w) { let q = w.clone(); q.free = true; u.writing = .Some(q) }
                 if kept { b.rename(mut c, key) }
             } else if u.button(mut b.desk, "rename", ix, y + 44.0 * s, iw, 28.0 * s, "Rename", .Plain) { b.naming = .Some(key.clone()); b.desk.give_focus("name"); b.desk.all = true }
             let q = iw / 8.0
@@ -307,7 +316,7 @@ fn MapBook.book(mut b: MapBook, mut u: Ui, mut c: core.Client) needs { std.sys.F
         y += row
     }
     if order.len() == 0 && b.picked == 0 {
-        let ls = u.wrap("No waypoints yet. Right click the map, or press B while walking.", 9.0, w - 28.0 * s)
+        let ls = u.wrap(u.told_as("No waypoints yet. Right click the map, or press B while walking."), 9.0, w - 28.0 * s)
         b.lay(mut u, x, y, w, ls.len().to_f32() * 16.0 * s + 22.0 * s)
         for k in 0..ls.len() { u.text(x + 14.0 * s, y + (13.0 + k.to_f32() * 16.0) * s, ls[k], 9.0, u.look.words, 1.0) }
     }

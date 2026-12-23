@@ -9,7 +9,7 @@ Bloodcraft is under the [MIT License](LICENSE). Its world, creatures, textures, 
 | Microsoft's `vcruntime140.dll` | only in the downloads for Windows | Microsoft's terms for [files that may be passed on](https://learn.microsoft.com/visualstudio/releases/2022/redistribution); it is not under MIT |
 | [Inno Setup](https://jrsoftware.org/isinfo.php) by Jordan Russell | makes the installer for Windows, which contains a part of it | [its own licence](https://jrsoftware.org/files/is/license.txt), free for any use |
 | Letters made from [Commissioner](https://github.com/kosbarts/Commissioner) and [Grenze](https://github.com/Omnibus-Type/Grenze) | `game/native/type.c`, see [docs/TYPE.md](docs/TYPE.md) | SIL Open Font License 1.1, in [docs/OFL.txt](docs/OFL.txt). This part is not under MIT. |
-| [tailcat](https://github.com/tailscale/tailcat), the helper behind invite codes | a separate program, fetched only when you ask; a packaged copy may bring it | its own licence, kept beside it |
+| [tailcat](https://github.com/tailscale/tailcat), the helper behind invite codes | a separate program beside the game in every download; the Mac's is built from its source by `tools/release/tailcat` | BSD-3-Clause, kept beside it; what it is made of is in [docs/tailcat-notices.txt](docs/tailcat-notices.txt) |
 | [AppImage runtime](https://github.com/AppImage/type2-runtime) | the first part of the `.AppImage` downloads, as released | MIT, with parts under other licences, see [tools/release/appimage-license.txt](tools/release/appimage-license.txt) |
 | Music made with the open model [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) | `audio/`, see [docs/AUDIO_CREDITS.md](docs/AUDIO_CREDITS.md) | the model is MIT; no model is included |
 

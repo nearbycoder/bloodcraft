@@ -41,6 +41,8 @@ pub struct Plugin {
     /// time by the host's clock; each try waits longer, so two games can't keep stopping each other.
     pub again: f64 = 0.0
     pub tries: u32 = 0
+    /// What it defined when it last loaded.
+    pub said: Vec<str> = []
     pub calls: u64 = 0
     pub ns: u64 = 0
     pub worst: u64 = 0
@@ -75,6 +77,8 @@ pub struct Host {
     buf: Vec<u8>
     /// Whether players know there is no compiler here.
     told: bool = false
+    /// Whether things of plugins that went while the game was off have been put to sleep.
+    swept: bool = false
 }
 
 pub fn Host.new(root: str) -> Host { Host { root: root.clone(), list: [], names: [], slots: [], asks: [], timers: [], now: Verdict {}, dead: [], buf: Vec.zeroed_u8(65536), session: std.perf.now_ns() / 1000000 } }
@@ -224,8 +228,17 @@ fn Host.prove(mut h: Host, mut s: core.Server, i: u64, dt: f32) needs { Plug } {
     let why = h.list[i].status.clone()
     h.list[i].handle = h.list[i].spare
     h.list[i].spare = 0
-    let _ = h.send(mut s, i, "load")
+    h.load(mut s, i)
     if h.list[i].handle != 0 { h.list[i].status = "$why; the version before it is running again" }
+}
+
+/// Lets a plugin define its things, and wakes those that slept while it was away.
+fn Host.load(mut h: Host, mut s: core.Server, i: u64) needs { Plug } {
+    s.hear_plugin()
+    let _ = h.send(mut s, i, "load")
+    if h.list[i].handle == 0 { return }
+    let before = h.list[i].said.clone()
+    h.list[i].said = s.wake_plugin(h.list[i].name, before)
 }
 
 fn Host.look_around(mut h: Host, mut s: core.Server) needs { std.sys.Fs, Plug } {
@@ -276,13 +289,16 @@ fn Host.look_around(mut h: Host, mut s: core.Server) needs { std.sys.Fs, Plug } 
         if h.list[k].spare != 0 { Plug.close(h.list[k].spare) }
         h.store_numbers(mut s, k)
         h.timers.retain { t => t.owner != name }
-        s.g.say("Plugin $name removed.")
         let _ = s.shelve(name, [])
         s.clear_pages(name)
         let _ = h.list.remove(k) ?? Plugin { name: "" }
         h.news += 1
         h.tell_all(mut s, "plugin $name gone", name)
+        let n = s.lull_plugin(name)
+        s.g.say(if n > 0 { "Plugin $name removed. What it brought sleeps until it is back." } else { "Plugin $name removed." })
     }
+    // What was taken away while the game was off.
+    if !h.swept { h.swept = true; for name in s.plugins_known() { if !h.list.any({ p => p.name == name }) { let _ = s.lull_plugin(name) } } }
 }
 
 /// Leaves a world: everyone is told, what they remember goes into the world, and their code is put
@@ -448,7 +464,7 @@ fn Host.go_live(mut h: Host, mut s: core.Server) needs { Plug, std.sys.Fs } {
             if bad.len() > 0 { h.list[i].status = "running; $bad" }
             // At the start that is what everyone expects; later it answers whoever just saved the file.
             if h.clock > 10.0 || again { s.g.say("Plugin $name is live.") }
-            let _ = h.send(mut s, i, "load")
+            h.load(mut s, i)
             h.tell_all(mut s, "plugin $name live", name)
         }
         if !moved { break }

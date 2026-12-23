@@ -42,7 +42,8 @@ pub const HELP: str = """
     fx ring|orb|implode|sigil X Y Z RRGGBB  a shape; size= is its radius, face=X,Y,Z turns it
     fx item X Y Z ITEM                   an item floating in place
     mob ID hurt N | mend N | push X Y Z | go X Y Z [SECS] | slow SECS | tame | wild | tp X Y Z | gone
-    spend ITEM|held [N] | mend HEALTH [FOOD] [WARMTH] | shield N      the player's own (as NAME ...)
+    light X Y Z                          the light there, 0 to 15, and whether it lies under the sky
+    spend ITEM|held [N] [whole] | mend HEALTH [FOOD] [WARMTH] | shield N      the player's own (as NAME ...)
     defbrand NAME label= color=RRGGBB power=1.0    a word an item can carry; give ITEM#NAME makes one
     brand NAME|none [ITEM]                brand the item in hand
     dig X Y Z [TIER] | pull X Y Z RADIUS    break a block with its drop; draw dropped items in
@@ -56,6 +57,7 @@ pub const HELP: str = """
     defblock NAME paint=moss base=RRGGBB accent=RRGGBB glow=0..15 hard=1.0 shape=cube|liquid|plant|rig
         role=signal flow=in|out|both [lit_of=BLOCK]      hears or gives a pulse; how BLOCK looks while lit
              [texture=PLUGIN/NAME | top= side= bottom=] [clear=yes]   your own pictures, see docs/PLUGINS.md
+             [tier=0..20] the tool it takes  [touch=yes] a right click is for your plugin: nothing is put down against it
              [grows=BLOCK | turns_into=BLOCK] [chance=0..1]   changes over time; grows needs light
              [sound=wood|stone|soil|sand|glass|metal|leaves|bone|snow|moss|flesh|liquid]   what it sounds like
     defcrop NAME way=row|climb|bush|pool like=CROP leaf=RRGGBB fruit=RRGGBB [picture=PLUGIN/NAME] stages=2..8 tall=1..4 rise=
@@ -74,6 +76,8 @@ pub const HELP: str = """
     ripen [RADIUS] [TIMES] [X Y Z]       hurry everything growing nearby
     defblock NAME shape=slab|stairs|roof|arch|wall|fence|gate|pane|window|bars|post|pillar|door|trapdoor|ladder|carpet|table|chair|bench|shelf|books|sign|lantern [of=BLOCK] [trim=BLOCK|RRGGBB]
     defblock NAME boxes=0,0,0,16,8,16/4,8,4,12,16,12 [turns=yes] [solid=no] [use=sit]    a model of your own, in sixteenths
+    defmodel NAME PART [on=PART] [at=X,Y,Z] [turn=y:90|swing=x:30:2|slide=y:4:1] [when=busy|walk|look] skin=PICTURE box=X,Y,Z,X,Y,Z ...
+            boxes in parts that may move, in sixteenths; then model=NAME on a block, an item or a creature
     defmob NAME build=PLAN behavior=HABIT color=RRGGBB accent=RRGGBB hp= speed= size= damage= glow= hostile= splits= drop=ITEM
         PLAN: strider blob kite serpent crawler wader roller swimmer bell stilt burrower bird giant beast biped cage ray
         HABIT: wander graze pack drain circle march fish roll leap toll stalk ambush flock garden steal
@@ -89,6 +93,12 @@ pub const HELP: str = """
     effect NAME [SECS] [STRENGTH] [X Y Z RADIUS]              bleeding chilled burning swift regrowth glow, or clear
     gift NAME[:HOW MUCH],... SECS | none                      what a body can do: fly fast step tread spring soft breathe pull ward
                                                               or for good, from a thing: defitem NAME gifts=fly,step:1 when=held|worn|carried
+    aim SHAPE[:REACH[:DEEP]][,same][,digs] | none             which blocks the thing in hand means, outlined: box ball wall floor line vein
+                                                              or for good: defitem NAME kind=tool aim=wall:1,digs
+    aimed                                                     what they point at: X Y Z, the side, then every block meant
+    deffact LABEL PAGE ITEM=TEXT ...                          a short word about each kind of item, shown with it ("worth 64")
+    gauge BRAND~N [0..1|-] [TEXT]                             a bar and a line on one numbered item; nothing takes them away
+    ways [FROM]                                               every recipe, machine and find: KIND AT TIER = ITEM N ... > ITEM N
     shoot SHOT X Y Z DX DY DZ [SPEED]
     defrecipe OUT COUNT = ITEM COUNT [+ ITEM COUNT [+ ITEM COUNT]] [forge] [secs=]
     defvein BLOCK count=8 low=4 high=60 size=7 [shape=] [biome=moor,ash] [deep=BLOCK] [patchy=0..1]      ore in the ground
@@ -221,7 +231,7 @@ fn optf(a: Vec<str>, key: str, fallback: f32) -> f32 { if opt(a, key) is .Some(s
 fn optc(a: Vec<str>, key: str, fallback: u32) -> u32 { if opt(a, key) is .Some(s) { hex(s) ?? fallback } else { fallback } }
 fn optb(a: Vec<str>, key: str) -> bool { if opt(a, key) is .Some(s) { s == "true" || s == "1" || s == "yes" } else { false } }
 
-fn valid_name(s: str) -> bool {
+pub fn valid_name(s: str) -> bool {
     let b: [u8] = s
     if b.len() == 0 || b.len() > 40 { return false }
     for c in b { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false } }
@@ -236,20 +246,34 @@ pub fn words(line: str) -> Vec<str> {
 
 /// Runs one line. Replies start with `ok` or `error`.
 pub fn Game.exec(mut g: Game, line: str) -> str {
-    if line.len() > 2000 && !line.starts_with("plugin file ") { return "error: that line is too long" }
-    let r = g.run_line(line)
-    if line.trim().starts_with("def") && r.starts_with("ok") { g.remember(line.trim()) }
-    r
+    if line.len() > 2000 && !(line.len() < 2100 && line.contains(ASLEEP)) && !line.starts_with("plugin file ") { return "error: that line is too long" }
+    if line.trim().starts_with("def") { return g.define(line.trim()) }
+    g.run_line(line)
 }
 
 fn Game.remember(mut g: Game, line: str) {
     let a = words(line)
-    let key = if (a[0] == "defloot" || a[0] == "defform" || a[0] == "defbody") && a.len() > 2 { "${a[0]} ${a[1]} ${a[2]}" } else if a[0] == "defrecipe" || a[0] == "defprocess" || a.len() < 2 { line.clone() } else { "${a[0]} ${a[1]}" }
+    let key = def_key(line)
+    if a[0] == "deffact" && g.defs.contains(line) { return }
     g.defs_new.push(line.clone())
-    g.lore += 1
+    // Words about items change nothing in how the world works or looks.
+    if a[0] != "deffact" { g.lore += 1 }
     // A redefinition keeps its place, so ids replay in the order they were first handed out.
-    for i in 0..g.defs.len() { if g.defs[i] == key || g.defs[i].starts_with("$key ") { g.defs[i] = line.clone(); return } }
+    if g.place_of_def(key) is .Some(i) { g.defs[i] = line.clone(); return }
+    g.defs_at.insert(key, g.defs.len())
     g.defs.push(line.clone())
+}
+
+/// Where in the log the definition with this key stands. Thousands may come in a row, so it is looked up,
+/// not searched for; whoever changed the log by other ways has it read again.
+fn Game.place_of_def(mut g: Game, key: str) -> Option<u64> {
+    if g.defs_at.len() == g.defs.len() {
+        let .Some(i) = g.defs_at.lookup(key) else { return .None }
+        if i < g.defs.len() && def_key(g.defs[i]) == key { return .Some(i) }
+    }
+    g.defs_at = Map.new()
+    for i in 0..g.defs.len() { let k = def_key(g.defs[i]); if !g.defs_at.contains(k) { g.defs_at.insert(k, i) } }
+    g.defs_at.lookup(key)
 }
 
 fn Game.run_line(mut g: Game, line: str) -> str {
@@ -271,7 +295,7 @@ fn Game.run_line(mut g: Game, line: str) -> str {
     if c == "query" { return g.exec_query(a) }
     if c == "spawn" { return g.exec_spawn(a) }
     if c == "grow" { return g.exec_grow(a) }
-    if c == "defblock" { return g.exec_defblock(a) }
+    if c == "defblock" { let r = g.exec_defblock(a); if r.starts_with("ok") { g.doze_block(a) }; return r }
     if c == "realm" { return g.exec_realm(a) }
     // Machines have a gate too, for signals: `gate X Y Z always|with|without`.
     if c == "gate" && !(a.len() == 5 && (a[4] == "always" || a[4] == "with" || a[4] == "without")) { return g.exec_gate(a) }
@@ -280,13 +304,14 @@ fn Game.run_line(mut g: Game, line: str) -> str {
         let .Some(p) = g.point(a, 1) else { return "error: ignite X Y Z" }
         return if g.ignite(fi(p.x), fi(p.y), fi(p.z), FIRE_HEAT) { "ok" } else { "error: nothing can burn there, or the fire rule is off" }
     }
-    if c == "defmob" { return g.exec_defmob(a) }
+    if c == "defmob" { let r = g.exec_defmob(a); if r.starts_with("ok") { g.doze_mob(a) }; return r }
     if c == "defrecipe" { return g.exec_defrecipe(a) }
-    if c == "defitem" { return g.exec_defitem(a) }
+    if c == "defitem" { let r = g.exec_defitem(a); if r.starts_with("ok") { g.doze_item(a) }; return r }
     if c == "defvein" { return g.exec_defvein(a) }
     if c == "deflore" { return g.exec_deflore(a) }
     if c == "defscatter" { return g.exec_defscatter(a) }
     if c == "defbody" { return g.exec_defbody(a) }
+    if c == "defmodel" { return g.exec_defmodel(a) }
     if c == "defform" { return g.exec_defform(a) }
     if c == "form" { return g.exec_form(a) }
     if c == "defmachine" || c == "defwire" || c == "defpipe" || c == "defprocess" || c == "unit" || c == "put" || c == "take" || c == "power" || c == "note" || tech_word(c) { return g.exec_tech(c, a) }
@@ -320,6 +345,11 @@ fn Game.run_line(mut g: Game, line: str) -> str {
     if c == "hud" { return g.exec_hud(a) }
     if c == "effect" { return g.exec_effect(a) }
     if c == "gift" { return g.exec_gift(a) }
+    if c == "aim" { return g.exec_aim(a) }
+    if c == "deffact" { return g.exec_deffact(a) }
+    if c == "gauge" { return g.exec_gauge(line, a) }
+    if c == "ways" { return g.exec_ways(a) }
+    if c == "aimed" { return g.exec_aimed() }
     if c == "shoot" { return g.exec_shoot(a) }
     if c == "defshot" { return g.exec_defshot(a) }
     if c == "defset" { return g.exec_defset(a) }
@@ -331,6 +361,10 @@ fn Game.run_line(mut g: Game, line: str) -> str {
     if c == "sounds" { return "ok ${std.text.join([q.name.clone() for q in g.sounds.list], " ")}" }
     if c == "emote" || c == "defemote" { return g.exec_emote(a) }
     if g.exec_doom(c, a) is .Some(r) { return r }
+    if c == "light" {
+        let .Some(p) = g.point(a, 1) else { return "error: light X Y Z" }
+        return "ok ${g.light_at(fi(p.x), fi(p.y), fi(p.z)).round().to_i32()} ${if g.open_sky(fi(p.x), fi(p.y), fi(p.z)) { "sky" } else { "roof" }}"
+    }
     if c == "get" {
         let .Some(p) = g.point(a, 1) else { return "error: get X Y Z" }
         let _ = g.w.fetch(g.r, fi(p.x), fi(p.z))
@@ -532,8 +566,15 @@ fn Game.exec_defblock(mut g: Game, a: Vec<str>) -> str {
     let shape: Shape = if opt(a, "shape") is .Some(s) { if s == "liquid" { .Liquid } else if s == "plant" { .Plant } else if s == "rig" { .Rig } else { .Cube } } else { .Cube }
     let paint: Paint = if opt(a, "paint") is .Some(s) { paint_named(s) } else { .Stone }
     let glow = clampf(optf(a, "glow", 0.0), 0.0, 15.0).to_u8()
+    let figure: u32 = 0
+    match g.r.figure_option(a) { .Ok(k) => { figure = k }, .Err(e) => return e }
+    // The mesh leaves a model to whoever draws those.
+    if figure > 0 { shape = .Rig }
     let .Some(id) = g.r.define_block(a[1], paint, optc(a, "base", 0x909090), optc(a, "accent", 0x505050), glow, clampf(optf(a, "hard", 1.0), 0.01, 9999.0), shape) else { return "error: ${g.r.full() ?? "no room for ${a[1]}"}" }
     g.r.growth_options(id, a)
+    g.r.blocks[id.to_u64()].figure = figure
+    g.r.blocks[id.to_u64()].hears = optb(a, "touch")
+    if opt(a, "tier") is .Some(_) { g.r.blocks[id.to_u64()].tier = clampf(optf(a, "tier", 0.0), 0.0, 20.0).to_u8() }
     if !g.fleck_option(id, a) { return "error: fleck is one of ${list_of(FLECKS)}" }
     if !g.r.nature(id, a) { return "error: the item table is full" }
     let _ = g.r.face_options(id, a)
@@ -571,15 +612,19 @@ fn Game.exec_defmob(mut g: Game, a: Vec<str>) -> str {
     let home = if opt(a, "home") is .Some(s) { let .Some(h) = home_named(s) else { return "error: home= takes places like goldwood,caves:rare; try ${std.text.join([q.clone() for q in LANDS], " ")}" }; h } else if opt(a, "haunt").is_some() { Home {} } else { b.home }
     let drop = if opt(a, "drop") is .Some(s) { g.r.find_item(s) ?? 0 } else { b.drop }
     let boon = if opt(a, "effect") is .Some(s) { if boon_from(s) is .Some(b) { b } else { return "error: an effect looks like chilled:4:1" } } else { b.boon }
-    let puppet: u32 = if opt(a, "build").is_some() { 0 } else { b.puppet }
+    // A model of its own or a body of its own: whichever was said last.
+    let figure = b.figure
+    if opt(a, "model").is_some() { match g.r.figure_option(a) { .Ok(k) => { figure = k }, .Err(e) => return e } }
+    let puppet: u32 = if opt(a, "build").is_some() || opt(a, "model").is_some() { 0 } else { b.puppet }
     let own: Option<(f32, f32)> = .None
     if opt(a, "body") is .Some(s) {
         let .Some(i) = g.puppets.find_index({ f => f.name == s }) else { return "error: no body named $s; defbody it first" }
         puppet = i.to_u32() + 1
         own = .Some(g.puppets[i].girth())
+        if opt(a, "model").is_none() { figure = 0 }
     }
     let k = Kind {
-        name: a[1].clone(), build, puppet, habit, hp: clampf(optf(a, "hp", b.hp), 1.0, 9999.0), speed: clampf(optf(a, "speed", b.speed), 0.0, 14.0),
+        name: a[1].clone(), figure, build, puppet, habit, hp: clampf(optf(a, "hp", b.hp), 1.0, 9999.0), speed: clampf(optf(a, "speed", b.speed), 0.0, 14.0),
         size: clampf(optf(a, "size", b.size), 0.2, 8.0), color: optc(a, "color", b.color), accent: optc(a, "accent", b.accent),
         hostile: if opt(a, "hostile").is_some() { optb(a, "hostile") } else { b.hostile }, damage: clampf(optf(a, "damage", b.damage), 0.0, 100.0), glow: clampf(optf(a, "glow", b.glow), 0.0, 1.0), drop,
         splits: if opt(a, "splits").is_some() { optb(a, "splits") } else { b.splits },
@@ -587,7 +632,7 @@ fn Game.exec_defmob(mut g: Game, a: Vec<str>) -> str {
         hunts: if opt(a, "hunts").is_some() { optb(a, "hunts") } else { b.hunts }, prey: if opt(a, "prey").is_some() { optb(a, "prey") } else { b.prey },
         wind: clampf(optf(a, "wind", b.wind), 0.05, 10.0), shoots: opt(a, "shoots") ?? b.shoots.clone(), boon,
         // Another build is another body.
-        home, body: if opt(a, "build").is_some() { 0 } else { b.body }, wide: if opt(a, "build").is_some() { 0.0 } else { b.wide }, high: if opt(a, "build").is_some() { 0.0 } else { b.high },
+        home, body: if opt(a, "build").is_some() || figure != 0 { 0 } else { b.body }, wide: if opt(a, "build").is_some() { 0.0 } else { b.wide }, high: if opt(a, "build").is_some() { 0.0 } else { b.high },
         heft: b.heft, legs: if opt(a, "build").is_some() { Legs {} } else { b.legs },
     }
     if own is .Some(q) { k.wide = q.0; k.high = q.1; k.body = 0; k.legs = Legs {} }
@@ -617,9 +662,9 @@ fn Game.exec_defrecipe(mut g: Game, a: Vec<str>) -> str {
         c = Part { item: q, n: clampf(num(a[11]) ?? 1.0, 1.0, 99.0).to_u32() }
     }
     let forge = [a[k].clone() for k in 6..a.len()].any({ w => w == "forge" })
-    let made = Recipe { out: Part { item: out, n }, a: Part { item: x, n: xn }, b: Part { item: y, n: yn }, c, forge, secs: clampf(optf(a, "secs", 0.0), 0.0, 3600.0) }
+    let made = Recipe { out: Part { item: out, n }, a: Part { item: x, n: xn }, b: Part { item: y, n: yn }, c, forge, secs: clampf(optf(a, "secs", 0.0), 0.0, 3600.0), off: opt(a, "asleep").is_some() }
     let was = g.r.recipes.find_index { q => q.out.item == out && q.a.item == x && q.b.item == y && q.c.item == c.item }
     // In place, so what a scribe is in the middle of stays the same recipe.
-    if was is .Some(i) { g.r.recipes[i] = made } else if g.r.recipes.len() >= 4000 { return "error: too many recipes" } else { g.r.recipes.push(made) }
+    if was is .Some(i) { g.r.recipes[i] = made } else if g.r.recipes.len() >= RECIPE_MOST { return "error: the recipe table is full: $RECIPE_MOST is the most" } else { g.r.recipes.push(made) }
     "ok"
 }

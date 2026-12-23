@@ -11,13 +11,14 @@ Get-ChildItem Env:BLOODCRAFT_* | Remove-Item
 function Say($good, $what) { if ($good) { "ok   $what" } else { "FAIL $what"; $script:bad = 1 } }
 function Ask { ((& "$P\bcraft.exe" @args 2>&1) | Out-String).Trim() }
 function Has([string]$what, [string]$want, [int]$seconds = 60) { $end = [DateTime]::Now.AddSeconds($seconds); while ([DateTime]::Now -lt $end) { if ((Ask $what) -match $want) { return $true }; Start-Sleep -Milliseconds 300 }; Write-Host (Ask $what); $false }
+function Hasnt([string]$what, [string]$not, [int]$seconds = 60) { $end = [DateTime]::Now.AddSeconds($seconds); while ([DateTime]::Now -lt $end) { $r = Ask $what; if ($r -and $r -notmatch $not -and $r -notmatch 'no game is running') { return $true }; Start-Sleep 1 }; Write-Host $r; $false }
 function Start-Game([string[]]$more) { $script:g = Start-Process -PassThru "$P\Bloodcraft.exe" -ArgumentList (@('--hidden', '240', '--size', '960,540') + $more) }
 # The first copy waits for the second, which is the game.
 function Player { Get-CimInstance Win32_Process -Filter "Name='Bloodcraft.exe'" | Where-Object ParentProcessId -EQ $g.Id | Select-Object -First 1 }
 function Heard($n) { Copy-Item "$home_\last-run.txt" "$Out\$n.log" -ErrorAction Ignore }
-function Stop-Game($n) {
+function Stop-Game($n, $seconds = 30) {
   $c = Player; $id = if ($c) { $c.ProcessId } else { $g.Id }; try { [void][Threading.EventWaitHandle]::OpenExisting("Local\Bloodcraft-ends-$id").Set() } catch { Write-Host "no way to end $id" }
-  $done = $g.WaitForExit(30000); if (-not $done) { Get-Process Bloodcraft -ErrorAction Ignore | Stop-Process -Force }; Heard $n; $done -and $g.ExitCode -eq 0
+  $done = $g.WaitForExit($seconds * 1000); if (-not $done) { Get-Process Bloodcraft -ErrorAction Ignore | Stop-Process -Force }; Heard $n; $done -and $g.ExitCode -eq 0
 }
 if ($setup) {
   $P = "$T\ein Platz für Spiele\Bloodcraft"; $i = Start-Process -Wait -PassThru $Package -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=`"$P`"", "/LOG=`"$Out\setup.log`""
@@ -72,12 +73,24 @@ if ($q) { [void]$q.CloseMainWindow() }; Say ($g.WaitForExit(30000) -and $g.ExitC
 # Were it to end unexpectedly, somebody has to be told.
 $g = Start-Process -PassThru "$P\Bloodcraft.exe" '--world', 'attic'; $q = Window; Start-Sleep 12; Screen window; if ($q) { Stop-Process -Id $q.Id -Force }; Start-Sleep 3; Screen message; $g.Refresh()
 Say (-not $g.HasExited -and $g.MainWindowTitle -eq 'Bloodcraft') 'if it ends unexpectedly a message says so'; if (-not $g.HasExited) { [void]$g.CloseMainWindow(); if (-not $g.WaitForExit(5000)) { $g.Kill() } }
-Start-Game '--world', 'attic'; Say (Has who '(?m)^ok|online|player') 'after that the world opens'; Say ((Ask get 3 100 3) -match 'ribplank') 'as it was last saved'; Say (Stop-Game three) 'and stops'
+Start-Game '--world', 'attic', '--hidden', '600'; Say (Has who '(?m)^ok|online|player') 'after that the world opens'; Say ((Ask get 3 100 3) -match 'ribplank') 'as it was last saved'
+# A friend's game, with a folder of its own, and joining is the first thing it does. By number and by name.
+foreach ($at in '127.0.0.1', 'localhost') {
+  $f = "$T\gast $at"; New-Item -ItemType Directory $f | Out-Null; $env:BLOODCRAFT_HOME = $f; $env:BLOODCRAFT_SOCKET = "$f\s"
+  $friend = Start-Process -PassThru "$P\Bloodcraft.exe" -ArgumentList '--hidden', '200', '--size', '480,270', '--name', 'gast', '--join', $at; Remove-Item Env:BLOODCRAFT_HOME, Env:BLOODCRAFT_SOCKET
+  $came = Has players '\bgast\b' 90; Say $came "a friend's game joins $at as the first thing it does"; $host_ = $g; $g = $friend; $t0 = [DateTime]::Now
+  $end = Stop-Game friend 60; $g = $host_; Say $end "and leaves when asked, in $([int]([DateTime]::Now - $t0).TotalSeconds) s"; if (-not $came -or -not $end) { Get-Content "$f\last-run.txt" -ErrorAction Ignore }
+  Say (Hasnt players '\bgast\b') 'which the host notices'
+}
+Say (Stop-Game three) 'and the world stops'
+# One who gives up while a server keeps them waiting. That is no crash, so no message may say so.
+$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); Start-Game '--join', "127.0.0.1:$($l.LocalEndpoint.Port)"; for ($i = 0; $i -lt 100 -and -not $l.Pending(); $i++) { Start-Sleep -Milliseconds 200 }
+Say $l.Pending() 'a game knocks at a server that says nothing'; Say (Stop-Game knock) 'and ends when asked, without a complaint'; $l.Stop()
 $n = Start-Process -PassThru -NoNewWindow "$P\Bloodcraft.exe" --nettest -RedirectStandardOutput "$Out\nettest.log" -RedirectStandardError "$Out\nettest.err"; $d = $n.WaitForExit(240000); if (-not $d) { $n.Kill() }
 Say ($d -and $n.ExitCode -eq 0) 'joining, hosting and leaving over real sockets'; Get-Content "$Out\nettest.log", "$Out\nettest.err" -Tail 30
 $said = Select-String -Path "$Out\one.log", "$Out\two.log" -Pattern 'shader:|link:|framebuffer|trap|panic'; $said; Say (-not $said) 'no complaints from the graphics'
 Say (-not (Compare-Object $before @(Get-ChildItem -Recurse -File $P | ForEach-Object { "$($_.FullName) $($_.LastWriteTimeUtc.Ticks)" }))) 'nothing was written beside the program'
-Say (-not (Get-Process Bloodcraft, bcraft, blood -ErrorAction Ignore)) 'nothing of it still runs'
+Say (-not (Get-Process Bloodcraft, bcraft, blood, tailcat -ErrorAction Ignore)) 'nothing of it still runs'
 if ($setup) {
   if ($Mesa) { Get-ChildItem "$Mesa\*.dll" | ForEach-Object { Remove-Item "$P\$($_.Name)" } }
   $u = Start-Process -Wait -PassThru "$P\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART'; for ($i = 0; $i -lt 50 -and (Test-Path $P); $i++) { Start-Sleep -Milliseconds 200 }

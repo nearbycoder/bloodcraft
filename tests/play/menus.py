@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Goes through every menu by hand: real clicks, keys and typing, with no window.
 
+    HANDS=pad tests/play/menus.py [...]        the same by controller alone: whatever a mouse reaches has to be reached by the pad
     tests/play/menus.py [solo|friends|doors|rounds|strangers|plugins|gifts|seeds|keys|keen|wear|display|looks|pictures|sound|tunes|comfort|look|look4k ...]   all of them side by side, or only some
 
 Pictures land in .build/play/menu-*/shots. Exits 1 if anything didn't happen.
@@ -15,16 +16,54 @@ PORT = 26000 + os.getpid() % 3000
 HERE = f"127.{40 + os.getpid() % 200}.{1 + os.getpid() // 200 % 250}.7"
 SECRET = "plum-Orchard 41"
 bad = []
+PAD = os.environ.get("HANDS") == "pad"
+
+
+def by_pad(step):
+    """The same step for a controller. Writing opens the keyboard on the screen first, and Menu on it is enter."""
+    if step == "click left":
+        return ["button a"]
+    if step == "tap escape":
+        return ["button menu"]
+    if step.startswith("wheel "):
+        return [f"stick right 0 {-0.85 if float(step[6:]) > 0 else 0.85} 0.35"]
+    return [] if step.startswith("point ") else [step]
 
 
 class Menu(Game):
     """A game that opened on its main menu, driven the way a person would."""
+    open = []
 
     def __init__(self, name, **k):
         super().__init__(f"menu-{name}{os.environ.get('TAG', '')}", "--bind", HERE, menu=True, **k)
+        Menu.open.append(self)
         self.sees("Settings", 20)
+        if PAD:
+            super().do("plug xbox; with pad; wait 0.2")
+
+    def do(self, *steps, **k):
+        if not PAD:
+            return super().do(*steps, **k)
+        # Whether the keyboard on the screen is there has to be seen on the way.
+        out, fine = [], True
+        for one in [x.strip() for s in steps for x in s.split(";") if x.strip()]:
+            if one != "tap enter" and not one.startswith("type "):
+                out += by_pad(one)
+                continue
+            fine = (super().do(*out, "wait 0.2", **k) if out else True) and fine
+            open_now = bool(self.words("#key q"))
+            out = ["button menu" if open_now else "button a"]
+            if one != "tap enter":
+                out = ([] if open_now else ["button a", "until 3 see #key q"]) + ["button x 0.2", one]
+        return (super().do(*out, **k) if out else True) and fine
+
+    def said(self):
+        """What the game wrote by itself: without this player's own steps, and the words on the screen it was asked to list."""
+        return "\n".join(l for l in self.file("log").splitlines() if not re.match(r"script|  -?\d+,-?\d+ ", l))
 
     def quit(self):
+        if self in Menu.open:
+            Menu.open.remove(self)
         if self.p.poll() is None:
             super().quit()
 
@@ -32,10 +71,12 @@ class Menu(Game):
         print("   ok" if ok else "   ! FAILED", f"{self.name}: {what}", flush=True)
         if not ok:
             bad.append(f"{self.name}: {what}")
-            try:
-                self.do("words; shot failed")
-            except (Lost, OSError):
-                pass
+            # What went wrong between two games may show in the other one only.
+            for g in [self, *(g for g in Menu.open if g is not self)]:
+                try:
+                    g.do("words; shot failed")
+                except (Lost, OSError):
+                    pass
             raise Lost(what)
 
     def sees(self, text, secs=6):
@@ -46,7 +87,16 @@ class Menu(Game):
 
     def press(self, *texts):
         for t in texts:
-            self.check(self.do(f"wait 0.1; on {t}; click left; wait 0.15"), f"presses `{t}`")
+            if PAD:
+                # Going back from the keyboard on the screen is how one gets out of a question, too.
+                super().do("wait 0.3")
+                if self.words("#key q"):
+                    super().do("button b; wait 0.3")
+                    if t == "Cancel":
+                        self.hides("Cancel")
+                        continue
+            # A line to write in is left by going to another one; choosing that would open its keyboard.
+            self.check(self.do(f"wait 0.1; on {t}; wait 0.15" if PAD and t.startswith("#") and t[1:] in ("name", "seed") else f"wait 0.1; on {t}; click left; wait 0.15"), f"presses `{t}`")
 
     def ends(self, text):
         """Presses something that quits the game."""
@@ -58,6 +108,12 @@ class Menu(Game):
 
     def write(self, field, text):
         """Clicks a box by what is in it, or by its hint, and replaces what it holds."""
+        if PAD:
+            # Erasing goes on while the button is held.
+            super().do("wait 0.3")
+            free = bool(self.words("#key q"))
+            self.check(super().do("wait 0.1" if free else f"on {field}; button a; until 3 see #key q", "button x 3", f"type {text}", "wait 0.1" if free else "button menu", "wait 0.1", limit=240), f"writes in `{field}`")
+            return
         self.press(field)
         self.do("hold ctrl; tap a; free ctrl; wait 0.05", f"type {text}", "wait 0.1")
 
@@ -315,7 +371,7 @@ def friends():
         # The buttons are gone, and the server would refuse anyway.
         g.check("only" in g.do_ask("ban x").lower(), "the server refuses a guest who asks anyway")
         for q in (h, g):
-            said = "\n".join(l for l in q.file("log").splitlines() if not l.startswith("script"))
+            said = q.said()
             q.check(SECRET not in said and "new words" not in said, "no password is in the log")
 
 
@@ -407,7 +463,7 @@ def doors():
         g.row_press("Den", "Join")
         h.check(h.do("until 10 who = moth"), "no password is asked for once it is removed")
         for q in (h, g):
-            said = "\n".join(l for l in q.file("log").splitlines() if not l.startswith("script"))
+            said = q.said()
             q.check(SECRET not in said and "new words" not in said, "no password is in the log")
 
 
@@ -496,6 +552,9 @@ def plugins():
 
 def keen():
     """Nothing typed or pressed on New world is lost while the land behind it changes."""
+    if PAD:
+        print("   nobody writes a letter a frame by controller")
+        return
     with Menu("keen") as g:
         g.press("New world")
         g.sees("You start here")
@@ -677,7 +736,8 @@ def seeds():
         b.check(land(b, like=one) == one, "the same words give the same map in another game")
         b.write("#seed", "old oaks")
         b.check(land(b, other=one) != one, "and other words another")
-        for odd in ("0", "-5", "99999999999999999999", "tall trees " * 60, "赤い森", "червоний ліс"):
+        # The keyboard on the screen has Latin letters only, and a controller presses each by itself.
+        for odd in ("0", "-5", "99999999999999999999", *(["tall trees " * 6] if PAD else ["tall trees " * 60, "赤い森", "червоний ліс"])):
             b.write("#seed", odd)
             if len(odd) > 100:
                 b.shot("seed-long")
@@ -783,8 +843,7 @@ def wear():
         x, y = g.words("None")[0]
         g.do(f"point {x / 1280:.4f} {y / 720:.4f}; wheel -30; wait 0.2")
         g.shot("knobs")
-        x, y = g.words("Brightness of the lines")[0]
-        g.at(x + 260, y + 21)
+        g.slide("Brightness of the lines", 260)
         g.check(g.cmd("shader") != before, "a slider turns a knob")
         g.do("wheel 30; wait 0.2")
         g.press("None")
@@ -933,8 +992,7 @@ def sound():
         g.cmd("volume interface 35")
         g.sees("35%")
         g.check("interface 35" in kept(), "a volume of its own for the interface")
-        x, y = g.words("Everything")[0]
-        g.at(x + 200, y + 21)
+        g.slide("Everything", 200)
         g.check("master 80" not in kept(), "a slider turns a volume")
         g.press("Always")
         g.do("wait 1")
@@ -954,8 +1012,7 @@ def comfort():
         kept = g.file("settings")
         g.check(all(l in kept for l in ["still true", "appearance dark solid", "numbers true", "names false"]), "the switches are kept")
         g.do("wait 0.2")
-        x, y = g.words("Shaking")[0]
-        g.at(x - 4, y + 21)
+        g.slide("Shaking", -4)
         g.sees("Off")
         g.check("shake 0" in g.file("feel.txt"), "shaking is off and kept")
 
@@ -1091,14 +1148,14 @@ def figure():
         g.at(x, y)
         held = seen("holds")
         g.check(far(first, held) > 0.3, "a blade is in its hand")
-        g.do("tap tab; wait 0.1; tap tab; wait 0.1; tap enter; wait 0.2")
+        g.do("button right; wait 0.1; button a; wait 0.2" if PAD else "tap tab; wait 0.1; tap tab; wait 0.1; tap enter; wait 0.2")
         g.check(far(held, seen("keys")) > 0.3, "keys change what it holds")
         g.press("Walking")
         g.check(far(seen("walks"), seen("walks2")) > 0.3, "it walks when asked to")
         g.press("Walking")
         still = seen("stands")
-        g.do(f"point 0.18 0.4; press left; wait 0.05; point 0.23 0.4; wait 0.1; release left")
-        g.check(far(still, seen("turned")) > 0.3, "dragging turns it")
+        g.do("on @230,350; button a" if PAD else "point 0.18 0.4; press left; wait 0.05; point 0.23 0.4; wait 0.1; release left")
+        g.check(far(still, seen("turned")) > 0.3, "A turns it" if PAD else "dragging turns it")
 
 
 def words(g, text):
@@ -1110,7 +1167,19 @@ def words(g, text):
 
 def at(g, x, y):
     w, h = g.w, g.h
+    if PAD:
+        g.do(f"on @{x + 6},{y + 4}; button a; wait 0.2")
+        return
     g.do(f"point {(x + 6) / w:.5f} {(y + 4) / h:.5f}; click left; wait 0.2")
+
+
+def slide(g, name, x):
+    """Presses a slider so far along it, or takes it all the way down by controller."""
+    if PAD:
+        g.do(f"on {name}; button left 3; wait 0.2")
+        return
+    at = g.words(name)[0]
+    g.at(at[0] + x, at[1] + 21)
 
 
 def row_press(g, name, button):
@@ -1127,7 +1196,9 @@ def play_row(g, name):
 
 def do_ask(g, line):
     """Types a line in the console, as a player elsewhere would, and answers what came back."""
-    g.do(f"tap escape; tap escape; wait 0.2; tap /; wait 0.1; type {line}; wait 0.1; tap enter; wait 0.6")
+    # A controller has no key for the console: what one says there with / in front is a command as well.
+    say = f"button left; until 3 see #key q; type /{line}" if PAD else f"tap /; wait 0.1; type {line}"
+    g.do(f"tap escape; tap escape; wait 0.3; {say}; wait 0.1; tap enter; wait 0.6")
     before = len(g.file("log"))
     g.do("words")
     said = g.file("log")[before:]
@@ -1140,7 +1211,7 @@ def memory(g):
     return int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{g.p.pid}/status").read())[1]) // 1024
 
 
-for f in (press_last, words, at, row_press, play_row, do_ask, memory):
+for f in (press_last, words, at, slide, row_press, play_row, do_ask, memory):
     setattr(Menu, f.__name__, f)
 Menu.w, Menu.h = 1280, 720
 

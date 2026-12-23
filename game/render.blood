@@ -127,9 +127,20 @@ fn draw_drop(mut g: Vec<f32>, r: core.Registry, d: core.Drop, eye: core.V3) {
 /// Twelve thin bars around the block in reach. Cracks show how far along it is.
 fn draw_target(mut g: Vec<f32>, game: core.Game) {
     if draw_ship_target(mut g, game) { return }
+    if game.outline.len() > 0 { draw_outline(mut g, game.outline); return }
     let .Some(h) = game.look() else { return }
     let (lo, hi) = core.bounds_at(game.w, game.r, h.x, h.y, h.z)
     draw_bars(mut g, core.v3(h.x.to_f32(), h.y.to_f32(), h.z.to_f32()).add(lo.add(hi).mul(0.5)), hi.sub(lo).mul(0.5), 0.0)
+}
+
+/// The edges of all the blocks an aim means. See core/aim.blood.
+fn draw_outline(mut g: Vec<f32>, edges: Vec<(core.V3, core.V3)>) {
+    let t: f32 = 0.011
+    for (a, b) in edges {
+        let f = yaw_frame(a.add(b).mul(0.5), 0.0)
+        let h = b.sub(a).mul(0.5)
+        boxy(mut g, f, core.v3(0.0, 0.0, 0.0), core.v3(h.x + t, h.y + t, h.z + t), 0.0, 0xffd27a, 0.55)
+    }
 }
 
 fn draw_bars(mut g: Vec<f32>, c: core.V3, half: core.V3, done: f32) {
@@ -168,7 +179,7 @@ pub fn Gpu.upload(mut u: Gpu, mut g: core.Game, budget: u32) -> u32 needs { Gl }
         u.lab.keep(u.scratch.light(u.scratch.tall(), g.r), s.cx, s.cz, px, pz)
         u.land.show(s.cx, s.cz, 1, m)
         u.yard.lay(g, s.cx, s.cz, mut u.land.stock)
-        u.shop.set_up(g, s.cx, s.cz)
+        u.shop.set_up(g, s.cx, s.cz, mut u.land.stock)
         g.w.slots[i].dirty = false
         g.w.slots[i].urgent = false
         done += 1
@@ -185,7 +196,7 @@ pub fn Gpu.take(mut u: Gpu, mut g: core.Game, mut d: core.Desk, until: u64) need
     while k < d.fresh.len() {
         let whole = !(d.fresh[k].work is .Far)
         if !whole || g.w.has(d.fresh[k].cx, d.fresh[k].cz) { u.land_mesh(g, d.fresh[k]) }
-        if whole && !u.far.over && g.w.has(d.fresh[k].cx, d.fresh[k].cz) { u.yard.lay(g, d.fresh[k].cx, d.fresh[k].cz, mut u.land.stock); u.shop.set_up(g, d.fresh[k].cx, d.fresh[k].cz) }
+        if whole && !u.far.over && g.w.has(d.fresh[k].cx, d.fresh[k].cz) { u.yard.lay(g, d.fresh[k].cx, d.fresh[k].cz, mut u.land.stock); u.shop.set_up(g, d.fresh[k].cx, d.fresh[k].cz, mut u.land.stock) }
         k += 1
         if std.perf.now_ns() > until { break }
     }
@@ -209,16 +220,18 @@ pub fn Gpu.shown(u: Gpu, g: core.Game, radius: i32) -> bool {
 
 pub fn Gpu.megabytes(u: Gpu) -> u64 needs { Gl } { Gl.used().to_u64() / 32768 }
 
-/// Everything that moves, as boxes. What comes before the returned length casts a shadow.
-fn Gpu.gather(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, eye: core.V3, fwd: core.V3) -> u64 needs { Gl } {
+/// Everything that moves, as boxes. What comes before the first returned length is only a shadow, and what comes before the second casts one.
+fn Gpu.gather(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, eye: core.V3, fwd: core.V3) -> (u64, u64) needs { Gl } {
     let geo: Vec<f32> = std.mem.take(mut u.geo)
     geo.clear()
     let scope = Scope.of(u.vp, eye, u.lab.maps, u.lab.gfx.shadows.to_u64())
     scope.bent = u.lab.look.has(0)
     u.fauna.gather(g, c.clock, scope, u.land)
+    u.shop.shade_effigies(mut geo, g, eye, fwd, c.clock)
+    let shade = geo.len()
     u.troupe.draw(mut geo, g, others, c, eye, fwd)
     for i in 0..g.fleet.list.len() { if in_view(g.fleet.list[i].show, eye, fwd) { draw_vehicle(mut geo, g.fleet.list[i], g.fleet.craft_of(i), c.clock) } }
-    u.shop.tidy(g.w)
+    u.shop.tidy(g.w, mut u.land.stock)
     draw_shots(mut geo, g, others, eye, norm(cross(fwd, core.v3(0.0, 1.0, 0.0))), c.clock)
     u.shop.draw_moving(mut geo, g, eye, fwd, c.clock, u.vp)
     draw_titans(mut geo, g, c.clock)
@@ -229,23 +242,26 @@ fn Gpu.gather(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, eye: co
     if c.hand { draw_target(mut geo, g); draw_track(mut geo, g.fleet.track); draw_ring_plan(mut geo, g, c.clock) }
     if c.hand && c.sight == 0 { u.troupe.first_person(mut geo, g, c, eye, u.feel.set.hand) }
     u.geo = move geo
-    cast
+    (shade, cast)
 }
 
 /// Loose things, cracks and whatever is in anyone's hand.
-fn Gpu.draw_shapes(mut u: Gpu, g: core.Game, clock: f32, eye: core.V3, fwd: core.V3, cam: [f32; 16]) needs { Gl } {
+fn Gpu.draw_shapes(mut u: Gpu, g: core.Game, c: Cam, eye: core.V3, fwd: core.V3, cam: [f32; 16]) needs { Gl } {
     let shapes: Vec<f32> = std.mem.take(mut u.feel.shapes)
     shapes.clear()
     for d in g.drops { if d.body.p.sub(eye).len() < 48.0 { draw_drop(mut shapes, g.r, d, eye) } }
     show_items(mut shapes, g, eye)
     // What people hold, and what is in your own hand.
     shapes.append_copy(u.troupe.gear)
-    for a in u.fauna.who { let k = g.mobs[a.i].kind.to_u64(); if g.kinds[k].puppet > 0 { puppet_skin(mut shapes, g, g.kinds[k], g.mobs[a.i], clock, a.far, eye) } }
+    for a in u.fauna.who { let k = g.mobs[a.i].kind.to_u64(); if g.kinds[k].puppet > 0 { puppet_skin(mut shapes, g, g.kinds[k], g.mobs[a.i], c.clock, a.far, eye) } }
+    for m in g.mobs { if g.r.figure(g.kinds[m.kind.to_u64()].figure) is .Some(q) { if in_view(m.body.p, eye, fwd) { draw_effigy(mut shapes, q, m, c.clock, eye) } } }
     // A pack that brings cracks of its own shows those instead.
     if u.packs.w.cracks == 0 { draw_cracks(mut shapes, g, eye, fwd) }
     Gl.use_program(u.lab.stuff)
     Gl.mat("vp", cam)
     Gl.vec("close", 0.0, 0.0, 0.0, 0.0)
+    u.trim_view(eye)
+    u.shop.draw_effigies(mut shapes, g, eye, fwd, c.clock, u.vp)
     if shapes.len() > 0 { Gl.stuff(shapes) }
     u.feel.shapes = move shapes
 }
@@ -259,6 +275,7 @@ fn Gpu.stock_up(mut u: Gpu, g: core.Game, others: Vec<core.Other>, mut art: Pain
     for d in g.drops { u.land.stock.want(g.r, d.s.item) }
     for s in g.shows { if s.shine is .Item { u.land.stock.want(g.r, s.item) } }
     want_puppets(mut u.land.stock.wants, g)
+    for m in g.mobs { u.land.stock.want_figure(g.r, g.kinds[m.kind.to_u64()].figure) }
     let h = g.held()
     if h.n > 0 { u.land.stock.want(g.r, h.item) }
     for q in others { if q.held.n > 0 { u.land.stock.want(g.r, q.held.item) } }

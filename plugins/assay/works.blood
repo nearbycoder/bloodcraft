@@ -1,0 +1,126 @@
+/// Sunwells gather, relays carry, mints spend: twice a second for nobody in particular, every two seconds
+/// for all of them. Their places are kept in one list, their grains on the block itself.
+namespace assay
+
+const SUN: [i64; 3] = [2, 18, 160]
+const WELL: [i64; 3] = [2000, 40000, 800000]
+const LANE: [i64; 3] = [60, 900, 12000]
+const AROUND: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+const BEAT: i64 = 2
+const MOST_WORKS: u64 = 600
+
+const WELLS: [str; 3] = ["sunwell", "bright_sunwell", "zenith_sunwell"]
+fn well_of(name: str) -> Option<u64> { for i in 0..3u64 { if WELLS[i] == name { return .Some(i) } }; .None }
+fn is_work(b: str) -> bool { well_of(b).is_some() || b == "mint" || b == "grand_mint" }
+fn stock(x: i32, y: i32, z: i32) -> i64 needs { sdk.Game } { whole(sdk.kept_on(sdk.of_block(x, y, z), "g")) }
+fn stocked(x: i32, y: i32, z: i32, n: i64) needs { sdk.Game } { let _ = sdk.keep_on(sdk.of_block(x, y, z), "g", "$n") }
+
+fn enlist(block: str, x: i32, y: i32, z: i32) needs { sdk.Game } {
+    let all = sdk.kept("works")
+    let me = "$block,$x,$y,$z"
+    if " $all ".contains(" $me ") { return }
+    if all.split(" ").len() > MOST_WORKS { return }
+    sdk.keep("works", "$all $me".trim().clone())
+}
+fn strike_off(me: str) needs { sdk.Game } { sdk.keep("works", std.text.join([w.clone() for w in sdk.kept("works").split(" ") if w != me && w.len() > 0], " ")) }
+
+struct Ids { relay: [i32; 3], table: i32, mint: i32, grand: i32 }
+
+/// One beat of everything.
+fn flow(turn: i64) needs { sdk.Game } {
+    let works = sdk.kept("works")
+    if works.len() == 0 { return }
+    let q = Ids { relay: [sdk.id_of("copper_relay"), sdk.id_of("gloam_relay"), sdk.id_of("cinder_relay")], table: sdk.id_of("assay_table"), mint: sdk.id_of("mint"), grand: sdk.id_of("grand_mint") }
+    let sun = sdk.setting_num("sun")
+    let book = ""
+    for w in works.split(" ") {
+        let a = w.split(",")
+        if a.len() != 4 { continue }
+        let (x, y, z) = (whole(a[1]).to_i32(), whole(a[2]).to_i32(), whole(a[3]).to_i32())
+        let b = sdk.block_at(x, y, z)
+        if b != sdk.id_of(a[0]) {
+            // Air may only mean that nobody is near; ask properly now and then.
+            if b != 0 || turn % 30 == 0 && !sdk.get("get $x $y $z").ends_with(" ${a[0]}") { strike_off(w) }
+            continue
+        }
+        if well_of(a[0]) is .Some(k) { shine(q, k, x, y, z, sun, turn) }
+        else { if book.len() == 0 { book = sdk.kept("book") }; strike(book, a[0] == "grand_mint", x, y, z) }
+    }
+}
+
+fn shine(q: Ids, k: u64, x: i32, y: i32, z: i32, sun: f64, turn: i64) needs { sdk.Game } {
+    let (light, sky) = sdk.light(x, y + 1, z)
+    let made = (SUN[k].to_f64() * BEAT.to_f64() * sun * light.to_f64() / 15.0 * (if sky { 1.0 } else { 0.5 }) + 0.5).to_i64()
+    let had = stock(x, y, z)
+    let n = had + made
+    if n > WELL[k] { n = WELL[k] }
+    if n > 0 { if sink(q, x, y, z) is .Some((sx, sy, sz, wide)) { let go = if n < wide { n } else { wide }; if arrive(q, sx, sy, sz, go) { n -= go } } }
+    if n != had { stocked(x, y, z, n) }
+    if made > 0 && turn % 2 == 0 { sdk.run("particle grain ${x.to_f32() + 0.5} ${y.to_f32() + 1.1} ${z.to_f32() + 0.5} n=${k + 2}") }
+}
+
+/// Where a well's grains end up, along relays, and how many can pass at a time.
+fn sink(q: Ids, x: i32, y: i32, z: i32) -> Option<(i32, i32, i32, i64)> needs { sdk.Game } {
+    let seen: Vec<(i32, i32, i32, i64)> = [(x, y, z, MOST)]
+    let at: u64 = 0
+    while at < seen.len() && seen.len() < 200 {
+        let (cx, cy, cz, wide) = seen[at]
+        at += 1
+        for (dx, dy, dz) in AROUND {
+            let (nx, ny, nz) = (cx + dx, cy + dy, cz + dz)
+            let b = sdk.block_at(nx, ny, nz)
+            if b == 0 || seen.any({ t => t.0 == nx && t.1 == ny && t.2 == nz }) { continue }
+            if b == q.table || b == q.mint || b == q.grand { return .Some((nx, ny, nz, wide)) }
+            for k in 0..3u64 { if b == q.relay[k] { let lane = LANE[k] * BEAT; seen.push((nx, ny, nz, if lane < wide { lane } else { wide })) } }
+        }
+    }
+    .None
+}
+
+fn arrive(q: Ids, x: i32, y: i32, z: i32, n: i64) -> bool needs { sdk.Game } {
+    if sdk.block_at(x, y, z) == q.table {
+        let who = sdk.kept_on(sdk.of_block(x, y, z), "of")
+        if who.len() == 0 { return false }
+        credit(who, n)
+        return true
+    }
+    stocked(x, y, z, stock(x, y, z) + n)
+    true
+}
+
+/// A mint melts whatever is put into it, and makes what it was asked for.
+fn strike(book: str, grand: bool, x: i32, y: i32, z: i32) needs { sdk.Game } {
+    let want = sdk.kept_on(sdk.of_block(x, y, z), "want")
+    let .Some(m) = sdk.machine(x, y, z) else { return }
+    let had = stock(x, y, z)
+    let n = had
+    for (item, k) in m.slots {
+        let w = look(book, item).gives
+        if item == want || item.contains("#") || w <= 0 { continue }
+        let r = sdk.get("take $x $y $z $item $k")
+        if r.starts_with("ok ") { n += w * whole(r[3..r.len()].clone()) }
+    }
+    let c = look(book, want).costs
+    if want.len() > 0 && c > 0 {
+        let k = n / c
+        let most: i64 = if grand { 64 } else { 4 }
+        if k > most { k = most }
+        while k > 0 { if sdk.get("put $x $y $z $want $k") == "ok" { n -= k * c; break }; k /= 2 }
+    }
+    if n != had { stocked(x, y, z, n) }
+    let note = if want.len() == 0 { "Hold what you want and press choose. ${said(n)} grains." } else { "${want.replace("_", " ")} costs ${said(c)}. ${said(n)} grains." }
+    if note != m.note { sdk.run("note $x $y $z $note") }
+}
+
+fn choose(p: sdk.Player, button: str, x: i32, y: i32, z: i32) needs { sdk.Game } {
+    let on = sdk.of_block(x, y, z)
+    if button == "stop" { let _ = sdk.keep_on(on, "want", ""); p.tell("The mint rests."); return }
+    let item = p.tool()
+    if item.len() == 0 || item == "-" { p.tell("Hold what you want it to make."); return }
+    if look(sdk.kept("book"), item).costs < 0 || p.brand().len() > 0 { p.tell("Nobody can make that."); return }
+    if !knows(p.name).contains(" $item ") { p.tell("Feed one to a table first, so you know what it is made of."); return }
+    let _ = sdk.keep_on(on, "want", item)
+    // One that a command or a structure put here isn't on the list yet.
+    for m in ["mint", "grand_mint"] { if sdk.id_of(m) == sdk.block_at(x, y, z) { enlist(m, x, y, z) } }
+    p.tell("The mint makes ${item.replace("_", " ")} now.")
+}

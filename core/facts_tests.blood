@@ -1,0 +1,81 @@
+namespace core
+
+fn facts_on(g: Game, n: str) -> Vec<str> { g.r.facts_of(g.r.find_item(n) ?? 0) }
+fn shows(g: Game, k: u32) -> bool { g.gauge_of(Stack { item: 1, n: 1, brand: g.r.find_brand("store~$k") ?? 0 }) is .Some(_) }
+
+test "every kind of item can carry a fact, page by page, and pages replace each other" {
+    let g = Game.new(3)
+    assert g.exec("deffact worth 0 coal=128 hemite=2_000 nothing_known=4") == "ok"
+    assert g.exec("deffact worth 1 loam=1") == "ok" && g.exec("deffact weight 0 loam=heavy") == "ok"
+    assert facts_on(g, "hemite") == ["worth 2 000"] && facts_on(g, "loam") == ["worth 1", "weight heavy"]
+    assert g.exec("deffact worth 0 coal=64") == "ok"
+    assert facts_on(g, "coal") == ["worth 64"] && facts_on(g, "hemite").len() == 0
+    assert g.exec("deffact worth 1").starts_with("ok") && facts_on(g, "loam") == ["weight heavy"]
+    assert g.exec("deffact worth 0 coal").starts_with("error") && g.exec("deffact worth").starts_with("error")
+    // Saying the same again bothers nobody.
+    g.defs_new.clear()
+    assert g.exec("deffact worth 0 coal=64") == "ok" && g.defs_new.len() == 0
+    // Only the newest of each page is kept for those who join later.
+    assert g.defs.filter({ d => d.starts_with("deffact worth 0") }).len() == 1
+    assert g.defs.filter({ d => d.starts_with("deffact") }).len() == 3
+}
+
+test "one numbered item shows a bar and a line, and everybody hears when it changes" {
+    let n = Sim { s: Server.new(7) }
+    let i = n.add(Road {}, 1, "ruth")
+    n.run(40)
+    assert n.s.command(0, "defbrand store label=filled") == "ok"
+    assert n.s.command(0, "gauge store 0.5 x").starts_with("error") && n.s.command(0, "gauge other~3 0.5 x").starts_with("error")
+    assert n.s.command(0, "gauge store~17 0.25 64 000 of iron") == "ok"
+    n.run(20)
+    let s = Stack { item: 1, n: 1, brand: n.s.g.r.find_brand("store~17") ?? 0 }
+    let m = n.all[i].c.g.gauge_of(s) ?? Reading { brand: 0 }
+    assert m.text == "64 000 of iron" && m.bar == 0.25
+    // Someone who comes later knows it too.
+    let j = n.add(Road {}, 2, "bela")
+    n.run(60)
+    assert n.all[j].c.g.gauge_of(s) is .Some(_)
+    assert n.s.command(0, "gauge coal#store~17") == "ok"
+    n.run(20)
+    assert n.all[i].c.g.gauge_of(s) is .None && n.all[j].c.g.gauge_of(s) is .None
+}
+
+test "gauges make room for new ones and a crowd of them all arrive" {
+    let n = Sim { s: Server.new(7) }
+    let i = n.add(Road {}, 1, "ruth")
+    n.run(40)
+    let _ = n.s.command(0, "defbrand store")
+    for k in 1..(MOST_GAUGES.to_u32() + 11) { assert n.s.g.exec("gauge store~$k 0.5") == "ok" }
+    assert n.s.g.gauges.all.len() == MOST_GAUGES
+    n.run(200)
+    assert n.all[i].c.g.gauges.all.len() == MOST_GAUGES
+    let c = n.all[i].c.g
+    assert !shows(c, 1) && !shows(c, 10) && shows(c, 11) && shows(c, 4106)
+}
+
+test "a block that hears clicks keeps what is in hand, and sneaking still builds" {
+    let g = arena()
+    assert g.exec("defblock altar touch=yes tier=2").starts_with("ok") && g.exec("light 0 100 0").ends_with("sky")
+    let (x, y, z) = (fi(g.p.body.p.x), fi(g.p.body.p.y), fi(g.p.body.p.z) - 2)
+    let _ = g.exec("set $x $y $z altar")
+    let _ = g.exec("set $x ${y + 1} $z altar")
+    g.p.bag[0] = Stack { item: 1, n: 5 }
+    g.p.held = 0
+    g.p.yaw = 0.0
+    g.p.pitch = 0.0
+    g.events.clear()
+    run(mut g, Input { place: true }, 0.02)
+    let heard = g.events.filter({ e => e.starts_with("touch altar") }).len()
+    assert g.p.bag[0].n == 5 && heard == 1
+    assert g.r.blocks[(g.r.find_block("altar") ?? 0).to_u64()].tier == 2
+}
+
+test "only unused tools count as whole" {
+    let g = arena()
+    let pick = g.r.find_item("bone_pick") ?? 0
+    for i in 0..g.p.bag.len() { g.p.bag[i] = Stack {} }
+    g.p.bag[0] = Stack { item: pick, n: 1, wear: 3 }
+    assert g.exec("spend bone_pick 1 whole").starts_with("error")
+    g.p.bag[1] = Stack { item: pick, n: 1 }
+    assert g.exec("spend bone_pick 1 whole") == "ok" && g.p.bag[0].n == 1 && g.p.bag[1].n == 0
+}

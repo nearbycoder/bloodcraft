@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""far-try GAME BCRAFT OUT [here|direct]    Two games on one computer, one hosting by invite code and one joining with it, through the
+real tailcat beside the game, on any system. It needs no window and no graphics.
+  here      a relay of its own on this computer: nothing leaves it. This is what the workflow runs each time.
+  direct    Tailscale's free relays for the first contact, then straight across if the network allows. Keep it rare.
+It also looks at the door the visitors come through: who may use it, what can be reached from outside, and what is left when a
+game ends or crashes. tools/far-check is the thorough one, with a stand-in for tailcat; this is for systems it can't run on."""
+import glob, os, re, shutil, signal, subprocess, sys, tempfile, time
+GAME, CLI, OUT = [os.path.abspath(a) for a in sys.argv[1:4]]; kind = (sys.argv[4:] or ['here'])[0]; WIN, MAC = os.name == 'nt', sys.platform == 'darwin'
+os.makedirs(OUT, exist_ok=True); bad = 0; games = {}; T = tempfile.mkdtemp(prefix='far', dir=None if WIN else '/tmp'); T = os.path.realpath(T); tool = os.path.join(os.path.dirname(GAME), 'tailcat' + '.exe' * WIN)
+def say(ok, what, more=''):
+    global bad
+    print(('ok   ' if ok else 'FAIL ') + what + ('' if ok else f'   {more}'), flush=True); bad |= not ok; return ok
+def sh(*a, secs=60):
+    try: r = subprocess.run(a, capture_output=True, timeout=secs, cwd=None if WIN else '/'); return (r.stdout + r.stderr).decode(errors='replace')
+    except subprocess.TimeoutExpired: return 'took too long'
+def env(who):
+    h = os.path.join(T, who); os.makedirs(h, exist_ok=True); e = {k: v for k, v in os.environ.items() if not k.startswith('BLOODCRAFT_')}
+    e.update(BLOODCRAFT_HOME=h, BLOODCRAFT_SOCKET=os.path.join(h, 's').replace('\\', '/')); e.update(LOCALAPPDATA=T) if WIN else e.update(XDG_RUNTIME_DIR=T)
+    if kind == 'here': e.update(BLOODCRAFT_FAR_TRIAL='1', TS_DEBUG_TAILCAT_LOCAL_DERP='1')
+    return e
+def start(who, *a):
+    f = open(os.path.join(OUT, f'{kind}-{who}.log'), 'ab'); games[who] = subprocess.Popen([GAME, '--fresh', '--name', 'zelda_' + who, '--world', 'my_secret_world', '--radius', '3', *a], env=env(who), stdout=f, stderr=f, stdin=subprocess.DEVNULL, cwd=T)
+def ask(who, line):
+    r = subprocess.run([CLI, line], env=env(who), capture_output=True, timeout=60); return (r.stdout + r.stderr).decode(errors='replace').strip()
+def log(who): return open(os.path.join(OUT, f'{kind}-{who}.log'), errors='replace').read()
+def until(f, secs):
+    end = time.time() + secs
+    while time.time() < end:
+        v = f()
+        if v: return v
+        time.sleep(.3)
+    return None
+def code(): return until(lambda: games['host'].poll() is None and (m := re.search(r'\btc[\w-]{60,}', ask('host', 'far code'))) and m[0], 60)
+def helpers():
+    if WIN: return [int(x) for x in re.findall(r'"tailcat\.exe","(\d+)"', sh('tasklist', '/fo', 'csv', '/nh'))]
+    return [int(l.split()[0]) for l in sh('ps', '-axo', 'pid=,comm=').splitlines() if os.path.basename(l.split(None, 1)[1]) == 'tailcat']
+def rooms(): return glob.glob(os.path.join(T, 'bloodcraft-far-*'))
+def listens(pid):
+    if WIN: return [l.strip() for l in sh('netstat', '-ano').splitlines() if l.split()[-1:] == [str(pid)] and ('LISTENING' in l or 'UDP' in l)]
+    return [l for l in sh('lsof', '-nP', '-a', '-p', str(pid), '-i').splitlines()[1:]]
+def kill(who): games[who].kill(); games[who].wait()
+def stop(who):
+    p = games[who]
+    if WIN: sh('powershell', '-NoProfile', '-Command', f'[Threading.EventWaitHandle]::OpenExisting("Local\\Bloodcraft-ends-{p.pid}").Set()')
+    else: p.send_signal(signal.SIGINT)
+    try: return p.wait(40) == 0
+    except subprocess.TimeoutExpired: p.kill(); return False
+# Somebody else on this computer, and a program of our own user's: neither may come in by the door. To see that the test can
+# tell, each also tries a door that is open to all.
+def knock(door, who):
+    if WIN:
+        r = sh('pwsh', '-NoProfile', '-File', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'far-knock.ps1'), door, who, secs=120); print('     ' + r.strip().replace('\n', '\n     ')); m = re.search(r'theirs: (\w+), open: (\w+)', r); return m.groups() if m else ('unknown', 'unknown')
+    import socket
+    fd = os.path.join('/tmp', f'open-{os.getpid()}'); s = socket.socket(socket.AF_UNIX); s.bind(fd); os.chmod(fd, 0o777); s.listen(4)
+    py = 'import socket,sys\nfor p in sys.argv[1:]:\n s=socket.socket(socket.AF_UNIX); s.settimeout(3)\n try:\n  s.connect(p); print("in" if p.startswith("/tmp/open-") or s.recv(1) else "shut")\n except (ConnectionError, PermissionError): print("shut")\n except TimeoutError: print("silent")'
+    r = sh(*(['sudo', '-n', '-u', 'nobody'] if who == 'stranger' else []), '/usr/bin/python3', '-I', '-c', py, door, fd).split(); os.unlink(fd); s.close(); return tuple(r) if len(r) == 2 else ('unknown', ' '.join(r))
+try:
+    print(f'== {kind}, {sys.platform}'); say(sh(tool, 'version').strip() == 'v0.8.0', 'the helper lies beside the game and runs', sh(tool, 'version')); before = helpers()
+    t = time.time(); start('host', '--server', '--far', '--creative'); c = code()
+    if not say(bool(c), 'a world opens by invite code', log('host') + ask('host', 'far')): raise SystemExit
+    print(f'     after {time.time() - t:.1f} s, {len(c)} letters')
+    r = rooms(); say(len(r) == 1 and os.listdir(r[0]).count('door') == 1 and not [f for f in os.listdir(r[0]) if 'key' in f], 'it has its folder, with a door and no key left lying', r and os.listdir(r[0]))
+    door = os.path.join(r[0], 'door'); l = listens(games['host'].pid); say(not l, 'the game itself listens on nothing', l)
+    for who in ('me', 'stranger'):
+        got, control = knock(door, who); say(got == 'shut' and control == 'in', f'the door is shut to {"another program of this user" if who == "me" else "another user of this computer"}', (got, control))
+    t = time.time(); start('ann', '--bot', '1', '--hidden', '200', '--join', c); ok = say(bool(until(lambda: 'bot1' in ask('host', 'players'), 60)), 'a friend joins with the code', log('ann') + log('host'))
+    if ok:
+        print(f'     after {time.time() - t:.1f} s'); direct = until(lambda: 'bot1 invite code, direct' in ask('host', 'far who'), 25); say(bool(direct) or kind == 'direct', 'the two are connected directly', ask('host', 'far who'))
+        if not direct: print('     NOT DIRECT: this network keeps them on the relay')
+        time.sleep(3); v = []
+        for _ in range(8): m = re.search(r'bot1.* (\d+) ms', ask('host', 'players')); v.append(m and int(m[1])); time.sleep(.5)
+        print(f'     delay {v} ms'); p = ask('host', 'players'); say(' operator' not in p and 'bot1 host' not in p, 'the friend is a guest and no host', p)
+        say(ask('host', 'as bot1 set ~ 60 ~ bonestone').startswith('ok'), 'and can build')
+        kill('ann'); say(bool(until(lambda: len(helpers()) == len(before) + 1, 15)), 'a guest that crashes leaves no helper', helpers()); say(bool(until(lambda: 'bot1' not in ask('host', 'players'), 60)), 'and the host notices')
+    if games['ann'].poll() is None: kill('ann')
+    n = ask('host', 'far new'); c2 = until(lambda: (q := code()) and q != c and q, 60); say(bool(c2), 'a new code replaces the old one', n); ask('host', 'far off'); say(bool(until(lambda: len(helpers()) == len(before) and not rooms(), 15)), 'closing it leaves nothing', (helpers(), rooms()))
+    ask('host', 'far on'); c3 = code(); say(bool(c3), 'it opens again'); say(stop('host'), 'the game stops when asked'); say(bool(until(lambda: len(helpers()) == len(before) and not rooms(), 10)), 'and leaves nothing', (helpers(), rooms()))
+    start('host', '--server', '--far'); c4 = code(); say(bool(c4), 'it starts once more'); kill('host'); say(bool(until(lambda: len(helpers()) == len(before), 15)), 'a host that crashes takes its helper along', helpers())
+    start('host', '--server', '--far'); say(bool(code()) and len(rooms()) == 1, 'the next one tidies up its folder', (rooms(), {k: p.pid for k, p in games.items()})); stop('host')
+    said = log('host') + log('ann'); say(not [q for q in (c, c2, c3, c4) if q and q in said] and not re.search(r'trap|panic', said), 'nobody wrote a code down, and nothing broke')
+finally:
+    for p in games.values():
+        if p.poll() is None: p.kill(); p.wait()
+    shutil.rmtree(T, ignore_errors=True)
+sys.exit(bad)

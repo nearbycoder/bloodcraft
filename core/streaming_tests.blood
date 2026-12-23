@@ -1,0 +1,74 @@
+/// What a server can hand a client, said by a server that means harm. See docs/STREAMING.md.
+namespace core
+
+const DEF_WORDS: [str; 30] = ["defblock", "defitem", "defmob", "defmodel", "defshot", "defset", "defbrand", "defrecipe", "defprocess", "defmachine", "defwire", "defpipe", "deftube", "defbelt", "defshaft",
+    "deffluid", "defvein", "defscatter", "defform", "defloot", "deflore", "defgoal", "defchapter", "defparticle", "defweather", "defvehicle", "deffact", "defrule", "defsound", "defcrop"]
+const DEF_TAILS: [str; 60] = ["accent", "aim", "at", "base", "blast", "box", "boxes", "build", "burns", "chance", "color", "count", "damage", "drop", "effect", "every", "facing", "falls", "form", "gifts",
+    "glow", "gravity", "hard", "herd", "high", "hp", "in", "item", "kind", "land", "life", "like", "low", "makes", "many", "model", "on", "paint", "power", "rate", "reach", "secs", "shape", "shoots",
+    "size", "skin", "slide", "slot", "speed", "splits", "swing", "tall", "texture", "tier", "trail", "turn", "turns", "when", "wind", "x"]
+const DEF_LIES: [str; 44] = ["", "-", "0", "1", "-1", "0.0000001", "nan", "inf", "-inf", "1e38", "-1e38", "99999999999999999999", "4294967296", "-2147483649", "yes", "no", "loam", "evil_a", "evil_b", "slab",
+    "stairs", "cube", "tool", "blade", "armor", "always", "busy", "y:nan", "x:1e38:1e38:9", "z:-90:4:0.5", "0,0,0,16,16,16", "nan,1,2,3,4,5", "-16,-16,-16,32,32,32/tilt=x:nan", "0,0,0,0,0,0/skin=loam/glow=1e9",
+    "fly:1e38,step:nan", "vein:99:99,digs", "wall:-5:-5,same", "ffffffffff", ":::", "=,=/=", "| sine f=nan d=1e38", "| noise bp=-1 d=0 n=99999999 gap=0", "| voice vow=a>q>, form=0 rough=inf", "|||"]
+
+fn one_of(mut q: Rng, v: [str]) -> str { v[(q.next() >> 8).to_u64() % v.len()].clone() }
+
+fn a_lie(mut q: Rng) -> str {
+    let l: Vec<str> = [one_of(mut q, DEF_WORDS), one_of(mut q, ["evil_a", "evil_b", "loam", "hemite", "9", "", "evil_c"])]
+    for _k in 0..q.next() % 9 { l.push(if q.next() % 3 == 0 { one_of(mut q, DEF_LIES) } else { "${one_of(mut q, DEF_TAILS)}=${one_of(mut q, DEF_LIES)}" }) }
+    std.text.join(l, " ")
+}
+
+test "definitions full of nonsense never trap a client, nor does what they made" (seed: u64) {
+    let q = Rng { s: seed.to_u32() | 1 }
+    let n = Sim { s: Server.new(7) }
+    let i = n.add(Road {}, 1, "ruth")
+    n.run(40)
+    assert n.all[i].c.joined
+    for _k in 0..400u32 {
+        let line = a_lie(mut q)
+        let b: Vec<u8> = []
+        text_frame(mut b, DEFINE, line)
+        n.all[i].c.inb = move b
+        assert n.all[i].c.receive()
+        n.all[i].c.inb.clear()
+    }
+    // And now the land is made of it.
+    let here = n.all[i].c.g.p.body.p
+    let kinds = n.all[i].c.g.r.blocks.len().to_u32()
+    for _k in 0..200u32 {
+        let id = if q.next() % 2 == 0 { kinds - 1 - q.next() % 4 } else { q.next() % kinds }
+        n.all[i].c.g.w.set(fi(here.x) + (q.next() % 7).to_i32() - 3, fi(here.y) + (q.next() % 5).to_i32() - 2, fi(here.z) + (q.next() % 7).to_i32() - 3, id | ((q.next() % 64) << STATE))
+    }
+    for k in 0..20u32 {
+        n.all[i].c.step(Input { fwd: 1.0, jump: k % 3 == 0, place: k % 2 == 0, mine: k % 2 == 1 })
+        n.all[i].c.animate(STEP)
+        n.all[i].c.out.clear()
+    }
+    let s = Scratch.new()
+    let _ = build_mesh(n.all[i].c.g.w, n.all[i].c.g.r, fi(here.x) >> 4, fi(here.z) >> 4, mut s)
+}
+
+test "the tables a server can fill have an end" {
+    let g = Game.new(7)
+    let one = g.r.recipes[0]
+    while g.r.recipes.len() < RECIPE_MOST { g.r.recipes.push(one) }
+    assert g.exec("defrecipe loam 7 = petal 3 + coal 5").starts_with("error: the recipe table is full")
+    assert g.r.recipes.len() == RECIPE_MOST
+}
+
+test "the log of definitions keeps every place, however many come in a row" {
+    let g = Game.new(3)
+    for k in 0..6000u32 { assert g.exec("defitem bit$k color=101010").starts_with("ok") || k >= 3000 }
+    let n = g.defs.len()
+    assert n >= 3000 && g.defs[17] == "defitem bit17 color=101010"
+    let _ = g.exec("defitem bit17 color=ffffff")
+    let _ = g.exec("defrecipe bit18 1 = bit19 2")
+    let _ = g.exec("defrecipe bit18 4 = bit19 5")
+    let _ = g.exec("defrecipe bit18 1 = bit20 2")
+    assert g.defs[17] == "defitem bit17 color=ffffff" && g.defs.len() == n + 2 && g.defs[n] == "defrecipe bit18 4 = bit19 5"
+    // Changed behind its back, it is read again.
+    g.defs.truncate(n + 1)
+    let _ = g.exec("defitem bit21 color=ffffff")
+    let _ = g.exec("defrecipe bit18 7 = bit20 2")
+    assert g.defs[21] == "defitem bit21 color=ffffff" && g.defs.len() == n + 2 && g.defs[n + 1] == "defrecipe bit18 7 = bit20 2"
+}

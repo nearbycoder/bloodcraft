@@ -38,25 +38,4 @@ int32_t hs_keep(const uint8_t *p, size_t pn, const uint8_t *d, size_t n) {
 }
 void hs_full(int32_t on) { int n; SDL_Window **w = SDL_GetWindows(&n); if (w && n) SDL_SetWindowFullscreen(w[0], on != 0); SDL_free(w); }
 
-/* A controller, if one is plugged in: both sticks, both triggers, and the buttons as bits. */
-static SDL_Gamepad *stick;
-static int look_again;
-int32_t hs_pad(float *m, size_t n) {
-  if (n < 8) return 0;
-  if (stick && !SDL_GamepadConnected(stick)) { SDL_CloseGamepad(stick); stick = 0; }
-  if (!stick) {
-    if (look_again-- > 0) return 0;
-    look_again = 90;
-    if (!SDL_WasInit(SDL_INIT_GAMEPAD) && !SDL_InitSubSystem(SDL_INIT_GAMEPAD)) { look_again = 1 << 30; return 0; }
-    int k = 0; SDL_JoystickID *ids = SDL_GetGamepads(&k);
-    if (ids && k > 0) stick = SDL_OpenGamepad(ids[0]);
-    SDL_free(ids);
-    if (!stick) return 0;
-  }
-  for (int i = 0; i < 6; i++) m[i] = SDL_GetGamepadAxis(stick, (SDL_GamepadAxis)i) / 32767.0f;
-  uint32_t b = 0;
-  for (int i = 0; i < 15; i++) if (SDL_GetGamepadButton(stick, (SDL_GamepadButton)i)) b |= 1u << i;
-  m[6] = (float)b;
-  return 1;
-}
 void hs_warp(float x, float y) { SDL_Window *win = SDL_GL_GetCurrentWindow(); if (!win) return; float d = SDL_GetWindowPixelDensity(win); if (d > 0) SDL_WarpMouseInWindow(win, x / d, y / d); }

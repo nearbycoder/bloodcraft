@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# tailcat [DIR]        builds the helper behind invite codes for a Mac and puts it in DIR (.build unless you say otherwise)
+#                      with its licence. Its makers offer no Mac download; on other systems tools/fetch-tailcat takes theirs.
+# tailcat --notices    writes docs/tailcat-notices.txt again: whose work is linked into it, on every system we ship.
+#
+# Everything is pinned. The source is one commit, the one tag v0.8.0 names. Go is one version, checked by the sum go.dev
+# gave on 2026-12-23. The modules are checked by tailcat's own go.sum and by Go's public list of sums. And the program that
+# comes out is the same to the last byte wherever it is built, so its sum is here too: tools/release/tailcat --for darwin/arm64
+# on a Linux computer gives the very file a Mac makes, and one that differs is thrown away. The flags are those of its makers' own releases.
+# To move to a new version: change what follows, run it on Linux and on a Mac, then --notices.
+set -eu; cd "$(dirname "$0")/../.."
+version=0.8.0 commit=b9491c13c63925af4119aca70bd21b1691ff3d5b go=1.27.4
+notices=; for_=; out=; while [ $# -gt 0 ]; do case $1 in --notices) notices=1;; --for) shift; for_=$1;; *) out=$1;; esac; shift; done
+case "$(uname -s) $(uname -m)" in
+"Darwin arm64") on=darwin-arm64 gosum=91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4;;
+"Linux x86_64") on=linux-amd64 gosum=7226736c2339719cda28fbf3a54d71aa63bcefe376e98cef00034268dab24840;;
+*) echo "This runs on a Mac with Apple silicon, or on Linux on x86_64."; exit 1;;
+esac
+for_=${for_:-${on/-//}}; case $for_ in
+darwin/arm64) sum=f3d28fab88f461e5b4e7a1f5f3ee9e94d0df1194a27032408ec23a7bc7ba49b1;;
+*) [ -n "$notices" ] || { echo "Only the Mac's is built here. Run tools/fetch-tailcat."; exit 1; };;
+esac
+mkdir -p "${out:=.build}"; out=$(cd "$out" && pwd); here=$PWD
+if [ -z "$notices" ] && [ -x "$out/tailcat" ] && [ "$(shasum -a 256 "$out/tailcat" | cut -d' ' -f1)" = "$sum" ]; then echo "tailcat $version is here already."; exit 0; fi
+t=$(mktemp -d); trap 'chmod -R u+w "$t"; rm -rf "$t"' EXIT
+# A computer with this very Go needn't fetch it again.
+if [ "$(GOTOOLCHAIN=local go env GOVERSION 2>/dev/null)" = "go$go" ]; then gobin=$(command -v go); else
+  echo "Downloading Go $go"; curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 600 -o "$t/go.tar.gz" "https://go.dev/dl/go$go.$on.tar.gz"
+  [ "$(shasum -a 256 "$t/go.tar.gz" | cut -d' ' -f1)" = "$gosum" ] || { echo "That isn't the Go this was built with, so it was thrown away."; exit 1; }
+  tar -xzf "$t/go.tar.gz" -C "$t"; gobin=$t/go/bin/go
+fi
+git init -q "$t/src"; git -C "$t/src" fetch -q --depth 1 https://github.com/tailscale/tailcat "$commit"; git -C "$t/src" checkout -q --detach FETCH_HEAD
+[ "$(git -C "$t/src" rev-parse HEAD)" = "$commit" ] || { echo "That isn't commit $commit."; exit 1; }
+tags=$(tr -d '[:space:]' < "$t/src/build-tags.txt")
+# Nothing of this computer's own settings, and no other source or list of sums than Go's own.
+run() { (cd "$t/src" && env -i HOME="$t" PATH=/usr/bin:/bin GOENV=off GOTOOLCHAIN=local GOFLAGS=-mod=readonly GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOPATH="$t/path" GOCACHE="$t/cache" CGO_ENABLED=0 GOOS="${for_%/*}" GOARCH="${for_#*/}" "$gobin" "$@"); }
+if [ -n "$notices" ]; then
+  for for_ in darwin/arm64 linux/amd64 linux/arm64 windows/amd64; do run list -deps -tags="$tags" -f '{{with .Module}}{{.Path}} {{.Version}}	{{.Dir}}	{{$.Dir}}{{end}}' ./cmd/tailcat; done | grep -v '^github.com/tailscale/tailcat ' | sort -u > "$t/used"
+  python3 - "$t/used" "$(run env GOROOT)/LICENSE" "$go" "$version" > docs/tailcat-notices.txt <<'PY'
+import os, re, sys
+used, golic, go, version = sys.argv[1:]; texts = {}
+def add(text, who): texts.setdefault('\n'.join(l.rstrip() for l in text.replace('\r', '').strip().split('\n')), []).append(who)
+add(open(golic).read(), f'Go {go} and its library'); had = set()
+for l in open(used):
+    name, root, d = l.rstrip('\n').split('\t'); any_ = False
+    while True:   # a folder inside a module may carry other terms than the whole
+        for f in sorted(os.listdir(d)):
+            if re.match(r'(?i)(licen[cs]e|copying|notice|patents)([.-].*)?$', f) and os.path.isfile(p := os.path.join(d, f)):
+                any_ = True
+                if p not in had: had.add(p); add(open(p, encoding='utf-8', errors='replace').read(), name + ('' if d == root else ', ' + os.path.relpath(d, root)) + ('' if re.match('(?i)licen', f) else f' ({f})'))
+        if d == root: break
+        d = os.path.dirname(d)
+    if not any_: sys.exit(f'{name} has no licence')
+print(f"""tailcat {version}, the helper that lets friends join by invite code, is a separate program by Tailscale Inc & contributors.
+Its own licence lies beside it. It is made of the work of others too, whose terms follow.
+Written by tools/release/tailcat --notices; not all of them are part of it on every system.""")
+for text, who in texts.items(): print('\n' + '=' * 100 + '\n' + '\n'.join(dict.fromkeys(who)) + '\n' + '-' * 100 + '\n' + text)
+PY
+  wc docs/tailcat-notices.txt; exit 0
+fi
+echo "Building tailcat $version for $for_"; run build -trimpath -buildvcs=false -tags="$tags" -ldflags="-s -w -X main.version=v$version" -o "$t/tailcat" ./cmd/tailcat
+made=$(shasum -a 256 "$t/tailcat" | cut -d' ' -f1); [ "$made" = "$sum" ] || { echo "This tailcat ($made) isn't the one this game was tested with, so it was thrown away."; exit 1; }
+[ "${for_/\//-}" != "$on" ] || [ "$("$t/tailcat" version)" = "v$version" ] || { echo "It doesn't say it is v$version."; exit 1; }
+cat "$t/src/LICENSE" > "$out/tailcat-LICENSE.txt"; { echo; cat "$here/docs/tailcat-notices.txt"; } >> "$out/tailcat-LICENSE.txt"
+mv "$t/tailcat" "$out/tailcat"; echo "tailcat $version is ready."

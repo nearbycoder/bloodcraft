@@ -24,7 +24,8 @@ pub const TEAL: u32 = 0x8ff5e6
 /// Ember is the one thing a screen is for, Danger can't be undone, Quiet stays out of the way.
 @derive(Copy, Eq) pub enum Tone { Plain, Ember, Danger, Quiet }
 
-struct Spot { id: str, x: f32, y: f32, w: f32, h: f32, area: str }
+/// `seen` is off for one that is scrolled out of sight, and `turns` on for one that left and right change.
+struct Spot { id: str, x: f32, y: f32, w: f32, h: f32, area: str, seen: bool = true, turns: bool = false }
 
 /// A value on its way, and when it was last asked for.
 @derive(Copy) struct Glide { at: f32, seen: f32 }
@@ -76,6 +77,17 @@ pub struct Desk {
     glides: Map<str, Glide>
     /// The menu hanging open over everything, if there is one. See `Ui.menu`.
     hung: Option<Hung> = .None
+    /// A controller is in hand: the focus always shows, and is always on something.
+    pub padded: bool = false
+    /// The keyboard on the screen is up (letters.blood). What it types comes as ordinary keys.
+    pub lettered: bool = false
+    /// To the next tab, or the one before. The first tabs on the page take it.
+    pub flip: i32 = 0
+    /// Whether the page has tabs, for the hint that says so.
+    pub flips: bool = false
+    /// Where the focus has been, the latest last, and what it was on: a page left and found again starts where one was.
+    past: Vec<str> = []
+    lost: Option<Spot> = .None
     aim_x: i32 = 0
     aim_y: i32 = 0
     step: i32 = 0
@@ -96,7 +108,10 @@ const KEY_UP: u64 = 82
 pub fn Desk.new() -> Desk { Desk { hits: Vec.zeroed_u8(512), spots: [], kept: [], scrolls: Map.new(), glides: Map.new() } }
 
 /// Nothing pressed and the pointer elsewhere, while something on top has them.
-pub fn Desk.rest(mut d: Desk) { for i in 0..512u64 { d.hits[i] = 0 }; d.mx = -10000.0; d.my = -10000.0; d.click = false; d.alt = false; d.down = false; d.alt_down = false; d.up = false; d.wheel = 0.0; d.typed = ""; d.go = false }
+pub fn Desk.rest(mut d: Desk) { for i in 0..512u64 { d.hits[i] = 0 }; d.mx = -10000.0; d.my = -10000.0; d.click = false; d.alt = false; d.down = false; d.alt_down = false; d.up = false; d.wheel = 0.0; d.typed = ""; d.go = false; d.flip = 0 }
+
+/// The press that led here has done its work.
+pub fn Desk.unpress(mut d: Desk) { d.hits[KEY_ESC] = 0; d.hits[KEY_ENTER] = 0; d.click = false }
 
 /// Takes in a frame's input. `keys`, `hits` and `m` are as `Win.pump` fills them.
 pub fn Desk.begin(mut d: Desk, keys: [u8], hits: [u8], m: [f32], typed: str, dt: f32) needs { Win } {
@@ -126,6 +141,12 @@ pub fn Desk.begin(mut d: Desk, keys: [u8], hits: [u8], m: [f32], typed: str, dt:
     d.go = hits[KEY_ENTER] == 1 || hits[88] == 1
     d.aim_x = (if hits[KEY_RIGHT] != 0 { 1 } else { 0 }) - (if hits[KEY_LEFT] != 0 { 1 } else { 0 })
     d.aim_y = (if hits[KEY_DOWN] != 0 { 1 } else { 0 }) - (if hits[KEY_UP] != 0 { 1 } else { 0 })
+    d.padded = held_deed(keys, "by_pad")
+    d.lettered = held_deed(keys, "letters")
+    d.flip = (if begun_deed(hits, "tab_next") { 1 } else { 0 }) - (if begun_deed(hits, "tab_prev") { 1 } else { 0 })
+    d.flips = false
+    if d.lettered { d.aim_x = 0; d.aim_y = 0; d.flip = 0 }
+    if d.padded { d.keyed = true }
     d.step = if hits[KEY_TAB] != 0 { if d.shift { -1 } else { 1 } } else { 0 }
     d.cues.clear()
     d.moved = false
@@ -133,7 +154,37 @@ pub fn Desk.begin(mut d: Desk, keys: [u8], hits: [u8], m: [f32], typed: str, dt:
     d.mute = false
     d.area = ""
     d.kept = std.mem.take(mut d.spots)
+    if d.padded { d.settle() }
     d.walk()
+}
+
+/// Finds the focus a place when what it was on is gone: near where it was in the same list, else the last place it
+/// was that is here, else the first there is.
+fn Desk.settle(mut d: Desk) {
+    if d.kept.len() == 0 { return }
+    if d.kept.find_index({ q => q.id == d.focus }) is .Some(i) {
+        d.lost = .Some(d.kept[i].clone())
+        if d.past.len() == 0 || d.past[d.past.len() - 1] != d.focus { let now = d.focus.clone(); d.past.retain { p => p != now }; d.past.push(now); if d.past.len() > 32 { let _ = d.past.remove(0) ?? "" } }
+        return
+    }
+    if d.lost is .Some(l) { if l.area.len() > 0 { if d.close_to(l.x + l.w * 0.5, l.y + l.h * 0.5, l.area) is .Some(k) { d.pick(k); d.moved = false; return } } }
+    for i in 0..d.past.len() { let want = d.past[d.past.len() - 1 - i].clone(); if d.kept.find_index({ q => q.id == want }) is .Some(k) { d.pick(k); return } }
+    // Not on the way out: B is that already.
+    d.pick(d.kept.find_index({ q => !q.id.ends_with("/back") && !q.id.ends_with("/close") && q.seen }) ?? 0)
+}
+
+/// The control in sight nearest to a point in a list.
+fn Desk.close_to(d: Desk, x: f32, y: f32, area: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    let far: f32 = 1.0e12
+    for k in 0..d.kept.len() {
+        let q = d.kept[k]
+        if q.area != area || !q.seen { continue }
+        let (dx, dy) = (q.x + q.w * 0.5 - x, q.y + q.h * 0.5 - y)
+        let c = dx * dx + dy * dy
+        if c < far { far = c; best = .Some(k) }
+    }
+    best
 }
 
 /// Lets something other than the keyboard steer: a controller's stick or pad.
@@ -180,21 +231,36 @@ fn Desk.walk(mut d: Desk) {
     let at = d.kept.find_index { q => q.id == d.focus }
     let .Some(i) = at else { d.pick(if d.step < 0 { n - 1 } else { 0 }); return }
     if d.step != 0 { d.pick(if d.step > 0 { (i + 1) % n } else { (i + n - 1) % n }); d.step = 0; return }
-    let ax = d.kept[i].x + d.kept[i].w * 0.5
-    let ay = d.kept[i].y + d.kept[i].h * 0.5
+    let at = d.kept[i].clone()
+    // Left and right belong to a slider while it has the focus.
+    if at.turns && d.aim_x != 0 { return }
+    // Scrolled away from the focus: go on from what is in sight.
+    if d.padded && at.area.len() > 0 && !at.seen { if d.close_to(at.x + at.w * 0.5, at.y + at.h * 0.5, at.area) is .Some(k) { d.pick(k); return } }
     let best: Option<u64> = .None
     let far: f32 = 1000000000.0
     for k in 0..n {
-        if k == i { continue }
-        let dx = d.kept[k].x + d.kept[k].w * 0.5 - ax
-        let dy = d.kept[k].y + d.kept[k].h * 0.5 - ay
-        let along = dx * d.aim_x.to_f32() + dy * d.aim_y.to_f32()
-        let aside = (dx * d.aim_y.to_f32()).abs() + (dy * d.aim_x.to_f32()).abs()
-        if along < 3.0 { continue }
-        let cost = along + aside * 2.5
+        // What is scrolled out of sight in another list isn't where it seems.
+        if k == i || !d.kept[k].seen && d.kept[k].area != at.area { continue }
+        let cost = way_to(at, d.kept[k], d.aim_x.to_f32(), d.aim_y.to_f32()) ?? far
         if cost < far { far = cost; best = .Some(k) }
     }
     if best is .Some(k) { d.pick(k) }
+}
+
+/// How far one control is from another in a direction, or nothing when it doesn't lie that way. What stands beside, sharing a
+/// line with it, is nearer than what stands aside, however wide either is.
+fn way_to(a: Spot, b: Spot, dx: f32, dy: f32) -> Option<f32> {
+    let along = (b.x + b.w * 0.5 - a.x - a.w * 0.5) * dx + (b.y + b.h * 0.5 - a.y - a.h * 0.5) * dy
+    if along < 3.0 { return .None }
+    let (gap, off, mid) = if dx != 0.0 {
+        (if dx > 0.0 { b.x - a.x - a.w } else { a.x - b.x - b.w }, std.f32.max(b.y - a.y - a.h, a.y - b.y - b.h), (b.y + b.h * 0.5 - a.y - a.h * 0.5).abs())
+    } else {
+        (if dy > 0.0 { b.y - a.y - a.h } else { a.y - b.y - b.h }, std.f32.max(b.x - a.x - a.w, a.x - b.x - b.w), (b.x + b.w * 0.5 - a.x - a.w * 0.5).abs())
+    }
+    // One lying mostly over the other isn't beside it, and what stands aside has to begin beyond it.
+    let near = std.f32.min(if dx != 0.0 { a.w } else { a.h }, if dx != 0.0 { b.w } else { b.h })
+    if gap < (if off > 0.0 { 0.0 } else { -near * 0.5 }) { return .None }
+    .Some(std.f32.max(gap, 0.0) + std.f32.max(off, 0.0) * 3.0 + mid * 0.12 + (if off > 0.0 { 24.0 } else { 0.0 }))
 }
 
 fn Desk.pick(mut d: Desk, k: u64) { d.focus = d.kept[k].id.clone(); d.keyed = true; d.moved = true; d.all = false; d.caret = 1000000 }
@@ -205,7 +271,7 @@ pub fn Desk.give_focus(mut d: Desk, id: str) { d.focus = id.clone(); d.caret = 1
 /// What a control needs to know about itself: under the pointer, pressed this frame.
 fn Ui.sense(u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32) -> (bool, bool) {
     if d.mute || d.under_menu(id) { return (false, false) }
-    d.spots.push(Spot { id: id.clone(), x, y, w, h, area: d.area.clone() })
+    d.spots.push(Spot { id: id.clone(), x, y, w, h, area: d.area.clone(), seen: u.in_sight(x, y, w, h) })
     let on = d.over(x, y, w, h) && u.seen(d) && !d.keyed && (d.held.len() == 0 || d.held == id)
     if on && d.click { d.focus = id.clone(); d.held = id.clone() }
     (on, (on && d.click) || (d.focus == id && d.go && d.keyed))
@@ -213,6 +279,9 @@ fn Ui.sense(u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32) -> (boo
 
 /// Whether the pointer is inside the current clip, so scrolled-away controls can't be hit.
 fn Ui.seen(u: Ui, d: Desk) -> bool { if u.held.len() == 0 { return true }; let c = u.held[u.held.len() - 1]; d.over(c.x, c.y, c.w, c.h) }
+
+/// Whether the middle of a control lies inside the current clip.
+fn Ui.in_sight(u: Ui, x: f32, y: f32, w: f32, h: f32) -> bool { if u.held.len() == 0 { return true }; let c = u.held[u.held.len() - 1]; let (mx, my) = (x + w * 0.5, y + h * 0.5); mx >= c.x && mx <= c.x + c.w && my >= c.y && my <= c.y + c.h }
 
 /// The surface a screen or dialog sits on.
 pub fn Ui.sheet(mut u: Ui, x: f32, y: f32, w: f32, h: f32) { u.pane(x, y, w, h) }
@@ -237,6 +306,7 @@ pub fn Ui.wrap(u: Ui, s: str, size: f32, w: f32) -> Vec<str> {
 /// Where the keys are: a double ring that stands off, in a dark and a pale line so one of them shows over anything. Hover never has it.
 fn Ui.focus_mark(mut u: Ui, d: Desk, id: str, x: f32, y: f32, w: f32, h: f32) {
     if !d.keyed || d.focus != id || d.mute { return }
+    u.mark("focus", x, y, w, h)
     let (s, g) = (u.s, 4.0 * u.s)
     let r = std.f32.min(15.0 * s, (h + g * 2.0) * 0.5)
     u.edge(x - g - 1.2 * s, y - g - 1.2 * s, w + g * 2.0 + 2.4 * s, h + g * 2.0 + 2.4 * s, r + 1.2 * s, r + 1.2 * s, 4.4 * s, if u.look.light > 0.5 { 0xffffff } else { 0x120509 }, 0.75)
@@ -311,6 +381,7 @@ pub fn Ui.slider(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, text: 
     let h = 38.0 * s
     let (on, _hit) = u.sense(mut d, id, x, y, w, h)
     let was = v
+    if d.spots.len() > 0 { let k = d.spots.len() - 1; if d.spots[k].id == id { d.spots[k].turns = true } }
     if d.held == id && d.down && !d.mute { v = (d.mx - x - 8.5 * s) / (w - 17.0 * s) }
     if d.focus == id && d.keyed && !d.mute && !d.moved && d.aim_x != 0 { v += d.aim_x.to_f32() * 0.05 }
     v = core.clampf(v, 0.0, 1.0)
@@ -357,6 +428,12 @@ pub fn Ui.choice(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32
 pub fn Ui.tabs(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, names: [str], mut at: u64) -> bool {
     let s = u.s
     let was = at
+    // A controller's shoulders turn them, and go around at the ends.
+    let pad = u.hand == .Pad && !d.mute && names.len() > 1
+    if pad {
+        d.flips = true
+        if d.flip != 0 { let n = names.len(); at = if d.flip > 0 { (at + 1) % n } else { (at + n - 1) % n }; d.flip = 0; d.give_focus("$id/$at"); d.cue(.Turn) }
+    }
     let tx = x
     for i in 0..names.len() {
         let w = u.text_width(names[i], 10.5)
@@ -387,10 +464,15 @@ fn Ui.entry(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32, hin
     if on && d.click { d.caret = 1000000 }
     let mine = d.focus == id && !d.mute
     let enter = false
-    if mine { enter = d.edit(mut text, most) }
+    if mine {
+        enter = d.edit(mut text, most)
+        // Without keys, choosing the field brings up the ones on the screen.
+        if d.padded && !d.lettered && (enter || on && d.click) { enter = false; u.ask_keys = true; d.caret = 1000000 }
+        u.writing = .Some(Writing { text: if dots { dotted(text) } else { text.clone() }, caret: if dots { dotted(text[0..text.floor_char_boundary(if d.caret < text.len() { d.caret } else { text.len() })]).len() } else { d.caret }, hint: hint.clone(), top: y, foot: y + h, free: false })
+    }
     let r = std.f32.min(11.0 * s, h * 0.5)
     u.well(x, y, w, h, r, false)
-    if mine { u.edge(x, y, w, h, r, r, 2.0 * s, u.look.ring, 1.0) } else { u.edge(x, y, w, h, r, r, 1.1 * s, u.look.line, if on { 0.7 } else { 0.35 }) }
+    if mine { u.mark("focus", x, y, w, h); u.edge(x, y, w, h, r, r, 2.0 * s, u.look.ring, 1.0) } else { u.edge(x, y, w, h, r, r, 1.1 * s, u.look.line, if on { 0.7 } else { 0.35 }) }
     u.clip(x + 4.0 * s + inset, y, w - 8.0 * s - inset * 1.4, h)
     let ty = y + h * 0.5 - 4.8 * s
     let room = w - 24.0 * s - inset * 2.0
@@ -443,7 +525,7 @@ pub fn Ui.scroll(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32
     let s = u.s
     let most = if full > h { full - h } else { 0.0 }
     let at = d.scrolls.lookup(id) ?? 0.0
-    if !d.mute && d.over(x, y, w, h) && d.wheel != 0.0 { at -= d.wheel * 46.0 * s; d.wheel = 0.0 }
+    if !d.mute && d.wheel != 0.0 && (if d.padded { most > 0.0 && d.scrolls_for(id) } else { d.over(x, y, w, h) }) { at -= d.wheel * 46.0 * s; d.wheel = 0.0 }
     if most > 0.0 {
         let bar = core.clampf(h * h / full, 24.0 * s, h)
         let bx = x + w - 6.0 * s
@@ -466,6 +548,9 @@ pub fn Ui.scroll(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32
     u.soften(std.f32.min(at, 18.0 * s), std.f32.min(most - at, 18.0 * s))
     at
 }
+
+/// Whether a controller's stick scrolls this list: the one the focus is in, or the first when it is in none.
+fn Desk.scrolls_for(d: Desk, id: str) -> bool { for q in d.kept { if q.id == d.focus { return q.area.len() == 0 || q.area == id } }; true }
 
 pub fn Ui.scroll_end(mut u: Ui, mut d: Desk) { u.unclip(); d.area = "" }
 
@@ -557,6 +642,9 @@ pub fn Ui.prompt(mut u: Ui, mut d: Desk, mut p: Prompt) -> Option<bool> {
     let done = false
     if p.text_label.len() > 0 { u.text(ix, at, p.text_label, 8.0, u.look.faint, 1.0); done = u.field(mut d, "prompt/text", ix, at + 14.0 * s, iw, 34.0 * s, "", 120, mut p.text) || done; u.mark("text", ix, at + 14.0 * s, iw, 34.0 * s); at += 62.0 * s }
     if p.secret_label.len() > 0 { u.text(ix, at, p.secret_label, 8.0, u.look.faint, 1.0); done = u.secret(mut d, "prompt/secret", ix, at + 14.0 * s, iw, 34.0 * s, "", 120, mut p.shown, mut p.secret) || done; at += 62.0 * s }
+    // A question with one line to answer in is there to be typed into: done with it, one has answered. Where there is
+    // nothing else to do, the keyboard on the screen comes by itself, and going back from it is a no.
+    if (p.text_label.len() > 0) != (p.secret_label.len() > 0) { if u.writing is .Some(w) { let q = w.clone(); q.enters = true; q.free = p.tick_label.len() == 0; u.writing = .Some(q) } }
     if p.tick_label.len() > 0 { let _ = u.tick(mut d, "prompt/tick", ix, at, p.tick_label, mut p.tick); at += 32.0 * s }
     for l in bad { u.text(ix, at, l, 9.0, u.look.lack, 1.0); at += 17.0 * s }
     let by = y + h - 54.0 * s

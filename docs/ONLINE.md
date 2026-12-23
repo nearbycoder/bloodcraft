@@ -39,9 +39,17 @@ A gate in a world can lead to another server too, by address or by code: see [GA
 
 ## The helper
 
-The tunnel is [tailcat](https://github.com/tailscale/tailcat) 0.8.0, by Tailscale (BSD-3-Clause), a separate program that the game starts and stops. A packaged game has it. Otherwise the menu offers to download it, or run `tools/fetch-tailcat`: it takes Tailscale's own release from GitHub, checks it against a SHA-256 kept in this repository, and puts it beside the game. Nothing is installed. The game looks beside itself, then on `PATH`, and refuses any other version, because tailcat promises no stable commands.
+The tunnel is [tailcat](https://github.com/tailscale/tailcat) 0.8.0, by Tailscale (BSD-3-Clause), a separate program that the game starts and stops. Every download of the game brings it. The game looks beside itself, then on `PATH`, and refuses any other version, because tailcat promises no stable commands. If it is missing, the *Invite code* page says how to get it on your system.
 
-The checksums came from `checksums.txt` in the 0.8.0 release, read on 2026-12-22, and agreed with the digests GitHub listed. The release isn't signed, so this proves the file is the one we tested, not who built it.
+| | where it comes from |
+|---|---|
+| Linux | Tailscale's own release. In a copy without it, the page offers to download it, or run `tools/fetch-tailcat` |
+| Windows | Tailscale's own release, `tools/release/windows-tailcat.ps1` |
+| macOS | built from Tailscale's source, since they offer no Mac download: `tools/release/tailcat` |
+
+Each is checked against a SHA-256 kept in this repository. The sums for Linux and Windows came from `checksums.txt` in the 0.8.0 release, read on 2026-12-22 and 23, and agreed with the digests GitHub listed. The release isn't signed, so this proves the file is the one we tested, not who built it. The one for the Mac is of our own build of the commit that release was made from, which comes out the same wherever it is built.
+
+On Windows the firewall may ask about `tailcat.exe` the first time. If you say no, friends can still join, though more often through a relay. Some virus scanners don't like programs that make tunnels. If yours takes the file away, install the game again.
 
 ## How it feels
 
@@ -64,8 +72,9 @@ That heavy building sends about 35 KB a second. The relay carried about 300. Two
 | `game/far.blood` | hosting as the menu uses it, and the `far` command |
 | `game/far_panel.blood` | the screen. `ui.far_card(desk, hall, panel, x, y, w)` draws it inside another menu |
 | `tools/x far` | every check, with a stand-in for tailcat and no network. Part of `tools/x all` |
+| `tools/release/far-try GAME BCRAFT OUT` | hosting and joining with the real one on a Mac, on Windows or on Linux, with no window |
 | `tools/far-real here\|direct\|relay` | real tailcat. `here` needs no internet; `relay` uses a free shared service, so keep it rare |
 
 A world has one server and any number of ways in. Guests by code arrive on a private socket, one the game made for that helper alone, and are marked `/invite` where others have an address. `core.relayed` knows the mark: they are always strangers from outside, whatever machine the socket is on, and bans go by their key and never by the mark, which they all share.
 
-**Moving to another tailcat:** change the version in `game/tunnel.blood` and `tools/fetch-tailcat` with its sums, read what changed in its commands and output, then run `tools/x far`, `tools/far-real here` and `tools/far-real direct`.
+**Moving to another tailcat:** change the version in `game/tunnel.blood`, `tools/fetch-tailcat`, `tools/release/tailcat` and `tools/release/windows-tailcat.ps1` with their sums, read what changed in its commands and output, then run `tools/x far`, `tools/far-real here` and `tools/far-real direct`.
