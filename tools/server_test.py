@@ -7,7 +7,7 @@
 
 A guest is a real game with no window. Every server started here is stopped again.
 """
-import atexit, os, random, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import atexit, os, random, re, select, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SERVER = os.environ.get("BLOODCRAFT_SERVER", f"{ROOT}/.build/bloodcraft-server")
@@ -128,7 +128,9 @@ def at_terminal(home):
     live.append(p)
     os.close(its)
     s.until(lambda: s.cmd("health").startswith("ok"), 15)
-    said = os.read(ours, 65536).decode()
+    said = ""
+    while "/claim " not in said and select.select([ours], [], [], 15)[0]:    # one read may bring only a part
+        said += os.read(ours, 65536).decode(errors="replace")
     p.terminate()
     p.wait(60)
     os.close(ours)

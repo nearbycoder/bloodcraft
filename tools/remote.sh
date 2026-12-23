@@ -19,10 +19,10 @@ has() { local h=$(sha256sum "$W/${3:-textures/ore.png}" | cut -c1-32); local end
 # One plugin is switched off on the Plugins page; that must not get in the way of `plugin disable`.
 mkdir -p "$T/srv/plugins"; echo 'namespace asleep' > "$T/srv/plugins/asleep.blood"; echo asleep > "$T/srv/plugins/.hidden"
 start srv ${BLOODCRAFT_SERVER:-"$B" --server --fresh} --port $P --world remote
-until_ srv "who" ok || { echo "FAIL the server did not start"; cat "$T/srv/log"; bad=1; exit 1; }
+until_ srv "who" "^ok" || { echo "FAIL the server did not start"; cat "$T/srv/log"; bad=1; exit 1; }
 start ada "$B" --join 127.0.0.1:$P --name ada --hidden 230 --size 320,200 --script -
 start bo "$B" --join 127.0.0.1:$P --name bo --hidden 230 --size 640,360 --script -
-until_ srv who "ada.*bo\|bo.*ada" || { echo "FAIL the players did not get in"; tail -3 "$T"/*/log; bad=1; exit 1; }
+until_ srv who "ada.*bo\|bo.*ada" || { echo "FAIL the players did not get in"; tail -n 3 "$T"/*/log; bad=1; exit 1; }
 # The windows open well after the server has let them in.
 until_ ada pos "ok x" && until_ bo pos "ok x" || { echo "FAIL the games do not answer"; bad=1; exit 1; }
 want "$(on srv role ada admin)" "^ok" "the owner makes ada an admin"
