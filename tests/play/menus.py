@@ -3,7 +3,7 @@
 
     HANDS=pad tests/play/menus.py [...]        the same by controller alone: whatever a mouse reaches has to be reached by the pad
     HANDS=touch tests/play/menus.py [...]      by fingers alone, on a computer with a touchscreen; HANDS=phone on a tablet, which writes with its own keyboard
-    tests/play/menus.py [solo|friends|doors|rounds|strangers|plugins|gifts|seeds|keys|keen|wear|display|looks|pictures|sound|tunes|comfort|look|look4k ...]   all of them side by side, or only some
+    tests/play/menus.py [solo|friends|doors|rounds|named|asked|searches|strangers|plugins|gifts|seeds|keys|keen|wear|display|looks|pictures|sound|tunes|comfort|look|look4k ...]   all of them side by side, or only some
 
 Pictures land in .build/play/menu-*/shots. Exits 1 if anything didn't happen.
 """
@@ -16,6 +16,7 @@ PORT = 26000 + os.getpid() % 3000
 # An address of our own on this machine, so no other run and nobody on the real network hears us.
 HERE = f"127.{40 + os.getpid() % 200}.{1 + os.getpid() // 200 % 250}.7"
 SECRET = "plum-Orchard 41"
+HANDS = os.environ.get("HANDS", "")
 bad = []
 PAD = os.environ.get("HANDS") == "pad"
 PHONE = os.environ.get("HANDS") == "phone"
@@ -181,6 +182,36 @@ class Menu(Game):
         if PHONE:
             self.do(*["tap backspace"] * 40)
         self.do("wait 0.05" if PHONE else "hold ctrl; tap a; free ctrl; wait 0.05", f"type {text}", "wait 0.1")
+
+    def called(self):
+        """Asked what to be called: takes the name that is offered, and answers it."""
+        self.sees("What should others call you?")
+        k = self.offered()
+        self.press("Use this name")
+        return k
+
+    def offered(self):
+        before = len(self.file("log"))
+        self.do("wait 0.2; words")
+        k = re.findall(r"Others will see (\w+)\.", self.file("log")[before:])
+        self.check(len(set(k)) == 1 and k[0] not in ("player", "traveler"), "a name is suggested")
+        return k[0]
+
+    def seeks(self, hint, word, stays, goes, shot):
+        """Searches for something, then empties the box with the cross at its end."""
+        self.sees(goes)
+        self.write(hint, word)
+        self.sees(stays)
+        self.hides(goes)
+        self.shot(shot)
+        self.clear()
+        if HANDS == "pad":
+            # The cross stands inside the box, so a controller wipes the words instead.
+            Game.do(self, f"on {word}; button a; until 3 see #key q; button x 3; button menu; wait 0.2")
+        else:
+            self.press("#clear")
+        self.sees(hint)
+        self.sees(goes)
 
     def inside(self):
         """Waits for the ground to arrive after the server has let us in."""
@@ -366,6 +397,7 @@ def friends():
         h.shot("host-new")
         h.clear()
         h.press("Make it and play")
+        h.called()
         h.do("wait 1")
         g.press("Settings")
         g.write("player", "Moth")
@@ -451,6 +483,7 @@ def doors():
         h.find("25077")
         h.write(str(25077), str(PORT))
         h.press("Make it and play")
+        h.called()
         h.do("wait 1; tap escape; wait 0.2")
         h.press("Players")
         g.press("Settings")
@@ -532,9 +565,126 @@ def doors():
             q.check(SECRET not in said and "new words" not in said, "no password is in the log")
 
 
-def strangers():
-    """Servers that turn people away: another version, one that isn't Bloodcraft."""
-    def serve(answer):
+def searches():
+    """The boxes that search world rules and worlds; the one for what a world adds is in `gifts`."""
+    with Menu("searches") as g:
+        g.new_world("Red Hollow", seed="9")
+        g.press("Make it and play")
+        g.do("wait 1; tap escape; wait 0.3")
+        g.press("World rules")
+        g.seeks("Search rules", "weather", "Weather changes by itself", "Difficulty", "rules")
+        g.press("Save and leave")
+        g.sees("Continue", 10)
+        at = f"{g.home}/worlds/red_hollow"
+        card = open(f"{at}.card").read()
+        for k, name in enumerate(["Marrow Reach", "Ember Vale", "Quiet Orchard", "Low Table", "Rime Watch", "Gold Bend", "Salt Harbor"]):
+            shutil.copy2(f"{at}.blood-world", f"{g.home}/worlds/w{k}.blood-world")
+            with open(f"{g.home}/worlds/w{k}.card", "w") as f:
+                f.write(card.replace("Red Hollow", name))
+        # The list is read again when the menu opens.
+        g.press("Continue")
+        g.do("wait 1; tap escape; wait 0.3")
+        g.press("Save and leave")
+        g.sees("Continue", 10)
+        g.press("Worlds")
+        g.seeks("Search by name", "salt", "Salt Harbor", "Quiet Orchard", "worlds")
+
+
+def named():
+    """Asked for a name once, the first time others will see it: on hosting while playing, on opening a world, on joining."""
+    with Menu("named-host") as h, Menu("named-guest") as g:
+        # Alone there is nobody to be called anything by.
+        h.new_world("Den", creative=True)
+        h.press("Make it and play")
+        h.check(h.do("until 20 who = player"), "a world for one asks nothing")
+        h.do("tap escape; wait 0.3")
+        h.press("Friends", "Friends on my network")
+        h.find("Advanced")
+        h.press("Advanced")
+        h.find("25077")
+        h.write("25077", str(PORT))
+        if HANDS:
+            h.find("Open the world")
+            h.press("Open the world")
+        else:
+            # By the keyboard: the Enter that brings the question doesn't answer it as well.
+            h.do("tap tab; wait 0.1; tap enter; wait 0.3")
+        h.sees("What should others call you?")
+        host = h.offered()
+        h.shot("name-host")
+        h.clear()
+        # Thinking better of it opens nothing.
+        h.press("Cancel")
+        h.hides("What should others")
+        h.sees("Open the world")
+        h.press("Open the world")
+        h.sees("What should others call you?")
+        host = h.offered()
+        if HANDS in ("", "pad"):
+            h.do("button a" if HANDS else "tap enter")
+        else:
+            h.press("Use this name")
+        h.sees("Friends can join now")
+        h.check(host in h.cmd("who"), "one press takes it, and the world knows it at once")
+        h.check(f"name {host}\n" in h.file("settings"), "and it is kept")
+        # Joining: the other one writes a name instead, and gets it wrong first.
+        g.press("Servers", "Add a server")
+        g.write("192.168.1.20", f"{HERE}:{PORT}")
+        g.press("Save and join")
+        g.sees("What should others call you?")
+        g.offered()
+        g.shot("name-guest")
+        g.clear()
+        if not HANDS:
+            g.do("tap backspace; wait 0.1")
+            g.press("Use this name")
+            g.sees("Write a name first")
+            g.shot("name-empty")
+            g.clear()
+        if HANDS == "pad":
+            # Reaching the line brings the keyboard, which then stands where the line was.
+            Game.do(g, "on #text; wait 0.5")
+        g.write("#text", "Mara Vale")
+        # Done on a keyboard on the screen answers the question by itself.
+        if HANDS == "pad":
+            Game.do(g, "button menu; wait 0.2")
+        elif HANDS != "touch":
+            g.sees("Others will see maravale")
+            g.press("Use this name")
+        h.check(h.do("until 15 who = maravale"), "the guest comes in by the name they wrote")
+        g.inside()
+        g.do("tap escape; wait 0.3")
+        g.press("Leave")
+        g.sees("Quit", 10)
+        g.press("Servers")
+        g.row_press(f"{HERE}:{PORT}", "Join")
+        g.inside()
+        g.hides("What should others")
+        h.check(h.do("until 15 who = maravale"), "and is asked no more")
+        # It can be changed where the Character is. A phone has no agent to describe one to, and so not this page of it.
+        if HANDS != "phone":
+            h.do("tap escape; wait 0.2")
+            h.press("Character")
+            h.sees("What others call you")
+            h.sees(host)
+            h.shot("name-character")
+    with Menu("named-new") as g:
+        g.new_world("Hall", shared=True)
+        g.press("Make it and play")
+        g.sees("What should others call you?")
+        g.press("Cancel")
+        g.hides("What should others")
+        g.check(os.listdir(f"{g.home}/worlds") == [], "a world that wasn't opened leaves nothing behind")
+        g.sees("Hall")
+        g.press("Make it and play")
+        k = g.called()
+        g.check(g.do(f"until 20 who = {k}"), "a world that opens to friends begins under the name")
+
+
+def greeters():
+    """Servers of another kind: `serve(answer)` starts one that says the same to everybody, and gives its port. The list
+    it takes grows by one for every caller. And what a server of the next version says."""
+    def serve(answer, calls=None):
         l = socket.create_server(("127.0.0.1", 0))
 
         def run():
@@ -543,8 +693,10 @@ def strangers():
                     c, _ = l.accept()
                 except OSError:
                     return
+                if calls is not None:
+                    calls.append(time.time())
                 c.sendall(answer)
-                time.sleep(2)
+                time.sleep(2 if calls is None else 0.3)
                 c.close()
         threading.Thread(target=run, daemon=True).start()
         return l.getsockname()[1]
@@ -557,13 +709,76 @@ def strangers():
         body = bytes([kind]) + body
         return struct.pack("<I", len(body)) + body
 
-    other = frame(const("GREETING"), struct.pack("<II", const("MAGIC"), const("PROTOCOL") + 1) + bytes(60))
+    return serve, frame(const("GREETING"), struct.pack("<II", const("MAGIC"), const("PROTOCOL") + 1) + bytes(60))
+
+
+def asked():
+    """The Servers page asks each server how it is: open and locked, another version, and gone."""
+    serve, other = greeters()
+    calls = []
+    with socket.socket() as q:
+        q.bind(("127.0.0.1", 0))
+        shut = q.getsockname()[1]
+    with Menu("asked-host") as h, Menu("asked") as g:
+        h.new_world("Den", creative=True, shared=True)
+        h.find("Nobody needs one")
+        h.write("Nobody needs one", SECRET)
+        h.find("Advanced")
+        h.press("Advanced")
+        h.find("25077")
+        h.write("25077", str(PORT))
+        h.press("Make it and play")
+        host = h.called()
+        h.check(h.do(f"until 20 who = {host}"), "the world is open")
+        g.press("Servers")
+
+        def add(address, name):
+            g.press("Add a server")
+            g.write("192.168.1.20", address)
+            g.write("Optional.", name)
+            g.press_last("Save")
+            g.sees(name)
+        add(f"{HERE}:{PORT}", "Ada's place")
+        g.sees("1 of", 12)
+        g.sees("Creative, ")
+        g.check("ok" in h.cmd("who") and len(h.cmd("who").split()) == len(["ok", host]), "nobody came in by being asked")
+        g.check(h.file("log").count(" joined.") <= 1, "and nobody was announced")
+        add(f"127.0.0.1:{serve(other, calls)}", "Tomorrow's")
+        g.sees("A different version", 12)
+        add(f"127.0.0.1:{shut}", "Quiet Hall")
+        g.sees("Not answering", 12)
+        g.clear()
+        g.shot("asked")
+        g.check(not g.file("known_servers"), "no key is kept for a server that was only asked")
+        # Not more than every few seconds, and not at all behind another page.
+        began, n = time.time(), len(calls)
+        g.do("wait 9")
+        g.check(1 <= len(calls) - n <= 1 + (time.time() - began) / 8, "it asks again, but only every few seconds")
+        g.press("Back")
+        n = len(calls)
+        g.do("wait 9")
+        g.check(len(calls) == n, "nobody is asked while the page is closed")
+        g.press("Servers")
+        # What was heard before stands there at once, and the world that closes says nothing any more.
+        g.sees("1 of")
+        h.do("tap escape; wait 0.3")
+        h.press("Save and leave")
+        g.hides("1 of", 14)
+        g.clear()
+        g.shot("closed")
+
+
+def strangers():
+    """Servers that turn people away: another version, one that isn't Bloodcraft."""
+    serve, other = greeters()
     with Menu("strangers") as g:
         g.press("Servers")
         for k, (said, answer) in enumerate([("A different version", other), ("or isn't a Bloodcraft", b"HTTP/1.1 400 Bad Request\r\n\r\n" * 4)]):
             g.press("Add a server")
             g.write("192.168.1.20", f"127.0.0.1:{serve(answer)}")
             g.press("Save and join")
+            if not k:
+                g.called()
             g.sees(said, 14)
             g.shot(f"no-{k}")
             g.clear()
@@ -643,6 +858,7 @@ def gifts():
         h.find("25077")
         h.write(str(25077), str(PORT))
         h.press("Make it and play")
+        h.called()
         h.do("wait 1")
         h.plugged("springs v1: running", "the host's plugin runs", 40)
         # A name to go by, right where it starts to matter.
@@ -673,6 +889,11 @@ def gifts():
         g.sees("spring")
         g.shot("gifts")
         g.clear()
+        # With many of them there is a box to search in, and a cross in it to clear it.
+        for k in range(26):
+            h.cmd(f"defblock lamp{'abcdefghijklmnopqrstuvwxyz'[k]} paint=glow base=1f8f7a accent=a8fff0 glow=9 hard=0.5")
+        g.sees("Plugins of this world add 27 blocks", 10)
+        g.seeks("Search by name", "spring", "Spring", "Lampb", "gifts-search")
         g.press("Leave")
         g.sees("Quit", 10)
         g.press("Servers")
@@ -751,6 +972,9 @@ def keys():
             g.press("Close")
             g.check(known()[1:] == [k1], "nor is the new key kept")
             g.press("Servers")
+            # The page asks the changed server how it is, and that is no reason to know it any better.
+            g.sees("playing", 12)
+            g.check(known()[1:] == [k1], "looking at a server changes nothing about its key")
             g.row_press("Cedar", "Join")
             g.sees("This may be someone else", 14)
             for half in (k2[:32], k2[32:]):
@@ -1280,10 +1504,10 @@ for f in (press_last, words, at, slide, row_press, play_row, do_ask, memory):
     setattr(Menu, f.__name__, f)
 Menu.w, Menu.h = 1280, 720
 
-PARTS = {"solo": solo, "friends": friends, "doors": doors, "rounds": rounds, "plugins": plugins, "gifts": gifts, "seeds": seeds, "sown": sown, "keys": keys, "keen": keen, "strangers": strangers, "wear": wear, "display": display, "looks": looks, "figure": figure, "pictures": pictures, "pictures-light": lambda: pictures("light"), "sound": sound, "tunes": tunes, "comfort": comfort, "look": lambda: look("1280,720", "720"), "look4k": lambda: (setattr(Menu, "w", 3840), setattr(Menu, "h", 2160), look("3840,2160", "4k"))}
+PARTS = {"solo": solo, "friends": friends, "doors": doors, "rounds": rounds, "named": named, "asked": asked, "searches": searches, "plugins": plugins, "gifts": gifts, "seeds": seeds, "sown": sown, "keys": keys, "keen": keen, "strangers": strangers, "wear": wear, "display": display, "looks": looks, "figure": figure, "pictures": pictures, "pictures-light": lambda: pictures("light"), "sound": sound, "tunes": tunes, "comfort": comfort, "look": lambda: look("1280,720", "720"), "look4k": lambda: (setattr(Menu, "w", 3840), setattr(Menu, "h", 2160), look("3840,2160", "4k"))}
 
 if __name__ == "__main__":
-    todo = sys.argv[1:] or ["solo", "friends", "doors", "rounds", "strangers", "plugins", "gifts", "seeds", "sown", "keys", "keen", "wear", "display", "looks", "figure", "pictures", "sound", "tunes", "comfort"]
+    todo = sys.argv[1:] or ["solo", "friends", "doors", "rounds", "named", "asked", "searches", "strangers", "plugins", "gifts", "seeds", "sown", "keys", "keen", "wear", "display", "looks", "figure", "pictures", "sound", "tunes", "comfort"]
     if len(todo) > 1:
         runs = [(t, subprocess.Popen([sys.executable, __file__, t], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for t in todo]
         code = 0

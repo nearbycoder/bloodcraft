@@ -75,10 +75,15 @@ uint64_t hn_dial(B h, size_t n, uint32_t port) {
 int32_t hn_dialled(uint64_t h) { struct call *c = (void *)h; if (!c) return -1; if (atomic_load(&c->state) != 1) return -2; int f = c->fd; free(c); return f; }
 void hn_hang(uint64_t h) { struct call *c = (void *)h; int was = 0; if (!c) return; if (!atomic_compare_exchange_strong(&c->state, &was, 2)) { if (c->fd >= 0) close(c->fd); free(c); } }
 int32_t hn_busy(void) { return atomic_load(&busy); }
+// How many sockets this program has open. Files don't count: worlds are written by a thread of their own, whenever it gets to it.
 #ifdef _WIN32
-int32_t hn_open_now(void) { return port_open_now(); }
+int32_t hn_sockets(void) { return port_sockets(); }
 #else
-int32_t hn_open_now(void) { return 0; }
+int32_t hn_sockets(void) {
+  int n = 0, kind; long most = sysconf(_SC_OPEN_MAX); if (most < 0 || most > 65536) most = 65536;
+  for (int f = 0; f < most; f++) { socklen_t l = sizeof kind; n += !getsockopt(f, SOL_SOCKET, SO_TYPE, &kind, &l); }
+  return n;
+}
 #endif
 
 // Bytes read, 0 for nothing yet, -1 once closed.

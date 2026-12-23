@@ -199,7 +199,7 @@ long port_resident_mb(void);
 // Calls `f` when the console asks us to stop: Ctrl+C, closing its window, logging off. Those last two end the program as
 // soon as we answer, so the answer waits until the game has saved and gone, for as long as Windows allows.
 void port_on_end(void (*f)(int));
-int port_open_now(void); // of the numbers handed out here
+int port_sockets(void); // open now
 // Starts a program without a window in a job of its own, so that ending the job ends all it started, and so does our own
 // end, however it comes. `v` is its arguments. `env` replaces the environment, or with `add` comes on top of ours,
 // where a name without `=` is taken away. It reads the file `in`, or nothing. What it

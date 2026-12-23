@@ -84,7 +84,7 @@ foreach ($at in '127.0.0.1', 'localhost') {
 }
 Say (Stop-Game three) 'and the world stops'
 # One who gives up while a server keeps them waiting. That is no crash, so no message may say so.
-$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); Start-Game '--join', "127.0.0.1:$($l.LocalEndpoint.Port)"; for ($i = 0; $i -lt 100 -and -not $l.Pending(); $i++) { Start-Sleep -Milliseconds 200 }
+$l = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, 0); $l.Start(); Start-Game '--name', 'gast', '--join', "127.0.0.1:$($l.LocalEndpoint.Port)"; for ($i = 0; $i -lt 100 -and -not $l.Pending(); $i++) { Start-Sleep -Milliseconds 200 }
 Say $l.Pending() 'a game knocks at a server that says nothing'; Say (Stop-Game knock) 'and ends when asked, without a complaint'; $l.Stop()
 $n = Start-Process -PassThru -NoNewWindow "$P\Bloodcraft.exe" --nettest -RedirectStandardOutput "$Out\nettest.log" -RedirectStandardError "$Out\nettest.err"; $d = $n.WaitForExit(240000); if (-not $d) { $n.Kill() }
 Say ($d -and $n.ExitCode -eq 0) 'joining, hosting and leaving over real sockets'; Get-Content "$Out\nettest.log", "$Out\nettest.err" -Tail 30

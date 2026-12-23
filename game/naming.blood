@@ -1,0 +1,95 @@
+/// What to call someone. A player starts without a name of their own, and is asked for one the first
+/// time others will see it: on joining a world, or opening one. The answer that is offered is made up
+/// here. It never comes from the computer: a login name is often a real one, and nobody agreed to show it.
+namespace game
+
+const NAME_HEADS: [str; 24] = ["moss", "fern", "ash", "reed", "clover", "birch", "wren", "flint", "hazel", "ember", "frost", "maple", "cloud", "thistle", "willow", "copper", "pebble", "rowan", "sage", "barley", "juniper", "cinder", "heather", "lark"]
+const NAME_TAILS: [str; 12] = ["fox", "wing", "foot", "brook", "field", "wick", "leaf", "song", "step", "hollow", "whistle", "lantern"]
+
+/// A name to start from. `luck` may be any number.
+fn made_up_name(luck: u64) -> str {
+    let k = (luck ^ (luck >> 17)) % (NAME_HEADS.len() * NAME_TAILS.len())
+    "${NAME_HEADS[k % NAME_HEADS.len()]}${NAME_TAILS[k / NAME_HEADS.len()]}"
+}
+
+/// Whether others would see somebody who never chose what to be called.
+pub fn Settings.unnamed(s: Settings) -> bool { !s.named && (s.name.trim().len() == 0 || core.clean_name(s.name) == "player") }
+
+/// Names keep to letters everyone can type, since people are invited, called and looked up by them.
+fn name_fault(typed: str) -> str {
+    if typed.trim().len() == 0 { return "Write a name first." }
+    if core.clean_name(typed) == "traveler" && !typed.lower().contains("traveler") { return "A name needs some of the letters a to z, numbers or _." }
+    ""
+}
+
+/// The question, with an answer already in it.
+fn ask_name(why: str) -> Prompt {
+    Prompt { title: "What should others call you?", body: "$why You can change it whenever you like, on the Character page.", text_label: "Your name", text: made_up_name(std.perf.now_ns() / 1000), yes: "Use this name" }
+}
+
+/// Asks for a frame. `.Some(true)` once there is a name, which is then written down, and `.Some(false)` if they would rather not.
+fn Ui.name_box(mut u: Ui, mut d: Desk, mut p: Prompt, mut set: Settings, root: str) -> Option<bool> needs { Win, std.sys.Fs } {
+    // At the keys one can type over the answer or press Enter. With anything else in hand the button that takes it comes
+    // first, not a keyboard on the screen.
+    if !p.begun { p.begun = true; if set.deeds.device == .Keys { d.give_focus("prompt/text"); d.all = true } else { d.give_focus("prompt/yes"); d.keyed = true } }
+    let seen = core.clean_name(p.text)
+    let bad = name_fault(p.text)
+    p.note = if bad.len() == 0 { "Others will see $seen." } else if p.text.trim().len() == 0 { "Up to 16 letters, numbers or _." } else { bad.clone() }
+    let was = p.text.clone()
+    let r = u.prompt(mut d, mut p)
+    if p.text != was { p.trouble = "" }
+    if r is .Some(true) {
+        let wrong = name_fault(p.text)
+        if wrong.len() > 0 { p.trouble = wrong; d.give_focus("prompt/text"); return .None }
+        set.name = core.clean_name(p.text)
+        set.named = true
+        let _ = set.save(root)
+    }
+    r
+}
+
+/// A join or an open world waits here until the player has a name to be seen by.
+fn Front.mind_name(mut f: Front, set: Settings) {
+    if !set.unnamed() { return }
+    let .Some(p) = std.mem.take(mut f.plan) else { return }
+    let hosting = p.place.is_none()
+    if hosting && (p.solo || !p.card.shared()) { f.plan = .Some(move p); return }
+    f.ask = .Some(ask_name(if hosting { "Friends can come into this world, and see your name there." } else { "It is what people in the world you are joining will see." }))
+    f.matter = .Name
+    f.held = .Some(move p)
+}
+
+/// Goes on with what was waiting, or lets it be. A new world is made by opening it, so one that isn't opened leaves
+/// nothing behind, and the page it was described on is still there as it was.
+fn Front.go_on(mut f: Front, yes: bool, root: str) needs { std.sys.Fs } {
+    let .Some(p) = std.mem.take(mut f.held) else { return }
+    if yes { f.plan = .Some(move p); return }
+    if p.place.is_none() && p.card.fresh && f.page is .Create { let _ = try std.sys.Fs.remove(card_path(root, p.card.slug)) }
+}
+
+test "a made-up name can be used as it is, and there are many" {
+    let seen: Vec<str> = []
+    for i in 0..(NAME_HEADS.len() * NAME_TAILS.len()) { let n = made_up_name(i); assert core.clean_name(n) == n && n.len() <= 16; if !seen.contains(n) { seen.push(n) } }
+    assert seen.len() == NAME_HEADS.len() * NAME_TAILS.len()
+}
+
+test "only someone who never chose a name is asked for one" {
+    let s = Settings.new()
+    assert s.unnamed()
+    s.name = "Player"
+    assert s.unnamed()
+    s.name = "mara"
+    assert !s.unnamed()
+    s.name = "player"
+    s.named = true
+    assert !s.unnamed()
+    let back = Settings.new()
+    assert s.lines().contains("named true\n")
+    back.take("named", "true")
+    assert back.named
+}
+
+test "a name nobody could type is not taken" {
+    assert name_fault("  ").len() > 0 && name_fault("\u{674e}").len() > 0
+    assert name_fault("Mara").len() == 0 && name_fault("Traveler").len() == 0
+}

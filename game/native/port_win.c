@@ -72,7 +72,7 @@ static int keep_h(int kind, HANDLE h, SOCKET s) {
   if (kind == SOCKETS) closesocket(s); else CloseHandle(h);
   errno = EMFILE; return -1;
 }
-int port_open_now(void) { int n = 0; AcquireSRWLockShared(&gate); for (int f = FIRST; f < MOST; f++) n += tab[f].kind != FREE; ReleaseSRWLockShared(&gate); return n; }
+int port_sockets(void) { int n = 0; AcquireSRWLockShared(&gate); for (int f = FIRST; f < MOST; f++) n += tab[f].kind == SOCKETS; ReleaseSRWLockShared(&gate); return n; }
 static SOCKET sock(int f) { return f >= FIRST && f < MOST && tab[f].kind == SOCKETS ? tab[f].s : INVALID_SOCKET; }
 static HANDLE file(int f) { return f >= FIRST && f < MOST && (tab[f].kind == FILES || tab[f].kind == PIPES) ? tab[f].h : INVALID_HANDLE_VALUE; }
 

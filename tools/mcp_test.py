@@ -288,7 +288,7 @@ def afar(_):
         # Bea comes in by the menu, as most people do, with a hand on the mouse instead of an option.
         (base / 'bea.play').write_text('\n'.join(['until 60 see Settings', 'on Servers', 'click left', 'wait 0.3', 'on Add a server', 'click left', 'wait 0.3', 'on 192.168.1.20', 'click left', 'hold ctrl', 'tap a', 'free ctrl',
                                                  'wait 0.1', f'type 127.0.0.1:{port}', 'wait 0.1', 'on Save and join', 'click left', 'wait 160']) + '\n')
-        guest, bea = start(base / 'bea', '--menu', '--script', str(base / 'bea.play'), '--hidden', '170', '--size', '1280,720')
+        guest, bea = start(base / 'bea', '--menu', '--name', 'bea', '--script', str(base / 'bea.play'), '--hidden', '170', '--size', '1280,720')
         here, mine = start(base / 'ada', '--join', f'127.0.0.1:{port}', '--name', 'ada', '--hidden', '170', '--size', '320,200')
         if not expect('ada gets in', until(there, 'who', 'ada'), (base / 'ada/log').read_text()): return
         # Under load the window opens well after the server has let her in.

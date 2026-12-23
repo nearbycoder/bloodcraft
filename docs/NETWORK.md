@@ -10,6 +10,7 @@ The server runs inside `Hall`; everyone else talks to it in frames (`wire.blood`
     hall.unhost()                          closes, telling guests why
     hall.invitation(), my_addresses()      what to give a friend
     hall.s.lock(word)  lock("")            sets, changes or removes the password;  hall.s.locked()
+    hall.s.call_me(name) -> str            gives whoever plays at this machine another name, at once; answers the one they got
     hall.s.guests() -> Vec<core.Guest>     id, name, op, host, agent, ping, from
     hall.out.relay_rate = 200000           bytes a second shared by everyone on a relay; 200000 unless changed
 
@@ -34,7 +35,9 @@ For a list of servers, `game/peek.blood`:
     k.state                                 Here, Foreign (another version), Away
     k.said, k.ms                            title, creative, locked, players, most; and the delay
 
-It connects, hears the greeting and leaves. The server spends one greeting of about 80 bytes on it, over TCP, so it can't be aimed at anyone else.
+It connects, hears the greeting and leaves. The Servers page does so every 8 seconds while it is open (`game/scouts.blood`), and never touches `known_servers`. The server spends one greeting of about 80 bytes on it, over TCP, so it can't be aimed at anyone else.
+
+A player who never chose a name is asked for one the first time others will see it: before the first join, and before a world of theirs opens to friends (`game/naming.blood`). The name offered is made up, and never comes from the computer. Whoever comes back under another name keeps their animals and what plugins noted about them (`core/renamed.blood`).
 
 ## Who may do what
 

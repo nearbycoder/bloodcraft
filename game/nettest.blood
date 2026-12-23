@@ -6,7 +6,23 @@ namespace game
 struct Trial { bad: u32 = 0 }
 fn Trial.see(mut t: Trial, ok: bool, what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }} $what"); if !ok { t.bad += 1 } }
 
-fn open_files() -> u64 needs { std.sys.Fs, Net } { let l: Vec<std.sys.DirEntry> = (try std.sys.Fs.list("/dev/fd")).ok() ?? []; if l.len() > 0 { l.len() } else { Net.open_now().to_u64() } }
+fn open_files() -> u64 needs { std.sys.Fs } { let l: Vec<std.sys.DirEntry> = (try std.sys.Fs.list("/dev/fd")).ok() ?? []; l.len() }
+
+/// What was open when a trial began. Sockets are counted by themselves, because worlds are saved by a thread behind the
+/// game's back: a file may well be open for a moment, and is no leak unless it stays so.
+struct Tally { sockets: i32, files: u64 }
+fn Tally.now() -> Tally needs { Net, std.sys.Fs } { Tally { sockets: Net.sockets(), files: open_files() } }
+
+fn Trial.nothing_left(mut t: Trial, was: Tally) needs { Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let left = Net.sockets()
+    t.see(left == was.sockets && Net.busy() == 0, "no socket is left behind (${was.sockets} before, $left after)")
+    for _i in 0..4000u32 { if open_files() <= was.files { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+    let files = open_files()
+    t.see(files <= was.files, "and no file stays open (${was.files} before, $files after, ${threads()} threads)")
+    let door = Net.listen("127.0.0.1", 0)
+    t.see(door >= 0 && Net.sockets() == left + 1, "one that was forgotten would be noticed")
+    Net.close(door)
+}
 fn threads() -> u64 needs { std.sys.Fs } { let l: Vec<std.sys.DirEntry> = (try std.sys.Fs.list("/proc/self/task")).ok() ?? []; l.len() }
 
 fn someone(name: str, key: u8) -> Me { Me { secret: Vec.filled<u8>(16, key), name: name.clone(), root: "" } }
@@ -48,7 +64,7 @@ pub fn nettest(root: str) -> u8 needs { Net, Plug, std.sys.Fs, std.sys.Stdio, st
     let here = "127.0.0.1"
     let a = quiet_hall(root, "alder", .Survival)
     let b = quiet_hall(root, "birch", .Creative)
-    let files = open_files()
+    let was = Tally.now()
     let ear = Ear.open(here)
     let (c, l) = enter(mut a, someone("host", 1))
     play(mut a, mut b, mut c, mut l, 60)
@@ -68,9 +84,15 @@ pub fn nettest(root: str) -> u8 needs { Net, Plug, std.sys.Fs, std.sys.Stdio, st
         t.see(q == .Refused(want) && k.greeting().locked && k.greeting().title == "alder", "a locked world answers `$word` with: ${k.why()}")
     }
     // A look from the doorstep, as the list of servers takes: no name given, no place taken.
+    // It proves nothing about who answers, so it mustn't touch the list of keys, for better or worse.
+    let _ = Net.note("$root/known_servers", "10.9.9.9:25077 00ff\n")
+    let keys = places_met(root)
+    let sure: str = (try std.sys.Fs.read_text("$root/known_servers")).ok() ?? ""
     let looks = [Peek.at(.At(here.clone(), pa)), Peek.at(.At(here.clone(), pb))]
     for _i in 0..400u32 { a.run(core.STEP, false); b.run(core.STEP, false); for i in 0..2u64 { let _ = looks[i].poll(core.STEP) }; std.sys.Clock.sleep(std.time.millis(2)); if looks.all({ v => v.state != .Asking }) { break } }
     t.see(looks[0].state == .Here && looks[0].said.title == "alder" && looks[0].said.locked && !looks[0].said.creative && looks[0].said.players == 2 && looks[1].said.creative && !looks[1].said.locked, "a look tells name, mode, password and how many are in")
+    let after: str = (try std.sys.Fs.read_text("$root/known_servers")).ok() ?? ""
+    t.see(keys.len() > 0 && after == sure, "and leaves known_servers as it was")
     t.see(looks[0].ms > 0.0 && looks[0].ms < 50.0 && a.s.crowd() == 2, "and how far away it is: ${looks[0].ms} ms")
 
     let k = Join.start(.At(here.clone(), pa), someone("anna", 3), "tin whistle")
@@ -179,8 +201,7 @@ pub fn nettest(root: str) -> u8 needs { Net, Plug, std.sys.Fs, std.sys.Stdio, st
     ear.close()
     for _i in 0..2000u32 { if Net.busy() == 0 { break }; std.sys.Clock.sleep(std.time.millis(5)) }
     for _i in 0..5u32 { a.run(core.STEP, false); b.run(core.STEP, false) }
-    let left = open_files()
-    t.see(left == files && Net.busy() == 0, "no socket or thread is left behind ($files files before, $left after, ${threads()} threads)")
+    t.nothing_left(was)
     t.sealing(root)
     if t.bad == 0 { 0 } else { 1 }
 }
