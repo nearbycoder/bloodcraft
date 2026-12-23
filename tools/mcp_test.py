@@ -103,6 +103,7 @@ CALLS = {
     'find_flat': [({'wide': 7, 'deep': 5}, 'ok')],
     'blueprint': [({'action': 'list'}, 'nothing saved'), ({'action': 'save', 'name': 'ring', 'x': 40, 'y': 100, 'z': 40, 'x2': 42, 'y2': 102, 'z2': 42}, 'saved'), ({'action': 'place', 'name': 'ring', 'x': 50, 'y': 100, 'z': 40, 'turn': 1}, '27 blocks'), ({'action': 'place', 'name': '../x'}, 'lowercase')],
     'deliver': [({'what': 'bonebrick', 'count': 3}, 'ok'), ({'what': 'bonebrick', 'where': 'at 44 100 44'}, 'stands at'), ({'what': 'no_such_thing'}, 'error')],
+    'change_box': [({'action': 'move', 'x1': 0, 'y1': 100, 'z1': 0, 'x2': 1, 'y2': 100, 'z2': 1, 'x': 3}, '--as NAME')],
     'undo': [({}, 'nothing of yours')], 'cancel': [({}, '--as NAME')], 'remember': [({'words': 'x'}, '--as NAME')], 'wait_built': [({}, '--as NAME')], 'crew': [({}, 'nobody')],
     'remove_plugin': [({'name': 'mcptest'}, 'is gone'), ({'name': 'mcptest'}, 'no plugin'), ({'name': 'mcpduo'}, 'is gone')],
     'query': [({'what': w}, '{') for w in ('player', 'players', 'world', 'creatures', 'machines', 'blocks', 'items', 'kinds', 'recipes', 'machine_kinds', 'commands')] + [({'what': 'creatures', 'reach': 12.5}, 'creatures'), ({'what': 'region', 'box': '0 60 0 3 61 3'}, 'palette'), ({'what': 'region'}, 'error'), ({'what': 'player', 'name': 'x\nsay smuggled'}, 'error')],

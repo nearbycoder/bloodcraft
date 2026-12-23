@@ -63,6 +63,9 @@ def here():
         say(g, 'make something slow'); until(lambda: 'building' in g.cmd('companion maker') or 'planning' in g.cmd('companion maker'), 60); say(g, 'make stop')
         expect('stop is quick', until(lambda: 'maker stopped.' in heard(g), 6), heard(g)); expect('and nothing is left running', until(lambda: not os.popen("pgrep -f 'crew-here/.agents'").read().strip(), 60), os.popen("pgrep -af 'crew-here/.agents'").read())
         say(g, '@ivo follow me'); expect('a plain order needs no agent', until(lambda: 'ivo: Right behind you.' in heard(g), 60), heard(g))
+        g.cmd('fill ~-2 ~ ~-6 ~2 ~2 ~-6 bonebrick'); thought = len(Path(fakes_log).read_text()); say(g, '@ivo move this wall 2 to the right')
+        expect('a wall moves on a word', until(lambda: 'ivo: Moved.' in heard(g), 60), heard(g)); say(g, '/make remove this wall'); expect('and is gone on another', until(lambda: 'bonebrick' not in g.cmd('region ~-4 ~ ~-6 ~4 ~2 ~-6'), 60), g.cmd('region ~-4 ~ ~-6 ~4 ~2 ~-6'))
+        expect('without asking anyone', len(Path(fakes_log).read_text()) == thought)
         say(g, '@ivo look around'); expect('a companion answers in chat', until(lambda: 'ivo: I looked around.' in heard(g), 60), heard(g))
         # Counted before it is said: a quick agent has started by the time the keys are typed.
         ran = lambda: [json.loads(l) for l in Path(fakes_log).read_text().splitlines()]; n = len(ran())
@@ -163,7 +166,7 @@ def own():
         expect('the server\'s agent builds it', until(lambda: 'Done.' in heard(ada) and 'A house, right there.' in heard(ada), 50), srv.cmd('companion') + heard(ada))
         srv.cmd('role ada guest'); say(ada, '/make a house'); expect('a guest may not', until(lambda: 'only admins can' in heard(ada), 60), heard(ada)); srv.cmd('role ada admin')
         paid = srv.home / '.agents/spent.json'; expect('what it cost is written down', until(lambda: paid.exists() and '0.01' in paid.read_text(), 60), paid.exists() and paid.read_text()); expect('where only its owner can read it', paid.exists() and paid.stat().st_mode & 0o77 == 0)
-        subprocess.run([ROOT / '.build/bcraft', 'agent', 'limit', 'day', '1'], env={**os.environ, 'BLOODCRAFT_HOME': str(srv.home)}, capture_output=True)
+        subprocess.run([ROOT / '.build/bcraft', 'agent', 'limit', 'day', '1'], env={**os.environ, 'PATH': f"{ROOT / '.build/play/own-srv-bin'}:/usr/bin:/bin", 'BLOODCRAFT_HOME': str(srv.home)}, capture_output=True)    # with the server's own fake, never an agent of this computer
         say(ada, '/make something slow'); expect('a slow job begins', until(lambda: 'maker' in srv.cmd('companion') and 'something slow' in srv.cmd('companion'), 60), srv.cmd('companion') + heard(ada))
         say(ada, '/make a lamp'); expect('and the day\'s limit counts what is running', until(lambda: 'allows for today' in heard(ada), 60), heard(ada))
         srv.cmd('rule serveragent off'); expect('switching it off stops it', until(lambda: not os.popen("pgrep -f 'crew-own/.agents'").read().strip(), 60), os.popen("pgrep -af 'crew-own/.agents'").read())

@@ -128,8 +128,9 @@ static GLuint vols[2]; static int vws[2], vhs[2], which;
 #define vol vols[which]
 #define vw vws[which]
 #define vh vhs[which]
-// Chooses the set of surfaces and the light volume everything after this uses.
-void hg_bank(int32_t surfaces, int32_t volume) { bank = surfaces != 0; which = volume != 0; if (!bank) glDisable(GL_SCISSOR_TEST); }
+extern void hg_horizon_side(int32_t k);
+// Chooses the set of surfaces, the light volume and the far land everything after this uses.
+void hg_bank(int32_t surfaces, int32_t volume) { bank = surfaces != 0; which = volume != 0; hg_horizon_side(volume); if (!bank) glDisable(GL_SCISSOR_TEST); }
 void hg_crop(float x0, float y0, float x1, float y1) { crop[0] = x0; crop[1] = y0; crop[2] = x1; crop[3] = y1; }
 // Leaves out what lies behind the plane `cut` in the block and body programs.
 void hg_cut(int32_t on) { es_switch(GL_CLIP_DISTANCE0, on); }

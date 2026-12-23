@@ -6,7 +6,10 @@
 
 extern const int32_t hg_at_paint, hg_at_work;    // both are bound right before each use, so they can be shared
 enum { SIDE = 64, ROW = SIDE + 1, WORDS = 4, HEM = ROW * ROW, COVER = 128 };
-static struct { GLuint va, ix, at, tracts, cover; GLsizei count; int slots; } hz;
+static struct { GLuint va, ix, at; GLsizei count; } hz;
+// Both sides of a gate have tracts of their own; `on` says whose is meant. See hg_bank in gfx.c.
+static struct { GLuint tracts, cover; int slots; } sides[2], *on = sides;
+void hg_horizon_side(int32_t k) { on = &sides[k != 0]; }
 
 static void grid(void) {
   // Cells go in bands eight wide, so that a corner is still remembered when the next row asks for it again.
@@ -33,31 +36,31 @@ void hg_horizon_room(int32_t slots) {
     glBindVertexArray(0);
   }
   glActiveTexture(GL_TEXTURE0 + hg_at_work); glBindSampler((GLuint)hg_at_work, 0);
-  if (hz.tracts) glDeleteTextures(1, &hz.tracts);
-  hz.tracts = 0; hz.slots = 0; if (slots < 1) { if (hz.cover) glDeleteTextures(1, &hz.cover); hz.cover = 0; return; }
-  glGenTextures(1, &hz.tracts); glBindTexture(GL_TEXTURE_2D_ARRAY, hz.tracts); plain(GL_TEXTURE_2D_ARRAY, GL_CLAMP_TO_EDGE);
-  glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA32UI, ROW * 2, ROW * 2, (slots + 3) / 4, 0, GL_RGBA_INTEGER, GL_UNSIGNED_INT, NULL); hz.slots = slots;
-  if (!hz.cover) { glGenTextures(1, &hz.cover); glBindTexture(GL_TEXTURE_2D, hz.cover); plain(GL_TEXTURE_2D, GL_REPEAT); glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, COVER, COVER, 0, GL_RED, GL_UNSIGNED_BYTE, NULL); }
+  if (on->tracts) glDeleteTextures(1, &on->tracts);
+  on->tracts = 0; on->slots = 0; if (slots < 1) { if (on->cover) glDeleteTextures(1, &on->cover); on->cover = 0; return; }
+  glGenTextures(1, &on->tracts); glBindTexture(GL_TEXTURE_2D_ARRAY, on->tracts); plain(GL_TEXTURE_2D_ARRAY, GL_CLAMP_TO_EDGE);
+  glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA32UI, ROW * 2, ROW * 2, (slots + 3) / 4, 0, GL_RGBA_INTEGER, GL_UNSIGNED_INT, NULL); on->slots = slots;
+  if (!on->cover) { glGenTextures(1, &on->cover); glBindTexture(GL_TEXTURE_2D, on->cover); plain(GL_TEXTURE_2D, GL_REPEAT); glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, COVER, COVER, 0, GL_RED, GL_UNSIGNED_BYTE, NULL); }
 }
 void hg_horizon_put(int32_t slot, const uint32_t *d, size_t n) {
-  if (!hz.tracts || slot < 0 || slot >= hz.slots || n < (size_t)ROW * ROW * WORDS) return;
-  glActiveTexture(GL_TEXTURE0 + hg_at_work); glBindSampler((GLuint)hg_at_work, 0); glBindTexture(GL_TEXTURE_2D_ARRAY, hz.tracts);
+  if (!on->tracts || slot < 0 || slot >= on->slots || n < (size_t)ROW * ROW * WORDS) return;
+  glActiveTexture(GL_TEXTURE0 + hg_at_work); glBindSampler((GLuint)hg_at_work, 0); glBindTexture(GL_TEXTURE_2D_ARRAY, on->tracts);
   glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, (slot & 1) * ROW, ((slot >> 1) & 1) * ROW, slot >> 2, ROW, ROW, 1, GL_RGBA_INTEGER, GL_UNSIGNED_INT, d);
 }
 // Which chunks are drawn from something better, a byte for each, 0 to 255 as they fade in.
 void hg_horizon_cover(const uint8_t *d, size_t n) {
-  if (!hz.cover || n < COVER * COVER) return;
-  glActiveTexture(GL_TEXTURE0 + hg_at_work); glBindSampler((GLuint)hg_at_work, 0); glBindTexture(GL_TEXTURE_2D, hz.cover);
+  if (!on->cover || n < COVER * COVER) return;
+  glActiveTexture(GL_TEXTURE0 + hg_at_work); glBindSampler((GLuint)hg_at_work, 0); glBindTexture(GL_TEXTURE_2D, on->cover);
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1); glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, COVER, COVER, GL_RED, GL_UNSIGNED_BYTE, d); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 }
 // Eight numbers a tract, for the program in use.
 void hg_horizon_draw(const float *d, size_t n) {
-  if (!hz.tracts || n < 8) return;
+  if (!on->tracts || n < 8) return;
   GLint p = 0; glGetIntegerv(GL_CURRENT_PROGRAM, &p); static GLint was, tracts, cover;
   if (p != was) { was = p; tracts = glGetUniformLocation(p, "tracts"); cover = glGetUniformLocation(p, "covered"); }
   glUniform1i(tracts, hg_at_paint); glUniform1i(cover, hg_at_work);
-  glActiveTexture(GL_TEXTURE0 + hg_at_paint); glBindSampler((GLuint)hg_at_paint, 0); glBindTexture(GL_TEXTURE_2D_ARRAY, hz.tracts);
-  glActiveTexture(GL_TEXTURE0 + hg_at_work); glBindSampler((GLuint)hg_at_work, 0); glBindTexture(GL_TEXTURE_2D, hz.cover);
+  glActiveTexture(GL_TEXTURE0 + hg_at_paint); glBindSampler((GLuint)hg_at_paint, 0); glBindTexture(GL_TEXTURE_2D_ARRAY, on->tracts);
+  glActiveTexture(GL_TEXTURE0 + hg_at_work); glBindSampler((GLuint)hg_at_work, 0); glBindTexture(GL_TEXTURE_2D, on->cover);
   glBindVertexArray(hz.va); glBindBuffer(GL_ARRAY_BUFFER, hz.at); glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(n * 4), d, GL_STREAM_DRAW);
   // A roof is seen from below, where its faces turn the other way.
   int turned = 0; for (size_t i = 3; i < n; i += 8) turned |= d[i] < 0;

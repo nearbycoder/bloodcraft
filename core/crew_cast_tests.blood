@@ -1,0 +1,152 @@
+namespace core
+
+const UNSEEN: u32 = 0xffffffff
+fn World.seen_cell(w: World, x: i32, y: i32, z: i32) -> u32 { if w.has(x >> 4, z >> 4) { w.cell(x, y, z) } else { UNSEEN } }
+
+/// Steps the world and holds a companion to its rule: whatever changes in a box, somebody at the first
+/// client's screen can see why. Either it stands beside the block, or a thread of light from it ends there.
+/// Returns how many blocks changed, and the steps at which the first and the last one did.
+fn Server.watched(mut s: Server, mut cs: Vec<Client>, ids: [u32], k: u64, lo: (i32, i32, i32), hi: (i32, i32, i32), steps: u32) -> (u32, u32, u32) {
+    let (n, first, last, odd) = s.watched_closely(mut cs, ids, k, lo, hi, steps)
+    // Kept for the test to compare, so that a failure says which block it was.
+    if odd.len() > 0 { s.made.push(odd) }
+    (n, first, last)
+}
+
+fn Server.watched_closely(mut s: Server, mut cs: Vec<Client>, ids: [u32], k: u64, lo: (i32, i32, i32), hi: (i32, i32, i32), steps: u32) -> (u32, u32, u32, str) {
+    let odd = ""
+    let was: Vec<u32> = []
+    for y in lo.1..=hi.1 { for z in lo.2..=hi.2 { for x in lo.0..=hi.0 { was.push(s.g.w.seen_cell(x, y, z)) } } }
+    let seen: Vec<(Puff, u32)> = []
+    // Threads still in the air from the last time, which that time saw arrive.
+    for h in s.crew[0].threads { if s.beat.wrapping_sub(h.beat) < THREAD_LASTS { seen.push((Puff { kind: P_BEAM, at: h.at, to: h.at }, 0)) } }
+    let n: u32 = 0
+    let first: u32 = 0
+    let last: u32 = 0
+    // Blocks wait here until the picture that explains them has had time to arrive.
+    let open: Vec<(V3, u32)> = []
+    for t in 1..=steps {
+        s.step()
+        exchange(mut s, mut cs, ids)
+        for q in cs[0].g.motes { if q.kind == P_BEAM { seen.push((q, t)) } }
+        cs[0].g.motes.clear()
+        let me = s.g.seats[k].p.body.p.add(v3(0.0, 1.2, 0.0))
+        let i: u64 = 0
+        for y in lo.1..=hi.1 { for z in lo.2..=hi.2 { for x in lo.0..=hi.0 {
+            let b = s.g.w.seen_cell(x, y, z)
+            // Land that is only now loaded has not changed.
+            if b == UNSEEN { i += 1; continue }
+            if was[i] == UNSEEN { was[i] = b }
+            if b != was[i] {
+                was[i] = b
+                n += 1
+                if first == 0 { first = t }
+                last = t
+                let at = v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5)
+                if at.sub(me).len() > ARM + 1.0 { open.push((at, t)) }
+            }
+            i += 1
+        } } }
+        // And the thread begins at the companion, not somewhere in the air.
+        for (q, at) in seen { if at == t { assert q.at.sub(me).len() < 2.5 } }
+        open.retain { o => !seen.any({ q => t - q.1 < 16 && (q.0.to.x - o.0.x).abs() < 5.0 && (q.0.to.y - o.0.y).abs() < 5.0 && (q.0.to.z - o.0.z).abs() < 5.0 }) }
+        // Which block, when, and where the companion was.
+        for (at, when) in open { if t - when >= 4 && odd.len() == 0 { odd = "block ${at.x} ${at.y} ${at.z} changed at step $when with the companion at ${me.x} ${me.y} ${me.z} and ${seen.len()} threads" } }
+        open.retain { o => t - o.1 < 4 }
+        seen.retain { q => t - q.1 < 16 }
+    }
+    (n, first, last, odd)
+}
+
+test "small work takes a second, a house three, and nothing changes without a cause to see" {
+    let (s, cs, ids) = green()
+    assert s.command(0, "as ivo fill 8 41 6 8 45 20 bonebrick") == "ok 75 planned"
+    let (n, first, last) = s.watched(mut cs, ids, 1, (4, 40, 2), (12, 47, 24), 120)
+    assert n == 75 && first < 20 && last - first < 75
+    s.begin_task("ivo", ids[0], "a house")
+    assert s.command(0, "as ivo hollow -14 41 -16 -2 48 -4 ribplank").starts_with("ok 626")
+    let (n, first, last) = s.watched(mut cs, ids, 1, (-16, 40, -18), (0, 50, -2), 260)
+    assert n == 626 && first < 25 && last - first < 180
+    // One block is there before anyone wonders.
+    s.begin_task("ivo", ids[0], "a lamp")
+    let _ = s.command(0, "as ivo set 8 46 8 emberlamp")
+    let (n, first, _) = s.watched(mut cs, ids, 1, (7, 45, 7), (9, 47, 9), 40)
+    assert n == 1 && first < 20
+    assert std.text.join([q.clone() for q in s.made if q.starts_with("block ")], "; ") == ""
+}
+
+test "far work waits for its hands, however far off they are, and is never done from there" {
+    let (s, cs, ids) = green()
+    let _ = s.g.exec("fill 60 41 0 60 43 8 bonebrick")
+    s.g.seats[1].p.body.p = v3(-60.0, 41.0, 0.5)
+    let _ = s.command(0, "as ivo fill 60 41 0 60 43 8 air")
+    let (n, first, last) = s.watched(mut cs, ids, 1, (59, 41, -1), (61, 44, 9), 420)
+    assert n == 27 && first > 60 && last < 400
+    assert std.text.join([q.clone() for q in s.made if q.starts_with("block ")], "; ") == ""
+}
+
+test "sent away in the middle, it finishes first; called off, nothing more happens" {
+    let (s, cs, ids) = green()
+    s.g.seats[0].p.body.p = v3(-30.5, 41.0, 0.5)
+    let _ = s.command(0, "as ivo hollow 6 41 6 18 48 18 bonebrick")
+    let (some, _, _) = s.watched(mut cs, ids, 1, (4, 40, 4), (20, 50, 20), 40)
+    assert some > 0 && some < 626 && s.crew[0].left() > 0
+    assert s.command(0, "companion ivo follow") == "ok"
+    let (rest, _, last) = s.watched(mut cs, ids, 1, (4, 40, 4), (20, 50, 20), 200)
+    assert some + rest == 626 && last < 60
+    // Only then does it go, on foot.
+    let _ = s.watched(mut cs, ids, 1, (4, 40, 4), (5, 41, 5), 240)
+    assert s.g.seats[1].p.body.p.sub(s.g.seats[0].p.body.p).len() < 8.0
+    let _ = s.command(0, "as ivo hollow 6 41 -20 18 48 -8 bonebrick")
+    let _ = s.watched(mut cs, ids, 1, (4, 40, -22), (20, 50, -6), 50)
+    assert s.command(0, "companion ivo stop").starts_with("ok")
+    let (n, _, _) = s.watched(mut cs, ids, 1, (4, 40, -22), (20, 50, -6), 90)
+    assert n == 0
+    assert std.text.join([q.clone() for q in s.made if q.starts_with("block ")], "; ") == ""
+}
+
+test "someone who pays for blocks leaves them for later instead, and it can be told to work slowly" {
+    let (s, cs, ids) = green()
+    let _ = s.command(0, "companion mode survival")
+    s.g.sit(1)
+    let _ = s.g.exec("give bonebrick 99")
+    s.g.sit(-1)
+    let _ = s.command(0, "as ivo fill 8 41 6 8 44 20 bonebrick")
+    let (some, first, _) = s.watched(mut cs, ids, 1, (7, 40, 5), (9, 46, 21), 60)
+    assert some > 5 && first < 30
+    let r = s.command(0, "companion ivo follow")
+    assert r.contains("left for later") && s.crew[0].left() > 0
+    let (n, _, _) = s.watched(mut cs, ids, 1, (7, 40, 5), (9, 46, 21), 60)
+    assert n == 0
+    assert s.command(0, "companion ivo resume") == "ok"
+    let (rest, _, _) = s.watched(mut cs, ids, 1, (7, 40, 5), (9, 46, 21), 400)
+    assert some + rest == 60
+    assert s.command(0, "companion mode creative").starts_with("ok") && s.command(0, "companion ivo speed slow") == "ok" && s.command(0, "companion ivo speed") == "ok slow"
+    s.begin_task("ivo", ids[0], "a slow wall")
+    let _ = s.command(0, "as ivo fill 14 41 6 14 44 20 bonebrick")
+    let (n, _, _) = s.watched(mut cs, ids, 1, (13, 40, 5), (15, 46, 21), 120)
+    assert n > 4 && n < 30
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    assert t.asleep[0].m.craft
+    assert std.text.join([q.clone() for q in s.made if q.starts_with("block ")], "; ") == ""
+}
+
+test "it shows at once that it heard, and sets off to what was meant" {
+    let (s, cs, ids) = green()
+    s.g.seats[1].p.body.p = v3(-4.0, 41.0, 6.0)
+    s.g.seats[1].p.yaw = 3.0
+    s.g.seats[0].p.yaw = 0.0
+    s.g.seats[0].p.pitch = -0.12
+    let _ = s.g.exec("fill -2 41 -12 2 44 -12 bonebrick")
+    assert s.command(ids[0], "companion ivo begin take that wall away").starts_with("ok ivo")
+    let from = s.g.seats[1].p.body.p
+    for _i in 0..6u32 { s.step(); exchange(mut s, mut cs, ids) }
+    // A tenth of a second: it has turned most of the way, and its dots are on the screen.
+    let d = v3(0.5, 0.0, -11.5).sub(s.g.seats[1].p.body.p)
+    assert wrap(d.x.atan2(-d.z) - s.g.seats[1].p.yaw).abs() < 0.6
+    assert cs[0].crew[0].mood is .Thinking && cs[0].g.motes.any({ q => q.kind == P_RING })
+    for _i in 0..70u32 { s.step(); exchange(mut s, mut cs, ids) }
+    assert s.g.seats[1].p.body.p.sub(from).len() > 6.0
+    // Said to nobody's wall: it only looks up.
+    assert !means_a_place("how are you today?") && means_a_place("Make it taller!")
+}

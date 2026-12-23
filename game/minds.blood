@@ -34,6 +34,10 @@ struct Mind {
     ended: str = ""
     why: str = ""
     spoke: bool = false
+    /// What it said while its blocks were still going down. It is heard when they lie.
+    later: Vec<str> = []
+    later_t: f32 = 0.0
+    left: u32 = 0
     last: str = ""
     mood: str = ""
     mood_t: f32 = 0.0
@@ -56,6 +60,8 @@ pub struct Minds {
     next: u32 = 0
     /// Questions whose answer the player should read, and what to say before it.
     asked: Vec<(u32, str)> = []
+    /// Orders the server may carry out without a mind, and what to do if it isn't sure.
+    works: Vec<(u32, str, Ask)> = []
     trial: Option<agents.Run> = .None
     pub spent: f32 = 0.0
     /// Jobs that ended without a word on what they cost.
@@ -67,6 +73,8 @@ const MIND_WORDS_MOST: u64 = 400
 const QUEUE_MOST: u64 = 12
 /// Seconds in which a companion that began must turn up.
 const UNSEEN_MOST: f32 = 4.0
+/// Words wait for blocks this long at most.
+const LATER_MOST: f32 = 40.0
 
 pub fn Minds.new(root: str, sock: str) -> Minds needs { std.sys.Fs } { Minds { root: agents.full_path(root), sock: sock.clone() } }
 
@@ -112,10 +120,36 @@ fn Minds.make(mut m: Minds, words: str) -> str needs { std.sys.Fs, std.sys.Proce
         if words == "undo" { m.ask_for("companion undo", ""); return "ok" }
         return if n == 0 { "ok nothing was being made" } else { "ok stopping" }
     }
-    let no = m.ready(HANDY)
+    m.try_work(HANDY, Ask { text: words.clone() })
+}
+
+/// "Move this wall three to the left" needs no mind: the server does it, or says that it isn't sure.
+/// Everything else goes to whoever thinks for `name`. Says why not, or "ok".
+fn Minds.try_work(mut m: Minds, name: str, a: Ask) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, agents.Procs } {
+    if a.share.len() == 0 && a.picture.len() == 0 && core.is_chore(a.text) {
+        let id = m.send("companion $name work ${one_line(a.text, 900)}")
+        m.works.push((id, name.clone(), a.clone()))
+        return "ok"
+    }
+    let no = m.ready(name)
     if no.len() > 0 { return no }
-    m.hand(HANDY, Ask { text: words.clone() })
+    m.hand(name, a)
     "ok"
+}
+
+/// What the server said to such an order.
+fn Minds.worked(mut m: Minds, name: str, a: Ask, text: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, agents.Procs } {
+    if text.starts_with("unsure") {
+        let no = m.ready(name)
+        if no.len() > 0 { m.tell.push(if no.starts_with("error: ") { no[7..no.len()].clone() } else { no }) } else { m.hand(name, a) }
+        return
+    }
+    if text.starts_with("error: ") { m.tell.push(text[7..text.len()].clone()); return }
+    // A maker's words are for whoever asked. A companion says it aloud by itself.
+    if name == HANDY && text.starts_with("ok ") && !text.contains("ok 0") && text.byte(3) > '9' { m.tell.push(text[3..text.len()].clone()) }
+    // It has something else to do now than what it was thinking about.
+    let at = m.list.find_index { q => q.name == name }
+    if at is .Some(i) { if m.list[i].run.is_some() { m.list[i].queue.clear(); m.list[i].ended = "interrupted"; m.stop_run(i) } }
 }
 
 /// Why nobody can think for a companion, or nothing.
@@ -166,6 +200,7 @@ fn Minds.prompt(mut m: Minds, g: core.Game, line: str) -> str needs { std.sys.Fs
         }
         return "ok"
     }
+    if names.len() == 1 { let _ = m.find(names[0]); return m.try_work(names[0], Ask { text: ask.clone(), picture: if see { "${m.root}/shots/companion-view.png" } else { "" } }) }
     for k in 0..names.len() {
         let no = m.ready(names[k])
         if no.len() > 0 { return no }
@@ -201,6 +236,7 @@ fn Minds.stop_run(mut m: Minds, i: u64) needs { std.sys.Clock, agents.Procs } { 
 /// The player has had enough.
 fn Minds.quit(mut m: Minds, i: u64) needs { std.sys.Clock, agents.Procs } {
     m.list[i].queue.clear()
+    m.list[i].later.clear()
     if m.list[i].real.len() > 0 { let n = m.list[i].real.clone(); let _ = m.send("companion $n stop") }
     if m.list[i].run.is_none() { return }
     m.list[i].ended = "stopped"
@@ -231,6 +267,7 @@ pub fn Minds.answered(mut m: Minds, id: u32, text: str) needs { std.sys.Fs, std.
         if text.starts_with("error: ") { m.tell.push("$before${text[7..text.len()]}") } else if text.len() > 3 { m.tell.push("$before${one_line(text[3..text.len()], MIND_WORDS_MOST)}") }
         return
     }
+    if m.works.find_index({ q => q.0 == id }) is .Some(k) { let q = m.works.remove(k) ?? (0, "", Ask {}); m.worked(q.1, q.2, text); return }
     let .Some(i) = m.list.find_index({ q => q.begun == id }) else { return }
     m.list[i].begun = 0
     if !text.starts_with("ok ") { m.tell.push(if text.starts_with("error: ") { text[7..text.len()].clone() } else { "The server doesn't know how to have companions." }); m.list[i].queue.clear(); return }
@@ -282,7 +319,14 @@ fn doing(tool: str) -> str {
 fn Minds.speak(mut m: Minds, i: u64, words: str) {
     let t = one_line(words.replace("**", "").replace("`", ""), MIND_WORDS_MOST)
     if t.len() == 0 || t == m.list[i].last { return }
+    // "There it is" waits for the last block. Its first words don't, unless they are its last as well.
+    if m.list[i].left > 0 && (m.list[i].spoke || m.list[i].ended.len() > 0) && m.list[i].later.len() < 4 { m.list[i].last = t.clone(); m.list[i].later.push(t); m.list[i].later_t = 0.0; return }
     m.list[i].last = t.clone()
+    m.utter(i, t)
+}
+
+/// Says it aloud.
+fn Minds.utter(mut m: Minds, i: u64, t: str) {
     m.list[i].spoke = true
     let n = m.list[i].real.clone()
     let _ = m.send("companion $n says $t")
@@ -295,6 +339,10 @@ pub fn Minds.step(mut m: Minds, crew: Vec<core.Fellow>, dt: f32) needs { std.sys
     for i in 0..m.list.len() {
         m.list[i].t += dt
         m.list[i].mood_t += dt
+        let me = m.list[i].real.clone()
+        m.list[i].left = if crew.find_index({ q => q.name == me }) is .Some(k) { if crew[k].paused || crew[k].status.starts_with("needs ") { 0 } else { crew[k].left } } else { 0 }
+        m.list[i].later_t += dt
+        if m.list[i].later.len() > 0 && (m.list[i].left == 0 || m.list[i].later_t > LATER_MOST) { for t in std.mem.take(mut m.list[i].later) { m.utter(i, t) } }
         let run = std.mem.take(mut m.list[i].run)
         if run is .Some(r) {
             let all = r.hear()
@@ -390,6 +438,7 @@ pub fn Minds.close(mut m: Minds) needs { std.sys.Clock, agents.Procs } {
     m.list.clear()
     m.post.clear()
     m.asked.clear()
+    m.works.clear()
 }
 
 /// Carries lines between the minds and a client's connection.

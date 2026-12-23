@@ -22,16 +22,17 @@ static int thread(void *(*f)(void *)) {
 // ---- lines ----
 // Two bytes of 255 mean "still here" (core/veil.blood). They may only go between two whole sealed records, so a line takes
 // part once the main loop says that everything it had was sent (hn_rest), and stops as soon as it sends again. Nobody is
-// vouched for longer than PATIENCE: a program that hangs for good should be missed.
-enum { LINES = 1024, HUSHED = 1000, PATIENCE = 30000 };
+// vouched for longer than `patience`: a program that hangs for good should be missed. The first picture of a world is another
+// matter: a machine without a graphics chip may sit in its driver for minutes over it, so until then there is more.
+enum { LINES = 1024, HUSHED = 1000, PATIENCE = 30000, AT_FIRST = 300000 };
 static struct { int on, owe; int64_t at; } line[LINES];
-static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER; static int keeper; static int64_t seen;
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER; static int keeper; static int64_t seen, patience = PATIENCE;
 static const uint8_t beat[2] = {255, 255};
 static void *keep_lines(void *x) {
   (void)x;
   for (;;) {
     struct timespec t = {0, 250000000}; nanosleep(&t, NULL); int64_t n = now_ms(); pthread_mutex_lock(&gate);
-    if (n - seen < PATIENCE) for (int f = 0; f < LINES; f++) {
+    if (n - seen < patience) for (int f = 0; f < LINES; f++) {
       if (!line[f].on || n - line[f].at < HUSHED) continue;
       ssize_t r = send(f, beat, 2, MSG_NOSIGNAL | MSG_DONTWAIT); line[f].at = n;
       if (r > 0) line[f].owe = 2 - (int)r; else if (r < 0 && errno != EAGAIN && errno != EINTR) line[f].on = 0;
@@ -49,6 +50,7 @@ int line_take(int f) {
   int ok = !line[f].owe; pthread_mutex_unlock(&gate); return ok;
 }
 void line_gone(int f) { if (f < 0 || f >= LINES) return; pthread_mutex_lock(&gate); line[f].on = line[f].owe = 0; line[f].at = 0; pthread_mutex_unlock(&gate); }
+void hn_first(int32_t on) { pthread_mutex_lock(&gate); patience = on ? AT_FIRST : PATIENCE; pthread_mutex_unlock(&gate); }
 void hn_rest(int32_t f) {
   if (f < 0 || f >= LINES) return;
   pthread_mutex_lock(&gate); seen = now_ms(); if (!line[f].at) line[f].at = seen; if (!line[f].owe) line[f].on = 1;

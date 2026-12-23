@@ -4,6 +4,7 @@
 /// or lose the right, the job stops and its companion with it.
 ///
 ///     companion NAME begin WORDS         calls NAME if needed; answers with a place and a briefing
+///     companion NAME work WORDS          a block order carried out without a mind, or "unsure": crew_work.blood
 ///     companion NAME mood thinking|acting|idle [WORDS]
 ///     companion NAME says WORDS
 ///     companion NAME finish done|failed|stopped [WORDS]
@@ -109,12 +110,19 @@ fn Server.job_command(mut s: Server, id: u32, a: Vec<str>) -> Option<str> {
     if a.len() < 3 { return .None }
     let c = a[2].clone()
     if c == "call" { return .Some(match s.call_mate(id, a[1]) { .Ok(w) => "ok ${s.crew[w].name} is here", .Err(no) => no }) }
+    if c == "work" {
+        if s.mate_of(id).is_some() { return .Some("error: only the player does that") }
+        return .Some(if a.len() < 4 { "error: companion NAME work WORDS" } else { s.work(id, a[1], rest_of(a, 3)) })
+    }
     if c == "begin" {
         if a.len() < 4 { return .Some("error: companion NAME begin WORDS") }
         let w = match s.call_mate(id, a[1]) { .Ok(w) => w, .Err(no) => return .Some(no) }
         let n = s.crew[w].name.clone()
         let what = first_words(rest_of(a, 3), 80)
+        // What is left of the job before is finished at once, so nobody waits for it.
+        s.hasten(w)
         s.begin_task(n, id, what)
+        s.heed(w, rest_of(a, 3))
         s.crew[w].halted = false
         s.crew[w].owes = false
         s.crew[w].idle_t = 0.0
@@ -228,6 +236,7 @@ fn Server.tend_jobs(mut s: Server, dt: f32) {
             s.send_off(w, true)
             continue
         }
+        if s.crew[w].closing.len() > 0 && s.crew[w].left() == 0 { let t = std.mem.take(mut s.crew[w].closing); s.mate_says(w, t) }
         if s.crew[w].owes && s.crew[w].left() == 0 { s.close_job(w) }
         if !s.crew[w].brief { continue }
         if s.crew[w].mood != .Idle || s.crew[w].left() > 0 { s.crew[w].idle_t = 0.0; continue }
@@ -272,7 +281,11 @@ fn Server.undo_latest(mut s: Server, id: u32) -> str {
         let .Some(q) = (try s.bygone.remove(i)).ok() else { return "error: nothing to take back" }
         let back = s.reverse(q.deed)
         let n = back.len()
+        let load = [Load { from: m.1, to: m.0 } for m in q.deed.carried if !m.2]
+        s.g.hear_edits()
+        s.take_load(mut load)
         for e in back { let _ = s.g.w.set(e.x, e.y, e.z, e.b) }
+        s.set_down(load)
         return "ok took back $n blocks${s.unwrite(id, q.deed)}${if q.deed.what.len() > 0 { ": ${q.deed.what}" } else { "" }}"
     }
     let .Some(w) = best else { return "error: there is nothing of yours to take back" }

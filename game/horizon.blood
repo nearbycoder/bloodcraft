@@ -33,6 +33,14 @@ pub struct Horizon {
     epoch: u32 = 0
     frame: u32 = 0
     clock: f32 = 0.0
+    /// Seconds since the last frame.
+    dt: f32 = 0.0
+    /// How far land was last laid out, in chunks.
+    pub span: i32 = 0
+    /// Some of the coarsest are still to come, so there may be sky where land should be.
+    gaps: bool = false
+    /// Tracts that have come for this side.
+    mail: Vec<core.Made> = []
     laid: Vec<Laid> = []
     /// Where the player was when they were laid out.
     from: core.V3 = core.V3 {}
@@ -46,6 +54,8 @@ pub struct Horizon {
     /// Colors, by block. Sent when they change.
     tones: Vec<u32> = []
     fresh: bool = false
+    /// Times the colors have been worked out. The far side of a gate has those of this side.
+    worn: u32 = 0
     wanting: bool = false
     /// When one was last made anew because of what was built there, and whether more are due.
     mended: f32 = 0.0
@@ -88,6 +98,8 @@ pub fn Horizon.clear(mut h: Horizon) {
     h.free.clear()
     for i in 0..h.boughs.len() { h.boughs[i] = Bough {}; h.free.push((h.boughs.len() - 1 - i).to_u32()) }
     h.laid.clear()
+    h.mail.clear()
+    h.span = 0
 }
 
 /// What blocks look like from far off: `worn` are the averages of pictures from packs, by picture, or 0.
@@ -102,6 +114,7 @@ pub fn Horizon.dress(mut h: Horizon, r: core.Registry, worn: Vec<u32>) {
         h.tones[i * 4 + 1] = side | (b.glow.to_u32() << 24)
     }
     h.fresh = true
+    h.worn += 1
 }
 
 fn far_tone(r: core.Registry, pic: u32, worn: Vec<u32>) -> u32 {
@@ -124,11 +137,39 @@ fn far_tone(r: core.Registry, pic: u32, worn: Vec<u32>) -> u32 {
     o
 }
 
-/// Follows the eye: sends for tracts that are wanted, and works out which to draw. `far` in blocks. Without a crew
-/// it makes up to `alone` of them right here.
-pub fn Gpu.roam(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: core.Server, most_far: i32, alone: u32, clock: f32) needs { Gl } {
+/// Follows the player: sends for tracts that are wanted, and works out which to draw, here and beyond a gate they
+/// are near. `far` in blocks. Without a crew it makes up to `alone` of them right here.
+pub fn Gpu.roam(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: core.Server, far: i32, alone: u32, clock: f32) needs { Gl } {
     if !c.joined || !u.vast.on { return }
-    let eye = c.g.p.body.p
+    u.vast.follow(clock)
+    u.lay(c, mut d, w, s, c.g.p.body.p, far, if d.hands > 0 { d.hands * 8 } else { alone.to_u64() }, true)
+    // Another server's land is laid out where its client is at hand (`Gpu.attend`), or waits for that server's answer.
+    if u.far.abroad || u.far.held { return }
+    if u.far.at is .Some(b) {
+        // Exactly around where one step more would put them, so that taking it changes nothing.
+        let p = if c.way_ahead(c.g.p.body.p) is .Some((_i, q)) { if chunks_off(q.to, b) == 0 { q.carry(c.g.p.body.p) } else { b } } else { b }
+        u.turn_over(false)
+        u.lay_out(c, mut d, w, s, p, far, u.land.full())
+        u.turn_over(false)
+    } else if u.far.vast.boughs.len() > 0 { u.turn_over(false); u.vast.fold(); u.turn_over(false) }
+}
+
+/// Lays out the far side of a gate, when the two have been turned over. Little at a time while there is nearer land to wait for.
+fn Gpu.lay_out(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: core.Server, at: core.V3, far: i32, near: bool) needs { Gl } {
+    if !c.joined || !u.far.vast.on { return }
+    u.vast.grain = u.far.vast.grain
+    u.vast.follow(u.far.vast.clock)
+    if u.vast.worn != u.far.vast.worn { u.vast.worn = u.far.vast.worn; u.vast.tones = u.far.vast.tones.clone(); u.vast.fresh = true }
+    u.lay(c, mut d, w, s, at, far, if d.hands == 0 { if u.far.vast.full() { 1 } else { 0 } } else if near && u.far.vast.full() { d.hands * 4 } else { d.hands }, false)
+}
+
+fn Horizon.follow(mut h: Horizon, clock: f32) { h.dt = core.clampf(clock - h.clock, 0.0, 0.1); h.clock = clock; h.frame += 1 }
+
+/// Gives back everything, once nobody is near a gate any more.
+fn Horizon.fold(mut h: Horizon) needs { Gl } { h.boughs = []; h.clear(); h.cover = []; h.fading.clear(); Gl.horizon_room(0) }
+
+/// One side's tracts, at most `most` of them on their way at once.
+fn Gpu.lay(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: core.Server, eye: core.V3, most_far: i32, most: u64, here: bool) needs { Gl } {
     // Below there is a floor and a roof, and the haze closes in long before a thousand blocks.
     let den = core.realm_of(eye.x.floor().to_i32()) == 1
     let far = if den && most_far > DEN_FAR { DEN_FAR } else { most_far }
@@ -138,33 +179,41 @@ pub fn Gpu.roam(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: c
         u.vast.clear()
         Gl.horizon_room(room.to_i32() + 1)
         u.vast.fresh = true
-        u.vast.cover = Vec.filled<u8>(HOMES * HOMES, 0)
+        // Chunks already drawn keep what lies under them down.
+        u.vast.cover = [if q == 0 { 0u8 } else { 255u8 } for q in u.land.grid]
+        u.vast.fading.clear()
         Gl.horizon_cover(u.vast.cover)
     }
     if u.vast.seed != c.g.w.seed || u.vast.epoch != c.g.w.epoch { u.vast.seed = c.g.w.seed; u.vast.epoch = c.g.w.epoch; u.vast.clear() }
     if u.vast.tones.len() == 0 { u.vast.dress(c.g.r, []) }
     if u.vast.fresh { u.vast.fresh = false; Gl.horizon_put(room.to_i32(), u.vast.tones) }
-    let dt = core.clampf(clock - u.vast.clock, 0.0, 0.1)
-    u.vast.clock = clock
-    u.vast.frame += 1
-    u.sink(dt)
-    let made = std.mem.take(mut d.tracts)
-    for m in move made { u.vast.keep(m.cx, m.cz, m.step, m.tract) }
+    let clock = u.vast.clock
+    u.sink(u.vast.dt)
+    // What has come goes to whichever side sent for it, or to both.
+    let come = std.mem.take(mut d.tracts)
+    for m in move come {
+        let k = key_of(m.cx, m.cz, m.step)
+        if u.far.vast.asked.contains(k) && !u.far.abroad && !u.far.held { u.far.vast.mail.push(m.clone()) }
+        if u.vast.asked.contains(k) { u.vast.mail.push(move m) }
+    }
+    let mine = std.mem.take(mut u.vast.mail)
+    for m in move mine { u.vast.keep(m.cx, m.cz, m.step, m.tract) }
     let wants: Vec<u64> = []
     u.vast.laid.clear()
+    u.vast.gaps = false
     u.vast.den = den
     u.vast.roof = false
     u.vast.walk(eye, far, mut wants)
     if den { u.vast.roof = true; u.vast.walk(eye, far, mut wants) }
     u.vast.wanting = wants.len() > 0
+    u.vast.span = most_far / 16
     // The coarsest first: they are all it takes to have land everywhere.
     wants.sort_by({ a, b => if (a >> 56) & 7 > (b >> 56) & 7 { .Less } else if (a >> 56) & 7 < (b >> 56) & 7 { .Greater } else { .Equal } })
-    let most = if d.hands > 0 { d.hands * 8 } else { alone.to_u64() }
     for k in wants {
         if u.vast.asked.len() >= most { break }
         if u.vast.asked.contains(k) { continue }
         // A town takes a moment to list, so nothing else is listed in the same frame.
-        if u.send_tract(c, mut d, w, s, k) > 20000 { break }
+        if u.send_tract(c, mut d, w, s, k, here) > 20000 { break }
     }
     // Where something was built since, one is made anew now and then.
     u.vast.mending = false
@@ -172,37 +221,45 @@ pub fn Gpu.roam(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: c
         let b = u.vast.boughs[q.slot.to_u64()]
         if !b.stale || u.vast.asked.contains(b.key) { continue }
         u.vast.mending = true
-        if d.hands > 0 && (clock - u.vast.mended).abs() < 0.5 || alone == 0 || u.vast.asked.len() >= most { break }
+        if d.hands > 0 && (clock - u.vast.mended).abs() < 0.5 || most == 0 || u.vast.asked.len() >= most { break }
         u.vast.mended = clock
         u.vast.boughs[q.slot.to_u64()].stale = false
-        let _ = u.send_tract(c, mut d, w, s, b.key)
+        let _ = u.send_tract(c, mut d, w, s, b.key, here)
         if d.hands > 0 { break }
     }
 }
 
 /// Has one tract made. Says how many changes had to be listed for it.
-fn Gpu.send_tract(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: core.Server, k: u64) -> u64 needs { Gl } {
+fn Gpu.send_tract(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: core.Server, k: u64, here: bool) -> u64 needs { Gl } {
     let level = (k >> 56 & 7).to_i32()
     let step = core.TRACT_FINE << level
     let how = step + (if k >> 60 & 1 == 1 { core.IN_DEN } else { 0 }) + (if k >> 59 & 1 == 1 { core.IS_ROOF } else { 0 })
     let x = (((k >> 28) & 0xfffffff).to_i32() - 0x800000) * step * core.TRACT
     let z = ((k & 0xfffffff).to_i32() - 0x800000) * step * core.TRACT
     u.vast.asked.insert(k, 1)
-    if d.hands > 0 { return d.send_tract(w, c, s, x, z, how, level > 1) }
+    if d.hands > 0 { return d.send_tract(w, c, s, x, z, how, here && level > 1) }
     let m = core.do_chore(c.tract_chore(s, x, z, how), c.g.r, mut u.scratch)
     u.vast.keep(x, z, how, m.tract)
     0
 }
 
+/// Whether there may still be holes in it.
+fn Horizon.bare(h: Horizon) -> bool { h.on && h.gaps }
+
 /// Whether all that is wanted is here.
 pub fn Horizon.full(h: Horizon) -> bool { !h.on || !h.wanting && !h.mending }
 
-/// Finds room for a tract that has come and sends it to the GPU.
-fn Horizon.keep(mut h: Horizon, x: i32, z: i32, step: i32, t: Vec<u32>) needs { Gl } {
+/// The key of a tract that has been made, from where it begins and how.
+fn key_of(x: i32, z: i32, step: i32) -> u64 {
     let level: i32 = 0
     while (core.TRACT_FINE << level) < (step & 255) { level += 1 }
     // Corners are multiples of the width, so shifting is dividing, below zero too.
-    let key = bough_key(level | (step >> 4 & 16) | (step >> 6 & 8), x >> (8 + level), z >> (8 + level))
+    bough_key(level | (step >> 4 & 16) | (step >> 6 & 8), x >> (8 + level), z >> (8 + level))
+}
+
+/// Finds room for a tract that has come and sends it to the GPU.
+fn Horizon.keep(mut h: Horizon, x: i32, z: i32, step: i32, t: Vec<u32>) needs { Gl } {
+    let key = key_of(x, z, step)
     let again = h.asked.remove(key) == .Some(2)
     if t.len() == 0 { return }
     if h.home.lookup(key) is .Some(n) { h.boughs[(n - 1).to_u64()].stale = again; Gl.horizon_put((n - 1).to_i32(), t); return }
@@ -235,6 +292,9 @@ fn Horizon.has(mut h: Horizon, key: u64) -> bool {
     (dx * dx + dz * dz).sqrt()
 }
 
+/// The same on both sides of a gate, unless what lies beyond is another world.
+pub fn Gpu.stir(mut u: Gpu, squares: Vec<u64>) { u.vast.stir(squares); if !u.far.abroad && !u.far.held && u.far.vast.boughs.len() > 0 { u.far.vast.stir(squares) } }
+
 /// Notes where something was built or dug, by squares of 16 x 16 chunks. See `World.stirred`.
 pub fn Horizon.stir(mut h: Horizon, squares: Vec<u64>) {
     for q in squares {
@@ -256,7 +316,7 @@ fn Horizon.walk(mut h: Horizon, eye: core.V3, far: i32, mut wants: Vec<u64>) {
     let ez = eye.z.floor().to_i32()
     for z in ((ez - far) >> (8 + level))..=((ez + far) >> (8 + level)) { for x in ((ex - far) >> (8 + level))..=((ex + far) >> (8 + level)) {
         if off(eye.x, eye.z, (x * wide).to_f32(), (z * wide).to_f32(), wide.to_f32()) > far.to_f32() { continue }
-        if h.has(h.key(level, x, z)) { h.visit(level, x, z, eye, far, mut wants, true) } else { wants.push(h.key(level, x, z)) }
+        if h.has(h.key(level, x, z)) { h.visit(level, x, z, eye, far, mut wants, true) } else { wants.push(h.key(level, x, z)); h.gaps = true }
     } }
 }
 
@@ -320,11 +380,12 @@ fn Gpu.horizon(mut u: Gpu, eye: core.V3, cam: [f32; 16]) needs { Gl } {
     u.vast.flat.clear()
     u.vast.laid.sort_by_key({ q => q.d.to_i32() })
     let base = core.v3(u.vast.from.x - eye.x, 0.0, u.vast.from.z - eye.z)
+    let seen = if u.far.on { narrowed(cam, u.far.crop) } else { cam }
     for q in u.vast.laid {
         let wide = q.step * core.TRACT
         let x = q.x + base.x
         let z = q.z + base.z
-        if !boxed(cam, x, -eye.y - 30.0, z, x + wide.to_f32(), 150.0 - eye.y, z + wide.to_f32()) { continue }
+        if !boxed(seen, x, -eye.y - 30.0, z, x + wide.to_f32(), 150.0 - eye.y, z + wide.to_f32()) { continue }
         if u.vast.hidden(u.land, (q.x + u.vast.from.x).round().to_i32(), (q.z + u.vast.from.z).round().to_i32(), wide) { continue }
         for v in [x, z, q.step.to_f32(), (if q.roof { -1.0 - q.slot.to_f32() } else { 1.0 + q.slot.to_f32() }), q.reach, q.ease, base.x, base.z] { u.vast.flat.push(v) }
         u.vast.drawn += 1
@@ -333,7 +394,22 @@ fn Gpu.horizon(mut u: Gpu, eye: core.V3, cam: [f32; 16]) needs { Gl } {
     Gl.use_program(u.lab.vast)
     Gl.mat("vp", cam)
     Gl.vec("mid", u.land.px.to_f32(), u.land.pz.to_f32(), u.vast.boughs.len().to_f32(), 0.0)
+    u.trim_view(eye)
     Gl.horizon_draw(u.vast.flat)
+}
+
+/// The same view with only this part of the picture in it, each from 0 to 1.
+fn narrowed(m: [f32; 16], part: [f32; 4]) -> [f32; 16] {
+    let x0 = part[0]
+    let y0 = part[1]
+    let x1 = part[2]
+    let y1 = part[3]
+    let o = m
+    for i in 0..4u64 {
+        o[i * 4] = (m[i * 4] - (x0 + x1 - 1.0) * m[i * 4 + 3]) / (x1 - x0)
+        o[i * 4 + 1] = (m[i * 4 + 1] - (y0 + y1 - 1.0) * m[i * 4 + 3]) / (y1 - y0)
+    }
+    o
 }
 
 /// Whether any of a box, measured from the eye, may be in view.
@@ -354,7 +430,7 @@ const VAST_VS: str = """
     #define SEA_AT (den.w > 0.5 ? den_sea.w + 0.875 : SEA_TOP)
     layout(location=0) in vec4 a; layout(location=1) in vec4 b;
     // a: the corner from the eye (x, z), blocks to a cell, place. b: where the coarser shape takes over, how much of it at least, from the eye to the player.
-    uniform mat4 vp; uniform vec4 mid; uniform highp usampler2DArray tracts; uniform sampler2D covered;
+    uniform mat4 vp; uniform vec4 mid; uniform vec4 cut; CUT_OUT uniform highp usampler2DArray tracts; uniform sampler2D covered;
     out vec3 from; out float ground; out vec2 rise; out vec3 top_c; out vec3 side_c; out vec4 sea_c; out vec2 glows;
     uvec4 tone(uint id) { int i = min(int(id), 4224); return texelFetch(tracts, ivec3(ivec2(i % 65, i / 65) + ivec2(int(mid.z) & 1, (int(mid.z) >> 1) & 1) * 65, int(mid.z) >> 2), 0); }
     vec3 rgb(uint c) { vec3 v = vec3(float((c >> 16) & 255u), float((c >> 8) & 255u), float(c & 255u)) / 255.0; return v * v; }
@@ -376,7 +452,7 @@ const VAST_VS: str = """
         // Where nothing sharp has arrived yet, coarse land is still never a wall before one's face.
         float room = 2.5 - max(length(p) - 14.0, 0.0) * 0.7; y = roof ? max(y, eye.y + room) : min(y, eye.y - room);
         if (hem) y -= way * (6.0 + a.z * 1.5);
-        from = vec3(p.x, y - eye.y, p.y); gl_Position = vp * vec4(from, 1.0);
+        from = vec3(p.x, y - eye.y, p.y); gl_Position = vp * vec4(from, 1.0); CUT_AT(dot(cut.xyz, from) + cut.w);
         rise = (vec2(float(q.z >> 24), float(q.w >> 24)) - 128.0) / 16.0 * way;
         uvec4 t = tone(q.y & 65535u), s = tone(q.y >> 16), l = tone(q.z & 65535u), k = tone(q.w & 65535u); float leaf = float((q.z >> 16) & 255u) / 255.0;
         top_c = mix(rgb(t.x), rgb(l.x), leaf); side_c = mix(rgb(s.y), rgb(l.y), leaf); sea_c = vec4(rgb(k.x), float((k.x >> 24) & 1u)); glows = vec2(float(t.y >> 24) / 15.0, roof ? -1.0 : leaf);
@@ -452,5 +528,32 @@ test "there is room for every tract a view needs, wherever the eye is" {
             for q in h.laid { let w = (q.step * core.TRACT).to_f32(); if px >= q.x && pz >= q.z && px < q.x + w && pz < q.z + w { over += 1 } }
             assert over == 1
         } }
+    } } }
+}
+
+test "a view narrowed to an opening keeps what is in it and leaves out what is beside it" {
+    let m = mul(perspective(1.2, 1.6, 0.1, 9000.0), view(core.V3 {}, core.v3(0.0, 0.0, -1.0), core.v3(0.0, 1.0, 0.0)))
+    let part: [f32; 4] = [0.6, 0.4, 0.7, 0.6]
+    let q = narrowed(m, part)
+    // A small box far ahead, moved from left to right: it is in the narrow view just when its place in the picture is.
+    let seen: u32 = 0
+    for i in -40..=40i32 {
+        let x = i.to_f32() * 20.0
+        let at = (m[0] * x + m[8] * -800.0) / (m[3] * x + m[11] * -800.0) * 0.5 + 0.5
+        let inside = boxed(q, x - 1.0, -1.0, -801.0, x + 1.0, 1.0, -799.0)
+        if inside { seen += 1 }
+        assert boxed(m, x - 1.0, -1.0, -801.0, x + 1.0, 1.0, -799.0) == (at > -0.002 && at < 1.002)
+        assert inside == (at > 0.598 && at < 0.702)
+    }
+    assert seen > 2 && seen < 12
+}
+
+test "a tract that has come goes by the same key it was sent for under" {
+    let h = Horizon.new()
+    for (den, roof) in [(false, false), (true, false), (true, true)] { for l in 0..LEVELS { for x in -3..3i32 {
+        h.den = den
+        h.roof = roof
+        let step = core.TRACT_FINE << l
+        assert key_of(x * step * core.TRACT, -2 * step * core.TRACT, step + (if den { core.IN_DEN } else { 0 }) + (if roof { core.IS_ROOF } else { 0 })) == h.key(l, x, -2)
     } } }
 }
