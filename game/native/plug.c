@@ -75,7 +75,7 @@ static void guard(void) {
 static void leave(struct Plug *p, int32_t r) { inside = 0; p->result = r; if (!sigsetjmp(p->self, 0)) siglongjmp(p->host, 1); }
 static void body(void) { struct Plug *p = cur; for (;;) { int32_t v = p->event(p->ev, p->ev_n); leave(p, v == 7 ? DONE : TRAPPED); } }
 // Begins `body` on the plugin's own stack, and never comes back here.
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__ANDROID__) // neither has makecontext
 static void set_off(struct Plug *p) { __asm__ volatile("mov sp, %0\n mov x29, xzr\n mov x30, xzr\n br %1" : : "r"(p->stack + STACK), "r"(body)); __builtin_unreachable(); }
 #else
 static void set_off(struct Plug *p) { static _Thread_local ucontext_t at; getcontext(&at); at.uc_stack.ss_sp = p->stack; at.uc_stack.ss_size = STACK; at.uc_link = NULL; makecontext(&at, body, 0); setcontext(&at); }

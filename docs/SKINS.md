@@ -73,7 +73,7 @@ At most 24: horns, hats, ears, tails, packs, capes, pauldrons. They make the sil
 
 ## Making it good
 
-Decide the silhouette first, then three or four colors with one bright accent. Give the face readable eyes: two pixels each, a light one beside a dark or colored one, about rows 5 to 7. Paint clothes on the second layer. Break up large flat areas with a trim, a stitch or some noise, then `shade`. Glow sparingly: on arms and hands, which the player always sees, only small accents such as nails or cracks stay bright, so give hands two shades of their own. Keep noise off faces. It should be an original character.
+Decide the silhouette first, then three or four colors with one bright accent. Give the face readable eyes: two pixels each, a light one beside a dark or colored one, about rows 5 to 7. Paint clothes on the second layer. Break up large flat areas with a trim, a stitch or some noise, then `shade`. Glow sparingly. Keep noise off faces. It should be an original character.
 
 ## A complete example
 

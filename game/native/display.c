@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <SDL3/SDL.h>
+#include "gl.h"
 static SDL_Window *mine(void) { return SDL_GL_GetCurrentWindow(); }
 static void add(char *b, size_t n, size_t *at, const char *f, ...) {
   va_list a; va_start(a, f); int k = SDL_vsnprintf(b + *at, n - *at, f, a); va_end(a);
@@ -32,6 +33,7 @@ int32_t hd_screens(uint8_t *o, size_t n) {
 // 1 when it took. A desktop may refuse or bend any of this, so hd_now has the last word.
 int32_t hd_show(int32_t how, int32_t screen, int32_t w, int32_t h, int32_t hz100) {
   SDL_Window *win = mine(); if (!win) return 0;
+  if (PHONE) return 1; // it has the whole screen and no other choice
   // A window nobody is to see, as in a test, only changes size: filling a screen would show it.
   if (SDL_GetWindowFlags(win) & SDL_WINDOW_HIDDEN) { if (!how && w > 0 && h > 0) SDL_SetWindowSize(win, w, h); return 1; }
   int k = 0; SDL_DisplayID *all = SDL_GetDisplays(&k); SDL_DisplayID to = all && k ? all[screen >= 0 && screen < k ? screen : 0] : 0; SDL_free(all);

@@ -35,6 +35,7 @@ An original voxel sandbox written in [Blood](https://github.com/anomalyco/blood)
 | `core/caves.blood` | Everything hollow under the ground: worms, caverns, lakes, mouths, the deep stone and what glows. One call from `gen.blood`. A worm is walked again in every chunk it may reach, so nothing is cut at a border; use square roots there and not sines, which differ between machines. |
 | `core/ores.blood`, `ore_blocks.blood`, `ore_tools.blood` | What lies in the ground and where (`LODES`), metals and what they make, the lode fork and `defvein`. Numbers in docs/ORES.md. |
 | `game/` | Window, renderer, HUD, sound, packs, plugin host, network, save files. C lives in `native/`: `host.c` for the window, `net.c` for sockets, `plug.c` for plugins. docs/NETWORK.md covers hosting and joining. |
+| `phone/` | The game as an Android and iOS app; its scripts are in `tools/phone/`. Drawing on phones is OpenGL ES 3.0: C files include `gl.h` for OpenGL, and shaders say floats as `1.0`, never `1`, so both accept them. docs/PHONES.md. |
 | `game/art*.blood` | Block textures, painted by a shader into two arrays (color, relief). To add a kind: `core/paints.blood`, a function in `art_shader*.blood` guarded by its number, and `drift` in `art.blood`. |
 | `game/ore_shader.blood` | Ore, with a fleck shape for each (`FLECK_*`). |
 | `game/stock.blood`, `core/pictures.blood` | A block picture has a number, not a layer: `Mesh.pics` lists those a mesh wears, `Stock` counts them, and each gets a layer when first worn. A shader finds it with `texelFetch(book, ivec2(n & 255, n >> 8), 0).r & 65535u`. To draw a block picture yourself, push its number to `stock.wants` before the frame (`Ui.face` does so for you). In the interface, item icons begin at 100,000, pictures from packs at 200,000 and 300,000, and photographs (`wall.blood`) at 400,000. A play can ask whether a part of the window shows anything: `g.lively(name, x0, y0, x1, y1)`. Pack a vertex with `pic_lo`/`pic_hi`. |
@@ -44,8 +45,6 @@ An original voxel sandbox written in [Blood](https://github.com/anomalyco/blood)
 | `sdk/` | What plugins import. |
 | `tests/play/` | Scripts for the scripted player (docs/PLAYTEST.md). |
 | `cli/` | `bcraft`: commands, scripts, schematics, plugin templates, MCP server. See docs/TOOLS.md. |
-| `core/mates.blood`, `crew_*.blood`, `bestow.blood` | Companions: orders, bodies, paced building, duties, jobs with undo and a log (docs/COMPANIONS.md). A mate is a `Seat` with `helper` set. |
-| `agents/`, `game/minds.blood`, `steward.blood` | Who thinks for them. Only `agents/` knows what a Claude or a chat API is; the rest sees one stream of events (docs/AGENTS.md). |
 | `plugins/` | Live plugins, a `.blood` file or a folder each. `game/plugins.blood` builds them, `plug_talk.blood` runs them. |
 
 There is always a server. Alone, it runs in your process with no network door. Rules live on the server; the client only guesses at movement, digging, placing and the satchel (`replica = true`, `hunch.blood`) and draws. Change `Game.dig` or `Game.would_place` and both sides follow. State a player must see has to be sent: see *Adding to the wire* below. State a world must keep goes in a named part (`parts.blood`, below); state each player must keep goes in one too, through `player_parts` and `Player.read_part` in `save.blood`. Neither needs a new save version.
@@ -128,8 +127,7 @@ Gates and realm edges: a membrane 16320 blocks from each realm's middle turns ev
 
 ## Daily use
 
-    tools/x check | test | build | live | play | crew | agents | all
-    tools/crew_test.py [here] [abroad] [own]                         /make and companions with a fake agent; nothing is spent
+    tools/x check | test | build | live | play | all
     tools/x shot out.png --creative --run "tp ~ ~30 ~;time 0.2;spawn loper ^ ^ ^" --look YAW,PITCH --size 1280,720 --wait 0.5
     tools/x bench [--radius N]    frame times, chunk and server costs, memory; compare two builds back to back
     .build/bloodcraft --netbench  32 players and 200 creatures: server step and KB/s for each
