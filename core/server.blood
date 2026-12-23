@@ -42,6 +42,8 @@ pub struct Peer {
     token: str = ""
     /// The address it comes from, empty for this machine's own player.
     pub from: str = ""
+    /// What this connection was sealed with; empty for one inside this process.
+    pub bond: Vec<u8> = []
     /// The number its hello must sign.
     nonce: Vec<u8> = []
     /// What this player was called here before keys, for the host's own saves.
@@ -85,6 +87,7 @@ pub struct Peer {
     /// Here only to look so far, and whether it said so before its hello. See peek.blood.
     look: Peep = Peep {}
     shy: bool = false
+    guard: Guard = Guard {}
 }
 
 /// Work for the program around the server. `id` is whose place it is done from. `finish` takes the
@@ -92,13 +95,15 @@ pub struct Peer {
 pub struct Errand { pub id: u32, pub tag: u32 = 0, pub line: str, pub to: u32 = 0, pub ask: u32 = 0 }
 
 /// Who a player is between visits.
-pub struct Saved { pub token: str, pub name: str, pub p: Player }
+pub struct Saved { pub token: str, pub name: str, pub p: Player, pub played: f32 = 0.0 }
 
 pub struct Server {
     pub g: Game
     /// Answers kept for whoever loses their line, and when the first visitor came. See kept.blood.
     told: Vec<Kept> = []
     up_since: f64 = 0.0
+    /// Who used a power over others. See ledger.blood.
+    pub ledger: Ledger = Ledger {}
     pub peers: Vec<Peer>
     /// What the world is called, in menus and on the local network.
     pub title: str = "home"
@@ -220,14 +225,7 @@ fn Server.unseat(mut s: Server, i: u64) {
     s.g.say("${gone.name} left.")
     s.g.events.push("leave ${gone.name}")
     s.roster_new = true
-    if !s.peers[i].agent { let token = s.peers[i].token.clone(); s.keep(token, gone.name, move gone.p) }
-}
-
-fn Server.keep(mut s: Server, token: str, name: str, move p: Player) {
-    s.vault.retain { v => v.token != token }
-    // Old visitors make room for new ones, or a stranger could fill the save file.
-    if s.vault.len() >= 500 { let _ = s.vault.remove(0) ?? Saved { token: "", name: "", p: Player {} } }
-    s.vault.push(Saved { token: token.clone(), name: name.clone(), p: move p })
+    if !s.peers[i].agent { let token = s.peers[i].token.clone(); let n = s.peers[i].guard.played; s.keep(token, gone.name, move gone.p, n) }
 }
 
 pub fn hex_of(b: [u8]) -> str { let v: Vec<u8> = []; for x in b { v.push_hex(x.to_u64(), 2, .Lower) }; std.text.from_utf8_lossy(v) }
@@ -246,7 +244,9 @@ fn Server.add_seat(mut s: Server, i: u64, name: str, move p: Player) {
     let n = clean_name(name)
     let base = n.clone()
     let k: u32 = 2
-    while s.g.seats.any({ q => q.name == n }) { n = "$base$k"; k += 1 }
+    let remote = s.peers[i].link >= 0
+    let token = s.peers[i].token.clone()
+    while s.name_taken(n, token, remote) { n = "$base$k"; k += 1 }
     s.g.seats.push(Seat { id: s.peers[i].id, name: n.clone(), p: move p })
     s.peers[i].joined = true
     s.roster_new = true
@@ -318,9 +318,9 @@ fn Server.take_seat(mut s: Server, i: u64, token: str, name: str) -> bool {
     if s.peers[i].link >= 0 && s.crowd() >= s.most { s.bye(i, .Full, ""); return false }
     s.peers[i].token = token.clone()
     // Whoever's machine a world runs on owns it, and still does when it moves to a server.
-    if s.peers[i].link < 0 && s.role_of(token) != .Owner { s.set_role(token, clean_name(name), .Owner) }
+    if s.peers[i].link < 0 && s.role_of(token) != .Owner { s.take_over(token, clean_name(name)) }
     let at = s.vault.find_index { v => v.token == token }
-    let p: Player = if at is .Some(k) { (s.vault.remove(k) ?? Saved { token: "", name: "", p: Player {} }).p } else { s.newcomer() }
+    let p: Player = if at is .Some(k) { let v = s.vault.remove(k) ?? Saved { token: "", name: "", p: Player {} }; s.peers[i].guard.played = v.played; v.p } else { s.newcomer() }
     s.settle_veil(mut p)
     s.add_seat(i, name, move p)
     true
@@ -359,11 +359,14 @@ fn put_huds(mut b: Vec<u8>, h: Vec<Hud>) {
 /// Reads everything a client has sent.
 pub fn Server.receive(mut s: Server, i: u64) {
     let b = std.mem.take(mut s.peers[i].inb)
-    // The start of a frame that never ends is not a sign of life.
-    if b.len() > s.peers[i].begun { s.peers[i].quiet = 0.0 }
+    // The start of a frame that never ends is not a sign of life, and before hello or a look in nothing is: a byte now and then can't
+    // hold a place open.
+    if b.len() > s.peers[i].begun && (s.peers[i].joined || s.is_looking(i)) { s.peers[i].quiet = 0.0 }
     s.peers[i].begun = 0
     let at: u64 = 0
-    while !s.peers[i].gone {
+    let spent: f32 = 0.0
+    let away = s.peers[i].link >= 0
+    while !s.peers[i].gone && !(away && (spent >= EFFORT || s.peers[i].out.len() > BACKLOG)) {
         // Only a skin is ever this long, and only from someone who is in.
         match next_frame(b, at, if s.peers[i].joined { SKIN_PACK_MOST.to_u32() + 64 } else { 8192 }) {
             .Wait => break
@@ -371,6 +374,7 @@ pub fn Server.receive(mut s: Server, i: u64) {
             .Rest(to) => at = to
             .Got(from, to) => {
                 let r = std.bytes.Reader.new(b.view_of()[from + 1..to])
+                spent += effort_of(b[from])
                 if s.take_frame(i, b[from], mut r) is .None { s.drop_peer(i, "Bad data.") }
                 at = to
             }
@@ -473,8 +477,18 @@ pub fn Server.command(mut s: Server, id: u32, raw: str) -> str { s.run_line(s.sp
 
 /// Runs a line with one speaker's rights from another's place in the world.
 fn Server.run_line(mut s: Server, by: Speaker, id: u32, raw: str) -> str {
+    let whole = tidy(raw).trim().clone()
+    let line = (whole.strip_prefix("/") ?? whole).clone()
+    let out = s.carry_out(by, id, raw)
+    let a = words(line)
+    if a.len() > 0 { s.enter(by, a, line, power_of(a), out) }
+    out
+}
+
+fn Server.carry_out(mut s: Server, by: Speaker, id: u32, raw: str) -> str {
     // People used to other games start commands with a slash.
-    let line = raw.trim().strip_prefix("/") ?? raw.trim()
+    let whole = tidy(raw).trim().clone()
+    let line = (whole.strip_prefix("/") ?? whole).clone()
     if line.len() == 0 { return "ok" }
     if line.len() > 8000 && !line.starts_with("plugin file ") { return "error: that line is too long" }
     let a = words(line)
@@ -567,6 +581,7 @@ pub fn Server.step(mut s: Server) {
     at.append_copy(s.g.warm_points())
     s.load_ground(at)
     s.g.tick_world(STEP)
+    s.tick_guard()
     s.beat += 1
     // Twice a second for each, but not for all of them in the same step.
     { for i in 0..s.peers.len() { if (s.beat.to_u64() + i) % 30 == 0 && s.peers[i].joined && !s.peers[i].agent { s.g.sit(s.seat(s.peers[i].id)); s.g.tend_journal() } }; s.g.sit(-1) }
@@ -576,6 +591,7 @@ pub fn Server.step(mut s: Server) {
     s.tend_looks()
     s.push_answers()
     s.age_claim(STEP)
+    s.ledger.age(STEP)
     if s.beat % 60 == 0 { s.put_pings() }
     if s.beat % 60 == 0 { s.g.clear_signs() }
     s.wake_crew()

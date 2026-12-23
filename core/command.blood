@@ -145,7 +145,7 @@ pub const HELP: str = """
     kick NAME [WHY] | ban NAME [WHY] | unban NAME | bans
     invite NAME|only|everyone | uninvite NAME | invites
     role [NAME [guest|operator|admin|owner]] | roles | op NAME | deop NAME     what people may do; only below your own
-    host [on [PORT] | off] | port N | password WORD|off | address      the owner only
+    host [on [PORT] | off | key] | port N | password WORD|off | address      the owner only
     claim CODE                           own a server's world, with the code its console printed
     pose RADIUS POSE|off [YAW]           hold creatures nearby still in a pose, or let them go
     query player|players|world|region|creatures|machines|registry|spot|commands     answers in JSON
@@ -201,7 +201,9 @@ fn Game.coord(g: Game, s: str, axis: u32) -> Option<f32> {
 
 fn Game.point(g: Game, a: Vec<str>, i: u64) -> Option<V3> {
     if a.len() < i + 3 { return .None }
-    .Some(v3(g.coord(a[i], 0)?, g.coord(a[i + 1], 1)?, g.coord(a[i + 2], 2)?))
+    let p = v3(g.coord(a[i], 0)?, g.coord(a[i + 1], 1)?, g.coord(a[i + 2], 2)?)
+    // `~8000000` over and over would walk off the end of the numbers.
+    if p.x.abs() > WORLD_FARTHEST || p.y.abs() > WORLD_FARTHEST || p.z.abs() > WORLD_FARTHEST { .None } else { .Some(p) }
 }
 
 @inline fn fi(x: f32) -> i32 { x.floor().to_i32() }
@@ -484,13 +486,17 @@ fn Game.exec_build(mut g: Game, c: str, a: Vec<str>) -> str {
         return "ok $n"
     }
     let (x0, x1) = order(x, fi(q.x))
-    let (y0, y1) = order(y, fi(q.y))
+    let (yl, yh) = order(y, fi(q.y))
+    // Only what is inside the world counts, or three long sides overflow.
+    let y0 = if yl < 0 { 0 } else { yl }
+    let y1 = if yh >= CH { CH - 1 } else { yh }
+    if y0 > y1 { return "ok 0" }
     let (z0, z1) = order(z, fi(q.z))
     let volume = (x1 - x0 + 1).to_i64() * (y1 - y0 + 1).to_i64() * (z1 - z0 + 1).to_i64()
     if volume > 400000 { return "error: that is $volume blocks; the limit is 400000" }
     for py in y0..=y1 { for pz in z0..=z1 { for px in x0..=x1 {
-        if g.w.tracing && py == y0 && (px == x0 || px & 15 == 0) { let _ = g.w.fetch(g.r, px, pz) }
-        let shell = px == x0 || px == x1 || py == y0 || py == y1 || pz == z0 || pz == z1
+        if g.w.tracing && py == yl && (px == x0 || px & 15 == 0) { let _ = g.w.fetch(g.r, px, pz) }
+        let shell = px == x0 || px == x1 || py == yl || py == yh || pz == z0 || pz == z1
         let _ = g.w.set(px, py, pz, if c == "fill" || shell { b } else { AIR })
         n += 1
     } } }
@@ -518,6 +524,7 @@ fn Game.exec_spawn(mut g: Game, a: Vec<str>) -> str {
 }
 
 fn Game.exec_defblock(mut g: Game, a: Vec<str>) -> str {
+    if a.len() > 1 && a[1] == "air" { return "error: air stays as it is" }
     if a.len() < 2 || !valid_name(a[1]) { return "error: defblock NAME paint= base= accent= glow= hard= shape= pack=" }
     let bad = g.r.faces_fault(a)
     if bad.len() > 0 { return bad }
@@ -613,6 +620,6 @@ fn Game.exec_defrecipe(mut g: Game, a: Vec<str>) -> str {
     let made = Recipe { out: Part { item: out, n }, a: Part { item: x, n: xn }, b: Part { item: y, n: yn }, c, forge, secs: clampf(optf(a, "secs", 0.0), 0.0, 3600.0) }
     let was = g.r.recipes.find_index { q => q.out.item == out && q.a.item == x && q.b.item == y && q.c.item == c.item }
     // In place, so what a scribe is in the middle of stays the same recipe.
-    if was is .Some(i) { g.r.recipes[i] = made } else { g.r.recipes.push(made) }
+    if was is .Some(i) { g.r.recipes[i] = made } else if g.r.recipes.len() >= 4000 { return "error: too many recipes" } else { g.r.recipes.push(made) }
     "ok"
 }

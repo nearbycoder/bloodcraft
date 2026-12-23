@@ -38,7 +38,7 @@ int32_t hn_listen(B at, size_t an, uint32_t port) {
   setsockopt(f, SOL_SOCKET, SO_REUSEADDR, &y, sizeof y); if (!is4) setsockopt(f, IPPROTO_IPV6, IPV6_V6ONLY, &n, sizeof n);
   if (bind(f, is4 ? (void *)&four : (void *)&six, is4 ? sizeof four : sizeof six) || listen(f, 16)) { close(f); return -1; } return tune(f);
 }
-int32_t hn_accept(int32_t l) { int f = l < 0 ? -1 : accept(l, NULL, NULL); return f < 0 ? -1 : tune(f); }
+int32_t hn_accept(int32_t l) { int f = l < 0 ? -1 : accept4(l, NULL, NULL, SOCK_CLOEXEC); return f < 0 ? -1 : tune(f); }
 // The port a listening socket got, for a listen on port 0.
 uint32_t hn_port(int32_t f) { struct sockaddr_storage a; socklen_t n = sizeof a; if (f < 0 || getsockname(f, (void *)&a, &n)) return 0; return ntohs(a.ss_family == AF_INET ? ((struct sockaddr_in *)&a)->sin_port : ((struct sockaddr_in6 *)&a)->sin6_port); }
 

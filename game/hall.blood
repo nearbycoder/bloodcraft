@@ -16,6 +16,9 @@ pub struct Hall {
     /// The other way in, for friends anywhere.
     pub far: Far = Far {}
     pub steward: Steward = Steward {}
+    /// This server's lasting key, and the sealed end of each visitor's line. See sealed.blood.
+    key: [u8; 32] = [0u8; 32]
+    callers: Vec<Caller> = []
     pub lag: f32 = 0.0
     pub save_t: f32 = 60.0
     /// The last try at saving failed.
@@ -89,34 +92,30 @@ fn Hall.links(mut h: Hall) needs { Net } {
         let n = Net.from(f, mut h.buf)
         let from = std.text.from_utf8_lossy(h.buf.view_of()[0..n.to_u64()])
         // Strangers who never say hello may not use up every place.
-        if h.s.peers.len() >= 48 { Net.close(f) } else { let _ = h.s.open_from(f, from) }
+        if !h.s.let_in(f, from) { Net.close(f) }
     }
     for i in 0..h.s.peers.len() {
         let f = h.s.peers[i].link
-        if f < 0 || h.s.peers[i].gone { continue }
+        // Whoever asks faster than we answer waits in their own machine's buffers.
+        if f < 0 || h.s.peers[i].gone || h.s.peers[i].inb.len() > core.PENDING { continue }
+        h.meet(f)
         let n = Net.read(f, mut h.buf)
         if n < 0 { h.s.peers[i].gone = true; continue }
-        if n > 0 { h.s.peers[i].inb.append_copy([h.buf[k] for k in 0..n.to_u64()]) }
+        if n > 0 { h.unseal(i, n.to_u64()) }
     }
 }
 
 fn Hall.flush(mut h: Hall) needs { Net } {
     let spent: u64 = 0
     for i in 0..h.s.peers.len() {
-        let f = h.s.peers[i].link
-        if f < 0 { continue }
-        if h.s.peers[i].out.len() == 0 { Net.rest(f); continue }
-        let most = h.allowance(i, h.s.peers[i].out.len())
-        if most == 0 { continue }
-        let n = if most == h.s.peers[i].out.len() { Net.write(f, h.s.peers[i].out) } else { Net.write(f, core.bytes_of(h.s.peers[i].out.view_of()[0..most])) }
+        if h.s.peers[i].link < 0 { continue }
+        let n = h.post(i)
         if n < 0 { h.s.peers[i].gone = true; continue }
         if h.in_relay(i) { spent += n.to_u64() }
-        h.s.peers[i].out.drop_front(n.to_u64())
-        if h.s.peers[i].out.len() == 0 { Net.rest(f) }
     }
     h.out.relay_left = core.clampf(h.out.relay_left - spent.to_f32(), 0.0, 1.0e9)
     let over = std.mem.take(mut h.s.closed)
-    for (f, last) in over { let _ = Net.write(f, last); Net.close(f) }
+    for (f, last) in over { h.part(f, last) }
 }
 
 /// The longest a world with guests makes up for after a slow picture, in seconds. Guests shouldn't wait for the host's
@@ -148,6 +147,7 @@ pub fn Hall.run(mut h: Hall, dt: f32, paused: bool) needs { Net, Plug, std.sys.F
     Plug.lap("words")
     // Tool calls from players elsewhere, until something here can answer them.
     for q in std.mem.take(mut h.s.calls) { h.s.reply(q.id, q.ask, false, "error: this server has no tools to call") }
+    for l in std.mem.take(mut h.s.ledger.lines) { let _ = Net.log(h.save_path.replace(".blood-world", ".admin.log"), l) }
     h.flush()
     Plug.lap("flush")
     h.save_t -= dt

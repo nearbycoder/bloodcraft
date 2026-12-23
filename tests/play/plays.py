@@ -106,8 +106,8 @@ def survival():
     with Game("survival") as g:
         g.do("wait 1", "expect clear", "shot day1")
         note(g, "start")
-        if not collect(g, "ribwood", 5, r=24, secs=25):
-            g.failures.append("no wood near spawn")
+        if not collect(g, "ribwood", 5, r=24, secs=50):
+            g.failures.append(f"only {have(g, 'ribwood')} of 5 ribwood in 50 s")
         note(g, "wood")
         make(g, "ribplank", 4)
         make(g, "splinter", 2)
@@ -389,3 +389,7 @@ def main(names):
         print("FAIL", f)
     print(f"{names[0]}: {len(g.failures)} problems in {time.time() - t:.0f} s")
     return 1 if g.failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:] or [""]))

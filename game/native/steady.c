@@ -23,32 +23,32 @@ static int thread(void *(*f)(void *)) {
 }
 
 // ---- lines ----
-// An empty frame means "still here". It may only go between two whole frames, so a line takes part once the main loop
-// says that everything it had was sent (hn_rest), and stops as soon as it sends again. Nobody is vouched for longer than
-// PATIENCE: a program that hangs for good should be missed.
+// Two bytes of 255 mean "still here" (core/veil.blood). They may only go between two whole sealed records, so a line takes
+// part once the main loop says that everything it had was sent (hn_rest), and stops as soon as it sends again. Nobody is
+// vouched for longer than PATIENCE: a program that hangs for good should be missed.
 enum { LINES = 1024, HUSHED = 1000, PATIENCE = 30000 };
 static struct { int on, owe; int64_t at; } line[LINES];
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER; static int keeper; static int64_t seen;
-static const uint8_t zero[4];
+static const uint8_t beat[2] = {255, 255};
 static void *keep_lines(void *x) {
   (void)x;
   for (;;) {
     struct timespec t = {0, 250000000}; nanosleep(&t, NULL); int64_t n = now_ms(); pthread_mutex_lock(&gate);
     if (n - seen < PATIENCE) for (int f = 0; f < LINES; f++) {
       if (!line[f].on || n - line[f].at < HUSHED) continue;
-      ssize_t r = send(f, zero, 4, MSG_NOSIGNAL | MSG_DONTWAIT); line[f].at = n;
-      if (r > 0) line[f].owe = 4 - (int)r; else if (r < 0 && errno != EAGAIN && errno != EINTR) line[f].on = 0;
+      ssize_t r = send(f, beat, 2, MSG_NOSIGNAL | MSG_DONTWAIT); line[f].at = n;
+      if (r > 0) line[f].owe = 2 - (int)r; else if (r < 0 && errno != EAGAIN && errno != EINTR) line[f].on = 0;
       if (line[f].owe) line[f].on = 0;
     }
     pthread_mutex_unlock(&gate);
   }
   return NULL;
 }
-// Around every write of the main loop. False while the end of an empty frame still has to go first.
+// Around every write of the main loop. False while the end of a beat still has to go first.
 int line_take(int f) {
   if (f < 0 || f >= LINES) return 1;
   pthread_mutex_lock(&gate); line[f].on = 0; line[f].at = now_ms();
-  if (line[f].owe) { ssize_t r = send(f, zero, line[f].owe, MSG_NOSIGNAL | MSG_DONTWAIT); if (r > 0) line[f].owe -= (int)r; }
+  if (line[f].owe) { ssize_t r = send(f, beat + 2 - line[f].owe, line[f].owe, MSG_NOSIGNAL | MSG_DONTWAIT); if (r > 0) line[f].owe -= (int)r; }
   int ok = !line[f].owe; pthread_mutex_unlock(&gate); return ok;
 }
 void line_gone(int f) { if (f < 0 || f >= LINES) return; pthread_mutex_lock(&gate); line[f].on = line[f].owe = 0; line[f].at = 0; pthread_mutex_unlock(&gate); }

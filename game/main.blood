@@ -55,6 +55,7 @@ struct Opts {
     pan: str = ""
     /// Which day a picture is taken on: the moon turns over 8, and every fifth from 4 has a red hour.
     day: u32 = 0
+    trust: bool = false
     name: str = ""
     /// The address to host on; empty for every one this machine has.
     bind: str = ""
@@ -90,6 +91,8 @@ struct Opts {
     ogg: str = ""
     /// With --hidden: writes everything the player would have heard to this file.
     tape: str = ""
+    /// Where to write every block picture. See sheets.blood.
+    sheets: str = ""
 }
 
 fn pair(s: str) -> (f32, f32) {
@@ -138,6 +141,7 @@ fn read_opts(a: Vec<str>) -> Opts {
         else if k == "--play" { o.play = v }
         else if k == "--ogg" { o.ogg = v }
         else if k == "--tape" { o.tape = v }
+        else if k == "--sheets" { o.sheets = v }
         else if k == "--size" { o.sized = true; let (w, h) = pair(v); o.w = core.clampf(w, 320.0, 7680.0).to_i32(); o.h = core.clampf(h, 200.0, 4320.0).to_i32() }
         else if k == "--strip" { o.strip = v }
         else if k == "--then" { o.then = v }
@@ -146,7 +150,7 @@ fn read_opts(a: Vec<str>) -> Opts {
         else if k == "--bare" { o.bare = true; used = 1 }
         else if k == "--light" { o.light = true; used = 1 }
         else if k == "--kit" { o.kit = (std.num.parse_i64(v) ?? 1).to_u32() }
-        else { used = 1; if k == "--menu" { o.menu = true } else if k == "--solo" { o.solo = true } else if k == "--server" { o.server = true } else if k == "--creative" { o.creative = true } else if k == "--fresh" { o.fresh = true } else if k == "--satchel" { o.satchel = true } else if k == "--journal" { o.journal = true } else if k == "--title" { o.title = true } else if k == "--nettest" { o.nettest = true } else if k == "--pieces" { o.pieces = true } else if k == "--herd" { o.herd = true } else if k == "--blind" { o.blind = true } else if k == "--brief" { o.brief = true } else if k == "--bench" { o.bench = true; o.solo = true; o.fresh = true; o.creative = true; o.hidden = 600.0 } }
+        else { used = 1; if k == "--menu" { o.menu = true } else if k == "--solo" { o.solo = true } else if k == "--trust" { o.trust = true } else if k == "--server" { o.server = true } else if k == "--creative" { o.creative = true } else if k == "--fresh" { o.fresh = true } else if k == "--satchel" { o.satchel = true } else if k == "--journal" { o.journal = true } else if k == "--title" { o.title = true } else if k == "--nettest" { o.nettest = true } else if k == "--pieces" { o.pieces = true } else if k == "--herd" { o.herd = true } else if k == "--blind" { o.blind = true } else if k == "--brief" { o.brief = true } else if k == "--bench" { o.bench = true; o.solo = true; o.fresh = true; o.creative = true; o.hidden = 600.0 } }
         i += used
     }
     // Nothing asked for: start at the menu, over a world of its own.
@@ -221,16 +225,15 @@ fn Shell.perform(mut sh: Shell, mut g: core.Game, line: str) -> Option<str> need
 }
 
 /// A private random number that tells servers you are the same player as last time.
-fn my_token(root: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } {
-    let old: Vec<u8> = (try std.sys.Fs.read("$root/player.id")).ok() ?? []
-    if old.len() == 16 { return old }
-    let b: Vec<u8> = (try std.sys.Random.bytes(16)).ok() ?? Vec.zeroed_u8(16)
-    let _ = try { std.sys.Fs.write("$root/player.id", b)?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+fn my_token(root: str) -> Vec<u8> needs { Net } {
+    let b: Vec<u8> = Vec.zeroed_u8(16)
+    // A player whose key can't be kept is a new one each time, never one anybody could guess.
+    if Net.secret("$root/player.id", mut b) == 0 { let _ = Net.random(mut b) }
     b
 }
 
 /// Answers the CLI and MCP tools.
-fn tools(mut hall: Hall, mut sh: Shell, mut c: core.Client, mut req: Vec<u8>, mut robot: Robot) needs { Net, Ctl, Gl, Plug, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
+fn tools(mut hall: Hall, mut sh: Shell, mut c: core.Client, mut req: Vec<u8>, mut robot: Robot) needs { agents.Procs, Net, Ctl, Gl, Plug, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
     if hall.s.g.watched { hall.s.g.watched = Ctl.tell(hall.s.g.gossip()) > 0 }
     hall.tell_savers()
     for _k in 0..8u32 {
@@ -265,7 +268,7 @@ fn tools(mut hall: Hall, mut sh: Shell, mut c: core.Client, mut req: Vec<u8>, mu
 }
 
 /// Carries out queued errands and sends each answer where it belongs. Returns the last one.
-fn settle(mut hall: Hall, mut sh: Shell, mut c: core.Client) -> str needs { Net, Gl, Plug, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
+fn settle(mut hall: Hall, mut sh: Shell, mut c: core.Client) -> str needs { agents.Procs, Net, Gl, Plug, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let said = "ok"
     let todo = std.mem.take(mut hall.s.errands)
     for e in todo {
@@ -283,6 +286,8 @@ fn staffed() -> u8 needs { agents.Procs, Mapper, Album, Pics, Wall, std.sys.Fs, 
     if asks_help(std.os.args()) { return if (try std.sys.Stdio.write_out(USAGE)).is_ok() { 0 } else { 1 } }
     let o = read_opts(std.os.args())
     if o.netbench { netbench(); return 0 }
+    // Other users can read a command line, so a password may come this way instead.
+    if o.password.len() == 0 { o.password = (try std.os.env("BLOODCRAFT_PASSWORD")).ok() ?? "" }
     if o.pieces { bench_pieces(o.seed); return 0 }
     if o.ogg.len() > 0 { return unpack_ogg(o.ogg, o.wav) }
     if o.herd { bench_herd(o.seed); return 0 }
@@ -321,6 +326,10 @@ fn staffed() -> u8 needs { agents.Procs, Mapper, Album, Pics, Wall, std.sys.Fs, 
     code
 }
 
+/// The player at this computer. The only way to make one here: without its folder, a player keeps no
+/// list of the servers they have met, and a false one goes unnoticed.
+fn who_am_i(root: str, secret: Vec<u8>, name: str) -> Me { Me { secret: secret.clone(), name: name.clone(), root: root.clone() } }
+
 fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 needs { agents.Procs, Mapper, Album, Pics, Wall, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Random, std.sys.Clock, Win, Gl, Art, Plug, Ctl, Net, Fast, std.sys.Process } {
     let root = (try std.os.env("BLOODCRAFT_HOME")).ok() ?? "."
     let shooting = o.shot.len() > 0
@@ -328,7 +337,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
     let robot = Robot.new(o.script)
     let world = if plugin_name_ok(o.world) { o.world.clone() } else { "home" }
     for d in ["worlds", "packs", "plugins"] { let _ = try { std.sys.Fs.make_dir_all("$root/$d")?; 0u8 } catch { std.sys.IoError { .. } => 1 } }
-    let runtime = (try std.os.env("XDG_RUNTIME_DIR")).ok() ?? "/tmp"
+    let runtime = (try std.os.env("XDG_RUNTIME_DIR")).ok() ?? (try std.os.env("HOME")).ok() ?? "/tmp"
     let sock = (try std.os.env("BLOODCRAFT_SOCKET")).ok() ?? "$runtime/bloodcraft.sock"
     Net.catch_signals()
     if o.nettest { return nettest(root) | voyages(root) }
@@ -339,6 +348,14 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
         if o.reel == "watched" { gpu.lab.gfx = Gfx.preset("medium") ?? Gfx {}; gpu.lab.gfx.version = 2 }
         gpu.lab.gfx.smooth = 1
         let r = if o.reel == "watched" { film_watched(mut gpu, root, o.port, o.run, o.w, o.h) } else { film_people(mut gpu, root, o.film, o.reel, o.run, o.w, o.h) }
+        Win.close()
+        return r
+    }
+
+    if o.sheets.len() > 0 {
+        if Win.open(320, 200, 1) == 0 { return 1 }
+        let art = Painter.new()
+        let r = write_sheets(mut art, core.Registry.standard(), o.sheets)
         Win.close()
         return r
     }
@@ -364,8 +381,9 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
     h.s.title = world.clone()
     h.stir_up()
     h.s.away = desk.hands > 0
-    let key = my_token(root)
-    let me = Me { secret: key.clone(), name: set.name.clone() }
+    // Read once, not from the disk each frame.
+    let secret = my_token(root)
+    let me = who_am_i(root, secret, set.name)
     let line = Line {}
     let c = core.Client.new()
     let again = Again {}
@@ -378,6 +396,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
         again = Again.to(place, o.password)
         start_at = .Far(place.port())
         let j = Join.start(place, me, o.password)
+        if o.trust { j.trust() }
         let doing = ""
         loop {
             let q = j.poll(0.01)
@@ -526,7 +545,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             h = open_world(mut p, root, sock, o.bind, move mods)
             h.s.away = desk.hands > 0
             if !p.scenery || robot.open { let _ = Ctl.listen(sock) }
-            let (c2, l2) = enter(mut h, Me { secret: my_token(root), name: sh.set.name.clone() })
+            let (c2, l2) = enter(mut h, who_am_i(root, secret, sh.set.name))
             c = move c2
             line = move l2
             at_menu = p.scenery
@@ -537,7 +556,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             let choosing = at_menu && front.page is .Create && !leaving
             leaving = false
             behind = choosing
-            if choosing {} else if at_menu { front.refresh(root); front.atlas.pick = if front.worlds.len() > 0 { front.worlds[0].slug.clone() } else { "" }; front.page = .Home; front.dawn.shows = 0; if trouble.len() > 0 { front.note = trouble } } else { sh.set.last = p.card.slug.clone(); let _ = sh.set.save(root); if p.card.fresh { let _ = h.save() }; p.card.fresh = false; if p.card.slug.len() > 0 { let _ = p.card.save(root) } }
+            if choosing {} else if at_menu { front.refresh(root); front.met = places_met(root); front.atlas.pick = if front.worlds.len() > 0 { front.worlds[0].slug.clone() } else { "" }; front.page = .Home; front.dawn.shows = 0; if trouble.len() > 0 { front.note = trouble } } else { sh.set.last = p.card.slug.clone(); let _ = sh.set.save(root); if p.card.fresh { let _ = h.save() }; p.card.fresh = false; if p.card.slug.len() > 0 { let _ = p.card.save(root) } }
             pause = Pause.new(p.card)
             folder = sh.book.world.clone()
             gates = GateDesk.new(Voyage.new(root, .Home, h.s.title, ""))
@@ -691,7 +710,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             }
             if line.peer == 0 {
                 if hits[40] == 1 && face.screen is .Play | .Console { again.retry() }
-                face.again = again.tend(Me { secret: key.clone(), name: sh.set.name.clone() }, mut c, mut line, mut h, dt)
+                face.again = again.tend(who_am_i(root, secret, sh.set.name), mut c, mut line, mut h, dt)
                 if again.swapped { again.swapped = false; face.news = Notices.new(); gpu.renew(mut desk) }
             }
             face.roll = sh.set.held(keys, "people") && face.screen is .Play
@@ -843,7 +862,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             } else if std.mem.take(mut keep) is .Some(_) { if face.screen is .Play && !at_menu { Win.grab(1) } }
             if !at_menu && !(face.bare && face.screen is .Play) && !(face.screen is .Paused | .Console) { leaves.draw(mut ui, mut c, sh.book.mini) }
             invites.show(mut ui, mut h)
-            smoke.follow(c, gates.v.state is .Going, dt)
+            smoke.follow(c, gates.v.state is .Going, sh.set.still, dt)
             gpu.crossing(smoke, c.cover(), c, cam.clock, sh.w, sh.h)
             if !at_menu { gates.show(mut ui, mut c, mut h, me, sh.set) }
             if at_menu { sh.skins.attend(mut c, mut front.screens.character, mut ui, dt) } else { sh.skins.attend(mut c, mut pause.screens.character, mut ui, dt) }
@@ -886,7 +905,9 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
                         front.cancel = false
                         front.calling = "Looking for ${place.shown()}"
                         front.setting_off(p)
-                        ring = .Some(Calling { plan: p.clone(), join: Join.start(place, Me { secret: my_token(root), name: sh.set.name.clone() }, p.password) })
+                        let j = Join.start(place, who_am_i(root, secret, sh.set.name), p.password)
+                        if p.trust.len() > 0 { j.accept(p.trust) }
+                        ring = .Some(Calling { plan: p.clone(), join: move j })
                     }
                 }
             }
@@ -897,7 +918,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
             if pause.wish is .Return { gates.v.go_back(mut h, me) }
             // A line that dropped by itself is being knocked on again: see again.blood.
             let gone = c.ended.len() > 0 && !(again.place.is_some() && (c.refusal ?? .Closed).passing())
-            if pause.wish is .Leave || gone { front.note = ""; if gone { front.lost(again.place, pause.card.title, c.refusal, c.ended) }; leaving = true; next = .Some(title_plan(root, sh.set.last, (now_secs() % 100000).to_u32())) }
+            if pause.wish is .Leave || gone { front.note = ""; if gone { front.lost(again.place, pause.card.title, c.refusal, c.ended, again.key) }; leaving = true; next = .Some(title_plan(root, sh.set.last, (now_secs() % 100000).to_u32())) }
             if !(face.screen is .Paused) { pause.spent += dt.to_f64() }
             pause.wish = .None
         }
@@ -910,6 +931,7 @@ fn run(o: Opts, crew: core.Crew, move desk: core.Desk, reels: ReelLine) -> u8 ne
     Plug.silence(line.hush, line.wait, again.times)
     sh.book.shut()
     minds.close()
+    sh.skins.close()
     if bench.on && !bench.brief { bench_pieces(o.seed) }
     again.stop()
     sh.maker.leave()
@@ -979,7 +1001,7 @@ fn serve(mut h: Hall, mut sh: Shell, mut c: core.Client, crew: core.Crew, mut de
 }
 
 /// Turns keys and mouse into controls, and runs whichever screen is open.
-fn steer(mut c: core.Client, mut sh: Shell, mut face: Face, mut pad: Desk, mut input: core.Input, keys: [u8], hits: [u8], m: [f32], mut held_t: f32, mut space_t: f32, mut shut_t: f32, dt: f32, typed: str) needs { Win, Gl, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
+fn steer(mut c: core.Client, mut sh: Shell, mut face: Face, mut pad: Desk, mut input: core.Input, keys: [u8], hits: [u8], m: [f32], mut held_t: f32, mut space_t: f32, mut shut_t: f32, dt: f32, typed: str) needs { agents.Procs, Win, Gl, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
     // Not for playing: a page takes them as the buttons of a mouse, whatever they are pressed with.
     let click = m[6].to_u32()
     face.mx = m[3]
@@ -1095,7 +1117,7 @@ fn steer(mut c: core.Client, mut sh: Shell, mut face: Face, mut pad: Desk, mut i
 }
 
 /// Renders one picture without a window, for screenshots and tests.
-fn shoot(mut hall: Hall, mut line: Line, mut c: core.Client, mut sh: Shell, mut gpu: Gpu, mut cam: Cam, crew: core.Crew, mut desk: core.Desk, o: Opts) -> u8 needs { Fast, Mapper, Album, Pics, Wall, std.tasks.Tasks, Win, Gl, Art, Plug, Net, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process } {
+fn shoot(mut hall: Hall, mut line: Line, mut c: core.Client, mut sh: Shell, mut gpu: Gpu, mut cam: Cam, crew: core.Crew, mut desk: core.Desk, o: Opts) -> u8 needs { agents.Procs, Fast, Mapper, Album, Pics, Wall, std.tasks.Tasks, Win, Gl, Art, Plug, Net, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Process } {
     let steps = (o.wait * 60.0).to_u32()
     let phase: u32 = 0
     let calm: u32 = 0
@@ -1204,7 +1226,7 @@ fn shoot(mut hall: Hall, mut line: Line, mut c: core.Client, mut sh: Shell, mut 
     // The gallery reads one picture a frame.
     if face.screen is .Gallery { for _i in 0..13u32 { sh.gallery.draw(mut gpu, mut ui, mut face) } }
     let smoke = Smoke {}
-    smoke.follow(c, false, 0.0)
+    smoke.follow(c, false, false, 0.0)
     gpu.crossing(smoke, c.cover(), c, cam.clock, o.w, o.h)
     // Timed with the world behind it, as when playing.
     let took: Vec<u64> = []

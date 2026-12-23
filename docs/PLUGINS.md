@@ -237,6 +237,27 @@ A **`Player`** can `give take hurt mend shield move_to launch effect tell keep k
 
 `sdk.machine(x, y, z)` reads a machine or a chest as it is now: `block`, `power`, `busy`, `slots`, `count("item")`. `sdk.area(x0, y0, z0, x1, y1, z1)` reads up to 200,000 blocks in one go, then `at(x, y, z)` and `count("block")` cost nothing. `sdk.find_blocks("name", x, y, z, reach, most)` lists places, nearest first.
 
+## Where your things turn up
+
+    namespace starlight
+
+    pub fn on_event(e: sdk.Event) needs { sdk.Game } {
+        if e.is("load") {
+            sdk.run("defblock starbell shape=plant paint=plant base=3a4a78 accent=f0e8a0 glow=6")
+            sdk.run("defitem star_lamp color=f0e8a0")
+            sdk.run("deflore star_lamp It hums when the sky is clear.")
+            let _ = sdk.wild("starbell", "any", 4)                    // stands about on ground people walk
+            let _ = sdk.drops("clot", "star_lamp", 5.0)               // five in a hundred leave one
+            let _ = sdk.treasure("any", "star_lamp", 1, 1, 3)         // and ruins hold it
+        }
+        if e.is("join") { for p in sdk.everyone() { if p.name == e.arg(0) {
+            let _ = p.hand("star_lamp", 1)                            // what they held goes to the satchel
+            let _ = p.set_before("starbell", 1)                       // stands three steps ahead of them
+        } } }
+    }
+
+Each answers `false` when something in it doesn't exist. `sdk.strew("starbell", "moor,rime", 0.2)` is for whole lands: it puts the block on ground made from now on. As commands these are `bestow` (`bestow list` shows what is out there, `bestow forget ITEM` ends it), `defloot` and `defscatter`.
+
 ## The land itself
 
     namespace cairnfield
@@ -462,7 +483,7 @@ Answers start with `ok` or `error`. At the server's own console `commit` answers
 
 A world has room for 32,000 kinds of block, 24,576 block pictures and 8,000 kinds of item, the game's own and every plugin's together. A player's graphics card holds only the pictures that are in sight, so having many costs little. When one of these is full, the command that wanted more answers with an error that says which; nothing else changes.
 
-Blood gives plugins no way to reach files, the network or other programs, and refuses to compile one that tries. A plugin may not change plugins, operators, bans or passwords. Each runs on a stack of its own; one that traps, crashes, recurses forever, runs for over a second or takes over 512 MB is stopped and the game carries on. `tools/live.sh` proves each of these. A plugin can still change your world, so read what you install.
+Blood gives plugins no way to reach files, the network or other programs, and refuses to compile one that tries. A plugin may not change plugins, operators, bans or passwords. Each runs on a stack of its own; one that traps, crashes, recurses forever, runs for over a second or takes over 512 MB is stopped and the game carries on. The build is walled in as well. `tools/x live` and `tools/x guard` prove each of these. A plugin can still change your world, so read what you install; [SECURITY.md](SECURITY.md) says what the walls don't hold.
 
 Measured while the computer was busy with other work (the worst case; a calm one is several times quicker): an event takes 17 to 55 microseconds for each plugin that hears it, and a question to the game or a call to another plugin 2 to 4. So a plugin that listens to every tick uses 0.03 to 0.1 % of one core. `/plugins cost` shows what each one has used on yours. A saved edit is live in about 0.8 seconds on a calm computer, most of it the compiler.
 

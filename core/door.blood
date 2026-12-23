@@ -67,8 +67,10 @@ struct Hello { secret: Vec<u8> = [], name: str = "", word: str = "", from: Vec<D
 /// file and the server hold only this.
 pub fn word_key(word: str, salt: [u8]) -> Vec<u8> { (try std.crypto.argon2id(word, salt, 8192, 2, 1, 32)).ok() ?? [] }
 
-fn proof_of(key: [u8], nonce: [u8], who: [u8]) -> [u8; 32] { let m: Vec<u8> = []; m.push_str("bloodcraft word"); m.push_bytes(nonce); m.push_bytes(who); std.crypto.hmac_sha256(key, m) }
-fn oath_of(nonce: [u8], name: str) -> Vec<u8> { let m: Vec<u8> = []; m.push_str("bloodcraft hello"); m.push_bytes(nonce); m.push_str(name); m }
+/// Both proofs cover `bond`, which only the two ends of this one connection share (veil.blood). A
+/// server that passes another's nonce on to its own guest gets a proof that is worth nothing there.
+fn proof_of(key: [u8], bond: [u8], nonce: [u8], who: [u8]) -> [u8; 32] { let m: Vec<u8> = []; m.push_str("bloodcraft word"); m.push(bond.len().to_u8()); m.push_bytes(bond); m.push_bytes(nonce); m.push_bytes(who); std.crypto.hmac_sha256(key, m) }
+fn oath_of(bond: [u8], nonce: [u8], name: str) -> Vec<u8> { let m: Vec<u8> = []; m.push_str("bloodcraft hello"); m.push(bond.len().to_u8()); m.push_bytes(bond); m.push_bytes(nonce); m.push_str(name); m }
 
 /// The 32-byte signing seed behind a player's saved secret, whatever length that was made.
 fn seed_of(secret: [u8]) -> [u8; 32] { let m: Vec<u8> = []; m.push_str("bloodcraft player"); m.push_bytes(secret); std.crypto.sha256(m) }
@@ -93,7 +95,7 @@ fn Client.take_greeting(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
     if c.greeting.locked && c.me.word.len() == 0 { c.refuse(.PasswordNeeded, ""); return .Some(()) }
     let seed = seed_of(c.me.secret)
     let public = std.crypto.ed25519_public(seed)
-    let sign = std.crypto.ed25519_sign_bytes(seed, oath_of(c.greeting.nonce, c.me.name))
+    let sign = std.crypto.ed25519_sign_bytes(seed, oath_of(c.bond, c.greeting.nonce, c.me.name))
     if c.looking { c.keep_looking() }
     let at = begin(mut c.out, HELLO)
     c.out.push_u32_le(MAGIC)
@@ -101,7 +103,7 @@ fn Client.take_greeting(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
     c.out.push_bytes(public)
     c.out.push_bytes(sign)
     put_s(mut c.out, c.me.name)
-    if c.greeting.locked { let key = word_key(c.me.word, c.greeting.salt); c.out.push_bytes(proof_of(key, c.greeting.nonce, public)) }
+    if c.greeting.locked { let key = word_key(c.me.word, c.greeting.salt); c.out.push_bytes(proof_of(key, c.bond, c.greeting.nonce, public)) }
     end(mut c.out, at)
     .Some(())
 }
@@ -201,9 +203,9 @@ fn Server.read_hello(mut s: Server, i: u64, mut r: std.bytes.Reader) -> Option<R
         let proof = bytes_of(r.take(32)?)
         let from = s.peers[i].from.clone()
         if s.tries_left(from) < 1.0 { return .Some(.Err(.TooManyTries)) }
-        if !std.crypto.ct_eq(proof, proof_of(s.key, s.peers[i].nonce, public)) { s.wrong_try(from); return .Some(.Err(.PasswordWrong)) }
+        if !std.crypto.ct_eq(proof, proof_of(s.key, s.peers[i].bond, s.peers[i].nonce, public)) { s.wrong_try(from); return .Some(.Err(.PasswordWrong)) }
     }
-    if !(std.crypto.ed25519_verify_bytes(public, oath_of(s.peers[i].nonce, name), sign) is .Valid) { return .None }
+    if !(std.crypto.ed25519_verify_bytes(public, oath_of(s.peers[i].bond, s.peers[i].nonce, name), sign) is .Valid) { return .None }
     // One hello for each greeting.
     s.peers[i].salted = std.mem.take(mut s.peers[i].nonce)
     .Some(.Ok((hex_of(public), move name)))
@@ -217,8 +219,9 @@ pub fn relayed(from: str) -> bool { from.starts_with("127.") || from == "::1" ||
 struct Tries { from: str, left: f32 }
 
 fn tries_for(from: str) -> f32 { if relayed(from) { 20.0 } else { 5.0 } }
-fn Server.tries_left(s: Server, from: str) -> f32 { for t in s.tries { if t.from == from { return t.left } }; tries_for(from) }
-fn Server.wrong_try(mut s: Server, from: str) {
+fn Server.tries_left(s: Server, addr: str) -> f32 { let from = house(addr); for t in s.tries { if t.from == from { return t.left } }; tries_for(from) }
+fn Server.wrong_try(mut s: Server, addr: str) {
+    let from = house(addr)
     if s.tries.find_index({ t => t.from == from }) is .Some(k) { s.tries[k].left -= 1.0; return }
     if s.tries.len() >= 1000 { s.tries.drop_front(1) }
     s.tries.push(Tries { from: from.clone(), left: tries_for(from) - 1.0 })

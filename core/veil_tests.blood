@@ -1,0 +1,115 @@
+namespace core
+
+fn pass(mut a: Veil, mut b: Veil, mut heard: Vec<u8>) -> bool { let raw = std.mem.take(mut a.out); b.take(raw, mut heard) }
+
+fn joined_line() -> (Veil, Veil) {
+    let g = Veil.guest([3u8; 32])
+    let h = Veil.server([5u8; 32], [7u8; 32])
+    let x: Vec<u8> = []
+    assert pass(mut g, mut h, mut x) && pass(mut h, mut g, mut x)
+    assert g.ready && h.ready && x.len() == 0
+    (move g, move h)
+}
+
+test "a sealed line carries bytes both ways, in any pieces" {
+    let (g, h) = joined_line()
+    let long: Vec<u8> = [(k % 251).to_u8() for k in 0..50000u64]
+    g.give(long)
+    let got: Vec<u8> = []
+    let raw = std.mem.take(mut g.out)
+    assert !std.crypto.ct_eq(raw.view_of()[2..42], long.view_of()[0..40])
+    let at: u64 = 0
+    while at < raw.len() { let to = if at + 777 < raw.len() { at + 777 } else { raw.len() }; assert h.take(raw.view_of()[at..to], mut got); at = to }
+    assert got == long
+    h.give("back")
+    let back: Vec<u8> = []
+    assert pass(mut h, mut g, mut back) && std.text.from_utf8_lossy(back) == "back"
+}
+
+test "a sealed line: changing, repeating or dropping a record ends the line" {
+    for how in 0..3u32 {
+        let (g, h) = joined_line()
+        g.give("one")
+        let one = std.mem.take(mut g.out)
+        g.give("two")
+        let two = std.mem.take(mut g.out)
+        let got: Vec<u8> = []
+        if how == 0 { one[4] ^= 1; assert !h.take(one, mut got) }
+        if how == 1 { assert h.take(one, mut got) && !h.take(one, mut got) }
+        if how == 2 { assert !h.take(two, mut got) }
+    }
+}
+
+test "a sealed line: a server that shows another's key can't open what the player says" {
+    let g = Veil.guest([3u8; 32])
+    let liar = Veil.server([6u8; 32], [7u8; 32])
+    liar.server = std.crypto.x25519_public([5u8; 32])
+    let x: Vec<u8> = []
+    assert pass(mut g, mut liar, mut x)
+    // The player notices at once, before saying who they are.
+    assert !pass(mut liar, mut g, mut x) && !g.ready
+}
+
+test "a sealed line: a server in the middle can't pass a player's proof on" {
+    // The player calls A, and A calls B, hoping to be taken for the player there.
+    let (g, a) = joined_line()
+    assert g.bond == a.bond
+    let as_player = Veil.guest([11u8; 32])
+    let b = Veil.server([6u8; 32], [8u8; 32])
+    let x: Vec<u8> = []
+    assert pass(mut as_player, mut b, mut x) && pass(mut b, mut as_player, mut x)
+    assert as_player.bond == b.bond && b.bond != g.bond
+    // Even one server called twice with the same key gives two bonds, so nothing can be replayed.
+    let again = Veil.guest([3u8; 32])
+    let h = Veil.server([5u8; 32], [12u8; 32])
+    assert pass(mut again, mut h, mut x) && pass(mut h, mut again, mut x)
+    assert again.bond != g.bond
+}
+
+test "a sealed line: keys that would give away the shared secret are refused" {
+    let raw: Vec<u8> = []
+    raw.push_bytes(VEIL_MARK)
+    raw.push_bytes([0u8; 32])
+    let h = Veil.server([5u8; 32], [7u8; 32])
+    let x: Vec<u8> = []
+    assert !h.take(raw, mut x) && !h.ready
+}
+
+test "fuzz: nothing on the wire stops either end of a sealed line" (seed: u64) {
+    let q = Rng { s: seed.to_u32() | 1 }
+    for _i in 0..40u32 {
+        let g = Veil.guest([3u8; 32])
+        let h = Veil.server([5u8; 32], [7u8; 32])
+        let x: Vec<u8> = []
+        let raw = std.mem.take(mut g.out)
+        if q.up_to(3) == 0 { q.spoil(mut raw) }
+        if !h.take(raw, mut x) { continue }
+        if h.ready { h.give("hello there") }
+        let back = std.mem.take(mut h.out)
+        if q.up_to(2) == 0 { q.spoil(mut back) }
+        for _k in 0..q.up_to(30) { back.push(q.up_to(256).to_u8()) }
+        let _ = g.take(back, mut x)
+        assert x.len() == 0 || std.text.from_utf8_lossy(x) == "hello there"
+    }
+}
+
+test "a sealed line: a beat is a sign of life between records, and never part of what was said" {
+    let (a, b) = joined_line()
+    let heard: Vec<u8> = []
+    a.give([1, 2, 3])
+    a.out.push(255); a.out.push(255); a.out.push(255); a.out.push(255)
+    a.give([4])
+    a.out.push(255)
+    assert pass(mut a, mut b, mut heard)
+    assert heard == [1, 2, 3, 4] && b.beats == 2
+    // Half a beat waits for its other half.
+    a.out.push(255)
+    assert pass(mut a, mut b, mut heard) && b.beats == 1 && heard == [1, 2, 3, 4]
+    a.give([5])
+    assert pass(mut a, mut b, mut heard) && b.beats == 0 && heard == [1, 2, 3, 4, 5]
+    // Put inside a record, it breaks the line like any other change.
+    a.give([6, 7])
+    let raw = std.mem.take(mut a.out)
+    a.out.push_bytes(raw.view_of()[0..4]); a.out.push(255); a.out.push(255); a.out.push_bytes(raw.view_of()[4..raw.len()])
+    assert !pass(mut a, mut b, mut heard) && heard == [1, 2, 3, 4, 5]
+}

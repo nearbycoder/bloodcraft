@@ -65,9 +65,11 @@ A line may drop before the answer comes. The next session takes the open questio
 
 A player proves they hold their key by signing the server's one-time number, and proves they know the password without sending it. The right to do things then belongs to the connection, so privileged frames carry no signature of their own. That is only as good as the connection:
 
-- On a plain TCP link, someone on the path can read everything, and can change or add frames after the hello, an admin's commands included. A dishonest server can also pass our signature on to another server while we join it. `veil.blood` (the `security` work) closes both by encrypting and numbering every frame and tying the hello to that one connection; until it is in, give admin roles only to people on a network you trust, or who come by invite code.
-- With the veil, what remains is the first visit: nothing says the server's key is the right one, so someone in the middle that first time stays in the middle. A claim code typed on such a visit is theirs too.
-- An invite code link is encrypted end to end by the tunnel and the code names the machine, so it has neither gap.
+- `core/veil.blood` encrypts and numbers every frame, and both proofs cover the one connection they were made on. So nobody on the path can read or change anything, and a dishonest server can't pass a signature on to another server. `game/sealed.blood` puts it on the sockets; a connection inside this process has none.
+- What remains is the first visit: nothing says the server's key is the right one, so someone in the middle that first time stays in the middle. A claim code typed on such a visit is theirs too. After that the key is in `known_servers` and a different one is refused.
+- An invite code names the machine, so its link doesn't have that gap.
+
+[SECURITY.md](SECURITY.md) has the rest.
 
 ## On a real link
 
@@ -75,7 +77,7 @@ A player proves they hold their key by signing the server's one-time number, and
 
 A strike is judged against the picture it was aimed at, at most 0.3 seconds old (`rewind.blood`). A line that stalls may catch up half a second of steps; what would leave the player living in the past is dropped.
 
-A program that is held up (a slow disk, a machine with too much to do) still says it is there: a small thread (`native/steady.c`) sends an empty frame, four zero bytes, after each second without a word, for up to thirty seconds. It may do so only between whole frames, so whatever writes to a line calls `Net.rest(f)` once everything it had is sent. Readers skip empty frames (`Frame.Rest`); they carry nothing, and only bytes past a half-sent frame count as a sign of life. The player sees "Waiting for" the server after a while instead of losing it.
+A program that is held up (a slow disk, a machine with too much to do) still says it is there: a small thread (`native/steady.c`) sends a beat, two bytes of 255, after each second without a word, for up to thirty seconds. It may do so only between whole sealed records, so whatever writes to a line calls `Net.rest(f)` once everything it had is sealed and sent. Beats are not sealed themselves: `Veil.take` counts them as a sign of life and nothing more, so somebody in between can add some and gain nothing. A server believes them only of players who are in. The player sees "Waiting for" the server after a while instead of losing it.
 
 When nothing at all has come down the line for eight seconds, or it breaks, `game/again.blood` knocks again with growing pauses while the old picture stays on screen, and swaps the new session in when it is ready. The server keeps the player's place and things. An answer (kicked, banned, wrong password, closed) ends it at once; after nine tries it waits for Enter. Whoever takes the player to another machine sets `again = Again.to(place, password)` along with the new line; `again.stop()` when they come home.
 

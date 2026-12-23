@@ -135,3 +135,10 @@ void ha_mips(int32_t s, uint32_t prog, const uint32_t *list, size_t n) {
 }
 // Leaves things as ha_begin found them: pictures are painted in the middle of a frame too.
 void ha_end(void) { if (!busy) return; busy = 0; if (!srgb) glDisable(GL_FRAMEBUFFER_SRGB); glDepthMask(1); glBindFramebuffer(GL_FRAMEBUFFER, (GLuint)back); glViewport(port[0], port[1], port[2], port[3]); bind_all(); }
+// A finished picture as it lies on the card: `k` 0 is color, 1 relief; `level` counts halvings.
+int32_t ha_take(int32_t k, int32_t layer, int32_t level, uint8_t *d, size_t n) {
+  int w = set[0].size >> level; if (layer < 0 || layer >= set[0].layers || w < 1 || n < (size_t)w * w * 4) return 0;
+  GLuint f; GLint was; glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &was); glGenFramebuffers(1, &f); glBindFramebuffer(GL_READ_FRAMEBUFFER, f);
+  glFramebufferTextureLayer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, set[0].tex[k ? 1 : 0], level, layer); glReadBuffer(GL_COLOR_ATTACHMENT0);
+  glReadPixels(0, 0, w, w, GL_RGBA, GL_UNSIGNED_BYTE, d); glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)was); glDeleteFramebuffers(1, &f); return w;
+}

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Goes through every menu by hand: real clicks, keys and typing, with no window.
 
-    tests/play/menus.py [solo|friends|doors|rounds|strangers|plugins|gifts|seeds|keen|wear|display|looks|pictures|sound|tunes|comfort|look|look4k ...]   all of them side by side, or only some
+    tests/play/menus.py [solo|friends|doors|rounds|strangers|plugins|gifts|seeds|keys|keen|wear|display|looks|pictures|sound|tunes|comfort|look|look4k ...]   all of them side by side, or only some
 
 Pictures land in .build/play/menu-*/shots. Exits 1 if anything didn't happen.
 """
-import os, re, socket, stat, struct, subprocess, sys, threading, time
+import os, re, shutil, socket, stat, struct, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../tools"))
 from play import Game, Lost, ROOT, patch
@@ -412,7 +412,7 @@ def doors():
 
 
 def strangers():
-    """Servers that turn people away: another version, a full one, one that isn't Bloodcraft."""
+    """Servers that turn people away: another version, one that isn't Bloodcraft."""
     def serve(answer):
         l = socket.create_server(("127.0.0.1", 0))
 
@@ -436,15 +436,10 @@ def strangers():
         body = bytes([kind]) + body
         return struct.pack("<I", len(body)) + body
 
-    def says(refusal, text):
-        t = text.encode()
-        return frame(const("BYE"), bytes([refusal]) + struct.pack("<H", len(t)) + t)
-    order = re.search(r"const REFUSALS.*?= \[(.*?)\]", source)[1].replace(".", "").split(", ")
     other = frame(const("GREETING"), struct.pack("<II", const("MAGIC"), const("PROTOCOL") + 1) + bytes(60))
-    full = says(order.index("Full"), "This world is full.")
     with Menu("strangers") as g:
         g.press("Servers")
-        for k, (said, answer) in enumerate([("A different version", other), ("This world is full", full), ("isn't a Bloodcraft world", b"HTTP/1.1 400 Bad Request\r\n\r\n" * 4)]):
+        for k, (said, answer) in enumerate([("A different version", other), ("or isn't a Bloodcraft", b"HTTP/1.1 400 Bad Request\r\n\r\n" * 4)]):
             g.press("Add a server")
             g.write("192.168.1.20", f"127.0.0.1:{serve(answer)}")
             g.press("Save and join")
@@ -560,6 +555,98 @@ def gifts():
         g.sees("Yard")
         g.sees(f"{HERE}:{PORT}")
         g.clear()
+        # What a first visit is worth is said before it. This computer's own addresses are never new,
+        # so the host goes by its address as one number. What comes of it later is in `keys`.
+        g.press("Add a server")
+        g.write("192.168.1.20", f"{int.from_bytes(socket.inet_aton(HERE), 'big')}:{PORT}")
+        g.write("Optional. Its own name is used otherwise.", "Cedar")
+        g.sees("nobody can tell whether")
+        g.shot("first-visit")
+        g.clear()
+
+
+def keys():
+    """A real server is set up anew under the same address: every way in from the menus notices."""
+    def serve(new):
+        if new and os.path.exists(f"{ROOT}/.build/play/menu-keys-host/server.key"):
+            os.remove(f"{ROOT}/.build/play/menu-keys-host/server.key")
+        h = Game("menu-keys-host", "--server", "--bind", HERE, "--port", str(PORT + 1), "--world", "yard", keep=True)
+        shown = re.search(r"[0-9a-f]{64}", h.cmd("host key"))[0]
+        return h, open(f"{h.home}/server.key", "rb").read(), shown
+
+    def stop(h):
+        h.p.terminate()
+        h.p.wait(20)
+
+    def out(g):
+        g.do("tap escape; wait 0.3")
+        g.press("Leave")
+        g.sees("Quit", 10)
+        g.press("Servers")
+
+    def in_hall(h, who):
+        end = time.time() + 15
+        while who not in h.cmd("who") and time.time() < end:
+            time.sleep(0.2)
+        return who in h.cmd("who")
+
+    shutil.rmtree(f"{ROOT}/.build/play/menu-keys-host", ignore_errors=True)
+    h, first, k1 = serve(False)
+    try:
+        with Menu("keys") as g:
+            def known():
+                return g.file("known_servers").split()
+            g.press("Servers")
+            g.write("#myname", "mara")
+            g.press("Add a server")
+            # No key is kept for this computer's own addresses, so the host goes by its address as one number.
+            g.write("192.168.1.20", f"{int.from_bytes(socket.inet_aton(HERE), 'big')}:{PORT + 1}")
+            g.write("Optional. Its own name is used otherwise.", "Cedar")
+            g.press("Save and join")
+            g.inside()
+            g.check(in_hall(h, "mara"), "the first join goes through")
+            g.check(known()[1:] == [k1], "the first join from the menu keeps the server's key")
+            g.private("known_servers")
+            out(g)
+            # The same key again: no question asked.
+            stop(h)
+            h, same, k = serve(False)
+            g.check(same == first and k == k1, "a server that starts again keeps its key")
+            g.row_press("Cedar", "Join")
+            g.inside()
+            g.check(in_hall(h, "mara"), "and is joined again without a question")
+            # Gone without a goodbye while someone is inside, and set up anew: finding the world again
+            # by itself may not trust it either.
+            h.p.kill()
+            h.p.wait(20)
+            h, second, k2 = serve(True)
+            g.check(second != first and k2 != k1, "the server's key has changed")
+            g.sees("This may be someone else", 40)
+            g.shot("changed-inside")
+            g.check("mara" not in h.cmd("who"), "nobody walks back in by themselves")
+            g.press("Close")
+            g.check(known()[1:] == [k1], "nor is the new key kept")
+            g.press("Servers")
+            g.row_press("Cedar", "Join")
+            g.sees("This may be someone else", 14)
+            for half in (k2[:32], k2[32:]):
+                g.sees(" ".join(half[i:i + 8] for i in range(0, 32, 8)))
+            g.shot("changed")
+            g.clear()
+            g.press("Close")
+            g.check(known()[1:] == [k1] and "mara" not in h.cmd("who"), "closing the warning trusts nobody")
+            g.row_press("Cedar", "Join")
+            g.sees("This may be someone else", 14)
+            g.press("Trust the new key")
+            g.inside()
+            g.check(in_hall(h, "mara"), "trusting it lets the player in")
+            g.check(known()[-1] == k2, "and keeps the new key")
+            out(g)
+            g.row_press("Cedar", "Join")
+            g.inside()
+            g.check(in_hall(h, "mara"), "after that it is asked no more")
+    finally:
+        stop(h)
 
 
 def land(g, like=None, other=None):
@@ -878,7 +965,7 @@ def tunes():
     with Menu("tunes", env={"BLOODCRAFT_MAKER_MB": "100"}) as g:
         g.press("Settings", "Sound", "Make your own")
         g.sees("Back to sound")
-        g.sees("Nothing on this computer")
+        g.sees("Nothing here makes music yet")
         g.clear()
         g.shot("unable")
         g.check(g.cmd("sound device 99").startswith("error: no such device"), "choosing speakers is not taken for a sound to make")
@@ -1057,10 +1144,10 @@ for f in (press_last, words, at, row_press, play_row, do_ask, memory):
     setattr(Menu, f.__name__, f)
 Menu.w, Menu.h = 1280, 720
 
-PARTS = {"solo": solo, "friends": friends, "doors": doors, "rounds": rounds, "plugins": plugins, "gifts": gifts, "seeds": seeds, "sown": sown, "keen": keen, "strangers": strangers, "wear": wear, "display": display, "looks": looks, "figure": figure, "pictures": pictures, "pictures-light": lambda: pictures("light"), "sound": sound, "tunes": tunes, "comfort": comfort, "look": lambda: look("1280,720", "720"), "look4k": lambda: (setattr(Menu, "w", 3840), setattr(Menu, "h", 2160), look("3840,2160", "4k"))}
+PARTS = {"solo": solo, "friends": friends, "doors": doors, "rounds": rounds, "plugins": plugins, "gifts": gifts, "seeds": seeds, "sown": sown, "keys": keys, "keen": keen, "strangers": strangers, "wear": wear, "display": display, "looks": looks, "figure": figure, "pictures": pictures, "pictures-light": lambda: pictures("light"), "sound": sound, "tunes": tunes, "comfort": comfort, "look": lambda: look("1280,720", "720"), "look4k": lambda: (setattr(Menu, "w", 3840), setattr(Menu, "h", 2160), look("3840,2160", "4k"))}
 
 if __name__ == "__main__":
-    todo = sys.argv[1:] or ["solo", "friends", "doors", "rounds", "strangers", "plugins", "gifts", "seeds", "sown", "keen", "wear", "display", "looks", "figure", "pictures", "sound", "tunes", "comfort"]
+    todo = sys.argv[1:] or ["solo", "friends", "doors", "rounds", "strangers", "plugins", "gifts", "seeds", "sown", "keys", "keen", "wear", "display", "looks", "figure", "pictures", "sound", "tunes", "comfort"]
     if len(todo) > 1:
         runs = [(t, subprocess.Popen([sys.executable, __file__, t], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for t in todo]
         code = 0

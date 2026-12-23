@@ -4,7 +4,8 @@
 typedef const uint8_t *B;
 static struct T { void (*send)(B, size_t); int32_t (*block)(int32_t, int32_t, int32_t); int32_t (*id)(B, size_t); float (*stat)(uint32_t); double (*load)(uint32_t); void (*store)(uint32_t, double); B (*ask)(B, size_t, size_t *); int32_t (*trait)(int32_t); } *t;
 static B got; static size_t got_n;
-void bcs_bind(uint64_t p) { t = (struct T *)p; }
+// Once, by the game, before any plugin code runs. A plugin that calls it changes nothing.
+void bcs_bind(uint64_t p) { if (!t) t = (struct T *)p; }
 void bcs_send(B p, size_t n) { if (t) t->send(p, n); }
 int32_t bcs_block(int32_t x, int32_t y, int32_t z) { return t ? t->block(x, y, z) : 0; }
 int32_t bcs_id(B p, size_t n) { return t ? t->id(p, n) : -1; }

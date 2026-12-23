@@ -15,9 +15,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include "port.h"
@@ -241,6 +243,8 @@ int32_t hg_film_take(uint8_t *o, size_t n) {
 static int lfd = -1, cfd = -1; static char spath[108];
 int32_t hc_listen(B p, size_t n) {
   struct sockaddr_un a = {.sun_family = AF_UNIX}; if (n >= sizeof a.sun_path) return 0; cstr(a.sun_path, sizeof a.sun_path, p, n);
+  // Only ever replace a socket of our own. The path may name a file someone cares about, or another user's trap.
+  struct stat st; if (!lstat(a.sun_path, &st) && (!S_ISSOCK(st.st_mode) || st.st_uid != getuid())) return 0;
   int t = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (!connect(t, (void *)&a, sizeof a)) { close(t); return 0; }
   close(t); unlink(a.sun_path); lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);

@@ -10,6 +10,7 @@ An original voxel sandbox written in [Blood](https://github.com/anomalyco/blood)
 | `core/server.blood`, `client.blood`, `wire.blood` | Authority, prediction, protocol. Bytes in, bytes out, so tests run both ends in one process. |
 | `core/command.blood` | The command language. Console, CLI, MCP, plugins and companions all send these lines. |
 | `core/growth.blood`, `farm.blood` | Random ticks for anything that changes slowly (`random_tick`), and crops. |
+| `island/`, `site/live/` | The piece of a world on bloodcraft.app: the generator and mesher as they are, built for the browser, and the page's part in plain JavaScript. `site/live/land.wasm` is built from a *release* (`tools/island build v0.1.0`), because the page promises the land you get in the game you can download; it names that release. So changing the land here needs nothing. After a release: `tools/island build`, `tools/island check`, and `tools/island pictures` if it says a picture is missing. `tools/island try` shows it, `tools/island hands` uses it by mouse, finger and keys in a hidden Chrome. |
 | `core/crops.blood` | Every crop after the first eight: one block each, stage in the state bits, four ways of growing. How to add one is at its top; `crops_a.blood` and `crops_b.blood` list them, `game/crops_*_art.blood` draw them, `tools/crop_sheet.sh` shows them. |
 | `core/orchard.blood`, `crops_b.blood` | Crops that aren't plain rows: fruit trees, plants on liquid and under roofs, and quirks (waits for a storm, opens at night, bites). `tools/orchard_sheet.sh OUT.png` draws every stage. |
 | `core/stride.blood`, `vehicles.blood` | Moving on foot, and driving. Both are predicted: the client replays the same functions. |
@@ -29,7 +30,7 @@ An original voxel sandbox written in [Blood](https://github.com/anomalyco/blood)
 | `core/watch.blood` | How others are seen: what the server says of each is kept a moment and played back at their own pace, so jitter and a lost packet don't show. |
 | `game/person.blood`, `firsthand.blood`, `fingers.blood`, `worn.blood`, `tailor.blood` | Drawing people from their bones: joints that stay closed, your own arms, the fingers around what they hold, armor and held things, and who wears which skin. |
 | `core/skin.blood` | How a character looks: picture, build, extra boxes. One table says where each face of each body part lies in the picture; painters and the body's drawing both read it. |
-| `looks/` | What a player wears, on their own disk: the watched file, undo and import (docs/CHARACTER.md). `game/skins.blood` and `cli/skin_cmd.blood` both use it. The text format is `core/skin_text.blood`, sharing is `core/wardrobe.blood`. |
+| `looks/` | What a player wears, on their own disk: the watched file, undo, import, and asking their agent for a look (docs/CHARACTER.md). `game/skins.blood` and `cli/skin_cmd.blood` both use it. The text format is `core/skin_text.blood`, sharing is `core/wardrobe.blood`. |
 | `core/*_blocks.blood` | Blocks and items by feature, with chained id ranges. |
 | `core/gen.blood`, `realm.blood` | Terrain, a pure function of seed, chunk and registry. Server and client both run it. |
 | `core/caves.blood` | Everything hollow under the ground: worms, caverns, lakes, mouths, the deep stone and what glows. One call from `gen.blood`. A worm is walked again in every chunk it may reach, so nothing is cut at a border; use square roots there and not sines, which differ between machines. |
@@ -131,6 +132,7 @@ Gates and realm edges: a membrane 16320 blocks from each realm's middle turns ev
     tools/x check | test | build | live | play | crew | agents | all
     tools/crew_test.py [here] [abroad] [own]                         /make and companions with a fake agent; nothing is spent
     tools/x shot out.png --creative --run "tp ~ ~30 ~;time 0.2;spawn loper ^ ^ ^" --look YAW,PITCH --size 1280,720 --wait 0.5
+    tools/x guard | net | fuzz 0:20    what must not be possible; read docs/SECURITY.md before you add a message or a command
     tools/x bench [--radius N]    frame times, chunk and server costs, memory; compare two builds back to back
     .build/bloodcraft --netbench  32 players and 200 creatures: server step and KB/s for each
     tools/x bench --blind         the same without waiting for the GPU: only the main thread, and steady on a busy machine

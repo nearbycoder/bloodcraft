@@ -18,10 +18,13 @@ namespace game
 /// `got` counts bytes read. A server speaks thirty times a second. `quiet` is how long nothing at all has come down the
 /// wire, and `still` how long nothing but empty frames: the server is there, and held up. `hush` is the longest it ever
 /// took to hear anything, and `wait` to hear anything new, by the clock on the wall.
-pub struct Line { pub peer: u32 = 0, pub wire: i32 = -1, pub quiet: f32 = 0.0, pub still: f32 = 0.0, pub got: u64 = 0, pub hush: f32 = 0.0, pub wait: f32 = 0.0, heard: u64 = 0, news: u64 = 0, buf: Vec<u8> = [], pub way: Way = Way {} }
+/// `veil` is the seal on a wire, `met` the key of the server at its end and `expect` the one it should
+/// have. See sealed.blood.
+pub struct Line { pub peer: u32 = 0, pub wire: i32 = -1, pub quiet: f32 = 0.0, pub still: f32 = 0.0, pub got: u64 = 0, pub hush: f32 = 0.0, pub wait: f32 = 0.0, heard: u64 = 0, news: u64 = 0, buf: Vec<u8> = [], veil: Vec<core.Veil> = [], pub met: str = "", expect: str = "", pub way: Way = Way {} }
 
 /// Who we are to any server: a secret kept on this machine, and the name to go by.
-pub struct Me { pub secret: Vec<u8>, pub name: str }
+/// `root` is where the servers they have met are written down; empty keeps no such list.
+pub struct Me { pub secret: Vec<u8>, pub name: str, pub root: str }
 
 /// Where a world is.
 @derive(Eq) pub enum Place {
@@ -53,13 +56,14 @@ pub fn Line.give(mut l: Line, mut c: core.Client, mut hall: Hall) needs { Net } 
 }
 
 fn Line.send(mut l: Line, mut c: core.Client) needs { Net } {
-    if l.wire < 0 { return }
-    if c.out.len() == 0 { Net.rest(l.wire); return }
-    let n = Net.write(l.wire, c.out)
+    if l.wire < 0 || l.veil.len() == 0 { return }
+    if l.veil[0].ready && c.out.len() > 0 && l.veil[0].out.len() < 65536 { l.veil[0].give(c.out); c.out.clear() }
+    if l.veil[0].out.len() == 0 { if l.veil[0].ready { Net.rest(l.wire) }; return }
+    let n = Net.write(l.wire, l.veil[0].out)
     // The other side is gone. What it said last may still be waiting, so reading finds that out.
-    if n < 0 { c.out.clear(); return }
-    c.out.drop_front(n.to_u64())
-    if c.out.len() == 0 { Net.rest(l.wire) }
+    if n < 0 { c.out.clear(); l.veil[0].out.clear(); return }
+    l.veil[0].out.drop_front(n.to_u64())
+    if l.veil[0].out.len() == 0 && c.out.len() == 0 && l.veil[0].ready { Net.rest(l.wire) }
 }
 
 pub fn Line.take(mut l: Line, mut c: core.Client, mut hall: Hall) needs { Net } {
@@ -84,7 +88,7 @@ fn Line.pull(mut l: Line, mut c: core.Client) needs { Net } {
         if n <= 0 { break }
         l.quiet = 0.0
         l.got += n.to_u64()
-        c.inb.append_copy([l.buf[k] for k in 0..n.to_u64()])
+        if !l.unseal(mut c, n.to_u64()) { break }
     }
     // The last words often hold the reason, so read them before saying the line went dead.
     let fine = c.receive()
@@ -120,13 +124,13 @@ pub fn Line.leave(mut l: Line, mut c: core.Client, mut hall: Hall) needs { Net }
     Refused(core.Refusal)
 }
 
-pub struct Join { pub place: Place, pub state: Joining = .Dialling, c: core.Client, l: Line, call: u64 = 0, t: f32 = 0.0, peek: bool = false }
+pub struct Join { pub place: Place, pub state: Joining = .Dialling, c: core.Client, l: Line, call: u64 = 0, t: f32 = 0.0, peek: bool = false, root: str = "", fresh: bool = false }
 
 /// Starts joining a world on another machine. Returns at once.
 pub fn Join.start(place: Place, me: Me, password: str) -> Join needs { Net } {
     let c = core.Client.new()
     c.hello(me.secret, me.name, password)
-    let j = Join { place: place.clone(), c, l: Line {}, state: .Finding }
+    let j = Join { place: place.clone(), c, l: Line { expect: me.key_of(place.filed()) }, state: .Finding, root: me.root.clone() }
     match place { .At(host, port) => j.found(host, port), .Code(code) => j.l.way = Way.start(code) }
     j
 }
@@ -178,11 +182,11 @@ pub fn Join.poll(mut j: Join, dt: f32) -> Joining needs { Net } {
             if f == -2 { return j.state }
             j.call = 0
             if f < 0 { return j.refuse(.Unreachable) }
-            j.l.wire = f
+            j.l.wrap(f)
             j.t = 0.0
             j.state = .Knocking
         }
-        .Knocking => { j.tend(); if j.c.joined { j.t = 0.0; j.state = .Settling } else if j.t > (if j.l.way.live() && j.c.greeting.most == 0 { 25.0 } else { 10.0 }) { return j.refuse(if j.c.greeting.most == 0 { .WrongVersion } else { .LostTouch }) } }
+        .Knocking => { j.tend(); if j.c.joined { j.remember(); j.t = 0.0; j.state = .Settling } else if j.t > (if j.l.way.live() && j.c.greeting.most == 0 { 25.0 } else { 10.0 }) { return j.refuse(if j.c.greeting.most == 0 { .WrongVersion } else { .LostTouch }) } }
         .Settling => {
             j.c.step(core.Input {})
             let _ = j.c.stream(3, 4)

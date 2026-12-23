@@ -11,6 +11,8 @@ goes back with Return, and tries a gate to a server that is down. Everything on 
 import hashlib, os, shutil, signal, struct, subprocess, sys, time, zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, f"{ROOT}/tools")
+from play import patch
 CLASHES = "plugins" in sys.argv
 WALK = "walk" in sys.argv or CLASHES
 HOME, GAME, TOOL = f"{ROOT}/.build/{'clash' if CLASHES else 'stroll' if WALK else 'hop'}", f"{ROOT}/.build/bloodcraft", f"{ROOT}/.build/bcraft"
@@ -246,13 +248,16 @@ until 10 see always trust this gate
 tap y
 time slow
 hold w
-wait 1
+until 10 covered
+wait 0.3
 shot smoke
 until 40 see they are here
 free w
 time
 shot slow
 """
+# The same with less motion asked for: what covers the picture has nothing in it that could rush past.
+STILL = PUT_ON.replace("skin wear {}", "prefer still on") + SLOW.replace("slow", "still").replace("smoke", "plain")
 REFUSED = READY + """
 until 20 see the door is shut
 time refused
@@ -364,12 +369,15 @@ def stroll():
         scout.kill()
     x, y, z = at[1]
 
-    def walk(who, script, during):
+    def walk(who, script, during, held=False):
+        """With `held` the far server stands still from before they set out until `during` lets it go on."""
         if ONLY and who not in ONLY:
             return
         p = join(who, P, script)
         place("s1", who)
         ask("s1", f"as {who} tp {x + 0.5} {y + 0.1} {z + 7.5}")
+        if held:
+            second.send_signal(signal.SIGSTOP)
         # Said again until they have seen it: a busy machine may still be loading when it fades.
         until(lambda: (ask("s1", "say everything is ready"), time.sleep(1.5), "see everything is ready" in log(who) or p.poll() is not None)[2], 60)
         try:
@@ -385,6 +393,8 @@ def stroll():
             print(log(who)[-1200:])
             lost.append(who)
         p.kill()
+        if held:
+            second.send_signal(signal.SIGCONT)
 
     def ready(wait):
         wait("ok until 40 beyond = ready")
@@ -402,11 +412,21 @@ def stroll():
         ask("s2", "say they are here")
 
     def slow(wait):
-        second.send_signal(signal.SIGSTOP)
         wait("smoke.png")
         time.sleep(3)
         second.send_signal(signal.SIGCONT)
         arrives("slow")
+
+    def still(wait):
+        wait("plain.png")
+        time.sleep(3)
+        second.send_signal(signal.SIGCONT)
+        arrives("still")
+        # To the left of the words, where the walls of the passage would be.
+        light = patch(f"{HOME}/still/shots/plain.png", 120, 240, 320, 480)
+        if max(light) - min(light) > 3:
+            print(f"FAIL: with reduced motion on, what lies between two worlds isn't plain: light {min(light)} to {max(light)}")
+            lost.append("still")
 
     def refused(wait):
         ready(wait)
@@ -456,7 +476,8 @@ def stroll():
         ask("s2", "rule day_length 600")
         ask("s2", "time 0.3")
     walk("away", AWAY, leaves)
-    walk("slow", SLOW, slow)
+    walk("slow", SLOW, slow, held=True)
+    walk("still", STILL, still, held=True)
     walk("refused", REFUSED, refused)
     ask("s2", "invite everyone")
     walk("silent", SILENT, silent)
