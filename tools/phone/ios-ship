@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# ios-ship APP seal|send   For the TestFlight workflow: signs an unsigned Bloodcraft.app for the App Store. `seal` stops there and
+#   `send` hands it to Apple. It needs, from the environment "testflight" (docs/PHONES.md says how to make them):
+#   APPLE_DISTRIBUTION_P12, APPLE_DISTRIBUTION_PASSWORD and APPLE_PROFILE, and to send APPLE_API_KEY_P8, APPLE_API_KEY_ID and
+#   APPLE_API_ISSUER_ID. The files are in base64. Whose they are is never printed, and nothing of them is left behind.
+set -eu; export PATH=/usr/bin:/bin:/usr/sbin:/sbin; umask 077    # only Apple's own tools see a secret
+app=$1; what=$2; d=$(mktemp -d "${RUNNER_TEMP:-/tmp}/ship.XXXXXX"); k=$d/ship.keychain-db
+trap 'security delete-keychain "$k" 2> /dev/null || true; rm -rf "$d"' EXIT
+no() { echo "::error::$1"; exit 1; }
+need="APPLE_DISTRIBUTION_P12 APPLE_DISTRIBUTION_PASSWORD APPLE_PROFILE"; [ "$what" = seal ] || need="$need APPLE_API_KEY_P8 APPLE_API_KEY_ID APPLE_API_ISSUER_ID"
+for s in $need; do [ -n "${!s:-}" ] || no "$s is missing from the environment \"testflight\". docs/PHONES.md says how to set it."; done
+
+base64 -D <<< "$APPLE_PROFILE" > "$d/profile"; security cms -D -i "$d/profile" > "$d/profile.plist" 2> /dev/null || no "APPLE_PROFILE isn't a provisioning profile."
+of() { /usr/libexec/PlistBuddy -c "Print :$1" "$d/profile.plist" 2> /dev/null || true; }
+team=$(of TeamIdentifier:0); id=$(of Entitlements:application-identifier); [ -z "$team" ] || echo "::add-mask::$team"
+[ "$id" = "$team.app.bloodcraft.game" ] || no "The profile is for another app."
+[ "$(of Entitlements:get-task-allow)" = false ] && [ -z "$(of ProvisionedDevices)" ] || no "The profile isn't one for the App Store."
+end=$(plutil -extract ExpirationDate raw -o - "$d/profile.plist"); [ "$(date -j -u -f %Y-%m-%dT%H:%M:%SZ "$end" +%s)" -gt "$(date +%s)" ] || no "The profile ran out on $end."
+
+pass=$(openssl rand -hex 24); echo "::add-mask::$pass"; base64 -D <<< "$APPLE_DISTRIBUTION_P12" > "$d/id.p12"
+security create-keychain -p "$pass" "$k"; security set-keychain-settings -lut 3600 "$k"; security unlock-keychain -p "$pass" "$k"
+security import "$d/id.p12" -k "$k" -f pkcs12 -P "$APPLE_DISTRIBUTION_PASSWORD" -T /usr/bin/codesign > /dev/null; rm "$d/id.p12"
+security set-key-partition-list -S apple-tool:,apple: -s -k "$pass" "$k" > /dev/null
+security list-keychains -d user -s "$k" $(security list-keychains -d user | tr -d '"')
+# The certificate to sign with is the one the profile names; the file may hold Apple's own beside it.
+plutil -extract DeveloperCertificates.0 raw -o - "$d/profile.plist" | base64 -D > "$d/cert.der"; as=$(shasum "$d/cert.der" | cut -c1-40 | tr a-f A-F)
+security find-identity -p codesigning "$k" | grep -q "$as" || no "The certificate in APPLE_DISTRIBUTION_P12 isn't the one the profile names, or its key is missing."
+name=$(openssl x509 -inform der -in "$d/cert.der" -noout -subject -nameopt multiline | sed -n 's/^ *commonName *= //p'); [ -z "$name" ] || echo "::add-mask::$name"
+openssl x509 -inform der -in "$d/cert.der" -noout -checkend $((30 * 86400)) > /dev/null || echo "::warning::The certificate has less than 30 days left, or has run out. docs/PHONES.md says how to make a new one."
+
+mkdir "$d/Payload"; cp -R "$app" "$d/Payload/Bloodcraft.app"; cp "$d/profile" "$d/Payload/Bloodcraft.app/embedded.mobileprovision"; chmod -R u+rwX,go+rX "$d/Payload"
+cat > "$d/rights.plist" <<P
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>application-identifier</key><string>$id</string>
+  <key>com.apple.developer.team-identifier</key><string>$team</string>
+  <key>get-task-allow</key><false/>
+  <key>beta-reports-active</key><true/>
+</dict></plist>
+P
+codesign --force --sign "$as" --keychain "$k" --entitlements "$d/rights.plist" --generate-entitlement-der "$d/Payload/Bloodcraft.app" 2> /dev/null || no "codesign refused."
+codesign --display --entitlements - "$d/Payload/Bloodcraft.app" 2> /dev/null | grep -q beta-reports-active || no "The seal doesn't hold what it should."
+(cd "$d" && zip -qry -X Bloodcraft.ipa Payload); echo "Signed: $(du -h "$d/Bloodcraft.ipa" | cut -f1)"
+[ "$what" = send ] || exit 0
+
+mkdir "$d/private_keys"; base64 -D <<< "$APPLE_API_KEY_P8" > "$d/private_keys/AuthKey_$APPLE_API_KEY_ID.p8"; export API_PRIVATE_KEYS_DIR=$d/private_keys
+for step in validate-app upload-app; do
+  # altool has been known to fail and still say all is well, so what it writes counts too.
+  xcrun altool --$step -f "$d/Bloodcraft.ipa" -t ios --api-key "$APPLE_API_KEY_ID" --api-issuer "$APPLE_API_ISSUER_ID" > "$d/said" 2>&1 && r=0 || r=$?
+  sed -e "s/$team/TEAM/g" -e "s/$APPLE_API_KEY_ID/KEY/g" -e "s/$APPLE_API_ISSUER_ID/ISSUER/g" "$d/said" | tail -40
+  [ $r = 0 ] && ! grep -qE "ERROR|FAILED" "$d/said" || no "Apple refused it ($step)."
+done
+echo "Apple has it. It shows in TestFlight after Apple has looked it through, which takes some minutes."

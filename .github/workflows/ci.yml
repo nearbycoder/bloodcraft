@@ -46,6 +46,13 @@ jobs:
           tools/release/appimage "$GITHUB_WORKSPACE/dist/Bloodcraft-linux-${{ matrix.arch }}" "$GITHUB_WORKSPACE/dist/Bloodcraft-linux-${{ matrix.arch }}.AppImage"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: { name: "Bloodcraft-linux-${{ matrix.arch }}", path: "dist/*.*", if-no-files-found: error, compression-level: 0, retention-days: 7 }
+      - name: Build the server
+        env: { BLOODCRAFT_OLD_LIBC: /build/old-libc, BLOODCRAFT_VERSION: "${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '0.0.0' }}" }
+        run: |
+          cd /build/bloodcraft; tools/package-server /build/server; mkdir "$GITHUB_WORKSPACE/server-dist"
+          mv /build/server/*.tar.gz "$GITHUB_WORKSPACE/server-dist/Bloodcraft-server-linux-${{ matrix.arch }}.tar.gz"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: { name: "Bloodcraft-server-linux-${{ matrix.arch }}", path: server-dist, if-no-files-found: error, compression-level: 0, retention-days: 7 }
 
   mac:
     name: Package for macOS arm64
@@ -147,6 +154,43 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with: { name: "tried-${{ matrix.system }}-${{ matrix.kind }}", path: tried, retention-days: 7 }
+
+  try-server:
+    name: Try the server on linux-${{ matrix.arch }}
+    needs: linux
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: x86_64, on: ubuntu-22.04 }
+          - { arch: arm64, on: ubuntu-22.04-arm }
+    runs-on: ${{ matrix.on }}
+    timeout-minutes: 25
+    steps:
+      - name: Get the tests
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Get the server
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: "Bloodcraft-server-linux-${{ matrix.arch }}", path: package }
+      - name: Get the game, to join with
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: { name: "Bloodcraft-linux-${{ matrix.arch }}", path: game }
+      - name: Set up drawing without a graphics card
+        timeout-minutes: 6
+        run: sudo apt-get -q update && sudo apt-get -qy install libgl1 libegl1 libegl-mesa0 libgl1-mesa-dri libgles2
+      - name: Run it and join it
+        run: tools/release/try-server package/*.tar.gz game/*.tar.gz tried
+      - name: Run it in Docker
+        if: ${{ !cancelled() }}
+        run: |
+          mkdir image; tar -xzf package/*.tar.gz -C image; docker build -q --target slim -t bloodcraft-server:slim image/bloodcraft-server-*/
+          docker run -d --name one --read-only --cap-drop ALL bloodcraft-server:slim
+          ok=; for i in $(seq 60); do if docker exec one bloodcraft-server --health; then ok=1; break; fi; sleep 1; done
+          docker stop -t 30 one; docker logs one; [ -n "$ok" ] && [ "$(docker inspect -f '{{.State.ExitCode}}' one)" = 0 ]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with: { name: "tried-server-${{ matrix.arch }}", path: tried, retention-days: 7 }
 
   try-windows:
     name: Try the ${{ matrix.what }} on ${{ matrix.on }}
@@ -255,7 +299,9 @@ jobs:
           [ "$RUNNER_OS" != macOS ] || codesign --display --verbose=2 "$bin/bloodcraft" 2>&1 | grep 'flags=.*runtime'
           export BLOODCRAFT_GAME=$bin/bloodcraft BLOODCRAFT_BCRAFT=$bin/bcraft BLOODCRAFT_SLACK=4 BLOODCRAFT_BUILDS=3; [ ! -d "$bin/../lib" ] || export LD_LIBRARY_PATH=$bin/../lib
           [ "$RUNNER_OS" != macOS ] || export BLOODCRAFT_LIGHT="320,180 --gfx low --radius 3 --art 32"
-          r=0; for p in bad edits talk hands; do echo "== $p"; tools/live.sh $p || r=1; done; exit $r
+          r=0; for p in bad edits talk hands; do echo "== $p"; tools/live.sh $p || r=1; done
+          # A game built on an old system must still know how to have the kernel wall a build in.
+          [ "$RUNNER_OS" = macOS ] || { grep landlock /sys/kernel/security/lsm && GAME=$bin/bloodcraft tools/walls.sh; } || r=1; exit $r
 
   test:
     name: Tests on ${{ matrix.system }}

@@ -36,7 +36,7 @@ A device speaks between `Win.pump` and `deal`, every frame, through `sh.set.deed
 | `used(.Touch)` | the player did something with it, so hints change over |
 | `push("jump", 1.0)` | it is held this frame, this far |
 | `tap("jump")` | pressed and let go already, so it counts once and no press is lost |
-| `stroll(side, fwd)` | walking, each from -1 to 1 |
+| `stroll(side, fwd)` | walking, each from -1 to 1: pushed halfway, one walks at half speed, on the server and for everyone watching too |
 | `turn(yaw, pitch)` | looking, in radians, with the player's own sensitivity already in it |
 | `point(x, y)` | where its pointer is, in pixels. `push("strike", 1.0)` then presses there. The mouse is never moved |
 | `scroll(1.0)` | the wheel, up above zero |

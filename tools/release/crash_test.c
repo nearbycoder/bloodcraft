@@ -25,6 +25,7 @@ int32_t plugin_event(const uint8_t *e, size_t n) {
 }
 #else
 #include "../../game/native/confine.c"
+#include "../../game/native/limits.c"
 #include "../../game/native/plug.c"
 int main(int n, char **v) {
   static const struct { char how; int want; const char *what; } all[] = {

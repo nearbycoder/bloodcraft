@@ -1,6 +1,6 @@
 # A server of your own
 
-`bloodcraft-server` keeps a world open whether or not anyone is playing. It needs no screen, sound or graphics, and runs on any 64-bit PC (x86-64) with Linux from about 2019 on: Debian 10, Ubuntu 20.04 and anything newer. An empty server uses about 20 MB of memory and next to no processor time.
+`bloodcraft-server` keeps a world open whether or not anyone is playing. It needs no screen, sound or graphics, and runs on any 64-bit PC (x86-64) with Linux from about 2019 on, such as Debian 10 or Ubuntu 20.04, and on 64-bit ARM machines from about 2020 on, such as Debian 11. An empty server uses about 20 MB of memory and next to no processor time.
 
 - [Start in a minute](#start-in-a-minute)
 - [A rented Linux machine](#a-rented-linux-machine)
@@ -19,21 +19,23 @@
 
 ## Start in a minute
 
-Make the package from the source with `tools/package-server`, copy the `.tar.gz` to the machine, and:
+Download `Bloodcraft-server-linux-x86_64.tar.gz`, or `Bloodcraft-server-linux-arm64.tar.gz` for an ARM machine, from the [releases](https://github.com/nearbycoder/bloodcraft/releases) (from v0.2.0 on). Take the same version as your game. Then:
 
-    tar -xzf bloodcraft-server-*.tar.gz
+    tar -xzf Bloodcraft-server-linux-*.tar.gz
     cd bloodcraft-server-*/
     ./bloodcraft-server
 
 It makes a settings file (`server.conf`) and a world, then prints the addresses to join with and a code. In the game, join that address and type `/claim CODE`: the world is now yours. Type `stop` to save and stop.
 
+The download has no compiler. The plugins that come with it run, but new or changed ones can't be built there; [Plugins](#plugins) says how to add that. `tools/package-server` makes the same package from the source.
+
 **Choose the mode first.** A world is survival or creative for good. For a creative one, start it the first time with `./bloodcraft-server --mode creative`.
 
 ## A rented Linux machine
 
-Copy the package there, then install it with a user of its own. Nothing here is specific to one company.
+Copy the download there, then install it with a user of its own. Nothing here is specific to one company.
 
-    sudo tar -xzf bloodcraft-server-*.tar.gz -C /opt && sudo mv /opt/bloodcraft-server-*/ /opt/bloodcraft
+    sudo tar -xzf Bloodcraft-server-linux-*.tar.gz -C /opt && sudo mv /opt/bloodcraft-server-*/ /opt/bloodcraft
     sudo useradd --system --home-dir /var/lib/bloodcraft --shell /usr/sbin/nologin bloodcraft
     sudo cp /opt/bloodcraft/bloodcraft-server.service /etc/systemd/system/
     sudo systemctl enable --now bloodcraft-server
@@ -206,12 +208,12 @@ Stop the server, replace the program's folder, start it again. Your worlds and s
 
     sudo systemctl stop bloodcraft-server
     sudo rm -r /opt/bloodcraft
-    sudo tar -xzf bloodcraft-server-NEW-linux-x86_64.tar.gz -C /opt && sudo mv /opt/bloodcraft-server-*/ /opt/bloodcraft
+    sudo tar -xzf Bloodcraft-server-linux-x86_64.tar.gz -C /opt && sudo mv /opt/bloodcraft-server-*/ /opt/bloodcraft
     sudo systemctl start bloodcraft-server
 
 If you run it in the folder you unpacked, unpack the new one elsewhere and start it with `--home OLD-FOLDER`. In Docker, `docker compose up -d --build` in the new package's folder; keep that folder's name, since compose names the volume after it.
 
-Older worlds are brought up to date when they are opened, and the save as it was is in `backups/` first. A newer world does not open in an older version. Players need the same version of the game as the server, and are told so when they don't have it.
+Older worlds are brought up to date when they are opened, and the save as it was is in `backups/` first. Don't open a world in an older version than the one that saved it: the old one may refuse it, or lose what it doesn't know. Players need the same version of the game as the server, and are told so when they don't have it.
 
 The SDK is updated with the program. Plugins that came along are copied into `plugins/` only once, so your edits stay; delete `plugins/.kept` to get missing ones back.
 
@@ -219,7 +221,7 @@ The SDK is updated with the program. Plugins that came along are copied into `pl
 
 Put a plugin in `plugins/` and it goes live; docs/PLUGINS.md says how to write one. Compiling needs two things on the server, and it says at the start whether it has them:
 
-- **the Blood compiler**, about 225 MB. `tools/package-server --toolchain` adds it as `toolchain/` beside the program.
+- **the Blood compiler**, about 225 MB. It isn't in the download: make the package yourself with `tools/package-server --toolchain`, which adds it as `toolchain/` beside the program.
 - **clang 16 or newer and the C library's development files.** On Debian 13: `apt install --no-install-recommends clang libc6-dev`.
 
 Without them, plugins that are already built keep running, and only a new or changed one fails, with a line in `bcraft plugins` that says why.

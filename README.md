@@ -57,13 +57,13 @@ Bloodcraft paints its own textures. If you have a texture pack for Minecraft's J
 
 ## Where things are kept
 
-When you run it from this folder, worlds, packs, plugins and pictures are beside it, in `worlds/`, `packs/`, `plugins/` and `shots/`. A packaged copy keeps them in `~/.local/share/bloodcraft` instead.
+When you run it from this folder, worlds, packs, plugins and pictures are beside it, in `worlds/`, `packs/`, `plugins/` and `shots/`. A download keeps them in `~/.local/share/bloodcraft` on Linux, `~/Library/Application Support/Bloodcraft` on a Mac and `%LOCALAPPDATA%\Bloodcraft` on Windows.
 
 ## Make it yours
 
 **Plugins** are single files of Blood. Save one in `plugins/` while you play and it is live within a second, for everyone in your world. They can add blocks, creatures, machines and rules. A plugin that breaks is stopped, and the game goes on. They need the Blood compiler. Start with `.build/bcraft new NAME` and [docs/PLUGINS.md](docs/PLUGINS.md).
 
-**Companions** are AI helpers with a body in the world. Press `c` and tell yours what to build. This runs a coding agent that you have installed and signed in to on your own computer, with your own account and at your own cost. Only the player hosting a world can direct one.
+**Companions** are AI helpers with a body in the world. Press `c` and tell yours what to build. This runs a coding agent that you have installed and signed in to on your own computer, with your own account and at your own cost. Only a world's owner and admins can direct one.
 
 **The command line.** Press `/` in the game, or use `.build/bcraft` from a terminal while it runs:
 
@@ -89,7 +89,7 @@ When you run it from this folder, worlds, packs, plugins and pictures are beside
 
 - It needs OpenGL 3.3. Nobody has played the Mac or Windows version on a real computer yet: machines tried them on GitHub's, without a graphics card. Tell us how it goes on yours. The Windows one isn't signed, so Windows may say "Windows protected your PC": press *More info*, then *Run anyway*, if you got it from here and its sum matches `SHA256SUMS.txt`.
 - Invite codes meet through Tailscale's free relays, which are slow when busy and not promised to be up. Two homes far apart haven't been tried yet.
-- Players who join by address aren't on an encrypted connection. A password keeps strangers out, but don't reuse one that matters.
+- Every connection between players is encrypted, but the design is our own and nobody outside the project has reviewed it. [docs/SECURITY.md](docs/SECURITY.md) says how to host safely.
 - It is young. It saves by itself every minute and when you leave. See [docs/ISSUES.md](docs/ISSUES.md) for what we know is wrong.
 
 To work on it, read [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/HACKING.md](docs/HACKING.md).

@@ -271,9 +271,17 @@ def run_file(path, extra):
         args += ["--size", "1280,720"]
     if "--port" not in extra and "--join" not in extra and "--menu" not in extra:
         args.append("--solo")
-    r = subprocess.run(args + extra, env={**os.environ, "BLOODCRAFT_HOME": home, "BLOODCRAFT_SOCKET": f"/tmp/bcqa-{os.getpid()}.sock"}, timeout=600)
-    print("PLAYED" if r.returncode == 0 else f"FAILED ({r.returncode})", path)
-    return r.returncode
+    more = dict(w.split("=", 1) for l in lines if l.startswith("# env:") for w in l[6:].split())
+    p = subprocess.Popen(args + extra, env={**os.environ, **more, "BLOODCRAFT_HOME": home, "BLOODCRAFT_SOCKET": f"/tmp/bcqa-{os.getpid()}.sock"},
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", preexec_fn=with_us)
+    # A shader that doesn't compile leaves something undrawn, and the script would never notice.
+    undrawn = False
+    for line in p.stdout:
+        print(line, end="", flush=True)
+        undrawn |= line.startswith(("shader:", "link:", "refused:"))
+    code = p.wait() or (1 if undrawn else 0)
+    print("PLAYED" if code == 0 else f"FAILED ({'OpenGL complained' if undrawn else code})", path)
+    return code
 
 
 if __name__ == "__main__":

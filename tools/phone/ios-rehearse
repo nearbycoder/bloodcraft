@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# ios-rehearse APP   Tries ios-ship up to the point where Apple comes in, with a certificate and a profile made on the spot that
+#   are worth nothing anywhere. It shows that the signing works before there is anything secret.
+set -eu; here=$(cd "$(dirname "$0")" && pwd); d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; ssl=/usr/bin/openssl
+printf '[req]\ndistinguished_name=n\nx509_extensions=e\nprompt=no\n[n]\nCN=Rehearsal\nOU=REHEARSAL0\n[e]\nbasicConstraints=critical,CA:false\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=critical,codeSigning\n' > "$d/how"
+$ssl req -x509 -newkey rsa:2048 -nodes -days 90 -config "$d/how" -keyout "$d/key" -out "$d/cert" 2> /dev/null
+$ssl pkcs12 -export -inkey "$d/key" -in "$d/cert" -out "$d/p12" -passout pass:rehearsal
+cat > "$d/profile.plist" <<P
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+  <key>TeamIdentifier</key><array><string>REHEARSAL0</string></array>
+  <key>ExpirationDate</key><date>$(date -u -v+90d +%Y-%m-%dT%H:%M:%SZ)</date>
+  <key>DeveloperCertificates</key><array><data>$($ssl x509 -in "$d/cert" -outform der | base64)</data></array>
+  <key>Entitlements</key><dict><key>application-identifier</key><string>REHEARSAL0.app.bloodcraft.game</string><key>get-task-allow</key><false/></dict>
+</dict></plist>
+P
+$ssl cms -sign -binary -nodetach -signer "$d/cert" -inkey "$d/key" -in "$d/profile.plist" -outform der -out "$d/profile" 2> /dev/null ||
+  $ssl smime -sign -binary -nodetach -signer "$d/cert" -inkey "$d/key" -in "$d/profile.plist" -outform der -out "$d/profile"
+b() { base64 < "$1" | tr -d '\n'; }
+APPLE_DISTRIBUTION_P12=$(b "$d/p12") APPLE_DISTRIBUTION_PASSWORD=rehearsal APPLE_PROFILE=$(b "$d/profile") "$here/ios-ship" "$1" seal
+# And it must say no to what is wrong.
+! APPLE_DISTRIBUTION_P12=$(b "$d/p12") APPLE_DISTRIBUTION_PASSWORD=rehearsal APPLE_PROFILE=bm8= "$here/ios-ship" "$1" seal || { echo "it took a profile that is none"; exit 1; }
+[ -z "$(security list-keychains -d user | grep ship)" ] || { echo "a keychain was left behind"; exit 1; }
+echo "Signing works. (The error above was asked for.)"
