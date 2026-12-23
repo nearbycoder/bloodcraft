@@ -14,7 +14,7 @@ The website follows by itself. When a release is published, changed or removed, 
 | `Bloodcraft-windows-x86_64-setup.exe`, `Bloodcraft-windows-x86_64.zip` | An installer, and the same as a folder. |
 | `Bloodcraft-server-linux-x86_64.tar.gz`, `Bloodcraft-server-linux-arm64.tar.gz` | The server alone, from `tools/package-server`: [SERVER.md](SERVER.md). |
 
-`ci.yml` does everything except signing, for pull requests and for `main`, and needs no secrets. What it makes can be fetched from the run for a week; its Mac app is sealed for nobody in particular, so a Mac asks its owner to allow it.
+`ci.yml` does everything except signing, and needs no secrets. A pull request or a push to `main` gets its short run: the packages, the server and the tests on Linux for Intel and AMD, and nothing at all when only words or the website changed. macOS, Windows and ARM come with a release's tag, before anything is signed, or when somebody asks: `gh workflow run ci.yml --ref BRANCH`. Ask only for a reason; those machines are slow and shared with everyone. What it makes can be fetched from the run for a week; its Mac app is sealed for nobody in particular, so a Mac asks its owner to allow it.
 
 ## How they are made
 
