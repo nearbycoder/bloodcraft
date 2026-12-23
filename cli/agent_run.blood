@@ -97,20 +97,42 @@ fn put_file(dir: str, name: str, text: str) -> bool needs { agents.Procs } {
     agents.Procs.secret("$dir/$name", text) != 0
 }
 
-/// `bcraft agent run FILE`: one job. Always ends with `done` or `failed`.
-fn agent_run(file: str) -> u8 needs { std.sys.Host, std.os.Libc, Local, agents.Procs } {
+/// How long a program is left waiting at most. The game lets it go sooner; this is for a game that forgot.
+const WAIT_MOST: u64 = 1200000
+
+/// Waits until the game says what to do, in `file`. Nothing when it never does. `f` is the program that waits as well; when
+/// that ends by itself the job is still done, by a new one.
+fn told_what(f: Follow, file: str, was: agents.Job) -> Option<agents.Job> needs { std.sys.Host, agents.Procs } {
+    let until = now_ms() + WAIT_MOST
+    while now_ms() < until && agents.Procs.alone() == 0 {
+        let raw: str = (try std.sys.Fs.read_text(file)).ok() ?? ""
+        if raw.len() > 0 {
+            forget_file(file)
+            // It was started as one companion, with one talk to go on with. Nobody else's words may reach it.
+            if agents.read_job(raw) is .Some(j) { if j.who == was.who && j.session == was.session && j.home == was.home && j.want == was.want { return .Some(j) } }
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+/// `bcraft agent run FILE`: one job. Always ends with `done` or `failed`. `bcraft agent ahead FILE` starts the program at
+/// once and says nothing until the game has told it what to do.
+fn agent_run(file: str, ahead: bool) -> u8 needs { std.sys.Host, std.os.Libc, Local, agents.Procs } {
     let raw: str = (try std.sys.Fs.read_text(file)).ok() ?? ""
     let .Some(j) = agents.read_job(raw) else { emit(.Failed("the job could not be read")); return 1 }
     let c = agents.Conf.load(j.home)
     let i = if j.agent.len() > 0 { c.find(j.agent) } else { c.pick(j.who) }
     let .Some(k) = i else { emit(.Failed(agents.welcome(c))); return 1 }
     let a = c.list[k].clone()
+    if ahead && !a.waits() { return 1 }
     let dir = "${agents.folder(j.home)}/run"
     if agents.Procs.folder(agents.folder(j.home)) == 0 || agents.Procs.folder(dir) == 0 || !agents.name_ok(j.who) || agents.Procs.folder("$dir/${j.who}") == 0 { emit(.Failed("$dir can't be written")); return 1 }
     dir.push("/${j.who}")
     let most = c.minutes.to_u64() * 60000
     let until = now_ms() + (if j.seconds > 0 && j.seconds.to_u64() * 1000 < most { j.seconds.to_u64() * 1000 } else { most })
-    if a.kind == "command" { return run_command(a, c, mut j, dir, until) }
+    if a.kind == "command" { return run_command(a, c, mut j, dir, until, ahead) }
     if a.kind == "server" { return run_server(a, c, j, dir, until) }
     if a.kind == "model" { return run_model(a, c, j, dir, until) }
     emit(.Failed("agents.json says ${a.name} is a ${a.kind}, which is nothing I know"))
@@ -123,10 +145,13 @@ fn picture_of(j: agents.Job) -> str needs { std.sys.Host } {
     if png.len() == 0 || png.len() > 3600000 { "" } else { std.enc.base64_str(png, .Standard) }
 }
 
-fn run_command(a: agents.Agent, c: agents.Conf, mut j: agents.Job, dir: str, until: u64) -> u8 needs { std.sys.Host, std.os.Libc, Local, agents.Procs } {
+fn run_command(a: agents.Agent, c: agents.Conf, mut j: agents.Job, dir: str, until: u64, ahead: bool) -> u8 needs { std.sys.Host, std.os.Libc, Local, agents.Procs } {
     let me = (try std.sys.Process.self_path()).ok() ?? "bcraft"
     let trouble = agents.preset(a.preset).trouble(j.home, dir)
-    if trouble.len() > 0 { emit(.Failed(trouble)); return 1 }
+    // When nobody has asked for anything, nobody is told either: the next request finds out for itself.
+    if trouble.len() > 0 { if !ahead { emit(.Failed(trouble)) }; return 1 }
+    let waits = ahead
+    let end = until
     for attempt in 0..2u32 {
         let l = a.launch(c, j, dir, me, picture_of(j))
         for (n, t) in l.files { if !put_file(dir, n, t) { emit(.Failed("$dir can't be written")); return 1 } }
@@ -134,9 +159,23 @@ fn run_command(a: agents.Agent, c: agents.Conf, mut j: agents.Job, dir: str, unt
         if l.args.len() == 0 || l.args.len() > 120 || l.args.any({ x => x.contains(agents.SEP) || x.contains("\u{0}") }) { emit(.Failed("that command can't be started")); return 1 }
         if a.preset == "custom" && agents.Procs.have(l.args[0]) == 0 { let _ = agents.Procs.settle(6000) }
         // The words go to the program as they are; no shell ever reads them.
-        let pid = agents.Procs.start(dir, std.text.join(l.args.clone(), agents.SEP), std.text.join(l.env.clone(), agents.SEP), "$dir/out.log", "$dir/input", 0)
-        if pid <= 0 { emit(.Failed("${l.args[0]} could not be started")); return 1 }
-        let f = trail(pid, "$dir/out.log", c, until)
+        // A waiting one has a log of its own: the job before it may still be writing to the other.
+        let log = if waits { "$dir/ahead.log" } else { "$dir/out.log" }
+        let pid = agents.Procs.start(dir, std.text.join(l.args.clone(), agents.SEP), std.text.join(l.env.clone(), agents.SEP), log, if waits { "|" } else { "$dir/input" }, 0)
+        if pid <= 0 { if !waits { emit(.Failed("${l.args[0]} could not be started")) }; return 1 }
+        let f = trail(pid, log, c, end)
+        if waits {
+            waits = false
+            let .Some(told) = told_what(f, agents.told_path(j.home, j.who), j) else { f.end("nobody asked for anything"); return 1 }
+            j = told
+            end = now_ms() + c.minutes.to_u64() * 60000
+            f.until = end
+            f.heard = now_ms()
+            let now = a.launch(c, j, dir, me, picture_of(j))
+            if !put_file(dir, TALLY, "") || !put_file(dir, "prompt.md", j.prompt) { f.end(""); emit(.Failed("$dir can't be written")); return 1 }
+            // It may have ended while it waited. Then this is a job like any other.
+            if agents.Procs.feed(now.input) == 0 { f.end(""); if attempt == 0 { continue } }
+        }
         let r = agents.Reading { reads: l.reads.clone(), whole: j.want == "text" }
         let h = kept_for(j)
         let said: u32 = 0

@@ -144,17 +144,17 @@ fn shade_figure(mut g: Vec<f32>, q: core.Effigy, base: Frame, p: Moment) {
 }
 
 /// Shadows of the models near a player: on blocks, and creatures.
-fn Shop.shade_effigies(h: Shop, mut geo: Vec<f32>, g: core.Game, eye: core.V3, fwd: core.V3, clock: f32) {
-    for m in g.mobs { if g.r.figure(g.kinds[m.kind.to_u64()].figure) is .Some(q) { if in_view(m.body.p, eye, fwd) { let (f, now) = effigy_pose(m, clock, core.V3 {}); shade_figure(mut geo, q, f, now) } } }
+fn Shop.shade_effigies(h: Shop, mut geo: Vec<f32>, g: core.Game, v: Vantage, fwd: core.V3, clock: f32) {
+    for m in g.mobs { if g.r.figure(g.kinds[m.kind.to_u64()].figure) is .Some(q) { if in_view(m.body.p, v.eye, fwd) { let (f, now) = effigy_pose(m, v.body(m.body), clock); shade_figure(mut geo, q, f, now) } } }
     for s in h.stands {
         if s.figures.len() == 0 || !g.w.has(s.cx, s.cz) { continue }
         for p in s.figures {
-            let away = p.mid().sub(eye)
+            let away = v.to(p.mid())
             let d = away.len()
             if d > 40.0 || (d > 8.0 && dot(away, fwd) < d * 0.2) { continue }
             let .Some(q) = g.r.figure(g.r.blocks[p.b.to_u64()].figure) else { continue }
             let run = h.runs.lookup(core.spot(p.x, p.y, p.z)) ?? Run {}
-            shade_figure(mut geo, q, block_frame(p, core.V3 {}), Moment { clock, work: run.work, busy: run.busy })
+            shade_figure(mut geo, q, block_frame(p, v.near), Moment { clock, work: run.work, busy: run.busy })
         }
     }
 }
@@ -173,20 +173,20 @@ fn block_frame(p: Part, from: core.V3) -> Frame {
 
 /// Draws the models on blocks that a player at `eye` can see. `shapes` gets the parts that move; call with
 /// the program for shapes in use, which this leaves with nothing shifted.
-fn Shop.draw_effigies(mut h: Shop, mut shapes: Vec<f32>, g: core.Game, eye: core.V3, fwd: core.V3, clock: f32, vp: [f32; 16]) needs { Gl } {
-    let v = core.Lens.of(vp)
+fn Shop.draw_effigies(mut h: Shop, mut shapes: Vec<f32>, g: core.Game, v: Vantage, fwd: core.V3, clock: f32, vp: [f32; 16]) needs { Gl } {
+    let lens = core.Lens.of(vp)
     let dt = core.clampf(clock - h.was, 0.0, 0.2)
     h.was = clock
     for s in h.stands {
         if s.figures.len() == 0 || !g.w.has(s.cx, s.cz) { continue }
-        let o = core.v3((s.cx * 16).to_f32(), 0.0, (s.cz * 16).to_f32())
-        let dx = o.x + 8.0 - eye.x
-        let dz = o.z + 8.0 - eye.z
-        if dx * dx + dz * dz > 160.0 * 160.0 || (dx * dx + dz * dz > 900.0 && v.sections(s.cx, s.cz, 255) == 0) { continue }
-        if s.still != 0 { Gl.vec("off", o.x - eye.x, o.y - eye.y, o.z - eye.z, 0.0); Gl.stuff_draw(s.still, s.still_n) }
+        let o = v.to(core.v3((s.cx * 16).to_f32(), 0.0, (s.cz * 16).to_f32()))
+        let dx = o.x + 8.0
+        let dz = o.z + 8.0
+        if dx * dx + dz * dz > 160.0 * 160.0 || (dx * dx + dz * dz > 900.0 && lens.sections(s.cx, s.cz, 255) == 0) { continue }
+        if s.still != 0 { Gl.vec("off", o.x, o.y, o.z, 0.0); Gl.stuff_draw(s.still, s.still_n) }
         for p in s.figures {
             let .Some(q) = g.r.figure(g.r.blocks[p.b.to_u64()].figure) else { continue }
-            let away = p.mid().sub(eye)
+            let away = v.to(p.mid())
             let d = away.len()
             if d > 72.0 || (d > 6.0 && dot(away, fwd) < d * 0.35) || !q.limbs.any({ l => moves_itself(l) }) { continue }
             let k = core.spot(p.x, p.y, p.z)
@@ -195,21 +195,22 @@ fn Shop.draw_effigies(mut h: Shop, mut shapes: Vec<f32>, g: core.Game, eye: core
             run.busy = core.clampf(run.busy + (if view_of(g, p).look.busy { dt } else { -dt }) * 2.0, 0.0, 1.0)
             run.work += dt * run.busy
             h.runs.insert(k, run)
-            draw_figure(mut shapes, q, block_frame(p, eye), Moment { clock, work: run.work, busy: run.busy }, MOVING_PARTS)
+            let f = block_frame(p, v.near)
+            draw_figure(mut shapes, q, Frame { o: f.o.sub(v.here), ..f }, Moment { clock, work: run.work, busy: run.busy }, MOVING_PARTS)
         }
     }
     Gl.vec("off", 0.0, 0.0, 0.0, 0.0)
 }
 
 /// A creature that wears a model.
-fn draw_effigy(mut g: Vec<f32>, q: core.Effigy, m: core.Mob, clock: f32, eye: core.V3) { let (f, now) = effigy_pose(m, clock, eye); draw_figure(mut g, q, f, now, ALL_PARTS) }
+fn draw_effigy(mut g: Vec<f32>, q: core.Effigy, m: core.Mob, clock: f32, v: Vantage) { let (f, now) = effigy_pose(m, v.body(m.body).sub(v.here), clock); draw_figure(mut g, q, f, now, ALL_PARTS) }
 
-/// How it stands and moves at this moment, against `eye`.
-fn effigy_pose(m: core.Mob, clock: f32, eye: core.V3) -> (Frame, Moment) {
+/// How it stands and moves at this moment, drawn at `at`.
+fn effigy_pose(m: core.Mob, at: core.V3, clock: f32) -> (Frame, Moment) {
     let dying = if m.pose is .Dying { core.clampf(m.pose_t / 0.55, 0.0, 1.0) } else { 0.0 }
     let sink = if m.pose is .Dying { core.clampf(m.pose_t - 0.85, 0.0, 1.0) * m.size * 1.6 } else { 0.0 }
     let speed = core.v3(m.body.v.x, 0.0, m.body.v.z).len()
-    let f = yaw_frame(m.body.p.sub(eye).add(core.v3(0.0, -sink, 0.0)), m.yaw)
+    let f = yaw_frame(at.add(core.v3(0.0, -sink, 0.0)), m.yaw)
     let base = model_frame(f.o, f.y, f.z.mul(-1.0), m.size, 0.0)
     if dying > 0.0 { base = base.about(core.v3(8.0, 0.0, 8.0), 2, dying * 1.5) }
     if m.hurt > 0.0 { base = base.about(core.v3(8.0, 0.0, 8.0), 0, m.hurt * 0.22) }

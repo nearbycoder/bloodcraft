@@ -59,6 +59,9 @@ pub struct Host {
     /// Plugins built at once. Whoever may add plugins could otherwise keep the whole machine busy.
     pub builds: u64 = 2
     pub scan: f32 = 0.0
+    /// What the lookout said when the plugins were last looked at, and whether to look again whatever it says.
+    outlook: u64 = 0
+    pub due: bool = true
     /// Looks in a row that found an empty source, which is most likely one being saved.
     blank: u32 = 0
     pub beat: f32 = 0.0
@@ -194,10 +197,15 @@ fn Host.scaffold(h: Host, name: str, man: Manifest) -> str needs { std.sys.Fs } 
     std.text.from_utf8_lossy(out)
 }
 
-/// Looks for new, changed and removed plugins four times a second, and moves builds along.
+/// Looks for new, changed and removed plugins, and moves builds along. See lookout.blood.
 pub fn Host.watch(mut h: Host, mut s: core.Server, dt: f32) needs { std.sys.Fs, Plug } {
     h.scan -= dt
-    if h.scan <= 0.0 { h.scan = 0.25; h.look_around(mut s) }
+    if h.scan <= 0.0 {
+        h.scan = 0.25
+        // While nobody else looks, or something is left to do, this does.
+        let seen = Plug.outlook(h.root)
+        if seen == 0 || seen != h.outlook || h.due { h.outlook = seen; h.due = false; h.look_around(mut s) }
+    }
     Plug.lap("look around")
     h.dead.retain { p => Plug.built(p) == -1 }
     for i in 0..h.list.len() { h.reap(mut s, i) }
@@ -277,7 +285,9 @@ fn Host.look_around(mut h: Host, mut s: core.Server) needs { std.sys.Fs, Plug } 
         }
         h.list[i].seen = true
         h.read_settings(mut s, i)
-        if h.list[i].stamp == stamp || h.list[i].pid != 0 { continue }
+        if h.list[i].stamp == stamp { continue }
+        // Once it is built.
+        if h.list[i].pid != 0 { h.due = true; continue }
         let first = h.list[i].stamp == 0
         if first && h.list[i].handle == 0 { h.recall(s, i) }
         h.list[i].stamp = stamp
@@ -288,10 +298,11 @@ fn Host.look_around(mut h: Host, mut s: core.Server) needs { std.sys.Fs, Plug } 
         h.list[i].tries = 0
         h.build(i, first)
     }
-    if empty { h.blank += 1; h.scan = 0.05 } else { h.blank = 0 }
+    if empty { h.blank += 1; h.scan = 0.05; h.due = true } else { h.blank = 0 }
     let k: u64 = 0
     while k < h.list.len() {
-        if h.list[k].seen || h.list[k].pid != 0 { k += 1; continue }
+        if h.list[k].seen { k += 1; continue }
+        if h.list[k].pid != 0 { h.due = true; k += 1; continue }
         let name = h.list[k].name.clone()
         if h.list[k].tune != 0 { Plug.stop(h.list[k].tune); h.dead.push(h.list[k].tune) }
         if h.list[k].handle != 0 { let _ = h.send(mut s, k, "unload"); if h.list[k].handle != 0 { Plug.close(h.list[k].handle) } }

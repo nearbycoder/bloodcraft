@@ -5,7 +5,7 @@ Two mistakes compile everywhere and are first seen when Windows links the game:
   an OpenGL call newer than 1.1 that isn't in the list of game/native/gl_win.h
   a function of ours, named in a *.blood file or called from C, that no file defines where _WIN32 is set
 So every C file goes through the preprocessor as Windows would see it, with system headers left empty, and what is defined there is
-compared with what is asked for. It can't see a call to a system function Windows lacks; only a Windows build can."""
+compared with what is asked for. It can't see a call to a system function Windows lacks; tools/other_systems.py can, with clang and headers it fetches once."""
 import concurrent.futures, os, re, subprocess, sys, tempfile
 from pathlib import Path
 ROOT = Path(sys.argv[1] if len(sys.argv) > 1 else Path(__file__).parent.parent).resolve()

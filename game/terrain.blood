@@ -9,6 +9,8 @@ namespace game
 /// What a chunk is made of: opaque cubes and plants, liquid, then blocks that aren't cubes and the
 /// see-through ones among them, which have a vertex format of their own (core/shape_mesh.blood).
 pub const SOLID: u64 = 0
+/// Those of SOLID that have holes, such as leaves and grass.
+pub const LOOSE: u64 = 4
 pub const LIQUID: u64 = 1
 pub const SHAPED: u64 = 2
 pub const TINT: u64 = 3
@@ -26,8 +28,9 @@ pub const FARTHEST: i32 = 60
     /// First quad and how many, for each layer.
     pub at: [u32; 4] = [0; 4]
     pub n: [u32; 4] = [0; 4]
-    /// Where each section's quads start, counted from `at[SOLID]`.
-    pub cuts: [u32; 9] = [0; 9]
+    /// Where each section's quads start, counted from `at[SOLID]`: first those nobody can see through, then the others, then how
+    /// many the first are.
+    pub cuts: [u32; 19] = [0; 19]
     pub links: [u64; 8] = [0; 8]
     pub sunny: u32 = 0
     /// The ground has changed since, and nothing nearer will mesh it again.
@@ -111,7 +114,7 @@ fn Terrain.remove(mut t: Terrain, k: u64) needs { Gl } {
 
 fn Patch.keep(mut p: Patch, m: core.Mesh) needs { Gl } {
     Gl.place(p.cx * 16, p.cz * 16, p.step)
-    p.at = [Gl.keep(m.solid, 0), Gl.keep(m.liquid, 1), Gl.keep(m.shaped, 0), Gl.keep(m.tint, 1)]
+    p.at = [Gl.keep_land(m.solid, mut p.cuts), Gl.keep(m.liquid, 1), Gl.keep(m.shaped, 0), Gl.keep(m.tint, 1)]
 }
 
 /// What drawing the land costs, for `gfx calls`: see native/arena.c.
@@ -323,16 +326,19 @@ pub fn Terrain.look(mut t: Terrain, vp: [f32; 16], eye: core.V3) {
     }
 }
 
-/// Lists the solid quads of some sections, joining neighbours into one piece.
-fn Terrain.pick(mut t: Terrain, k: u64, mask: u32) {
+/// Lists the solid quads of some sections, joining neighbours into one piece: the whole ones or those with holes.
+fn Terrain.pick(mut t: Terrain, k: u64, mask: u32, whole: bool) {
+    let first: u64 = if whole { 0 } else { 9 }
+    let end = if whole { t.patches[k].cuts[18] } else { t.patches[k].n[SOLID] }
+    if end == t.patches[k].cuts[first] { return }
     let y: u64 = 0
     while y < 9 {
         // Quads past the last cut belong to no section, so they come along with any.
         let on = if y == 8 { mask != 0 } else { (mask >> y.to_u32()) & 1 == 1 }
         if !on { y += 1; continue }
-        let from = t.patches[k].cuts[y]
+        let from = t.patches[k].cuts[first + y]
         while y < 8 && (mask >> y.to_u32()) & 1 == 1 { y += 1 }
-        let to = if y == 8 { t.patches[k].n[SOLID] } else { t.patches[k].cuts[y] }
+        let to = if y == 8 { end } else { t.patches[k].cuts[first + y] }
         if y == 8 { y = 9 }
         if to > from { t.piece(k, t.patches[k].at[SOLID] + from, to - from) }
     }
@@ -351,19 +357,20 @@ pub fn Terrain.draw(mut t: Terrain, layer: u64) -> u32 needs { Gl } {
     t.pieces.clear()
     let n = t.seen.len()
     for j in 0..n {
-        let q = t.seen[if layer == SOLID || layer == SHAPED { j } else { n - 1 - j }]
+        let q = t.seen[if layer == SOLID || layer == SHAPED || layer == LOOSE { j } else { n - 1 - j }]
         let k = q.i.to_u64()
-        if layer == SOLID { t.pick(k, q.mask) } else if t.patches[k].n[layer] > 0 { t.piece(k, t.patches[k].at[layer], t.patches[k].n[layer]) }
+        if layer == SOLID || layer == LOOSE { t.pick(k, q.mask, layer == SOLID) } else if t.patches[k].n[layer] > 0 { t.piece(k, t.patches[k].at[layer], t.patches[k].n[layer]) }
     }
     Gl.pieces(t.pieces)
     n.to_u32()
 }
 
-/// With the terrain's depth program in use, draws everything solid that can throw a shadow into the space a light's matrix covers, looking no
+/// With two depth programs, one for what has no holes and one for the rest, draws everything solid that can throw a shadow into the space a light's matrix covers, looking no
 /// farther than `reach` blocks from the camera. Sections no daylight comes near are left out: the sun
 /// meets something else first.
-pub fn Terrain.cast(mut t: Terrain, light: [f32; 16], reach: f32) needs { Gl } {
+pub fn Terrain.cast(mut t: Terrain, light: [f32; 16], reach: f32, whole: u32, holed: u32) needs { Gl } {
     t.pieces.clear()
+    let others: Vec<(u64, u32)> = []
     let v = core.Lens.of(light)
     let shaped: Vec<u64> = []
     let most = (reach / 16.0 + 1.5) * (reach / 16.0 + 1.5)
@@ -372,9 +379,15 @@ pub fn Terrain.cast(mut t: Terrain, light: [f32; 16], reach: f32) needs { Gl } {
         let .Some(k) = t.find(t.px + q.x, t.pz + q.z) else { continue }
         let m = v.sections(t.px + q.x, t.pz + q.z, t.patches[k].sunny)
         if m == 0 { continue }
-        t.pick(k, m)
+        t.pick(k, m, true)
+        if t.patches[k].n[SOLID] > t.patches[k].cuts[18] { others.push((k, m)) }
         if t.patches[k].n[SHAPED] > 0 { shaped.push(k) }
     }
+    Gl.use_program(whole)
+    Gl.pieces(t.pieces)
+    Gl.use_program(holed)
+    t.pieces.clear()
+    for (k, m) in others { t.pick(k, m, false) }
     Gl.pieces(t.pieces)
     if shaped.len() == 0 { return }
     t.pieces.clear()

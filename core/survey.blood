@@ -1,0 +1,65 @@
+/// What was changed in land seen from afar. Asking chunk by chunk is too slow for somebody who flies: at 250 blocks a second
+/// a thousand new ones come into view every second. So a client asks about 8 x 8 chunks at once, and the server says in
+/// which of them there is anything. The rest are known from then on: they are as the seed made them, and any later change
+/// comes by itself. Those with something in them are asked for one by one, as those nearby are.
+namespace core
+
+/// Client to server: two numbers, the square's corner over 8 chunks.
+const SURVEY: u8 = 9
+/// The answer: the same two and 64 bits, set where something was changed. The first bit is the corner, the ninth lies south of it.
+const SURVEYED: u8 = 156
+/// Squares asked about and not answered yet.
+const SURVEYS: u64 = 100
+const SURVEY_FAR: i32 = 62000
+
+@inline fn square_of(cx: i32, cz: i32) -> u64 { chunk_key(cx >> 3, cz >> 3) }
+
+/// Asks about the square a chunk is in, unless that is on its way.
+fn Client.survey(mut c: Client, cx: i32, cz: i32) {
+    let key = square_of(cx, cz)
+    if c.surveys.lookup(key) is .Some(t) { if c.clock - t < 5.0 { return } } else if c.surveys.len() >= SURVEYS { return }
+    c.surveys.insert(key, c.clock)
+    let at = begin(mut c.out, SURVEY)
+    put_i(mut c.out, cx >> 3)
+    put_i(mut c.out, cz >> 3)
+    end(mut c.out, at)
+}
+
+fn Client.take_surveyed(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let sx = get_i(mut r)?
+    let sz = get_i(mut r)?
+    let bits = r.u64_le()?
+    // Only what was asked: a server can't fill our memory with squares.
+    if c.surveys.remove(chunk_key(sx, sz)) is .None { return .Some(()) }
+    if c.known.len() >= 200000 { c.known = Map.new() }
+    for k in 0..64i32 {
+        let key = chunk_key(sx * 8 + (k & 7), sz * 8 + (k >> 3))
+        if c.known.contains(key) { continue }
+        if bits >> k.to_u32() & 1 == 1 { c.built.insert(key, 1); continue }
+        // What we knew from an earlier visit was undone since.
+        let _ = c.g.w.edits.remove(key)
+        let _ = c.built.remove(key)
+        c.known.insert(key, 1)
+    }
+    .Some(())
+}
+
+fn Server.take_survey(mut s: Server, i: u64, mut r: std.bytes.Reader) -> Option<()> {
+    let sx = get_i(mut r)?
+    let sz = get_i(mut r)?
+    if sx.abs() > SURVEY_FAR || sz.abs() > SURVEY_FAR || s.peers[i].holds.len() > HOLD { return .None }
+    let bits: u64 = 0
+    // A machine is always told about with its chunk, even one nobody placed.
+    for i in 0..s.g.f.units.len() { let (x, z) = (s.g.f.units[i].x >> 4, s.g.f.units[i].z >> 4); if x >> 3 == sx && z >> 3 == sz { bits |= 1u64 << ((x & 7) + (z & 7) * 8).to_u32() } }
+    for k in 0..64i32 {
+        let key = chunk_key(sx * 8 + (k & 7), sz * 8 + (k >> 3))
+        if s.g.w.edits.contains(key) { bits |= 1u64 << k.to_u32() }
+        if bits >> k.to_u32() & 1 == 0 { s.peers[i].holds.insert(key, 1) }
+    }
+    let at = begin(mut s.peers[i].out, SURVEYED)
+    put_i(mut s.peers[i].out, sx)
+    put_i(mut s.peers[i].out, sz)
+    s.peers[i].out.push_u64_le(bits)
+    end(mut s.peers[i].out, at)
+    .Some(())
+}

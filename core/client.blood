@@ -79,6 +79,9 @@ pub struct Client {
     /// list and tells us of changes in no others, so a chunk leaves it only by `trim`. See far, ground.
     known: Map<u64, u8>
     asked_far: Map<u64, f32>
+    /// Squares of far land asked about, and chunks in them that were changed but are not known yet. See survey.blood.
+    surveys: Map<u64, f32> = Map.new()
+    built: Map<u64, u8> = Map.new()
     /// The server runs in this same process, so what it knows of a chunk is taken straight from it. These are
     /// the chunks to fetch so, for a mesh from afar or to be built here. See `Desk.fetch`.
     pub local: bool = false
@@ -101,6 +104,7 @@ pub struct Client {
     /// What is left of the last correction, faded out so it can't be seen.
     slip: V3 = V3 {}
     before: V3 = V3 {}
+    before_rest: Crumb = Crumb {}
     /// Seconds everything on screen still holds, after a blow landed; and how fresh that blow is.
     stop: f32 = 0.0
     pub told: f32 = 0.0
@@ -124,6 +128,8 @@ pub struct Client {
     beyond_t: f32 = 0.0
     /// Only looking in so far, whether the server has said where we would come out, and that. See peek.blood.
     pub looking: bool = false
+    /// How far the server was told we see. See gist.blood.
+    spied: i32 = 0
     /// Whether the server has said where we are, which it does only once we are really there.
     pub answered: bool = false
     pub porch_known: bool = false
@@ -172,7 +178,8 @@ pub fn Client.step(mut c: Client, controls: Input) {
     let base = c.base()
     let rode = c.g.p.perch.on
     c.before = c.g.p.body.p.sub(base)
-    if c.driven() is .Some(i) { c.wake.before = c.g.fleet.list[i].m.body.p; c.wake.yaw = c.g.fleet.list[i].m.yaw }
+    c.before_rest = c.g.p.body.crumb
+    if c.driven() is .Some(i) { c.wake.before = c.g.fleet.list[i].m.body.p; c.wake.rest = c.g.fleet.list[i].m.body.crumb; c.wake.yaw = c.g.fleet.list[i].m.yaw }
     c.send_asks()
     let dodge = c.g.p.fight.dodge
     let gone = c.g.p.passes
@@ -250,6 +257,8 @@ fn Client.seek_at(mut c: Client, p: V3, radius: i32, most: u32, mut open: u32) {
     list.sort_by_key({ q => q.0 })
     for (_d, x, z) in list {
         if c.local { c.asked.insert(chunk_key(x, z), ANSWERED); c.wish.push((chunk_key(x, z), true)); continue }
+        // Known from afar already, so there is nothing to ask.
+        if !c.looking && c.known.contains(chunk_key(x, z)) && c.ripe.len() < 2000 { c.asked.insert(chunk_key(x, z), ANSWERED); c.ripe.push((x, z)); continue }
         if open >= most { return }
         c.asked.insert(chunk_key(x, z), c.clock)
         open += 1
@@ -269,6 +278,7 @@ pub fn Client.knows(mut c: Client, cx: i32, cz: i32) -> bool {
     let key = chunk_key(cx, cz)
     if c.known.contains(key) { return true }
     if c.local { c.wish.push((key, false)); return false }
+    if !c.looking && !c.built.contains(key) { c.survey(cx, cz); return false }
     if c.asked_far.lookup(key) is .Some(t) { if c.clock - t < 5.0 { return false } } else if c.asked_far.len() >= 200 { return false }
     c.asked_far.insert(key, c.clock)
     c.put_want(cx, cz)
@@ -358,10 +368,13 @@ fn Client.take_frame(mut c: Client, kind: u8, mut r: std.bytes.Reader) -> Option
             // Forgetting only means asking again; a server naming chunks without end mustn't cost memory.
             if c.known.len() >= 200000 { c.known = Map.new() }
             c.known.insert(key, 1)
+            let _ = c.built.remove(key)
             if c.asked_far.remove(key) is .Some(_) { if !c.asked.contains(key) { return .Some(()) } }
             if (c.asked.lookup(key) ?? 0.0) != ANSWERED && c.ripe.len() < 2000 { c.asked.insert(key, ANSWERED); c.ripe.push((cx, cz)) }
         }
+        SURVEYED => return c.take_surveyed(mut r)
         EDITS => return c.take_edits(mut r)
+        GISTS => return c.take_gists(mut r)
         SADDLE => return c.g.take_saddle(mut r)
         TAGS => return c.g.take_tags(mut r)
         ME => return c.take_me(mut r)

@@ -60,6 +60,9 @@ is still laid unless they change their mind.
 They show at once that they heard you: they turn to you or to what you point at, a ring lights up around them, and
 if you named a place they set off while they still think.
 
+How long they think is up to whoever thinks for them. For building they are told to think briefly; say *carefully* or *take your time*
+when it matters. [AGENTS.md](AGENTS.md#quick-or-careful) says more. They lay the first part of a building while they plan the rest.
+
 In a creative world up to 200 blocks take about a second, a house two, a hall of 6,000 blocks six. Each block
 flies from their hand on a thread of light, up to 26 blocks far, and they come closer for what is farther. They
 stay until the last block is down and say they are done only then. Send them elsewhere in the middle and they finish

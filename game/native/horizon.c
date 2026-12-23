@@ -6,9 +6,9 @@
 
 extern const int32_t hg_at_paint, hg_at_work;    // both are bound right before each use, so they can be shared
 enum { SIDE = 64, ROW = SIDE + 1, WORDS = 4, HEM = ROW * ROW, COVER = 128 };
-static struct { GLuint va, ix, at; GLsizei count; } hz;
+static struct { GLuint va, ix, at, stood; GLsizei count; } hz;
 // Both sides of a gate have tracts of their own; `on` says whose is meant. See hg_bank in gfx.c.
-static struct { GLuint tracts, cover; int slots; } sides[2], *on = sides;
+static struct { GLuint tracts, cover, faces; int slots; GLsizei stand; } sides[2], *on = sides;
 void hg_horizon_side(int32_t k) { on = &sides[k != 0]; }
 
 static void grid(void) {
@@ -37,7 +37,7 @@ void hg_horizon_room(int32_t slots) {
   }
   glActiveTexture(GL_TEXTURE0 + hg_at_work); glBindSampler((GLuint)hg_at_work, 0);
   if (on->tracts) glDeleteTextures(1, &on->tracts);
-  on->tracts = 0; on->slots = 0; if (slots < 1) { if (on->cover) glDeleteTextures(1, &on->cover); on->cover = 0; return; }
+  on->tracts = 0; on->slots = 0; if (slots < 1) { if (on->faces) glDeleteBuffers(1, &on->faces); on->faces = 0; on->stand = 0; if (on->cover) glDeleteTextures(1, &on->cover); on->cover = 0; return; }
   glGenTextures(1, &on->tracts); glBindTexture(GL_TEXTURE_2D_ARRAY, on->tracts); plain(GL_TEXTURE_2D_ARRAY, GL_CLAMP_TO_EDGE);
   glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA32UI, ROW * 2, ROW * 2, (slots + 3) / 4, 0, GL_RGBA_INTEGER, GL_UNSIGNED_INT, NULL); on->slots = slots;
   if (!on->cover) { glGenTextures(1, &on->cover); glBindTexture(GL_TEXTURE_2D, on->cover); plain(GL_TEXTURE_2D, GL_REPEAT); glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, COVER, COVER, 0, GL_RED, GL_UNSIGNED_BYTE, NULL); }
@@ -66,4 +66,24 @@ void hg_horizon_draw(const float *d, size_t n) {
   int turned = 0; for (size_t i = 3; i < n; i += 8) turned |= d[i] < 0;
   turned = turned && glIsEnabled(GL_CULL_FACE); if (turned) glDisable(GL_CULL_FACE);
   glDrawElementsInstanced(GL_TRIANGLES, hz.count, GL_UNSIGNED_SHORT, 0, (GLsizei)(n / 8)); if (turned) glEnable(GL_CULL_FACE);
+}
+// Faces of what stands on the land, two numbers each (core/relic.blood), from the face `at` on. With `room` for that many
+// faces everything there was is forgotten first.
+void hg_horizon_stand(const uint32_t *d, size_t n, int32_t at, int32_t room) {
+  if (!on->faces) glGenBuffers(1, &on->faces);
+  glBindBuffer(GL_ARRAY_BUFFER, on->faces); if (room > 0) { glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)room * 8, NULL, GL_DYNAMIC_DRAW); on->stand = room; }
+  if (at >= 0 && (size_t)at + n / 2 <= (size_t)on->stand && n) glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)at * 8, (GLsizeiptr)(n * 4), d);
+}
+// Those of `from` up to `to`, with the program in use, right after the land and with its pictures still bound.
+void hg_horizon_standing(int32_t from, int32_t to) {
+  if (!on->faces || !on->tracts || to > on->stand || from >= to) return;
+  if (!hz.stood) { glGenVertexArrays(1, &hz.stood); glBindVertexArray(hz.stood); glEnableVertexAttribArray(0); glVertexAttribDivisor(0, 1); }
+  GLint p = 0; glGetIntegerv(GL_CURRENT_PROGRAM, &p); static GLint was, tracts, cover;
+  if (p != was) { was = p; tracts = glGetUniformLocation(p, "tracts"); cover = glGetUniformLocation(p, "covered"); }
+  glUniform1i(tracts, hg_at_paint); glUniform1i(cover, hg_at_work);
+  glActiveTexture(GL_TEXTURE0 + hg_at_paint); glBindSampler((GLuint)hg_at_paint, 0); glBindTexture(GL_TEXTURE_2D_ARRAY, on->tracts);
+  glActiveTexture(GL_TEXTURE0 + hg_at_work); glBindSampler((GLuint)hg_at_work, 0); glBindTexture(GL_TEXTURE_2D, on->cover);
+  glBindVertexArray(hz.stood); glBindBuffer(GL_ARRAY_BUFFER, on->faces); glVertexAttribIPointer(0, 2, GL_UNSIGNED_INT, 8, (const void *)((uintptr_t)from * 8));
+  int cull = glIsEnabled(GL_CULL_FACE); if (cull) glDisable(GL_CULL_FACE);
+  glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, to - from); if (cull) glEnable(GL_CULL_FACE);
 }

@@ -43,6 +43,7 @@ const FRAME_FN: str = """
         vec4 low_sky;     // hue of this biome's sky at the horizon; w is how strong
         vec4 high_sky;    // and overhead
         vec4 omen;        // color an event turns the sky; w is how far
+        vec4 far_home;    // add it to a place as drawn for the place in the world: nothing within 12,000 blocks of the middle, see vantage.blood
     };
     vec3 lin(vec3 c) { return c * c; }
     float lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
@@ -54,6 +55,7 @@ const FRAME_FN: str = """
 /// What a shader file may use anywhere. See looks.blood.
 const LOOK_FN: str = """
     uniform sampler2D skylut; uniform sampler2D noise;
+    const float CLOUD_Y = 215.0, CLOUD_H = 60.0;
     vec3 sky(vec3 d);
     """
 
@@ -77,9 +79,8 @@ const SKY_FN: str = """
     vec3 sky(vec3 d) { return dressed(bare_sky(d), d); }
     // The same, with the land's haze below the horizon.
     vec3 beyond(vec3 d) { vec3 c = bare_sky(d); return dressed(d.y < 0.0 && den.w < 0.5 ? mix(c, c * tint.rgb * 0.7, smoothstep(0.0, 0.5, -d.y)) : c, d); }
-    const float CLOUD_Y = 215.0, CLOUD_H = 60.0;
     float cover_at(vec2 xz) {
-        vec2 p = (xz + vec2(air.w, air.w * 0.35)) / 1500.0;
+        vec2 p = (xz + far_home.xz + vec2(air.w, air.w * 0.35)) / 1500.0;
         float n = textureLod(noise, p, 0.0).r * 0.68 + textureLod(noise, p * 3.7 + 0.31, 0.0).r * 0.32;
         return smoothstep(0.0, 0.30, n - (1.0 - air.x));
     }
@@ -209,7 +210,7 @@ const LIGHT_FN: str = """
     // Rain leaves things darker and shinier; level ground gathers puddles.
     vec3 soak(inout vec3 albedo, vec3 n, vec2 lit, vec3 world) {
         float w = air.y * smoothstep(0.80, 0.98, lit.x) * (n.y > 0.5 ? 1.0 : 0.4); if (w < 0.01) return vec3(0.0);
-        float pool = n.y > 0.5 ? smoothstep(0.50, 0.62, texture(noise, world.xz / 23.0).r) * w : 0.0;
+        float pool = n.y > 0.5 ? smoothstep(0.50, 0.62, texture(noise, (world.xz + far_home.xz) / 23.0).r) * w : 0.0;
         albedo *= mix(1.0, 0.55, w * (0.6 + 0.4 * pool));
         vec3 v = normalize(world - eye.xyz); vec2 rip = (texture(noise, world.xz * 0.9 + clock.x * 0.21).gb - texture(noise, world.zx * 1.1 - clock.x * 0.17).gb) * 0.10 * air.z;
         vec3 m = normalize(n + vec3(rip.x, 0.0, rip.y)); vec3 k = reflect(v, m); k.y = abs(k.y);
@@ -223,7 +224,8 @@ const TERRAIN_VS: str = """
     uniform HERD herd;    // not creatures here: where every 64 quads of the land belong, for drivers that can't be told with each piece (native/arena.c)
     // `base` is where the matrix measures from: the eye, or a shadow map's anchor. Precise far from zero.
     // Its w is 1 for the wide shadow maps, -1 for the camera.
-    uniform mat4 vp; uniform vec4 base; uniform vec4 cut; CUT_OUT
+    // `off` is how far past its whole blocks a ship is.
+    uniform mat4 vp; uniform vec4 base; uniform vec4 off; uniform vec4 cut; CUT_OUT
     out vec3 world; out vec3 at_b; out vec2 uv; flat out uint layer; flat out uint face; flat out uint run; out float ao; out vec2 lit;
     const vec2 C[4] = vec2[](vec2(0,1), vec2(1,1), vec2(1,0), vec2(0,0));
     void main() {
@@ -231,9 +233,10 @@ const TERRAIN_VS: str = """
     #ifndef ES
         if (place.w < -8.0) origin = HERD_AT(gl_VertexID >> 8);
     #endif
-        if (fine == 1) shaped(a, origin.xyz, l, at_b, face, layer, run, uv, ao, lit); else {    // see shape_shader.blood
-        l = vec3(float(a.x & 31u), float((a.x >> 5) & 255u), float((a.x >> 13) & 31u)); vec3 p = l + origin.xyz;
-        at_b = l + mod(origin.xyz, 1024.0);
+        vec3 corner = origin.xyz - far_home.xyz + off.xyz;
+        if (fine == 1) shaped(a, mod(origin.xyz, 1024.0) + off.xyz, l, at_b, face, layer, run, uv, ao, lit); else {    // see shape_shader.blood
+        l = vec3(float(a.x & 31u), float((a.x >> 5) & 255u), float((a.x >> 13) & 31u)); vec3 p = l + corner;
+        at_b = l + mod(origin.xyz, 1024.0) + off.xyz;
         face = (a.x >> 18) & 7u; ao = float((a.x >> 21) & 3u) / 3.0; uv = C[(a.x >> 23) & 3u];
         // Merged faces have their texture laid over them block by block.
         if (((a.x >> 26) & 1u) == 1u) uv = face == 0u ? l.xz : face == 1u ? vec2(l.x, -l.z) : face == 2u ? vec2(-l.z, -l.y) : face == 3u ? vec2(l.z, -l.y) : face == 4u ? vec2(l.x, -l.y) : -l.xy;
@@ -251,7 +254,7 @@ const TERRAIN_VS: str = """
         }
         uint pic = (a.y & 1023u) | ((a.x >> 27) << 10); layer = texelFetch(book, ivec2(pic & 255u, pic >> 8), 0).r; run = a.y >> 28; lit = vec2(float((a.y >> 10) & 63u), float((a.y >> 16) & 63u)) / 60.0;
         }
-        world = l + origin.xyz + s; vec3 at = l + s + (origin.xyz - base.xyz);
+        world = l + corner + s; vec3 at = l + s + (corner - base.xyz);
     #if defined(HAS_SHAPE) && !defined(STAGE_DEPTH)
         at += shape(world) - world;
     #endif
@@ -276,7 +279,10 @@ const TERRAIN_FS: str = """
         // See surface_shader.blood, and shape_shader.blood for slopes.
         Surface t = surface(layer, like(face), uv, at_b, false);
         if (run > 0u && run < 15u && face < 6u) lay_in(t, layer, run, face, uv, at_b);
+    #ifndef WHOLE
+        // What nobody can see through is drawn by a program without this line: chips that draw in tiles then color only what shows.
         if (t.a < 0.5) discard;
+    #endif
         vec3 n = facing(face), c = t.c; t.n = bumps(t.n, face, run);
     #ifdef HAS_PAINT
         c = paint(c, n, world, uv);
@@ -299,9 +305,9 @@ const TERRAIN_FS: str = """
 
 const BODY_VS: str = """
     layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec4 c;
-    uniform mat4 vp; uniform vec4 base; uniform vec4 cut; CUT_OUT out vec3 world; out vec3 nn; out vec4 col;
+    uniform mat4 vp; uniform vec4 base; uniform vec4 off; uniform vec4 cut; CUT_OUT out vec3 world; out vec3 nn; out vec4 col;
     void main() { 
-        world = p; nn = n; col = c; vec3 at = p - base.xyz;
+        world = p + off.xyz; nn = n; col = c; vec3 at = world - base.xyz;
     #if defined(HAS_SHAPE) && !defined(STAGE_DEPTH)
         if (dot(at, at) > 2.0) at += shape(p) - p;   // never what is in your own hand
     #endif
@@ -339,6 +345,11 @@ const DEPTH_FS: str = """
 #version 330 core
 in vec2 uv; flat in uint layer; uniform sampler2DArray atlas;
 void main() { if (texture(atlas, vec3(uv, float(layer & 65535u))).a < 0.25) discard; }
+"""
+/// For what has no holes.
+const DEPTH_WHOLE_FS: str = """
+#version 330 core
+void main() {}
 """
 const DEPTH_BODY_FS: str = """
 #version 330 core

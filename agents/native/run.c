@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <netdb.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
@@ -37,6 +38,9 @@ static void find(char *to, size_t room, const char *name, const char *path) {
 // `args` and `env` are separated by byte 1. An `env` entry without `=` takes that variable away. The
 // program gets no other open file of ours, and is told to stop if we die first. With `group` it leads
 // a group of its own, so everything it starts can be stopped with it.
+// In place of the file it reads, `|` leaves it waiting for its input until `ha_feed` gives it all of that at once. One
+// program at a time can wait so.
+static int feeding = -1;
 int32_t ha_start(B dir, size_t dn, B args, size_t an, B env, size_t en, B log, size_t ln, B in, size_t in_n, uint32_t group) {
   char d[4096], l[4096], i[4096]; if (text(d, sizeof d, dir, dn) || text(l, sizeof l, log, ln) || text(i, sizeof i, in, in_n) || memchr(args, 0, an) || memchr(env, 0, en)) return -1;
   char *v[128], *e[64], *a = malloc(an + 1), *q = malloc(en + 1); int n = 0, m = 0; if (!a || !q) { free(a); free(q); return -1; }
@@ -51,7 +55,8 @@ int32_t ha_start(B dir, size_t dn, B args, size_t an, B env, size_t en, B log, s
   // borrows our memory and does nothing but system calls until it is somebody else.
   size_t have = 0; while (environ[have]) have++;
   char **with = malloc((have + (size_t)m + 2) * sizeof *with), found[8300], *paths = malloc(ROOM + 4200), *path = NULL; size_t w = 0;
-  int from = open(i[0] ? i : "/dev/null", O_RDONLY | O_CLOEXEC); if (!with || !paths || from < 0) { free(with); free(paths); if (from >= 0) close(from); close(out); free(a); free(q); return -1; }
+  int from = -1, ends[2]; if (!strcmp(i, "|")) { if (feeding >= 0) close(feeding); feeding = -1; if (!pipe(ends)) { from = ends[0]; feeding = ends[1]; fcntl(from, F_SETFD, FD_CLOEXEC); fcntl(feeding, F_SETFD, FD_CLOEXEC); fcntl(feeding, F_SETFL, O_NONBLOCK); } } else from = open(i[0] ? i : "/dev/null", O_RDONLY | O_CLOEXEC);
+  if (!with || !paths || from < 0) { free(with); free(paths); if (from >= 0) close(from); close(out); free(a); free(q); return -1; }
   for (int o = 0; o < m; o++) if (!strncmp(e[o], "PATH=", 5)) path = e[o] + 5;
   if (path) find(found, sizeof found, n ? v[0] : "", path);
   else {
@@ -89,6 +94,13 @@ int32_t ha_start(B dir, size_t dn, B args, size_t an, B env, size_t en, B log, s
 // -1 while it runs, otherwise how it ended: its code, 254 if a signal ended it, 255 if it is not ours.
 int32_t ha_done(int32_t pid) { int s; pid_t r = waitpid(pid, &s, WNOHANG); if (r == 0) return -1; return r < 0 ? 255 : WIFEXITED(s) ? WEXITSTATUS(s) : 254; }
 void ha_stop(int32_t pid, uint32_t group, uint32_t hard) { if (pid > 1) kill(group ? -pid : pid, hard ? SIGKILL : SIGTERM); }
+// Whether the waiting program took all of its input. It hears that nothing more comes.
+int32_t ha_feed(B data, size_t n) {
+  if (feeding < 0) return 0;
+  struct sigaction none, old; memset(&none, 0, sizeof none); none.sa_handler = SIG_IGN; sigaction(SIGPIPE, &none, &old); // it may have ended meanwhile
+  size_t at = 0; while (at < n) { ssize_t r = write(feeding, data + at, n - at); if (r > 0) { at += (size_t)r; continue; } if (r < 0 && errno == EINTR) continue; struct pollfd w = {feeding, POLLOUT, 0}; if (errno != EAGAIN || poll(&w, 1, 10000) <= 0) break; }
+  close(feeding); feeding = -1; sigaction(SIGPIPE, &old, NULL); return at == n;
+}
 // Bytes of a file from `at` on: how many, or 0 for none yet.
 int32_t ha_tail(B path, size_t pn, uint64_t at, uint8_t *b, size_t n) {
   char f[4096]; if (text(f, sizeof f, path, pn)) return 0; int h = open(f, O_RDONLY | O_CLOEXEC); if (h < 0) return 0;
@@ -137,7 +149,9 @@ int32_t ha_listens(uint32_t port) {
   struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons((uint16_t)port)}; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); int s = socket(AF_INET, SOCK_STREAM, 0); if (s < 0) return 0;
   int r = !connect(s, (struct sockaddr *)&a, sizeof a); close(s); return r;
 }
-int32_t ha_alone(void) { return getppid() == 1; }
+// Whether whoever started us has gone. Its children then belong to somebody else, which on a desktop is seldom number 1.
+static pid_t parent; __attribute__((constructor)) static void born(void) { parent = getppid(); }
+int32_t ha_alone(void) { pid_t p = getppid(); return p == 1 || p != parent; }
 static void sockets(void) {}
 #endif
 

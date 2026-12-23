@@ -1,0 +1,44 @@
+/// Notices what people save while the game runs: plugins, their settings and shaders. Asking the disk about every file takes
+/// a tenth of a millisecond, but a tenth of a second and more when others keep the disk busy, and the main loop can't wait
+/// that long. So a thread looks, and makes one number of all it sees. The main loop looks itself only when that changed.
+namespace game
+
+const LOOKED_AT: [str; 3] = ["plugins", "config", "shaders"]
+/// With more files than this it gives up, and the main loop looks by itself as often as it likes.
+const LOOKED_MOST: u32 = 5000
+
+/// The lookout's side of `Plug.outlook`, in native/steady.c.
+pub shareable extern service Outpost { 
+    fn due(root: [u8]) -> i32 = "hs_outlook_due"
+    fn tell(v: u64) = "hs_outlook_tell"
+}
+
+/// Looks four times a second until somebody says to leave.
+pub fn lookout(root: str, leave: std.sync.Channel<u8>) needs { std.sys.Fs, Outpost } {
+    loop {
+        match leave.recv_timeout(250000000) { .Ok(_) => break, .Err(_) => {} }
+        if Outpost.due(root) == 0 { continue }
+        Outpost.tell(outlook_of(root))
+    }
+}
+
+/// A number that changes whenever a file there comes, goes or is saved. 0 when there is too much to look at.
+fn outlook_of(root: str) -> u64 needs { std.sys.Fs } {
+    let v: u64 = 0xcbf29ce484222325
+    let left = LOOKED_MOST
+    for d in LOOKED_AT { look_over("$root/$d", 0, mut v, mut left) }
+    if left == 0 { 0 } else if v == 0 { 1 } else { v }
+}
+
+fn look_over(dir: str, deep: u32, mut v: u64, mut left: u32) needs { std.sys.Fs } {
+    fnv(mut v, dir)
+    for e in list_or(dir) {
+        if left == 0 { return }
+        left -= 1
+        let path = "$dir/${e.name}"
+        // A link counts as what it leads to.
+        let .Some(st) = (try std.sys.Fs.stat(path)).ok() else { fnv(mut v, e.name); continue }
+        if st.kind is .Dir { if deep < 5 { look_over(path, deep + 1, mut v, mut left) }; continue }
+        fnv(mut v, "${e.name} ${st.modified.ns} ${st.len}")
+    }
+}

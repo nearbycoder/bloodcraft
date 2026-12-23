@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """How long a companion takes, from Enter to the last block, and where that time goes. One table, nothing spent.
 
-    tools/x quick [RUNS] [--pace SECONDS] [--game PROGRAM] [NAMES]
+    tools/x quick [RUNS] [cold] [--pace SECONDS] [--game PROGRAM] [NAMES]
 
 A stand-in for the agent's program thinks for exactly PACE seconds a turn (tools/agents/paced.py), so everything beyond that is
 ours. `heard`: the first thing to see over its head or in its body. `first`, `last`: the first and the last block changed.
-`start`: until the agent's program has its question. `mind`: what its model took until then. `tools`: until the blocks are planned.
+`start`: until the agent's program has its question; it starts while the request is typed, so with `cold` it is made to start afterwards. `mind`: what its model took until then. `tools`: until the blocks are planned.
 `body`: from there to the first block. `laying`: from the first to the last. `words`: the last words, which must not come before the last block. Middle of RUNS, in seconds."""
 import json, os, re, shutil, statistics, sys, threading, time
 from pathlib import Path
@@ -17,6 +17,7 @@ if game: os.environ['BLOODCRAFT_GAME'] = os.path.abspath(game)
 from play import Game
 MOST = 25    # seconds for one request; whatever takes longer is shown without an end
 runs = int(args.pop(0)) if args and args[0].isdigit() else 1
+cold = 'cold' in args
 
 # What is asked, what has to stand there first, and which words make a job without a model.
 JOBS = {
@@ -65,7 +66,7 @@ def one(g, log, words, scene, mark, plain=False):
     at['last'] = next((t for t, n in left[begun:] if not n), None) if begun is not None else plan
     asked, thought = when('asked'), when('thought')
     at.update(start=asked, mind=thought and asked and thought - asked, tools=plan and thought and plan - thought, body=at['first'] and plan and at['first'] - plan, laying=at['last'] and at['first'] and at['last'] - at['first'], blocks=top)
-    at['size'] = next((q for q in r if q['what'] == 'ready'), {}); at['asked'] = next((q['words'] for q in r if q['what'] == 'asked'), 0)
+    at['size'] = next((q for q in r if q['what'] == 'asked'), {}); at['asked'] = next((q['words'] for q in r if q['what'] == 'asked'), 0)
     return at
 
 
@@ -75,10 +76,11 @@ def main():
     own = d / 'home'; own.mkdir(); real = [f'{b}/{n}' for b in ('/usr/bin', '/bin') for n in ('codex', 'pi', 'opencode', 'gemini') if os.path.exists(f'{b}/{n}')]
     if real: print('leaving alone:', *real)
     g = Game('quick', '--creative', '--hidden', '300', size='640,360', env={'PATH': f'{d}:/usr/bin:/bin', 'BLOODCRAFT_ONLY_PATH': '1', 'HOME': str(own), 'CODEX_HOME': str(own / 'codex'), 'CLAUDE_CONFIG_DIR': str(own / 'claude'), 'PACE': str(pace), 'PACE_LOG': str(log)})
+    if cold: (Path(g.home) / '.agents').mkdir(mode=0o700, exist_ok=True); (Path(g.home) / '.agents/agents.json').write_text('{"first":"claude","ahead":false,"list":[{"name":"claude","preset":"claude"}]}')
     cols = ['blocks', 'heard', 'first', 'last', 'start', 'mind', 'tools', 'body', 'laying', 'words']
     try:
         g.cmd('time 0.3', 'fill ~-8 ~-1 ~-24 ~50 ~-1 ~24 bonestone', 'fill ~-8 ~ ~-24 ~50 ~22 ~24 air', 'companion ivo call'); time.sleep(2)
-        print(f'model: {pace} s a turn; load {os.getloadavg()[0]:.0f}; middle of {runs}\n' + ' ' * 13 + ''.join(f'{c:>8}' for c in cols), flush=True)
+        print(f'model: {pace} s a turn{", started cold" if cold else ""}; load {os.getloadavg()[0]:.0f}; middle of {runs}\n' + ' ' * 13 + ''.join(f'{c:>8}' for c in cols), flush=True)
         for n in [a for a in args if a in JOBS] or JOBS:
             all_ = [one(g, log, *JOBS[n][:2], n, *JOBS[n][2:]) for _ in range(runs)]
             mid = lambda c: (lambda v: f'{statistics.median(v):8.2f}' if v and c != 'blocks' else f'{statistics.median(v):8.0f}' if v else '       -')([a[c] for a in all_ if a.get(c) is not None])

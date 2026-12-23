@@ -1,4 +1,4 @@
-// Two small threads that wait so the main loop doesn't have to. One writes what must last to a disk that may be busy for
+// Small threads that wait so the main loop doesn't have to. One writes what must last to a disk that may be busy for
 // seconds. The other keeps a line alive while the main loop is held up all the same. Neither touches the game.
 #define _GNU_SOURCE
 #include <errno.h>
@@ -117,3 +117,16 @@ int32_t hs_disk_kept(int64_t id, int32_t wait) {
   pthread_mutex_lock(&desk); while (wait && done < id) pthread_cond_wait(&less, &desk);
   int r = done < id ? -1 : 1; for (int i = 0; i < 16; i++) if (failed[i] == id) r = 0; pthread_mutex_unlock(&desk); return r;
 }
+
+// ---- folders ----
+// What lies in the folders people change while the game runs, as one number (game/lookout.blood). A thread works it out, for
+// asking a busy disk about every file takes long. It rests while nobody asks. 0 means that it isn't known.
+static pthread_mutex_t post = PTHREAD_MUTEX_INITIALIZER; static char post_root[4096]; static uint64_t post_sum; static int64_t post_asked = -10000;
+static int post_is(B r, size_t n) { return n < sizeof post_root && strlen(post_root) == n && !memcmp(post_root, r, n); }
+uint64_t hs_outlook(B r, size_t n) { pthread_mutex_lock(&post); uint64_t v = 0; if (post_is(r, n)) { v = post_sum; post_asked = now_ms(); } pthread_mutex_unlock(&post); return v; }
+// Whether somebody asked lately. If not, what was known no longer counts.
+int32_t hs_outlook_due(B r, size_t n) {
+  pthread_mutex_lock(&post); if (n < sizeof post_root && !post_is(r, n)) { memcpy(post_root, r, n); post_root[n] = 0; post_sum = 0; }
+  int due = now_ms() - post_asked < 2000; if (!due) post_sum = 0; pthread_mutex_unlock(&post); return due;
+}
+void hs_outlook_tell(uint64_t v) { pthread_mutex_lock(&post); post_sum = v; pthread_mutex_unlock(&post); }

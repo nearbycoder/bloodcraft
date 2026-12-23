@@ -140,6 +140,21 @@ uint32_t hg_keep(const uint32_t *d, size_t words, int32_t thin) {
   return (uint32_t)(p - page) << PAGE_BITS | at;
 }
 
+// Stores the solid quads of a chunk with those nobody can see through in front (ROCK in core/mesh.blood) and the rest behind, each
+// in their old order. `cuts` comes with where the nine sections start, and leaves with where they start among the first, where among
+// the second, and how many the first are.
+uint32_t hg_keep_land(const uint32_t *d, size_t words, uint32_t *cuts, size_t n) {
+  size_t quads = words / 8; if (n < 19) return 0;
+  static uint32_t *to; static size_t cap; if (quads > cap) { cap = quads * 2; to = realloc(to, cap * QUAD); }
+  size_t whole_ones = 0; for (size_t i = 0; i < quads; i++) whole_ones += (d[i * 8 + 1] >> 22 & 63) == 2;
+  size_t a = 0, b = whole_ones; int k = 0; uint32_t from[9]; memcpy(from, cuts, sizeof from);
+  for (size_t i = 0; i <= quads; i++) {
+    while (k < 9 && from[k] <= i) { cuts[k] = (uint32_t)a; cuts[9 + k++] = (uint32_t)b; }
+    if (i < quads) memcpy(to + ((d[i * 8 + 1] >> 22 & 63) == 2 ? a++ : b++) * 8, d + i * 8, QUAD);
+  }
+  cuts[18] = (uint32_t)whole_ones; return hg_keep(to, words, 0);
+}
+
 // ---- drawing ----
 typedef struct { GLsizei *n; GLint *base; const void **zero; size_t many, cap; } Run; // what one call draws from one buffer
 static void add(Run *r, const int32_t *p) {

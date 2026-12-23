@@ -11,6 +11,8 @@ sends your settings or tokens anywhere.
     agent add mine command PROGRAM --flag {prompt}            any other program
     agent use NAME [for COMPANION]  one for everything, or one companion's own
     agent test [NAME]               does it answer, and can it use the game's tools
+    agent quick, agent careful      think briefly about everyday building (the usual), or always take its time
+    agent ahead on|off              start its program before you ask (on), or only then
     agent limit dollars|steps|tokens|minutes|quiet N
 
 The same words work outside the game as `bcraft agent ...`. If nothing is chosen, asking for something explains this
@@ -50,6 +52,30 @@ out and the prompt comes in on standard input, or use `{promptfile}`.
 
 What other people wrote stands between two `=====` lines that carry a word made up on your computer for that one
 request, so a sign can't pretend to be the end of it.
+
+### Quick or careful
+
+A wall or a hut needs little thought, and thinking is most of what you wait for. So for building the game asks your agent's
+program to think briefly, in that program's own words: `--effort low` for Claude Code, `model_reasoning_effort="low"` for Codex,
+`--thinking low` for Pi. Your model stays the one you chose. OpenCode, Gemini, servers, chat APIs and programs of your own are
+left as they are, since they have no such word that we know of.
+
+It gives no such order, and your program's own setting counts, when you ask for a weapon, a creature, a machine, a rule or anything
+else that must be written and tried, or when you say so: *carefully*, *take your time*, *with care*. `agent careful`, or the switch under "Who
+thinks", makes that the rule; then *quickly* asks for less. A wrong guess costs nothing but time or care, so say the word if it matters.
+
+### Started before you ask
+
+A program takes a moment to start: a few tenths of a second, or longer on a busy computer. So Claude Code and Codex are started
+while you type `@ivo ...` or `/make ...`, when you call a companion, when you open their screen, and again after each request.
+They wait there without a request. **Nothing is asked of a model until you press Enter**, so waiting costs no money and none of your
+allowance: seen with both, with a stand-in for the model (`tools/agents/audit_ahead.py`). Claude Code greets its maker's server as it
+starts (`/api/hello`), as it always does.
+
+A waiting program is started with exactly the words, limits and checks of any other, and does one request, so the limit in dollars
+holds for each. If you change a setting, or the request needs more thought, it is let go and another one starts. At most two
+wait, each for up to four minutes, and none outlives the game. Each takes some memory, often a few hundred megabytes; `agent ahead off` does without.
+The other presets start when you ask, and so does everything on Windows for now.
 
 ### What Codex holds
 

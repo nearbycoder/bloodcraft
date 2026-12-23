@@ -28,7 +28,7 @@ static int find(const char *name, char *prog, size_t pn, char *script, size_t sn
 
 // As in run.c. Everything a program starts ends with it here, so there is no difference in `group`; and it ends when we do.
 int32_t ha_start(B dir, size_t dn, B args, size_t an, B env, size_t en, B log, size_t ln, B in, size_t in_n, uint32_t group) {
-  char d[4096], l[4096], i[4096], prog[4200], script[4200]; (void)group; if (text(d, sizeof d, dir, dn) || text(l, sizeof l, log, ln) || text(i, sizeof i, in, in_n) || memchr(args, 0, an) || memchr(env, 0, en)) return -1;
+  char d[4096], l[4096], i[4096], prog[4200], script[4200]; (void)group; if (in_n == 1 && *in == '|') return -1; if (text(d, sizeof d, dir, dn) || text(l, sizeof l, log, ln) || text(i, sizeof i, in, in_n) || memchr(args, 0, an) || memchr(env, 0, en)) return -1;
   char *v[130], *e[64], *a = malloc(an + 1), *q = malloc(en + 1); int n = 0, m = 0, c = 0; if (!a || !q) { free(a); free(q); return -1; }
   memcpy(a, args, an); a[an] = 0; memcpy(q, env, en); q[en] = 0;
   for (char *p = a; p && n < 127;) { v[n++] = p; p = strchr(p, 1); if (p) *p++ = 0; } v[n] = NULL;
@@ -39,6 +39,7 @@ int32_t ha_start(B dir, size_t dn, B args, size_t an, B env, size_t en, B log, s
   }
   free(a); free(q); return c ? c : -1;
 }
+int32_t ha_feed(B data, size_t n) { (void)data; (void)n; return 0; } // none is ever left waiting there
 int32_t ha_done(int32_t c) { int code; return port_over(c, &code) ? code : -1; }
 // Windows has no way to ask a program without a window to end, so it is ended the first time.
 void ha_stop(int32_t c, uint32_t group, uint32_t hard) { (void)group; (void)hard; port_end(c); }
@@ -48,7 +49,7 @@ int32_t ha_tail(B path, size_t pn, uint64_t at, uint8_t *b, size_t n) {
 }
 int32_t ha_secret(B path, size_t pn, B data, size_t n) { char f[4096]; return !text(f, sizeof f, path, pn) && port_hide(f, data, n); }
 int32_t ha_note(B path, size_t pn, B data, size_t n) {
-  char f[4096]; struct stat s; if (text(f, sizeof f, path, pn) || lstat(f, &s) || s.st_size >= 200000) return 0; int h = open(f, O_WRONLY | O_APPEND); if (h < 0) return 0;
+  char f[4096]; struct stat s; if (text(f, sizeof f, path, pn) || stat(f, &s) || s.st_size >= 200000) return 0; int h = open(f, O_WRONLY | O_APPEND); if (h < 0) return 0;
   int ok = write(h, data, (unsigned)n) == (int)n; close(h); return ok;
 }
 int32_t ha_folder(B path, size_t pn) { char f[4096]; return !text(f, sizeof f, path, pn) && port_vault(f); }
@@ -57,7 +58,7 @@ int32_t ha_have(B name, size_t nn) { char f[4096], prog[4200], script[4200]; ret
 int32_t ha_here(B name, size_t nn) { return ha_have(name, nn); }
 int32_t ha_which(B name, size_t nn, uint8_t *to, size_t room) {
   char f[4096], prog[4200], script[4200]; struct stat s; if (text(f, sizeof f, name, nn) || !find(f, prog, sizeof prog, script, sizeof script)) return 0;
-  const char *it = *script ? script : prog; if (lstat(it, &s)) return 0;
+  const char *it = *script ? script : prog; if (stat(it, &s)) return 0; // winget puts links on the path, and an update changes what they lead to
   int k = snprintf((char *)to, room, "%s %lld %lld 0", it, (long long)s.st_size, (long long)s.st_changed); return k > 0 && k < (int)room ? k : 0;
 }
 int32_t ha_listens(uint32_t port) { (void)port; return 0; } // a closed port takes seconds to say so there

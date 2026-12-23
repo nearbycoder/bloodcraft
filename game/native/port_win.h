@@ -73,10 +73,10 @@ ssize_t port_write(int f, const void *b, size_t n);
 int port_close(int f);
 int port_fsync(int f);
 int port_unlink(const char *p);
-// What a file is, never what a link leads to. The mode says 0600 when only this user, Windows and its administrators may
+// What a file is. `lstat` says it of a link itself, `stat` of what the link leads to. The mode says 0600 when only this user, Windows and its administrators may
 // open it, else 0644. It belongs to `getuid()`, also when one of those two made it for them.
 struct port_stat { int st_mode; int64_t st_size, st_changed; unsigned st_uid; }; // no st_mtime: that name may be a macro
-int port_fstat(int f, struct port_stat *s); int port_lstat(const char *p, struct port_stat *s);
+int port_fstat(int f, struct port_stat *s); int port_stat(const char *p, struct port_stat *s); int port_lstat(const char *p, struct port_stat *s);
 #define stat port_stat
 #define fstat port_fstat
 #define lstat port_lstat

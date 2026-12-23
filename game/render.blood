@@ -26,6 +26,9 @@ pub struct Gpu {
     pub drawn: u32 = 0
     /// The last camera, for placing name tags.
     pub vp: [f32; 16] = [0.0; 16]
+    /// The same for places measured from `near`, which is finer. See vantage.blood.
+    pub close: [f32; 16] = [0.0; 16]
+    pub near: core.V3 = core.V3 {}
     /// Beacons over waypoints, as quads. See waymarks.blood.
     pub beams: Vec<f32> = []
     beam: u32 = 0
@@ -121,8 +124,8 @@ fn blend(a: u32, b: u32, t: f32) -> u32 {
 }
 
 /// Things on the ground turn slowly and bob, drawn as they look in the hand.
-fn draw_drop(mut g: Vec<f32>, r: core.Registry, d: core.Drop, eye: core.V3) {
-    let f = yaw_frame(d.body.p.sub(eye), d.age * 1.6)
+fn draw_drop(mut g: Vec<f32>, r: core.Registry, d: core.Drop, v: Vantage) {
+    let f = yaw_frame(v.body(d.body).sub(v.here), d.age * 1.6)
     let y = 0.10 + (d.age * 2.4).sin() * 0.05
     let k: f32 = if d.s.item < core.ITEM_BASE { 1.35 } else { 1.5 }
     let q = Frame { o: f.p(0.0, y, 0.0), x: f.x.mul(k), y: f.y.mul(k), z: f.z.mul(k) }
@@ -130,19 +133,19 @@ fn draw_drop(mut g: Vec<f32>, r: core.Registry, d: core.Drop, eye: core.V3) {
 }
 
 /// Twelve thin bars around the block in reach. Cracks show how far along it is.
-fn draw_target(mut g: Vec<f32>, game: core.Game) {
-    if draw_ship_target(mut g, game) { return }
-    if game.outline.len() > 0 { draw_outline(mut g, game.outline); return }
+fn draw_target(mut g: Vec<f32>, game: core.Game, v: Vantage) {
+    if draw_ship_target(mut g, game, v) { return }
+    if game.outline.len() > 0 { draw_outline(mut g, game.outline, v); return }
     let .Some(h) = game.look() else { return }
     let (lo, hi) = core.bounds_at(game.w, game.r, h.x, h.y, h.z)
-    draw_bars(mut g, core.v3(h.x.to_f32(), h.y.to_f32(), h.z.to_f32()).add(lo.add(hi).mul(0.5)), hi.sub(lo).mul(0.5), 0.0)
+    draw_bars(mut g, v.of(core.v3(h.x.to_f32(), h.y.to_f32(), h.z.to_f32())).add(lo.add(hi).mul(0.5)), hi.sub(lo).mul(0.5), 0.0)
 }
 
 /// The edges of all the blocks an aim means. See core/aim.blood.
-fn draw_outline(mut g: Vec<f32>, edges: Vec<(core.V3, core.V3)>) {
+fn draw_outline(mut g: Vec<f32>, edges: Vec<(core.V3, core.V3)>, v: Vantage) {
     let t: f32 = 0.011
     for (a, b) in edges {
-        let f = yaw_frame(a.add(b).mul(0.5), 0.0)
+        let f = yaw_frame(v.of(a).add(v.of(b)).mul(0.5), 0.0)
         let h = b.sub(a).mul(0.5)
         boxy(mut g, f, core.v3(0.0, 0.0, 0.0), core.v3(h.x + t, h.y + t, h.z + t), 0.0, 0xffd27a, 0.55)
     }
@@ -226,49 +229,50 @@ pub fn Gpu.shown(u: Gpu, g: core.Game, radius: i32) -> bool {
 pub fn Gpu.megabytes(u: Gpu) -> u64 needs { Gl } { Gl.used().to_u64() / 32768 }
 
 /// Everything that moves, as boxes. What comes before the first returned length is only a shadow, and what comes before the second casts one.
-fn Gpu.gather(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, eye: core.V3, fwd: core.V3) -> (u64, u64, u64) needs { Gl } {
+fn Gpu.gather(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, v: Vantage, fwd: core.V3) -> (u64, u64, u64) needs { Gl } {
     let geo: Vec<f32> = std.mem.take(mut u.geo)
     geo.clear()
-    let scope = Scope.of(u.vp, eye, u.lab.maps, u.lab.gfx.shadows.to_u64())
+    let scope = Scope.of(u.vp, v.eye, u.lab.maps, u.lab.gfx.shadows.to_u64())
     scope.bent = u.lab.look.has(0)
+    scope.from = v
     u.fauna.gather(g, c.clock, scope, u.land)
-    u.shop.shade_effigies(mut geo, g, eye, fwd, c.clock)
+    u.shop.shade_effigies(mut geo, g, v, fwd, c.clock)
     let shade = geo.len()
-    u.troupe.draw(mut geo, g, others, c, eye, fwd)
+    u.troupe.draw(mut geo, g, others, c, v, fwd)
     // Your own shadow falls in the nearest map, so on your own the others needn't follow you.
     let own = if others.len() == 0 { geo.len() - shade } else { 0 }
-    for i in 0..g.fleet.list.len() { if in_view(g.fleet.list[i].show, eye, fwd) { draw_vehicle(mut geo, g.fleet.list[i], g.fleet.craft_of(i), c.clock) } }
+    for i in 0..g.fleet.list.len() { if in_view(g.fleet.list[i].show, v.eye, fwd) { draw_vehicle(mut geo, g.fleet.list[i], g.fleet.craft_of(i), v, c.clock) } }
     u.shop.tidy(g.w, mut u.land.stock)
-    draw_shots(mut geo, g, others, eye, norm(cross(fwd, core.v3(0.0, 1.0, 0.0))), c.clock)
-    u.shop.draw_moving(mut geo, g, eye, fwd, c.clock, u.vp)
-    draw_titans(mut geo, g, c.clock)
-    draw_gates(mut geo, g, eye, c.clock)
+    draw_shots(mut geo, g, others, v, norm(cross(fwd, core.v3(0.0, 1.0, 0.0))), c.clock)
+    u.shop.draw_moving(mut geo, g, v, fwd, c.clock, u.vp)
+    draw_titans(mut geo, g, v, c.clock)
+    draw_gates(mut geo, g, v, c.clock)
     let cast = geo.len()
-    draw_hazards(mut geo, g, c.clock)
-    for s in g.shows { draw_show(mut geo, g.r, s, c.clock) }
-    if c.hand { if !c.blank { draw_target(mut geo, g) }; draw_track(mut geo, g.fleet.track); draw_ring_plan(mut geo, g, c.clock) }
-    if c.hand && c.sight == 0 { u.troupe.first_person(mut geo, g, c, eye, u.feel.set.hand) }
+    draw_hazards(mut geo, g, v, c.clock)
+    for s in g.shows { draw_show(mut geo, g.r, s, v, c.clock) }
+    if c.hand { if !c.blank { draw_target(mut geo, g, v) }; draw_track(mut geo, g.fleet.track, v); draw_ring_plan(mut geo, g, v, c.clock) }
+    if c.hand && c.sight == 0 { u.troupe.first_person(mut geo, g, c, v.here, u.feel.set.hand) }
     u.geo = move geo
     (shade, cast, cast - own)
 }
 
 /// Loose things, cracks and whatever is in anyone's hand.
-fn Gpu.draw_shapes(mut u: Gpu, g: core.Game, c: Cam, eye: core.V3, fwd: core.V3, cam: [f32; 16]) needs { Gl } {
+fn Gpu.draw_shapes(mut u: Gpu, g: core.Game, c: Cam, v: Vantage, fwd: core.V3, cam: [f32; 16]) needs { Gl } {
     let shapes: Vec<f32> = std.mem.take(mut u.feel.shapes)
     shapes.clear()
-    for d in g.drops { if d.body.p.sub(eye).len() < 48.0 { draw_drop(mut shapes, g.r, d, eye) } }
-    show_items(mut shapes, g, eye)
+    for d in g.drops { if d.body.p.sub(v.eye).len() < 48.0 { draw_drop(mut shapes, g.r, d, v) } }
+    show_items(mut shapes, g, v)
     // What people hold, and what is in your own hand.
     shapes.append_copy(u.troupe.gear)
-    for a in u.fauna.who { let k = g.mobs[a.i].kind.to_u64(); if g.kinds[k].puppet > 0 { puppet_skin(mut shapes, g, g.kinds[k], g.mobs[a.i], c.clock, a.far, eye) } }
-    for m in g.mobs { if g.r.figure(g.kinds[m.kind.to_u64()].figure) is .Some(q) { if in_view(m.body.p, eye, fwd) { draw_effigy(mut shapes, q, m, c.clock, eye) } } }
+    for a in u.fauna.who { let k = g.mobs[a.i].kind.to_u64(); if g.kinds[k].puppet > 0 { puppet_skin(mut shapes, g, g.kinds[k], g.mobs[a.i], c.clock, a.far, v) } }
+    for m in g.mobs { if g.r.figure(g.kinds[m.kind.to_u64()].figure) is .Some(q) { if in_view(m.body.p, v.eye, fwd) { draw_effigy(mut shapes, q, m, c.clock, v) } } }
     // A pack that brings cracks of its own shows those instead.
-    if u.packs.w.cracks == 0 { draw_cracks(mut shapes, g, eye, fwd) }
+    if u.packs.w.cracks == 0 { draw_cracks(mut shapes, g, v, fwd) }
     Gl.use_program(u.lab.stuff)
     Gl.mat("vp", cam)
     Gl.vec("close", 0.0, 0.0, 0.0, 0.0)
-    u.trim_view(eye)
-    u.shop.draw_effigies(mut shapes, g, eye, fwd, c.clock, u.vp)
+    u.trim_view(v)
+    u.shop.draw_effigies(mut shapes, g, v, fwd, c.clock, u.vp)
     if shapes.len() > 0 { Gl.stuff(shapes) }
     u.feel.shapes = move shapes
 }

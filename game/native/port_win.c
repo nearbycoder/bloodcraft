@@ -139,6 +139,12 @@ int port_lstat(const char *p, struct port_stat *s) {
   HANDLE h = CreateFileW(w, READ_CONTROL | FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL); if (h == INVALID_HANDLE_VALUE) return fault(GetLastError());
   int r = look(h, s); CloseHandle(h); return r;
 }
+int port_stat(const char *p, struct port_stat *s) {
+  wchar_t w[4200]; if (!port_wide(p, w, 4200)) { errno = ENOENT; return -1; }
+  HANDLE h = CreateFileW(w, READ_CONTROL | FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (h == INVALID_HANDLE_VALUE) { DWORD e = GetLastError(); return e == ERROR_CANT_ACCESS_FILE ? port_lstat(p, s) : fault(e); } // the Store's programs are links that only starting them follows
+  int r = look(h, s); CloseHandle(h); return r;
+}
 int port_fstat(int f, struct port_stat *s) { HANDLE h = file(f); if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; } return look(h, s); }
 int port_hidden(const char *p) { struct port_stat s; return !port_lstat(p, &s) && S_ISREG(s.st_mode) && !(s.st_mode & 077); }
 

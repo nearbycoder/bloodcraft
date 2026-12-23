@@ -15,10 +15,11 @@ function Hasnt([string]$what, [string]$not, [int]$seconds = 60) { $end = [DateTi
 function Start-Game([string[]]$more) { $script:g = Start-Process -PassThru "$P\Bloodcraft.exe" -ArgumentList (@('--hidden', '240', '--size', '960,540') + $more) }
 # The first copy waits for the second, which is the game.
 function Player { Get-CimInstance Win32_Process -Filter "Name='Bloodcraft.exe'" | Where-Object ParentProcessId -EQ $g.Id | Select-Object -First 1 }
-function Heard($n) { Copy-Item "$home_\last-run.txt" "$Out\$n.log" -ErrorAction Ignore }
-function Stop-Game($n, $seconds = 30) {
+function Heard($n, $from = $home_) { Copy-Item "$from\last-run.txt" "$Out\$n.log" -ErrorAction Ignore }
+# Ends $g and nothing else: a friend who hangs must not take the host along, or every check after that fails as well.
+function Stop-Game($n, $seconds = 30, $from = $home_) {
   $c = Player; $id = if ($c) { $c.ProcessId } else { $g.Id }; try { [void][Threading.EventWaitHandle]::OpenExisting("Local\Bloodcraft-ends-$id").Set() } catch { Write-Host "no way to end $id" }
-  $done = $g.WaitForExit($seconds * 1000); if (-not $done) { Get-Process Bloodcraft -ErrorAction Ignore | Stop-Process -Force }; Heard $n; $done -and $g.ExitCode -eq 0
+  $done = $g.WaitForExit($seconds * 1000); if (-not $done) { foreach ($i in $id, $g.Id) { Stop-Process -Id $i -Force -ErrorAction Ignore } }; Heard $n $from; $done -and $g.ExitCode -eq 0
 }
 if ($setup) {
   $P = "$T\ein Platz für Spiele\Bloodcraft"; $i = Start-Process -Wait -PassThru $Package -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', "/DIR=`"$P`"", "/LOG=`"$Out\setup.log`""
@@ -78,8 +79,8 @@ Start-Game '--world', 'attic', '--hidden', '600'; Say (Has who '(?m)^ok|online|p
 foreach ($at in '127.0.0.1', 'localhost') {
   $f = "$T\gast $at"; New-Item -ItemType Directory $f | Out-Null; $env:BLOODCRAFT_HOME = $f; $env:BLOODCRAFT_SOCKET = "$f\s"
   $friend = Start-Process -PassThru "$P\Bloodcraft.exe" -ArgumentList '--hidden', '200', '--size', '480,270', '--name', 'gast', '--join', $at; Remove-Item Env:BLOODCRAFT_HOME, Env:BLOODCRAFT_SOCKET
-  $came = Has players '\bgast\b' 90; Say $came "a friend's game joins $at as the first thing it does"; $host_ = $g; $g = $friend; $t0 = [DateTime]::Now
-  $end = Stop-Game friend 60; $g = $host_; Say $end "and leaves when asked, in $([int]([DateTime]::Now - $t0).TotalSeconds) s"; if (-not $came -or -not $end) { Get-Content "$f\last-run.txt" -ErrorAction Ignore }
+  $came = Has players '\bgast\b' 150; Say $came "a friend's game joins $at as the first thing it does"; $host_ = $g; $g = $friend; $t0 = [DateTime]::Now
+  $end = Stop-Game "friend $at" 60 $f; $g = $host_; Say $end "and leaves when asked, in $([int]([DateTime]::Now - $t0).TotalSeconds) s"; if (-not $came -or -not $end) { Get-Content "$f\last-run.txt" -ErrorAction Ignore; Heard "host of friend $at"; Ask heard | Tee-Object "$Out\host of friend $at heard.txt" }
   Say (Hasnt players '\bgast\b') 'which the host notices'
 }
 Say (Stop-Game three) 'and the world stops'

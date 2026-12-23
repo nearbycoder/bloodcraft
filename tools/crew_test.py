@@ -67,6 +67,7 @@ def here():
         expect('a wall moves on a word', until(lambda: 'ivo: Moved.' in heard(g), 60), heard(g)); say(g, '/make remove this wall'); expect('and is gone on another', until(lambda: 'bonebrick' not in g.cmd('region ~-4 ~ ~-6 ~4 ~2 ~-6'), 60), g.cmd('region ~-4 ~ ~-6 ~4 ~2 ~-6'))
         expect('without asking anyone', len(Path(fakes_log).read_text()) == thought)
         say(g, '@ivo look around'); expect('a companion answers in chat', until(lambda: 'ivo: I looked around.' in heard(g), 60), heard(g))
+        expect('its program is ready for the next request', until(lambda: os.popen("pgrep -f 'crew-here/.agents/ivo.ahead'").read().strip(), 20))
         # Counted before it is said: a quick agent has started by the time the keys are typed.
         ran = lambda: [json.loads(l) for l in Path(fakes_log).read_text().splitlines()]; n = len(ran())
         say(g, '@ivo,sana look around'); expect('two at once', until(lambda: 'sana: I looked around.' in heard(g) and len(ran()) >= n + 2, 60), heard(g)); g.do('shot two')
@@ -78,6 +79,7 @@ def here():
         log = until(lambda: (Path(g.home) / 'worlds/home.made.log').exists() and (Path(g.home) / 'worlds/home.made.log').read_text(), 60) or ''; expect('it is written down who made what', 'through maker: asked: a frost sword' in log, log)
         expect('nothing said aloud was an error', 'error' not in heard(g).lower(), heard(g))
     finally: g.quit()
+    expect('and none outlives the game', until(lambda: not os.popen("pgrep -f 'crew-here/.agents'").read().strip(), 10), os.popen("pgrep -af 'crew-here/.agents'").read())
 
 
 

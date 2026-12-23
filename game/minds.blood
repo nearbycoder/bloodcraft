@@ -46,6 +46,10 @@ struct Mind {
     /// What its conversation has cost, and whether this job said so.
     paid: f32 = 0.0
     priced: bool = false
+    /// Its program, started before there is anything to do, what it was started for, and how long ago somebody needed it.
+    ahead: Option<agents.Run> = .None
+    ahead_for: str = ""
+    ahead_t: f32 = 0.0
 }
 
 pub struct Minds {
@@ -63,6 +67,11 @@ pub struct Minds {
     /// Orders the server may carry out without a mind, and what to do if it isn't sure.
     works: Vec<(u32, str, Ask)> = []
     trial: Option<agents.Run> = .None
+    /// Whom somebody last began to type to, and how long ago.
+    asked_for: str = ""
+    asked_t: f32 = 0.0
+    /// Programs that were told to go and haven't yet.
+    leaving: Vec<agents.Run> = []
     pub spent: f32 = 0.0
     /// Jobs that ended without a word on what they cost.
     pub unpriced: u32 = 0
@@ -73,6 +82,9 @@ const MIND_WORDS_MOST: u64 = 400
 const QUEUE_MOST: u64 = 12
 /// Seconds in which a companion that began must turn up.
 const UNSEEN_MOST: f32 = 4.0
+/// A program nobody needs for this long is let go, and so many are kept at most: each takes a few hundred megabytes.
+const AHEAD_MOST: f32 = 240.0
+const AHEAD_MANY: u64 = 2
 /// Words wait for blocks this long at most.
 const LATER_MOST: f32 = 40.0
 
@@ -189,10 +201,10 @@ fn Minds.prompt(mut m: Minds, g: core.Game, line: str) -> str needs { std.sys.Fs
     let ask = if see { said[4..said.len()].trim().clone() } else { said.clone() }
     for n in names { if !agents.name_ok(n) || n.contains("-") || n.len() > 14 { return "error: a companion's name is up to 14 lowercase letters, digits and _" } }
     if ask.len() > 6000 { return "error: that is too long; 6000 letters is the most" }
-    if ask.len() == 0 { for n in names { let _ = m.find(n); m.ask_for("companion $n call", "") }; return "ok" }
+    if ask.len() == 0 { for n in names { let _ = m.find(n); m.ask_for("companion $n call", "") }; m.get_ready(names[0]); return "ok" }
     if g.plain_order(ask) is .Some(o) {
         for n in names {
-            if o[0] == "stop" || o[0] == "undo" || o[0] == "leave" { if m.list.find_index({ q => q.name == n }) is .Some(i) { m.quit(i) } }
+            if o[0] == "stop" || o[0] == "undo" || o[0] == "leave" { if m.list.find_index({ q => q.name == n }) is .Some(i) { m.quit(i); if o[0] == "leave" { m.let_go(i) } } }
             else { let _ = m.find(n); let _ = m.send("companion $n call") }
             m.ask_for("companion $n ${std.text.join(o.clone(), " ")}", "")
             let words = reply_to(o[0])
@@ -215,6 +227,83 @@ fn Minds.find(mut m: Minds, name: str) -> u64 needs { std.sys.Random } {
     if m.list.find_index({ q => q.name == name }) is .Some(i) { return i }
     m.list.push(Mind { name: name.clone(), session: fresh_session() })
     m.list.len() - 1
+}
+
+/// How much thought a request needs. Building is everyday work. What has to be written and tried isn't, and neither is
+/// anything somebody wants done with care. This never changes which model thinks, only how long.
+pub fn pace_of(ask: str, usual: str) -> str {
+    let v: Vec<u8> = [' ']
+    let raw: [u8] = ask.lower()
+    for c in raw { v.push(if (c >= 'a' && c <= 'z') || c == '\'' || c > 127 { c } else { ' ' }) }
+    v.push(' ')
+    let all = std.text.from_utf8_lossy(v)
+    for w in ["carefully", "with care", "take your time", "think hard", "think it through", "think about it", "no hurry", "no rush"] { if all.contains(" $w ") { return "careful" } }
+    for w in ["quickly", "quick", "fast", "roughly"] { if all.contains(" $w ") { return "quick" } }
+    if usual != "quick" { return "careful" }
+    for w in ["sword", "weapon", "weapons", "axe", "pickaxe", "bow", "gun", "wand", "staff", "tool", "armour", "armor", "potion", "item", "recipe", "spell", "creature", "creatures", "monster", "beast", "animal", "pet", "boss", "mob", "plugin", "machine", "rule", "game", "vehicle", "new block", "block that", "block which", "blocks that", "whenever", "every time"] { if all.contains(" $w ") { return "careful" } }
+    "quick"
+}
+
+/// Everything about a job but what is asked.
+fn Minds.job_for(m: Minds, i: u64, c: agents.Conf, pace: str) -> agents.Job {
+    let q = m.list[i].clone_talk()
+    let who = if q.0.len() > 0 { q.0.clone() } else { m.list[i].name.clone() }
+    let maker = m.list[i].name == HANDY
+    let j = agents.Job { id: q.1.clone(), who: who.clone(), mind: mind_text(who, maker), session: q.1.clone(), resume: m.list[i].talked && !maker, sock: m.sock.clone(), home: m.root.clone(), pace: pace.clone() }
+    // A companion under another name may have an agent of its own; so may makers.
+    if c.pick(m.list[i].name) is .Some(k) { j.agent = c.list[k].name.clone() }
+    j
+}
+
+fn Mind.clone_talk(q: Mind) -> (str, str) { (q.real.clone(), q.session.clone()) }
+
+/// What a waiting program was started with. When any of it is different now, it is no use.
+fn same_start(j: agents.Job, c: agents.Conf) -> str { "${j.who} ${j.session} ${j.resume} ${j.agent} ${j.pace} ${j.sock}\n${c.text()}" }
+
+/// Has the program of a companion started before there is anything to do, so that it only has to be told. This
+/// asks nothing of a model: whoever thinks is only ever asked by a request of the player.
+fn Minds.get_ready(mut m: Minds, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, agents.Procs } {
+    let c = agents.Conf.load(m.root)
+    let .Some(k) = c.pick(name) else { return }
+    if !c.ahead || !c.list[k].waits() { return }
+    let i = m.find(name)
+    m.list[i].ahead_t = 0.0
+    if m.list[i].run.is_some() || m.list[i].begun != 0 { return }
+    let j = m.job_for(i, c, if c.pace == "quick" { "quick" } else { "careful" })
+    let start = same_start(j, c)
+    if m.list[i].ahead.is_some() { if m.list[i].ahead_for == start { return }; m.let_go(i) }
+    loop {
+        // Whoever was needed longest ago makes room.
+        let kept: Vec<u64> = [n for n in 0..m.list.len() if m.list[n].ahead.is_some()]
+        if kept.len() < AHEAD_MANY { break }
+        let old = kept[0]
+        for n in kept { if m.list[n].ahead_t > m.list[old].ahead_t { old = n } }
+        m.let_go(old)
+    }
+    m.list[i].ahead = agents.ahead(j, m.program)
+    m.list[i].ahead_for = start
+}
+
+fn Minds.let_go(mut m: Minds, i: u64) needs { std.sys.Clock, agents.Procs } { if std.mem.take(mut m.list[i].ahead) is .Some(r) { r.stop(); m.leaving.push(r) } }
+
+/// Somebody begins to type to a companion: its program can start while they do.
+pub fn Minds.hears_typing(mut m: Minds, line: str) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, agents.Procs } {
+    let t = if line.starts_with("/") { line[1..line.len()].clone() } else { line.clone() }
+    // "make stop" and "make undo" need nobody.
+    if t.starts_with("make ") { if t.split(" ").len() > 3 { m.wanted(HANDY) }; return }
+    if !t.starts_with("@") { return }
+    let .Some(cut) = (try t.find(" ")).ok() else { return }
+    let n = t[1..cut].clone()
+    if agents.name_ok(n) && !n.contains("-") && n.len() <= 14 && n != "all" { m.wanted(n) }
+}
+
+/// The settings are read again only when a program isn't there yet, and then not in every frame.
+pub fn Minds.wanted(mut m: Minds, name: str) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, agents.Procs } {
+    if m.list.find_index({ q => q.name == name }) is .Some(i) { if m.list[i].ahead.is_some() || m.list[i].busy() { m.list[i].ahead_t = 0.0; return } }
+    if m.asked_for == name && m.asked_t < 2.0 { return }
+    m.asked_for = name.clone()
+    m.asked_t = 0.0
+    m.get_ready(name)
 }
 
 fn Mind.busy(q: Mind) -> bool { q.run.is_some() || q.begun != 0 || q.queue.len() > 0 }
@@ -288,18 +377,24 @@ fn world_words(place: str, about: str, word: str) -> str { agents.fenced("THE WO
 
 fn Minds.think(mut m: Minds, i: u64, place: str, about: str) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, agents.Procs } {
     let a = m.list[i].now.clone()
-    let maker = m.list[i].name == HANDY
     let out = world_words(place, about, agents.secret_word())
     if a.share.len() > 0 { out.push("\n[Working together]\n${a.share}\n") }
     if a.broke.len() > 0 { out.push("\n[Interrupted]\nYou were in the middle of: ${one_line(a.broke, 200)}. What you had planned is still being laid; use `cancel` if this request makes it wrong.\n") }
     if a.picture.len() > 0 { out.push("\nThe picture shows what the player sees right now.\n") }
     out.push("\n[The player asks]\n${a.text}")
     let n = m.list[i].real.clone()
-    let j = agents.Job { id: m.list[i].session.clone(), who: n.clone(), ask: a.text.clone(), prompt: out, mind: mind_text(n, maker), place: place.clone(), session: m.list[i].session.clone(), resume: m.list[i].talked && !maker, picture: a.picture.clone(), sock: m.sock.clone(), home: m.root.clone() }
-    // A companion under another name may have an agent of its own; so may makers.
     let c = agents.Conf.load(m.root)
-    if c.pick(m.list[i].name) is .Some(k) { j.agent = c.list[k].name.clone() }
-    match agents.begin(j, m.program) { .Ok(r) => m.list[i].run = .Some(r), .Err(why) => { m.tell.push("$n can't start: $why"); let _ = m.send("companion $n finish failed"); return } }
+    let j = m.job_for(i, c, pace_of(a.text, c.pace))
+    let start = same_start(j, c)
+    j.ask = a.text.clone()
+    j.prompt = out
+    j.place = place.clone()
+    j.picture = a.picture.clone()
+    let waiting = false
+    if m.list[i].ahead_for == start { if std.mem.take(mut m.list[i].ahead) is .Some(r) { waiting = r.give(j); if waiting { m.list[i].run = .Some(r) } else { r.stop(); m.leaving.push(r) } } }
+    // One started for something else, such as less thought, would go on with an older talk later.
+    m.let_go(i)
+    if !waiting { match agents.begin(j, m.program) { .Ok(r) => m.list[i].run = .Some(r), .Err(why) => { m.tell.push("$n can't start: $why"); let _ = m.send("companion $n finish failed"); return } } }
     m.list[i].ended = ""
     m.list[i].why = ""
     m.list[i].spoke = false
@@ -336,7 +431,11 @@ fn Minds.utter(mut m: Minds, i: u64, t: str) {
 /// Follows every mind. `crew` is the server's word on who is here.
 pub fn Minds.step(mut m: Minds, crew: Vec<core.Fellow>, dt: f32) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, agents.Procs } {
     m.step_test()
+    m.asked_t += dt
+    if m.leaving.len() > 0 { let all = std.mem.take(mut m.leaving); std.Vec.drain_with(move all, { move r => let q = move r; let _ = q.hear(); if !q.gone { m.leaving.push(q) } }) }
     for i in 0..m.list.len() {
+        m.list[i].ahead_t += dt
+        if m.list[i].ahead_t > AHEAD_MOST { m.let_go(i) }
         m.list[i].t += dt
         m.list[i].mood_t += dt
         let me = m.list[i].real.clone()
@@ -360,6 +459,8 @@ pub fn Minds.step(mut m: Minds, crew: Vec<core.Fellow>, dt: f32) needs { std.sys
             if !gone { m.mood_line(i); continue }
             m.list[i].run = .None
             m.finish(i)
+            // Most requests are followed by another.
+            if m.list[i].queue.len() == 0 && m.list[i].name != HANDY && m.list[i].ended == "done" { let who = m.list[i].name.clone(); m.get_ready(who) }
         }
         if m.list[i].begun != 0 { if m.list[i].t > 30.0 { m.list[i].begun = 0; m.tell.push("The server did not answer.") }; continue }
         if m.list[i].queue.len() == 0 { continue }
@@ -426,16 +527,18 @@ pub fn Minds.thinking(m: Minds) -> str { std.text.join([q.real.clone() for q in 
 
 /// Stops everything: the player leaves this world, or the game.
 pub fn Minds.close(mut m: Minds) needs { std.sys.Clock, agents.Procs } {
-    for i in 0..m.list.len() { m.stop_run(i) }
+    for i in 0..m.list.len() { m.stop_run(i); m.let_go(i) }
     if std.mem.take(mut m.trial) is .Some(r) { r.stop() }
     // A moment to end by themselves; then they are made to.
     for _k in 0..60u32 {
         let left = false
         for i in 0..m.list.len() { if std.mem.take(mut m.list[i].run) is .Some(r) { let _ = r.hear(); if !r.gone { left = true; m.list[i].run = .Some(r) } } }
+        for r in mut m.leaving { let _ = r.hear(); if !r.gone { left = true } }
         if !left { break }
         std.sys.Clock.sleep(std.time.millis(40))
     }
     m.list.clear()
+    m.leaving.clear()
     m.post.clear()
     m.asked.clear()
     m.works.clear()

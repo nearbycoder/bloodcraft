@@ -33,15 +33,15 @@ fn wash(b: u64) -> Hue {
     tone_of(1, c, 0, 0.0)
 }
 
-/// The color of a block, given its place in `w.cells`.
+/// The color of a block, given its place in `cells`.
 @inline
-fn rock(w: core.World, tones: Vec<Hue>, at: u64) -> Hue {
-    let c = tones[(w.cells[at] & core.ID).to_u64()]
+fn rock(cells: Vec<u32>, tones: Vec<Hue>, at: u64) -> Hue {
+    let c = tones[(cells[at] & core.ID).to_u64()]
     if !c.ore { return c }
     let k = at
     while k % core.CELLS >= 256 {
         k -= 256
-        let q = tones[(w.cells[k] & core.ID).to_u64()]
+        let q = tones[(cells[k] & core.ID).to_u64()]
         if q.kind == 1 && !q.ore { return q }
     }
     c
@@ -49,23 +49,23 @@ fn rock(w: core.World, tones: Vec<Hue>, at: u64) -> Hue {
 
 /// The top of a column and what lies there: (height, block, depth of liquid over it, plant above it).
 @inline
-fn top_of(w: core.World, tones: Vec<Hue>, at: u64, high: i32) -> (i32, u32, i32, u32) {
+fn top_of(cells: Vec<u32>, tones: Vec<Hue>, at: u64, high: i32) -> (i32, u32, i32, u32) {
     let y = high
     let deep: i32 = 0
     let plant: u32 = 0
     // A realm with a roof is drawn as it looks from just under that roof.
-    if high > 124 && (tones[(w.cells[at + 125 * 256] & core.ID).to_u64()].kind == 1 || tones[(w.cells[at + 127 * 256] & core.ID).to_u64()].kind == 1) {
-        while y > 0 && tones[(w.cells[at + y.to_u64() * 256] & core.ID).to_u64()].kind == 1 { y -= 1 }
+    if high > 124 && (tones[(cells[at + 125 * 256] & core.ID).to_u64()].kind == 1 || tones[(cells[at + 127 * 256] & core.ID).to_u64()].kind == 1) {
+        while y > 0 && tones[(cells[at + y.to_u64() * 256] & core.ID).to_u64()].kind == 1 { y -= 1 }
     }
     let wet: u32 = 0
     while y > 0 {
-        let b = w.cells[at + y.to_u64() * 256] & core.ID
+        let b = cells[at + y.to_u64() * 256] & core.ID
         let k = tones[b.to_u64()].kind
         if k == 1 { return (y + deep, if deep > 0 { wet } else { b }, deep, plant) }
         if k == 2 { deep += 1; wet = b } else if k == 3 && deep == 0 { plant = b }
         y -= 1
     }
-    (deep, if deep > 0 { wet } else { w.cells[at] & core.ID }, deep, plant)
+    (deep, if deep > 0 { wet } else { cells[at] & core.ID }, deep, plant)
 }
 
 @inline fn to_px(x: f32) -> u8 { core.clampf(x, 1.0, 255.0).to_u8() }
@@ -76,25 +76,43 @@ fn Tiles.scan(mut t: Tiles, w: core.World, tones: Vec<Hue>, cx: i32, cz: i32) ne
     let north = w.find(cx, cz - 1)
     let west = w.find(cx - 1, cz)
     if s == core.TABLE || north == core.TABLE || west == core.TABLE { return }
+    let up: [i32; 16] = [0; 16]
+    let side: [i32; 16] = [0; 16]
+    for x in 0..16u64 { up[x] = top_of(w.cells, tones, w.base(north) + 240 + x, w.slots[north].top).0 }
+    for z in 0..16u64 { side[z] = top_of(w.cells, tones, w.base(west) + z * 16 + 15, w.slots[west].top).0 }
+    t.ink(w.cells, w.base(s), w.slots[s].top, tones, w.seed, cx, cz, up, side)
+}
+
+/// Draws one chunk whose neighbours aren't at hand: at its edges the land goes on as it began.
+fn Tiles.sketch(mut t: Tiles, cells: Vec<u32>, high: i32, tones: Vec<Hue>, seed: u32, cx: i32, cz: i32) needs { std.sys.Fs } {
+    let up: [i32; 16] = [0; 16]
+    let side: [i32; 16] = [0; 16]
+    for k in 0..16u64 {
+        up[k] = 2 * top_of(cells, tones, k, high).0 - top_of(cells, tones, 16 + k, high).0
+        side[k] = 2 * top_of(cells, tones, k * 16, high).0 - top_of(cells, tones, k * 16 + 1, high).0
+    }
+    t.ink(cells, 0, high, tones, seed, cx, cz, up, side)
+}
+
+/// Draws a chunk that begins at `base` in `cells`, given how high the land is just north and just west of it.
+fn Tiles.ink(mut t: Tiles, cells: Vec<u32>, base: u64, high: i32, tones: Vec<Hue>, seed: u32, cx: i32, cz: i32, north: [i32; 16], west: [i32; 16]) needs { std.sys.Fs } {
     let .Some(i) = t.get(tile_key(SURFACE, cx >> 3, cz >> 3), true) else { return }
-    let base = w.base(s)
     // Only the surface has regions.
     let home = core.realm_of(cx * 16) == 0
     // Regions are asked for once in four blocks each way.
     let washes: [Hue; 16] = [Hue {}; 16]
     if home {
-        let chart = core.Chart.new(w.seed, cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15)
+        let chart = core.Chart.new(seed, cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15)
         for k in 0..16i32 { washes[k.to_u64()] = wash(chart.blend(cx * 16 + (k & 3) * 4 + 2, cz * 16 + (k >> 2) * 4 + 2).b[0]) }
     }
-    let up: [i32; 16] = [0; 16]
-    for x in 0..16u64 { up[x] = top_of(w, tones, w.base(north) + 240 + x, w.slots[north].top).0 }
+    let up = north
     for z in 0..16u64 {
-        let left = top_of(w, tones, w.base(west) + z * 16 + 15, w.slots[west].top).0
+        let left = west[z]
         for x in 0..16u64 {
             let tint = washes[(z >> 2 << 2) + (x >> 2)]
-            let (h, b, deep, plant) = top_of(w, tones, base + z * 16 + x, w.slots[s].top)
+            let (h, b, deep, plant) = top_of(cells, tones, base + z * 16 + x, high)
             let c = tones[b.to_u64()]
-            if c.ore { c = rock(w, tones, base + z * 16 + x + h.to_u64() * 256) }
+            if c.ore { c = rock(cells, tones, base + z * 16 + x + h.to_u64() * 256) }
             if plant != 0 { let p = tones[plant.to_u64()]; c.r = core.mix(c.r, p.r, 0.4); c.g = core.mix(c.g, p.g, 0.4); c.b = core.mix(c.b, p.b, 0.4) }
             let light: f32 = 1.0
             if deep > 0 {
@@ -210,7 +228,7 @@ fn Flood.paint(mut f: Flood, mut t: Tiles, w: core.World, tones: Vec<Hue>) -> bo
         let y = v - 2
         if y < 0 || !w.has(x >> 4, z >> 4) { continue }
         let above = w.get(x, y + 1, z)
-        let c = if tones[above.to_u64()].kind == 2 { tones[above.to_u64()] } else { rock(w, tones, w.base(w.find(x >> 4, z >> 4)) + core.cell_at(x & 15, y, z & 15)) }
+        let c = if tones[above.to_u64()].kind == 2 { tones[above.to_u64()] } else { rock(w.cells, tones, w.base(w.find(x >> 4, z >> 4)) + core.cell_at(x & 15, y, z & 15)) }
         let light: f32 = 0.92 + (y % 32).to_f32() / 32.0 * 0.12 + y.to_f32() / 127.0 * 0.30
         for (dx, dz) in [(-1i32, 0i32), (0, -1)] {
             let ax = lx + dx

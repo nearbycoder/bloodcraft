@@ -238,3 +238,89 @@ test "at the greatest speeds the edge of a realm still turns everyone back, and 
         assert !past_edge(g.p.body.p.x, g.p.body.p.z)
     } }
 }
+
+test "a chart of a whole chunk tells the same biomes as one of a single column" {
+    for (x0, z0) in [(0i32, 0i32), (-4096, 912), (7008, -7744), (15968, 15968)] { for k in 0..24i32 {
+        let x = x0 + k * 160
+        let c = Chart.new(2026, x, z0, x + 15, z0 + 15)
+        for q in 0..16i32 { assert c.blend(x + q, z0 + 15 - q).b[0] == biome_at(2026, x + q, z0 + 15 - q) }
+    } }
+}
+
+test "a server 100 ms away says what was changed in far land before a fast flier gets there" {
+    let n = sky_party(Road { delay: 0.1 })
+    n.lift_off(0, 0.5, 170.0, 0.5)
+    // Something stands along the way, and something is put up once that land is known.
+    assert n.s.command(0, "set 4 90 -1300 bonebrick").starts_with("ok")
+    n.all[0].input = Input { fwd: 1.0, sprint: true, top: rush_code(250.0) }
+    let round: Vec<(i32, i32)> = []
+    for dz in -30..=30i32 { for dx in -30..=30i32 { if dx * dx + dz * dz <= 902 { round.push((dx, dz)) } } }
+    let worst: u32 = 0
+    let near: i32 = 100000
+    let late = false
+    for s in 0..700u32 {
+        n.step()
+        let h = n.all[0].c.heading()
+        let lacks: u32 = 0
+        for (dx, dz) in round {
+            if n.all[0].c.knows(h.cx + dx, h.cz + dz) { continue }
+            lacks += 1
+            if s > 120 && dx * dx + dz * dz < near { near = dx * dx + dz * dz }
+        }
+        if s > 120 && lacks > worst { worst = lacks }
+        if s % 60 == 0 { n.all[0].c.trim(NEAR_RING + 3, 36) }
+        if !late && n.all[0].c.known.contains(chunk_key(1, -100)) { late = true; assert n.s.command(0, "set 20 90 -1600 bonebrick").starts_with("ok") }
+        if h.cz == -80 { assert n.all[0].c.g.w.edits.contains(chunk_key(0, -82)) }
+        if h.cz == -98 { assert late && n.all[0].c.g.w.edits.contains(chunk_key(1, -100)) }
+    }
+    dbg("at most $worst of ${round.len()} not known, the nearest ${near.to_f32().sqrt()} chunks away")
+    assert worst < 200 && near > 400
+    // What was let go of is let go of on both sides.
+    n.run(30)
+    let i = n.s.peer(n.all[0].c.id) ?? 0
+    assert n.s.peers[i].holds.len() < 6500 && n.all[0].c.known.len() < 6500
+}
+
+test "a flier finds a way between the pillars of the realm below" {
+    let g = Game.new(2026)
+    g.p.mode = .Creative
+    let got: Vec<i32> = []
+    for way in 0..8u32 {
+        let top: f32 = if way < 4 { 100.0 } else { 250.0 }
+        let at = g.den_start((way * 311).to_i32() - 900, 500 - (way * 173).to_i32())
+        g.p.flying = true
+        g.p.yaw = way.to_f32() * 1.5707964 + 0.4
+        g.p.body.p = at
+        g.p.body.v = V3 {}
+        g.p.foot = Stride {}
+        for _i in 0..360u32 {
+            let l = v3(g.p.body.v.x, 0.0, g.p.body.v.z)
+            for t in [0.0f32, 0.15, 0.3, 0.45] { let _ = g.w.stream(g.r, g.p.body.p.add(l.mul(t)), 1, 9) }
+            g.w.trim([g.p.body.p], 14)
+            g.move_player(Input { fwd: 1.0, sprint: true, top: rush_code(top) }, STEP)
+            assert !collides(g.w, g.r, g.p.body.p, g.p.body.half, g.p.body.tall)
+        }
+        let q = g.p.body.p.sub(at)
+        let on = q.x * g.p.yaw.sin() - q.z * g.p.yaw.cos()
+        got.push(on.to_i32())
+    }
+    // Some begin in a pocket that only leads back out. There one has to turn.
+    got.sort()
+    dbg("got ahead by ${got[0]}, ${got[1]}, ${got[2]}, ${got[3]} .. ${got[7]} blocks in 6 s")
+    assert got[2] > 400
+}
+
+/// Somewhere in the realm below with air around it, near a column.
+fn Game.den_start(mut g: Game, x: i32, z: i32) -> V3 {
+    for k in 0..400i32 {
+        let p = v3((REALM_WIDTH + x + k * 3).to_f32() + 0.5, 70.0, z.to_f32() + 0.5)
+        let _ = g.w.fetch(g.r, fi(p.x), fi(p.z))
+        for y in [70i32, 60, 80, 50, 90] {
+            p.y = y.to_f32()
+            let clear = true
+            for d in [v3(3.0, 0.0, 0.0), v3(-3.0, 0.0, 0.0), v3(0.0, 0.0, 3.0), v3(0.0, 0.0, -3.0), v3(0.0, 3.0, 0.0), V3 {}] { let q = p.add(d); let _ = g.w.fetch(g.r, fi(q.x), fi(q.z)); if collides(g.w, g.r, q, 0.3, TALL) { clear = false } }
+            if clear { return p }
+        }
+    }
+    v3((REALM_WIDTH + x).to_f32(), 126.0, z.to_f32())
+}

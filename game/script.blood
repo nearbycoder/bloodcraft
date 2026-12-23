@@ -44,6 +44,8 @@
 ///     until SECS beyond = ready     the far side of the gate ahead can be walked into
 ///     expect hour beyond = 76      percent of the day in the world on the other side of the gate ahead
 ///     expect covered               whether anything has lain over the picture between two places since `time NAME`
+///     expect work under MS         of 100 frames since `time NAME`, 99 took this thread less than MS milliseconds
+///     until SECS land to N         no land nearer than N blocks is lacking in view. `time` says how often it was
 ///     expect looks = NAME:LOOK      how someone was drawn in any frame since `time NAME`; `looks = steady` when
 ///                                   nobody changed. LOOK is the start of a skin's hash, or `plain` and a number
 ///     expect files = NAME#HASH+     a plugin's picture or sound has arrived; `expect not ...` turns any check about
@@ -122,6 +124,11 @@ pub struct Robot {
     work_was: f64 = 0.0
     covered_ms: f32 = 0.0
     covered: u32 = 0
+    /// How far off the nearest land was that was lacking in view, in the timed frames that were looked at.
+    bare: Vec<f32> = []
+    /// The same for a step that asks now, and whether one does.
+    nearest: f32 = 0.0
+    seeks: bool = false
     passed: Option<u64> = .None
     passes: u32 = 0
 }
@@ -245,6 +252,19 @@ fn Robot.judge(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh
         return if all.contains(what[8..what.len()].trim()) { "" } else { all }
     }
     if what == "covered" { return if r.covered > 0 { "" } else { "nothing over the picture" } }
+    if what.starts_with("land to ") {
+        let want = real(what[8..what.len()].trim().clone())
+        let near = if r.seeks { r.nearest } else { 0.0 }
+        r.seeks = near < want
+        return if r.seeks { "land lacking ${near.to_i32()} blocks away" } else { "" }
+    }
+    if what.starts_with("work under ") {
+        if r.works.len() == 0 { return "nothing timed" }
+        let all = r.works.clone()
+        all.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+        let most = all[all.len() * 99 / 100]
+        return if most < real(what[11..what.len()].trim().clone()) { "" } else { "${to_tenths(most)} ms" }
+    }
     if what.starts_with("hour beyond = ") { return if "${r.hour}" == what[14..what.len()].trim() { "" } else { "${r.hour}" } }
     if what.starts_with("looks = ") {
         let all = std.text.join(r.looks, " ")
@@ -532,7 +552,7 @@ pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut
         if v == "prefer" { let got = sh.perform(mut c.g, l) ?? ""; if got.starts_with("error") { r.fail(got) } else { r.next() }; continue }
         if v == "film" { r.film = one; r.left = arg(a, 2).to_u32(); r.each = if a.len() > 3 { arg(a, 3).to_u32() } else { 1 }; r.frame = 0; r.next(); continue }
         if v == "time" {
-            if one.len() > 0 { r.timing = one; r.looks.clear(); r.laps.clear(); r.works.clear(); r.work_was = Gl.worked(); r.covered = 0; r.covered_ms = 0.0; r.passed = .None; r.passes = c.g.p.passes; r.next(); continue }
+            if one.len() > 0 { r.timing = one; r.looks.clear(); r.laps.clear(); r.works.clear(); r.work_was = Gl.worked(); r.covered = 0; r.covered_ms = 0.0; r.bare.clear(); r.passed = .None; r.passes = c.g.p.passes; r.next(); continue }
             r.next()
             std.sys.Stdio.eprintln(r.told())
             r.timing = ""
@@ -617,6 +637,19 @@ pub fn Robot.lap(mut r: Robot, mut c: core.Client, mut sh: Shell, covered: bool,
     r.left -= 1
 }
 
+/// While something is timed, looks now and then whether land is lacking. It is not counted as work.
+pub fn Robot.look(mut r: Robot, t: Terrain, vp: [f32; 16]) needs { Gl } {
+    let timed = r.timing.len() > 0 && r.laps.len() % 4 == 0
+    if !timed && !r.seeks { return }
+    let from = Gl.worked()
+    let (n, near) = t.gaps(vp)
+    r.nearest = if n > 0 { near } else { 1000000.0 }
+    if timed { r.bare.push(r.nearest) }
+    r.work_was += Gl.worked() - from
+}
+
+fn Robot.lacking(r: Robot, within: f32) -> u64 { r.bare.filter({ q => q < within }).len() }
+
 /// What was timed, in milliseconds. The second of each pair is the work this thread did, which other
 /// programs on a busy machine don't add to.
 fn Robot.told(r: Robot) -> str {
@@ -626,7 +659,7 @@ fn Robot.told(r: Robot) -> str {
     let from = if k > 20 { k - 20 } else { 0 }
     let to = if k + 40 < n { k + 40 } else { n }
     let near = if r.passed.is_some() { "; crossed at frame $k in ${to_tenths(r.laps[k])}/${to_tenths(r.works[k])}, longest around it ${to_tenths(longest_of(r.laps, from, to))}/${to_tenths(longest_of(r.works, from, to))}" } else { "" }
-    "time: ${r.timing}: $n frames, median ${to_tenths(median_of(r.laps))}/${to_tenths(median_of(r.works))} ms, longest ${to_tenths(longest_of(r.laps, 0, n))}/${to_tenths(longest_of(r.works, 0, n))}, covered ${r.covered} (${to_tenths(r.covered_ms)} ms)$near"
+    "time: ${r.timing}: $n frames, median ${to_tenths(median_of(r.laps))}/${to_tenths(median_of(r.works))} ms, longest ${to_tenths(longest_of(r.laps, 0, n))}/${to_tenths(longest_of(r.works, 0, n))}, covered ${r.covered} (${to_tenths(r.covered_ms)} ms), land lacking within 256 blocks in ${r.lacking(256.0)} of ${r.bare.len()}, within 160 in ${r.lacking(160.0)}$near"
 }
 
 priv fn to_tenths(x: f32) -> f32 { (x * 10.0).round() / 10.0 }

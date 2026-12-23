@@ -6,6 +6,9 @@ how, like = os.environ.get('FAKE', 'good'), os.environ.get('FAKE_AS', os.path.ba
 if sys.argv[1:] == ['--version']: print(os.environ.get('FAKE_VERSION', '99.0.0 (a fake)')); sys.exit()
 say = lambda **k: print(json.dumps(k), flush=True)
 arg = lambda n: sys.argv[sys.argv.index(n) + 1] if n in sys.argv else None
+# It may be started long before it is asked, and only what it was asked counts.
+first = sys.stdin.readline() if like == 'claude' else ''
+if like == 'claude' and not first: sys.exit()
 if os.environ.get('FAKE_LOG'):
     with open(os.environ['FAKE_LOG'], 'a') as f: f.write(json.dumps({'argv': sys.argv[1:], 'claudecode': os.environ.get('CLAUDECODE'), 'cwd': os.getcwd(), 'holds': [os.readlink(f'/proc/self/fd/{n}') for n in os.listdir('/proc/self/fd') if os.path.exists(f'/proc/self/fd/{n}')]}) + '\n')
 
@@ -22,7 +25,7 @@ class Tools:
     def use(self, name, /, **a): return self.ask('tools/call', {'name': name, 'arguments': a})
 
 def claude():
-    text = json.loads(sys.stdin.readline())['message']['content'][0]['text']
+    text = json.loads(first)['message']['content'][0]['text']
     if how in ('writes', 'grabs', 'silent', 'huge'):   # a job that only wants one text
         if '--allowedTools' in sys.argv or json.load(open(arg('--mcp-config')))['mcpServers'] or 'BLOODCRAFT_SOCKET' in os.environ: say(type='result', subtype='success', is_error=True, result='it was offered tools'); return
         say(type='system', subtype='init', session_id='s', tools=['Read'] if how == 'grabs' else [])

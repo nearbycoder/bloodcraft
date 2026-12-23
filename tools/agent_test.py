@@ -102,6 +102,33 @@ def presets():
     for how, want in (('idle', 'done'), ('deaf', 'failed')): h = Home(FAKE=how); ev, _ = h.job(); expect(f'an agent that is {how} ends as {want}', last(ev)[0] == want and (how == 'idle' or 'nothing was done' in last(ev)[1]), ev); r = h.agent('test'); expect(f'{how}: a test ' + ('fails without a tool call' if how == 'idle' else 'only asks that one arrives'), r.returncode == (how == 'idle'), r); h.close()
 
 
+def ahead():
+    """A program that is started before there is anything to do, and only told then."""
+    def begin(h, **more):
+        j = dict(id='j1', who='ivo', asker='', ask='', prompt='', mind='You are ivo.', place={}, session='11111111-1111-4111-8111-111111111111', resume=False, picture='', sock=str(h.dir / 's'), home=str(h.dir), agent='') | more
+        (h.dir / '.agents').mkdir(mode=0o700, exist_ok=True); f = h.dir / 'job'; f.write_text(json.dumps(j)); p = subprocess.Popen([BCRAFT, 'agent', 'ahead', str(f)], env=h.env, stdout=subprocess.PIPE, text=True, start_new_session=True)
+        return p, j
+    def waits(h):
+        end = time.time() + 40
+        while time.time() < end and not alive(f"{h.dir}/bin/"): time.sleep(.02)
+        time.sleep(.5)
+    def tell(h, j, **more): t = h.dir / '.agents/ivo.new'; t.write_text(json.dumps(j | dict(ask='hello', prompt='{}\nhello') | more)); t.rename(h.dir / '.agents/ivo.told')
+    def ends(p): out, _ = p.communicate(timeout=60); return [json.loads(l) for l in out.splitlines()]
+    for me in ('claude', 'codex'):
+        h = Home(None if me == 'claude' else me, FAKE='good' if me == 'codex' else 'dumb'); h.agent('add', me); p, j = begin(h); waits(h); before = h.dir / '.agents/run/ivo/ahead.log'
+        expect(f'{me}: waits, and has said nothing', p.poll() is None and before.read_text() == '', before.read_text()); tell(h, j); ev = ends(p)
+        expect(f'{me}: does what it is told then', last(ev)[0] == 'done' and f'Hello from' in said(ev), ev); expect(f'{me}: by the one that waited', len(h.log()) == 1, h.log())
+        expect(f'{me}: what was told is not left lying', not (h.dir / '.agents/ivo.told').exists()); left = alive(str(h.dir)); expect(f'{me}: nothing is left of it', not left, left)
+        p, j = begin(h); waits(h); [os.kill(int(q), 9) for q in alive(str(h.dir / 'bin' / me))]; time.sleep(.2); tell(h, j); ev = ends(p); expect(f'{me}: one that ended while it waited is made up for', last(ev)[0] == 'done', ev)
+        p, j = begin(h); waits(h); tell(h, j, session='22222222-2222-4222-8222-222222222222'); ev = ends(p); expect(f'{me}: never goes on with another talk', ev == [], ev)
+        p, j = begin(h); waits(h); os.killpg(p.pid, 15); p.wait(); time.sleep(.5); left = alive(str(h.dir)); expect(f'{me}: is gone when it is let go', not left, left)
+        # The game, killed as hard as can be: nothing may stay, since it would hold memory for ever.
+        r = subprocess.Popen([sys.executable, '-c', 'import subprocess, sys, time; subprocess.Popen(sys.argv[1:], stdout=subprocess.DEVNULL, start_new_session=True); time.sleep(99)', str(BCRAFT), 'agent', 'ahead', str(h.dir / 'job')], env=h.env); waits(h); expect(f'{me}: starts under a game', alive(f'{h.dir}/bin/')); r.kill(); r.wait(); time.sleep(1.5); left = alive(str(h.dir)); expect(f'{me}: ends with the game', not left, left); h.close()
+    h = Home(FAKE_VERSION='2.1.294 (Claude Code)'); p, j = begin(h); ev = ends(p); expect('one that is too old is not kept waiting either', ev == [] and not (h.dir / 'log').exists(), ev); h.close()
+    h = Home('gemini'); h.agent('add', 'gemini'); p, j = begin(h); ev = ends(p); expect('nor one that nobody has watched waiting', ev == [] and not (h.dir / 'log').exists(), ev); h.close()
+    h = Home(); r = h.agent('careful'); expect('careful can be chosen', 'takes its time' in r.stdout and '"careful"' in (h.dir / '.agents/agents.json').read_text(), r); r = h.agent('ahead', 'off'); expect('and nothing started early', r.returncode == 0 and '"ahead":false' in (h.dir / '.agents/agents.json').read_text(), r); h.close()
+
+
 def finding():
     """Programs a player installed, for a game that was opened from an icon and got a PATH that knows none of them."""
     icon = '/usr/bin:/bin:/usr/sbin:/sbin'
@@ -234,7 +261,7 @@ def servers():
 
 
 if __name__ == '__main__':
-    t = time.time(); parts = {f.__name__: f for f in (settings, commands, presets, finding, models, servers, texts)}; todo = [parts[n] for n in sys.argv[1:]] or list(parts.values())
-    with concurrent.futures.ThreadPoolExecutor(7) as p:
+    t = time.time(); parts = {f.__name__: f for f in (settings, commands, presets, ahead, finding, models, servers, texts)}; todo = [parts[n] for n in sys.argv[1:]] or list(parts.values())
+    with concurrent.futures.ThreadPoolExecutor(8) as p:
         for r in [p.submit(f) for f in todo]: r.result()
     print(f'agents: {good} checks passed, {len(bad)} failed, {time.time() - t:.0f} s'); sys.exit(1 if bad else 0)

@@ -93,7 +93,6 @@ fn lumps(step: i32) -> f32 { if step <= 4 { 1.0 } else if step <= 8 { 0.8 } else
 /// A tract with its corner at (x0, z0), a multiple of its width. `known` are blocks that differ from what the seed
 /// gives, packed by `far_change` and sorted.
 pub fn make_tract(seed: u32, x0: i32, z0: i32, step: i32, r: Registry, known: [u64]) -> Vec<u32> {
-    let changes: Vec<u64> = known.to_vec()
     let row = TRACT + 3
     let chart = Chart.new(seed, x0 - step, z0 - step, x0 + (TRACT + 1) * step, z0 + (TRACT + 1) * step)
     let woods = [canopy_of(b) for b in 0..BIOME_COUNT]
@@ -114,19 +113,15 @@ pub fn make_tract(seed: u32, x0: i32, z0: i32, step: i32, r: Registry, known: [u
         }
         at.push(s)
     } }
-    // What stands high enough to be seen from afar is raised as it is in its chunks, and its tops count as built.
-    let tops = if step <= 8 { ruin_tops(seed, x0, z0, step) } else { [] }
-    if tops.len() > 0 { tops.append_copy(changes); tops.sort(); changes = tops }
     // What was built or dug, as so much more or less ground on the corner nearest to it.
     let delta: Vec<f32> = []
     let worn: Vec<u32> = []
-    if changes.len() > 0 { delta = Vec.filled<f32>(at.len(), 0.0); worn = Vec.filled<u32>(at.len(), AIR); weigh_changes(mut delta, mut worn, chart, x0, z0, step, TRACT, r, changes) }
+    if known.len() > 0 { delta = Vec.filled<f32>(at.len(), 0.0); worn = Vec.filled<u32>(at.len(), AIR); weigh_changes(mut delta, mut worn, chart, x0, z0, step, TRACT, r, known) }
     let up = [ground_y(at[k], woods, lumps(step), if delta.len() > 0 { delta[k] } else { 0.0 }) for k in 0..at.len()]
     // The same as the coarser tract finds it, over cells twice as wide: that is the shape this one takes on far away.
     let less: Vec<f32> = []
     let half = TRACT / 2 + 3
-    let heard = if step * 2 <= 8 { changes } else { known.to_vec() }
-    if heard.len() > 0 { less = Vec.filled<f32>((half * half).to_u64(), 0.0); let _c: Vec<u32> = Vec.filled<u32>(less.len(), AIR); weigh_changes(mut less, mut _c, chart, x0, z0, step * 2, TRACT / 2, r, heard) }
+    if known.len() > 0 { less = Vec.filled<f32>((half * half).to_u64(), 0.0); let _c: Vec<u32> = Vec.filled<u32>(less.len(), AIR); weigh_changes(mut less, mut _c, chart, x0, z0, step * 2, TRACT / 2, r, known) }
     let far: Vec<f32> = Vec.filled<f32>(at.len(), 0.0)
     for j in 0..=(TRACT / 2) { for i in 0..=(TRACT / 2) {
         let k = ((j * 2 + 1) * row + i * 2 + 1).to_u64()
@@ -171,6 +166,12 @@ pub fn make_tract(seed: u32, x0: i32, z0: i32, step: i32, r: Registry, known: [u
 /// A block at (x, y, z) counted from a tract's corner, for `make_tract`. Sorts by column, then upward.
 pub fn far_change(x: i32, y: i32, z: i32, b: u32) -> u64 { ((z + 512).to_u64() << 48) | ((x + 512).to_u64() << 32) | (y.to_u64() << 24) | (b & ID).to_u64() }
 
+/// Whether one of these, all in one column, was put well above the ground.
+fn stands(changes: [u64], from: u64, to: u64, h: i32, r: Registry) -> bool {
+    for i in from..to { if ((changes[i] >> 24) & 255).to_i32() > h + RELIC_LIFT { let b = r.blocks[changes[i] & 0xffff]; if changes[i] & 0xffff != AIR.to_u64() && (b.shape is .Cube || b.dim) { return true } } }
+    false
+}
+
 fn weigh_changes(mut delta: Vec<f32>, mut worn: Vec<u32>, chart: Chart, x0: i32, z0: i32, step: i32, side: i32, r: Registry, changes: [u64]) {
     let most: Vec<f32> = Vec.filled<f32>(delta.len(), 0.0)
     let k: u64 = 0
@@ -180,6 +181,8 @@ fn weigh_changes(mut delta: Vec<f32>, mut worn: Vec<u32>, chart: Chart, x0: i32,
         let x = ((changes[k] >> 32) & 0xffff).to_i32() - 512
         let z = (changes[k] >> 48).to_i32() - 512
         let h = chart.column(x0 + x, z0 + z).h
+        // What stands well over it is drawn as it stands, not as a hill, where these are fine enough. See relic.blood.
+        if step <= 8 && ((changes[end - 1] >> 24) & 255).to_i32() > h + RELIC_LIFT && stands(changes, k, end, h, r) { k = end; continue }
         // The highest block put there, or else how deep the ground was dug from its top.
         let top = h
         let b: u32 = AIR
@@ -187,6 +190,7 @@ fn weigh_changes(mut delta: Vec<f32>, mut worn: Vec<u32>, chart: Chart, x0: i32,
         while i > k {
             i -= 1
             let y = ((changes[i] >> 24) & 255).to_i32()
+            if changes[i] & DUG != 0 { if y <= top { top = y - 1; b = AIR }; continue }
             let id = (changes[i] & 0xffff).to_u32()
             let hard = r.blocks[id.to_u64()].shape is .Cube || r.blocks[id.to_u64()].dim
             if hard && (y > h || b == AIR && y == top) { top = y; b = id; break }
@@ -221,7 +225,10 @@ pub fn World.changes_in(w: World, x0: i32, z0: i32, step: i32) -> Vec<u64> {
         for i in 0..all.len() {
             let (cx, cz) = key_chunk(all[i])
             if cx < ax || cx > bx || cz < az || cz > bz { continue }
-            let .Some(m) = w.edits.get_view(all[i]) else { continue }
+            let .Some(m) = w.edits.get_view(all[i]) else {
+                if w.gists.get_view(all[i]) is .Some(b) { spell_out(mut out, b, cx * 16 - x0, cz * 16 - z0) }
+                continue
+            }
             let cells = m.keys_view()
             let put = m.values_view()
             for k in 0..m.len() {
@@ -262,44 +269,5 @@ pub fn make_den_tract(seed: u32, x0: i32, z0: i32, step: i32, roof: bool) -> Vec
         out.push(tilt_word(up[k + 1] - up[k - 1], step) << 24)
         out.push(GALL | (tilt_word(up[k + line] - up[k - line], step) << 24))
     } }
-    out
-}
-
-/// The plans that rise well over the woods.
-const LOOMING: [u32; 5] = [RIB_CATHEDRAL, WATCH_CHAIN, TITAN_FOSSIL, BROKEN_AQUEDUCT, MOORED_CHAIN]
-
-/// The highest block of every column of the great ruins in a tract, as `far_change` packs them.
-fn ruin_tops(seed: u32, x0: i32, z0: i32, step: i32) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let wide: i32 = 64
-    let (ax, az, bx, bz) = (x0 - step * 3 / 2, z0 - step * 3 / 2, x0 + (TRACT + 1) * step + step / 2, z0 + (TRACT + 1) * step + step / 2)
-    for s in ruins_touching(seed, ax, az, bx, bz) {
-        if !LOOMING.any({ k => k == s.kind }) { continue }
-        let z = s.z - s.half
-        while z <= s.z + s.half {
-            let x = s.x - s.half
-            while x <= s.x + s.half {
-                if x <= bx && z <= bz && x + wide > ax && z + wide > az {
-                    let c = draw_ruins(Vec.filled<u32>((wide * wide * CH).to_u64(), AIR), seed, [s], x, z, wide)
-                    // From the top down, a layer at a time, as they lie in memory. Rubble and floors look like the
-                    // ground they lie on.
-                    let seen: Vec<bool> = Vec.filled<bool>((wide * wide).to_u64(), false)
-                    let y = CH - 1
-                    while y > s.y + 4 {
-                        let at = (y * wide * wide).to_u64()
-                        for k in 0..seen.len() {
-                            if c[at + k] == AIR || seen[k] { continue }
-                            seen[k] = true
-                            let (i, j) = (x + (k & 63).to_i32(), z + (k >> 6).to_i32())
-                            if i >= ax && i <= bx && j >= az && j <= bz { out.push(far_change(i - x0, y, j - z0, c[at + k])) }
-                        }
-                        y -= 1
-                    }
-                }
-                x += wide
-            }
-            z += wide
-        }
-    }
     out
 }

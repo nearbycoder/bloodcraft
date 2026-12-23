@@ -42,6 +42,15 @@ pub struct Horizon {
     /// Tracts that have come for this side.
     mail: Vec<core.Made> = []
     laid: Vec<Laid> = []
+    /// What stands on the land, by square: its faces. See core/relic.blood.
+    stands: Map<u64, Vec<u32>> = Map.new()
+    /// Where each square's faces begin on the GPU, and how many there is room for.
+    lots: Map<u64, (u32, u32)> = Map.new()
+    /// Squares where something was built since.
+    grown: Map<u64, u8> = Map.new()
+    /// How many are in use there, and how many fit.
+    faces: i32 = 0
+    lot: i32 = 0
     /// Where the player was when they were laid out.
     from: core.V3 = core.V3 {}
     flat: Vec<f32> = []
@@ -68,6 +77,10 @@ pub struct Horizon {
 }
 
 pub fn Horizon.new() -> Horizon { Horizon {} }
+
+/// Marks the key of what stands in a square. That is as wide as a tract of the second level.
+const STANDING: u64 = 1 << 62
+const STAND_LEVEL: i32 = 1
 
 @inline fn bough_key(level: i32, x: i32, z: i32) -> u64 { (level.to_u64() << 56) | ((x + 0x800000).to_u64() << 28) | (z + 0x800000).to_u64() }
 
@@ -98,6 +111,10 @@ pub fn Horizon.clear(mut h: Horizon) {
     h.free.clear()
     for i in 0..h.boughs.len() { h.boughs[i] = Bough {}; h.free.push((h.boughs.len() - 1 - i).to_u32()) }
     h.laid.clear()
+    h.stands = Map.new()
+    h.grown = Map.new()
+    h.lots = Map.new()
+    h.faces = 0
     h.mail.clear()
     h.span = 0
 }
@@ -166,7 +183,7 @@ fn Gpu.lay_out(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: co
 fn Horizon.follow(mut h: Horizon, clock: f32) { h.dt = core.clampf(clock - h.clock, 0.0, 0.1); h.clock = clock; h.frame += 1 }
 
 /// Gives back everything, once nobody is near a gate any more.
-fn Horizon.fold(mut h: Horizon) needs { Gl } { h.boughs = []; h.clear(); h.cover = []; h.fading.clear(); Gl.horizon_room(0) }
+fn Horizon.fold(mut h: Horizon) needs { Gl } { h.boughs = []; h.lot = 0; h.clear(); h.cover = []; h.fading.clear(); Gl.horizon_room(0) }
 
 /// One side's tracts, at most `most` of them on their way at once.
 fn Gpu.lay(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: core.Server, eye: core.V3, most_far: i32, most: u64, here: bool) needs { Gl } {
@@ -177,6 +194,7 @@ fn Gpu.lay(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: core.S
     if room != u.vast.boughs.len() {
         u.vast.boughs = Vec.filled<Bough>(room, Bough {})
         u.vast.clear()
+        u.vast.lot = 0
         Gl.horizon_room(room.to_i32() + 1)
         u.vast.fresh = true
         // Chunks already drawn keep what lies under them down.
@@ -197,14 +215,14 @@ fn Gpu.lay(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: core.S
         if u.vast.asked.contains(k) { u.vast.mail.push(move m) }
     }
     let mine = std.mem.take(mut u.vast.mail)
-    for m in move mine { u.vast.keep(m.cx, m.cz, m.step, m.tract) }
+    for m in move mine { if m.step & core.IS_RELIC != 0 { u.vast.raise(key_of(m.cx, m.cz, m.step), m.tract, eye) } else { u.vast.keep(m.cx, m.cz, m.step, m.tract) } }
     let wants: Vec<u64> = []
     u.vast.laid.clear()
     u.vast.gaps = false
     u.vast.den = den
     u.vast.roof = false
     u.vast.walk(eye, far, mut wants)
-    if den { u.vast.roof = true; u.vast.walk(eye, far, mut wants) }
+    if den { u.vast.roof = true; u.vast.walk(eye, far, mut wants) } else { u.vast.look_up(eye, far, mut wants) }
     u.vast.wanting = wants.len() > 0
     u.vast.span = most_far / 16
     // The coarsest first: they are all it takes to have land everywhere.
@@ -217,11 +235,26 @@ fn Gpu.lay(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: core.S
     }
     // Where something was built since, one is made anew now and then.
     u.vast.mending = false
+    // Seldom beside somebody who builds, but a server that tells of a whole town is not kept waiting.
+    let due = u.vast.grown.len()
+    for q in u.vast.laid { if u.vast.boughs[q.slot.to_u64()].stale { due += 1 } }
+    let pause: f32 = if due > 8 { 0.05 } else { 0.5 }
+    if (clock - u.vast.mended).abs() >= pause || d.hands == 0 && most > 0 {
+        for k in u.vast.grown.keys() {
+            if u.vast.asked.contains(k) { continue }
+            u.vast.mending = true
+            if u.vast.asked.len() >= most { break }
+            u.vast.mended = clock
+            let _ = u.vast.grown.remove(k)
+            let _ = u.send_tract(c, mut d, w, s, k, here)
+            break
+        }
+    }
     for q in u.vast.laid {
         let b = u.vast.boughs[q.slot.to_u64()]
         if !b.stale || u.vast.asked.contains(b.key) { continue }
         u.vast.mending = true
-        if d.hands > 0 && (clock - u.vast.mended).abs() < 0.5 || most == 0 || u.vast.asked.len() >= most { break }
+        if d.hands > 0 && (clock - u.vast.mended).abs() < pause || most == 0 || u.vast.asked.len() >= most { break }
         u.vast.mended = clock
         u.vast.boughs[q.slot.to_u64()].stale = false
         let _ = u.send_tract(c, mut d, w, s, b.key, here)
@@ -233,13 +266,13 @@ fn Gpu.lay(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: core.S
 fn Gpu.send_tract(mut u: Gpu, c: core.Client, mut d: core.Desk, w: core.Crew, s: core.Server, k: u64, here: bool) -> u64 needs { Gl } {
     let level = (k >> 56 & 7).to_i32()
     let step = core.TRACT_FINE << level
-    let how = step + (if k >> 60 & 1 == 1 { core.IN_DEN } else { 0 }) + (if k >> 59 & 1 == 1 { core.IS_ROOF } else { 0 })
+    let how = if k & STANDING != 0 { step + core.IS_RELIC } else { step + (if k >> 60 & 1 == 1 { core.IN_DEN } else { 0 }) + (if k >> 59 & 1 == 1 { core.IS_ROOF } else { 0 }) }
     let x = (((k >> 28) & 0xfffffff).to_i32() - 0x800000) * step * core.TRACT
     let z = ((k & 0xfffffff).to_i32() - 0x800000) * step * core.TRACT
     u.vast.asked.insert(k, 1)
     if d.hands > 0 { return d.send_tract(w, c, s, x, z, how, here && level > 1) }
     let m = core.do_chore(c.tract_chore(s, x, z, how), c.g.r, mut u.scratch)
-    u.vast.keep(x, z, how, m.tract)
+    if how & core.IS_RELIC != 0 { u.vast.raise(k, m.tract, c.g.p.body.p) } else { u.vast.keep(x, z, how, m.tract) }
     0
 }
 
@@ -254,7 +287,7 @@ fn key_of(x: i32, z: i32, step: i32) -> u64 {
     let level: i32 = 0
     while (core.TRACT_FINE << level) < (step & 255) { level += 1 }
     // Corners are multiples of the width, so shifting is dividing, below zero too.
-    bough_key(level | (step >> 4 & 16) | (step >> 6 & 8), x >> (8 + level), z >> (8 + level))
+    bough_key(level | (step >> 4 & 16) | (step >> 6 & 8), x >> (8 + level), z >> (8 + level)) | (if step & core.IS_RELIC != 0 { STANDING } else { 0 })
 }
 
 /// Finds room for a tract that has come and sends it to the GPU.
@@ -305,6 +338,9 @@ pub fn Horizon.stir(mut h: Horizon, squares: Vec<u64>) {
             if h.asked.contains(key) { h.asked.insert(key, 2) }
             if h.home.lookup(key) is .Some(n) { h.boughs[(n - 1).to_u64()].stale = true }
         }
+        let key = bough_key(STAND_LEVEL, x >> STAND_LEVEL, z >> STAND_LEVEL) | STANDING
+        if h.asked.contains(key) { h.asked.insert(key, 2) }
+        if h.stands.contains(key) { h.grown.insert(key, 1) }
     }
 }
 
@@ -373,13 +409,14 @@ fn Horizon.hidden(h: Horizon, t: Terrain, x0: i32, z0: i32, wide: i32) -> bool {
 }
 
 /// Draws what `roam` laid out, as far as it is in view, nearest first. After the land made of blocks, so that hides it.
-fn Gpu.horizon(mut u: Gpu, eye: core.V3, cam: [f32; 16]) needs { Gl } {
+fn Gpu.horizon(mut u: Gpu, v: Vantage, cam: [f32; 16]) needs { Gl } {
+    let eye = v.eye
     u.vast.drawn = 0
     if !u.vast.on || u.vast.laid.len() == 0 { return }
     // The eye may stand elsewhere than the player the tracts were laid out around.
     u.vast.flat.clear()
     u.vast.laid.sort_by_key({ q => q.d.to_i32() })
-    let base = core.v3(u.vast.from.x - eye.x, 0.0, u.vast.from.z - eye.z)
+    let base = core.v3(u.vast.from.x - eye.x - v.rest.x, 0.0, u.vast.from.z - eye.z - v.rest.z)
     let seen = if u.far.on { narrowed(cam, u.far.crop) } else { cam }
     for q in u.vast.laid {
         let wide = q.step * core.TRACT
@@ -394,8 +431,61 @@ fn Gpu.horizon(mut u: Gpu, eye: core.V3, cam: [f32; 16]) needs { Gl } {
     Gl.use_program(u.lab.vast)
     Gl.mat("vp", cam)
     Gl.vec("mid", u.land.px.to_f32(), u.land.pz.to_f32(), u.vast.boughs.len().to_f32(), 0.0)
-    u.trim_view(eye)
+    u.trim_view(v)
     Gl.horizon_draw(u.vast.flat)
+    if u.vast.faces == 0 || u.vast.den { return }
+    Gl.use_program(u.lab.relic)
+    Gl.mat("vp", cam)
+    Gl.vec("mid", u.land.px.to_f32(), u.land.pz.to_f32(), u.vast.boughs.len().to_f32(), u.vast.high_reach())
+    u.trim_view(v)
+    Gl.horizon_standing(0, u.vast.faces)
+}
+
+/// How far what stands on the land shows as it is, in blocks: as far as the land's cells are fine enough to leave it out.
+fn Horizon.high_reach(h: Horizon) -> f32 { (256 << STAND_LEVEL).to_f32() * h.grain }
+
+/// Sends for what stands around the eye, and forgets what is far behind.
+fn Horizon.look_up(mut h: Horizon, eye: core.V3, far: i32, mut wants: Vec<u64>) {
+    let wide = core.RELIC_SIDE.to_f32()
+    let r = if far.to_f32() < h.high_reach() { far.to_f32() } else { h.high_reach() }
+    for z in ((eye.z - r) / wide).floor().to_i32()..=((eye.z + r) / wide).floor().to_i32() { for x in ((eye.x - r) / wide).floor().to_i32()..=((eye.x + r) / wide).floor().to_i32() {
+        if off(eye.x, eye.z, x.to_f32() * wide, z.to_f32() * wide, wide) > r { continue }
+        let k = bough_key(STAND_LEVEL, x, z) | STANDING
+        if !h.stands.contains(k) { wants.push(k) }
+    } }
+}
+
+/// What stands in a square has come. It goes where its old faces were if there is room, or behind all the rest.
+fn Horizon.raise(mut h: Horizon, k: u64, faces: Vec<u32>, eye: core.V3) needs { Gl } {
+    if h.asked.remove(k) == .Some(2) { h.grown.insert(k, 1) }
+    if h.stands.get_view(k) is .Some(q) { if q == faces { return } }
+    let _ = h.stands.insert(k, faces.clone())
+    let n = (faces.len() / 2).to_u32()
+    if h.lots.lookup(k) is .Some((at, most)) {
+        // A face of nothing but zeros lies deep in the ground.
+        let whole = if n <= most { faces.clone() } else { [] }
+        while whole.len() < most.to_u64() * 2 { whole.push(0) }
+        Gl.horizon_stand(whole, at.to_i32(), 0)
+        if n <= most { return }
+        let _ = h.lots.remove(k)
+    }
+    if n == 0 { return }
+    if h.lot > 0 && h.faces + n.to_i32() <= h.lot { Gl.horizon_stand(faces, h.faces, 0); let _ = h.lots.insert(k, (h.faces.to_u32(), n)); h.faces += n.to_i32(); return }
+    // Full: what was left far behind goes, and the rest moves together.
+    let wide = core.RELIC_SIDE.to_f32()
+    let all: Vec<u32> = []
+    h.lots = Map.new()
+    for q in h.stands.keys() {
+        let (x, z) = (((q >> 28) & 0xfffffff).to_i32() - 0x800000, (q & 0xfffffff).to_i32() - 0x800000)
+        if off(eye.x, eye.z, x.to_f32() * wide, z.to_f32() * wide, wide) > h.high_reach() + 256.0 { let _ = h.stands.remove(q); let _ = h.grown.remove(q); continue }
+        let .Some(f) = h.stands.get_view(q) else { continue }
+        if f.len() == 0 { continue }
+        let _ = h.lots.insert(q, ((all.len() / 2).to_u32(), (f.len() / 2).to_u32()))
+        all.append_copy(f)
+    }
+    h.faces = (all.len() / 2).to_i32()
+    h.lot = if h.faces * 2 > 16384 { h.faces * 2 } else { 16384 }
+    Gl.horizon_stand(all, 0, h.lot)
 }
 
 /// The same view with only this part of the picture in it, each from 0 to 1.
@@ -426,6 +516,44 @@ fn boxed(m: [f32; 16], x0: f32, y0: f32, z0: f32, x1: f32, y1: f32, z1: f32) -> 
     true
 }
 
+/// One face of what stands on the land: core/relic.blood says what its two numbers hold.
+const RELIC_VS: str = """
+    layout(location=0) in uvec2 q;
+    // mid: the chunk the eye is in, where the colors are kept, how far these show.
+    uniform mat4 vp; uniform vec4 mid; uniform vec4 cut; CUT_OUT uniform highp usampler2DArray tracts; uniform sampler2D covered;
+    out vec3 from; flat out vec3 n; flat out vec4 hue;
+    uvec4 tone(uint id) { int i = min(int(id), 4224); return texelFetch(tracts, ivec3(ivec2(i % 65, i / 65) + ivec2(int(mid.z) & 1, (int(mid.z) >> 1) & 1) * 65, int(mid.z) >> 2), 0); }
+    void main() {
+        // A place is told by 16 bits, which come round again every 131072 blocks: the one nearest the eye is meant.
+        ivec2 mine = ivec2(mid.xy) * 8, at = ((((ivec2(int(q.x & 65535u), int(q.x >> 16)) - mine) << 16) >> 16) + mine) * 2, drawn = at - ivec2(far_home.xz); int side = int((q.y >> 6) & 7u), axis = side >> 1; float ahead = (side & 1) == 0 ? 2.0 : 0.0;
+        vec2 c = vec2(CORNER & 1, CORNER >> 1) * vec2(float((q.y >> 9) & 7u) + 1.0, float((q.y >> 12) & 63u) + 1.0) * 2.0;
+        vec3 p = vec3(float(drawn.x), float(q.y & 63u) * 2.0, float(drawn.y)) + (axis == 0 ? vec3(ahead, c.y, c.x) : axis == 1 ? vec3(c.x, ahead, c.y) : vec3(c.x, c.y, ahead));
+        n = vec3(0.0); n[axis] = (side & 1) == 0 ? 1.0 : -1.0;
+        uvec4 t = tone(q.y >> 18); uint k = side == 2 ? t.x : t.y; vec3 v = vec3(float((k >> 16) & 255u), float((k >> 8) & 255u), float(k & 255u)) / 255.0; hue = vec4(v * v, float(t.y >> 24) / 15.0);
+        // Gone where the chunk itself is drawn, and sunk into the land where that takes on the shape of hills.
+        ivec2 home = at >> 4, d = abs(home - ivec2(mid.xy)); bool here = max(d.x, d.y) <= 61 && texelFetch(covered, home & 127, 0).r > 0.0;
+        p.y -= smoothstep(0.9, 0.98, length(vec2(drawn) - eye.xz) / mid.w) * 90.0;
+        from = p - eye.xyz; gl_Position = here ? vec4(2.0, 2.0, 2.0, 1.0) : vp * vec4(from, 1.0); CUT_AT(dot(cut.xyz, from) + cut.w);
+    }
+    """
+
+const RELIC_FS: str = """
+    in vec3 from; flat in vec3 n; flat in vec4 hue; out vec4 o;
+    void main() {
+        vec3 world = from + eye.xyz; openness = 1.0; soft_share = 0.0; float sunny = sun.y > 0.0 || key.r + key.g > 0.0 ? cloud_shade(world) : 1.0;
+        vec3 c = hue.rgb * mix(1.0, 0.68, air.y) + 1e-5;
+    #ifdef HAS_PAINT
+        c = paint(c, n, world, vec2(0.5));
+    #endif
+        vec3 l = ambient(n) + vec3(0.9, 1.0, 1.4) * clock.w + vec3(0.0050, 0.0042, 0.0062) + key.rgb * max(dot(n, sun.xyz), 0.0) * sunny;
+        vec3 col = c * l * (n.y > 0.5 ? 1.0 : 0.82) + c * hue.a * 2.0;
+    #ifdef HAS_LIGHT
+        col = shade(col, c, n, world);
+    #endif
+        o = vec4(haze(col, world), 0.0);
+    }
+    """
+
 const VAST_VS: str = """
     #define SEA_AT (den.w > 0.5 ? den_sea.w + 0.875 : SEA_TOP)
     layout(location=0) in vec4 a; layout(location=1) in vec4 b;
@@ -434,7 +562,7 @@ const VAST_VS: str = """
     out vec3 from; out float ground; out vec2 rise; out vec3 top_c; out vec3 side_c; out vec4 sea_c; out vec2 glows;
     uvec4 tone(uint id) { int i = min(int(id), 4224); return texelFetch(tracts, ivec3(ivec2(i % 65, i / 65) + ivec2(int(mid.z) & 1, (int(mid.z) >> 1) & 1) * 65, int(mid.z) >> 2), 0); }
     vec3 rgb(uint c) { vec3 v = vec3(float((c >> 16) & 255u), float((c >> 8) & 255u), float(c & 255u)) / 255.0; return v * v; }
-    float cover(vec2 w) { ivec2 c = ivec2(floor(w / 16.0)); ivec2 d = abs(c - ivec2(mid.xy)); return max(d.x, d.y) > 61 ? 0.0 : texelFetch(covered, c & 127, 0).r; }
+    float cover(vec2 w) { ivec2 c = ivec2(floor(w / 16.0)) + ivec2(far_home.xz) / 16; ivec2 d = abs(c - ivec2(mid.xy)); return max(d.x, d.y) > 61 ? 0.0 : texelFetch(covered, c & 127, 0).r; }
     void main() {
         int v = CORNER; bool hem = v >= 4225; ivec2 c = ivec2(v % 65, v / 65);
         if (hem) { int k = v - 4225, n = k % 65, s = k / 65; c = s == 0 ? ivec2(n, 0) : s == 1 ? ivec2(n, 64) : s == 2 ? ivec2(0, n) : ivec2(64, n); }
@@ -485,7 +613,7 @@ const VAST_FS: str = """
         c = paint(c, vec3(0, 1, 0), world, vec2(0.5));
     #endif
         // Single crowns, light on top and dark between, until they are too small to tell apart.
-        float px = max(length(dFdx(world.xz)), length(dFdy(world.xz))), crown = texture(noise, world.xz / 170.0).g - 0.34;
+        float px = max(length(dFdx(world.xz)), length(dFdy(world.xz))), crown = texture(noise, (world.xz + far_home.xz) / 170.0).g - 0.34;
         c *= 1.0 + max(glows.y, 0.0) * crown * 1.5 * smoothstep(14.0, 4.0, px);
         vec3 col = c * l + c * glows.x * 2.0;
         float deep_w = roof ? 0.0 : SEA_AT - ground;

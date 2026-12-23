@@ -40,28 +40,61 @@ fn Game.rush_top(g: Game, code: u8) -> f32 {
 
 pub fn Player.rushes(p: Player) -> bool { p.flying && level_pace(p.body.v) > RUSHING }
 
-/// How steeply to climb (or sink) to pass over what lies ahead, and how fast one may still go. `want`
-/// is the slope the hands ask for. Low rays keep some air under a flier, high ones some above.
-fn whiskers(w: World, r: Registry, b: Body, dx: f32, dz: f32, speed: f32, want: f32) -> (f32, f32) {
+/// Which way past what lies ahead: how steeply, turned how far to a side, and how fast one may still go.
+@derive(Copy) struct Bearing { slope: f32, turn: f32 = 0.0, speed: f32 }
+
+/// How far it is to the first block that stops a body, at most `reach`. Unlike `raycast` it goes through plants.
+fn feel(w: World, r: Registry, o: V3, d: V3, reach: f32) -> f32 {
+    let (x, y, z) = (fi(o.x), fi(o.y), fi(o.z))
+    let (sx, sy, sz): (i32, i32, i32) = (if d.x > 0.0 { 1 } else { -1 }, if d.y > 0.0 { 1 } else { -1 }, if d.z > 0.0 { 1 } else { -1 })
+    let (ix, iy, iz) = (1.0 / d.x.abs().max(0.000001), 1.0 / d.y.abs().max(0.000001), 1.0 / d.z.abs().max(0.000001))
+    let tx = (if sx > 0 { x.to_f32() + 1.0 - o.x } else { o.x - x.to_f32() }) * ix
+    let ty = (if sy > 0 { y.to_f32() + 1.0 - o.y } else { o.y - y.to_f32() }) * iy
+    let tz = (if sz > 0 { z.to_f32() + 1.0 - o.z } else { o.z - z.to_f32() }) * iz
+    let t: f32 = 0.0
+    while t < reach {
+        if r.blocks[w.get(x, y, z).to_u64()].shape is .Cube | .Rig | .Model { return t }
+        if tx < ty && tx < tz { x += sx; t = tx; tx += ix } else if ty < tz { y += sy; t = ty; ty += iy } else { z += sz; t = tz; tz += iz }
+    }
+    reach
+}
+
+/// Feels ahead along (dx, dz) for a clear way. `want` is the slope the hands ask for, and comes first; then over or
+/// under, then around. Low rays keep some air under a flier, high ones some above.
+fn whiskers(w: World, r: Registry, b: Body, dx: f32, dz: f32, speed: f32, want: f32) -> Bearing {
     let look = 6.0 + speed * 0.45
     // Above the highest block there is nothing to meet.
-    if b.p.y > CH.to_f32() + 2.0 && (want >= 0.0 || b.p.y + want * look > CH.to_f32() + 2.0) { return (want, speed) }
+    if b.p.y > CH.to_f32() + 2.0 && (want >= 0.0 || b.p.y + want * look > CH.to_f32() + 2.0) { return Bearing { slope: want, speed } }
     let best: f32 = -1.0
-    let slope = want
-    for k in [want, 0.0f32, 0.14, 0.3, -0.14, 0.55, -0.3, 1.0, -0.6, 1.8] {
-        let far = look
-        let n = 1.0 / (1.0 + k * k).sqrt()
-        let d = v3(dx * n, k * n, dz * n)
-        // One low on each side, as wide as a body and a little more, and one over the head.
-        let low: f32 = if k >= 0.0 { -1.4 } else { -0.3 }
-        for (side, y) in [(0.6f32, low), (-0.6f32, low), (0.0f32, b.tall + (if k >= 0.0 { 0.4 } else { 1.2 }))] {
-            if raycast(w, r, b.p.add(v3(-dz * side, y, dx * side)), d, far) is .Some(h) { if h.d < far { far = h.d } }
+    let way = Bearing { slope: want, speed }
+    let steep = [want, 0.0f32, 0.14, 0.3, -0.14, 0.55, -0.3, 1.0, -0.6, 1.8]
+    // To the side one drifts to already, so nobody wavers between two.
+    let side: f32 = if b.v.x * -dz + b.v.z * dx >= 0.0 { 1.0 } else { -1.0 }
+    for (turn, tries) in [(0.0f32, 10u64), (0.25, 5), (-0.25, 5), (0.6, 7), (-0.6, 7), (1.1, 7), (-1.1, 7), (1.6, 7), (-1.6, 7)] {
+        let (c, s) = ((turn * side).cos(), (turn * side).sin())
+        let (ex, ez) = (dx * c - dz * s, dz * c + dx * s)
+        for i in 0..tries {
+            let k = steep[i]
+            let far = look
+            let n = 1.0 / (1.0 + k * k).sqrt()
+            let d = v3(ex * n, k * n, ez * n)
+            // One low on each side, as wide as a body and a little more, and one over the head.
+            // Up against something they start within the body, or they would begin in what it touches.
+            let low: f32 = if b.bumped { 0.1 } else if k >= 0.0 { -1.4 } else { -0.3 }
+            let out: f32 = if b.bumped { b.half - 0.02 } else { 0.6 }
+            for (off, y) in [(out, low), (-out, low), (0.0f32, b.tall + (if b.bumped { -0.1 } else if k >= 0.0 { 0.4 } else { 1.2 }))] {
+                if far <= best + 0.5 { break }
+                far = feel(w, r, b.p.add(v3(-ez * off, y, ex * off)), d, far)
+            }
+            if far >= look { return Bearing { slope: k, turn: turn * side, speed } }
+            if far > best + 0.5 { best = far; way = Bearing { slope: k, turn: turn * side, speed } }
         }
-        if far > best + 0.5 { best = far; slope = k }
-        if far >= look { return (k, speed) }
+        // A way that leaves a third of a second is good enough to stay on the line the hands ask for.
+        if best > look * 0.75 { break }
     }
     // Walled in: no faster than leaves time to stop.
-    (slope, clampf((best - 1.5) * 4.0, 3.0, speed))
+    way.speed = clampf((best - 1.5) * 4.0, 3.0, speed)
+    way
 }
 
 /// Whether a flier may go on where the land isn't made yet. Both sides answer from the seed alone.
@@ -158,7 +191,8 @@ fn Client.fetch(mut c: Client, mut s: Server, here: bool) {
     c.local = true
     for (key, build) in std.mem.take(mut c.wish) {
         if !c.known.contains(key) || build {
-            if s.peers[k].holds.len() > HOLD { break }
+            // Full until it lets go of what it left behind, and wished for again then.
+            if s.peers[k].holds.len() > HOLD { if build { let _ = c.asked.remove(key) }; continue }
             if s.g.w.edits.get_view(key) is .Some(m) { c.g.w.edits.insert(key, m.to_owned()) } else { let _ = c.g.w.edits.remove(key) }
             s.peers[k].holds.insert(key, 1)
             s.peers[k].fresh.push(key)

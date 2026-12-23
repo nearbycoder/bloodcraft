@@ -34,7 +34,7 @@ class Tools:
 tools = Tools(); mark('ready', tools=tools.size, mind=len(arg('--system-prompt') or ''))
 say(type='system', subtype='init', session_id=arg('--session-id') or arg('--resume'), tools=['mcp__bloodcraft__run'])
 for line in sys.stdin:
-    text = json.loads(line)['message']['content'][0]['text']; mark('asked', words=len(text)); ask = text.rsplit('\n', 1)[-1]
+    text = json.loads(line)['message']['content'][0]['text']; mark('asked', words=len(text), tools=tools.size, mind=len(arg('--system-prompt') or '')); ask = text.rsplit('\n', 1)[-1]
     think = lambda: (time.sleep(PACE), mark('thought'))
     place = json.loads(next(l for l in text.splitlines() if l.startswith('{')))
     think(); part({'type': 'text', 'text': 'On it.'})
