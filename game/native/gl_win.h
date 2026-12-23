@@ -12,9 +12,9 @@
 #define FAR
 #define GL_CALLS(X) \
   X(glActiveTexture) X(glAttachShader) X(glBeginQuery) X(glBindBuffer) X(glBindBufferBase) X(glBindFramebuffer) X(glBindSampler) X(glBindVertexArray) \
-  X(glBlendColor) X(glBlendFuncSeparate) X(glBlitFramebuffer) X(glBufferData) X(glBufferSubData) X(glCheckFramebufferStatus) X(glCompileShader) \
-  X(glCopyBufferSubData) X(glCreateProgram) X(glCreateShader) X(glDeleteBuffers) X(glDeleteFramebuffers) X(glDeleteProgram) X(glDeleteVertexArrays) \
-  X(glDisableVertexAttribArray) X(glDrawArraysInstanced) X(glDrawBuffers) X(glDrawElementsBaseVertex) X(glEnableVertexAttribArray) X(glEndQuery) \
+  X(glBlendColor) X(glBlendFuncSeparate) X(glBlitFramebuffer) X(glBufferData) X(glBufferSubData) X(glCheckFramebufferStatus) X(glClientWaitSync) X(glCompileShader) \
+  X(glCopyBufferSubData) X(glCreateProgram) X(glCreateShader) X(glDeleteBuffers) X(glDeleteFramebuffers) X(glDeleteProgram) X(glDeleteSync) X(glDeleteVertexArrays) \
+  X(glDisableVertexAttribArray) X(glDrawArraysInstanced) X(glDrawBuffers) X(glDrawElementsBaseVertex) X(glEnableVertexAttribArray) X(glEndQuery) X(glFenceSync) \
   X(glFramebufferTexture2D) X(glFramebufferTextureLayer) X(glGenBuffers) X(glGenFramebuffers) X(glGenQueries) X(glGenSamplers) X(glGenVertexArrays) \
   X(glGenerateMipmap) X(glGetProgramInfoLog) X(glGetProgramiv) X(glGetQueryObjectiv) X(glGetQueryObjectui64v) X(glGetQueryObjectuiv) X(glGetShaderInfoLog) X(glGetShaderiv) \
   X(glGetUniformBlockIndex) X(glGetUniformLocation) X(glIsProgram) X(glLinkProgram) X(glMapBuffer) X(glMapBufferRange) X(glQueryCounter) X(glSamplerParameteri) \
@@ -40,6 +40,7 @@ const char *gl_ready(void);
 #define glBufferData win_glBufferData
 #define glBufferSubData win_glBufferSubData
 #define glCheckFramebufferStatus win_glCheckFramebufferStatus
+#define glClientWaitSync win_glClientWaitSync
 #define glCompileShader win_glCompileShader
 #define glCopyBufferSubData win_glCopyBufferSubData
 #define glCreateProgram win_glCreateProgram
@@ -47,6 +48,7 @@ const char *gl_ready(void);
 #define glDeleteBuffers win_glDeleteBuffers
 #define glDeleteFramebuffers win_glDeleteFramebuffers
 #define glDeleteProgram win_glDeleteProgram
+#define glDeleteSync win_glDeleteSync
 #define glDeleteVertexArrays win_glDeleteVertexArrays
 #define glDisableVertexAttribArray win_glDisableVertexAttribArray
 #define glDrawArraysInstanced win_glDrawArraysInstanced
@@ -54,6 +56,7 @@ const char *gl_ready(void);
 #define glDrawElementsBaseVertex win_glDrawElementsBaseVertex
 #define glEnableVertexAttribArray win_glEnableVertexAttribArray
 #define glEndQuery win_glEndQuery
+#define glFenceSync win_glFenceSync
 #define glFramebufferTexture2D win_glFramebufferTexture2D
 #define glFramebufferTextureLayer win_glFramebufferTextureLayer
 #define glGenBuffers win_glGenBuffers

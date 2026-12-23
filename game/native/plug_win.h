@@ -94,6 +94,9 @@ uint64_t hp_toil(void) {
   FILETIME a, b, k, u; if (!GetThreadTimes(GetCurrentThread(), &a, &b, &k, &u)) return 0;
   return ((((uint64_t)k.dwHighDateTime + u.dwHighDateTime) << 32) + k.dwLowDateTime + u.dwLowDateTime) * 100;
 }
+// Several games that are filmed by one clock are for Linux and the Mac. Here each keeps its own.
+void hp_tempo_tell(double more) { (void)more; }
+double hp_tempo_hear(double was, int32_t most) { (void)most; return was + 1.0 / 60; }
 int32_t hp_compiler(void) { char p[8300]; return compiler(p, sizeof p); }
 static uint32_t most_mb = 8192, most_secs = 600;
 void hp_limits(uint32_t mb, uint32_t secs) { if (mb) most_mb = mb; if (secs) most_secs = secs; }
