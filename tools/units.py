@@ -11,7 +11,7 @@ units = [(m[1], int(m[2]), m[3]) for m in re.finditer(r'X\((\w+), (\d+), "(\w*)"
 bad += [] if len(units) == table.count("X(") else ["an entry of UNITS isn't X(name, number, \"sampler\")"]
 for i, what in [(0, "name"), (1, "unit"), (2, "sampler")]:
     bad += [f"{what} {v} is in UNITS {n} times" for v, n in collections.Counter(u[i] for u in units if u[i] != "").items() if n > 1]
-bad += [f"unit {n} ({name}) is more than OpenGL 3.3 promises: 0 to 47" for name, n, _ in units if n > 47]
+bad += [f"unit {n} ({name}) is more than a phone promises: 0 to 31" for name, n, _ in units if n > 31]
 by_hand, bare = set(), re.compile(r"GL_TEXTURE[1-9]\d*\b(?!_)|GL_TEXTURE0 \+ [A-Z\d]\w*")
 for f in sorted(glob.glob("game/native/*.c")):
     if f.endswith("scenes.c"):

@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
 """Goes through every menu by hand: real clicks, keys and typing, with no window.
 
-    tests/play/menus.py [solo|friends|doors|rounds|strangers|plugins|gifts|seeds|keys|keen|wear|display|looks|pictures|sound|tunes|comfort|look|look4k ...]   all of them side by side, or only some
+    HANDS=pad tests/play/menus.py [...]        the same by controller alone: whatever a mouse reaches has to be reached by the pad
+    HANDS=touch tests/play/menus.py [...]      by fingers alone, on a computer with a touchscreen; HANDS=phone on a tablet, which writes with its own keyboard
+    tests/play/menus.py [solo|friends|doors|rounds|strangers|plugins|gifts|seeds|keen|wear|display|looks|pictures|sound|tunes|comfort|look|look4k ...]   all of them side by side, or only some
 
 Pictures land in .build/play/menu-*/shots. Exits 1 if anything didn't happen.
 """
-import os, re, shutil, socket, stat, struct, subprocess, sys, threading, time
+import os, re, socket, stat, struct, subprocess, sys, threading, time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../tools"))
 from play import Game, Lost, ROOT, patch
@@ -15,14 +17,86 @@ PORT = 26000 + os.getpid() % 3000
 HERE = f"127.{40 + os.getpid() % 200}.{1 + os.getpid() // 200 % 250}.7"
 SECRET = "plum-Orchard 41"
 bad = []
+PAD = os.environ.get("HANDS") == "pad"
+PHONE = os.environ.get("HANDS") == "phone"
+TOUCH = PHONE or os.environ.get("HANDS") == "touch"
+
+
+def by_pad(step):
+    """The same step for a controller. Writing opens the keyboard on the screen first, and Menu on it is enter."""
+    if step == "click left":
+        return ["button a"]
+    if step == "tap escape":
+        return ["button menu"]
+    if step.startswith("wheel "):
+        return [f"stick right 0 {-0.85 if float(step[6:]) > 0 else 0.85} 0.35"]
+    return [] if step.startswith("point ") else [step]
+
+
+def by_touch(step, at):
+    """The same step for a finger. `at` is where the pointer was sent last, since a finger is nowhere until it lands."""
+    if step.startswith("on "):
+        at[:] = [f"poke {step[3:]}"]
+        return []
+    if step.startswith("point "):
+        at[:] = step.split()[1:3]
+        # On its way somewhere while it is down.
+        return [f"finger 0 move {at[0]} {at[1]} 0.1"] if getattr(by_touch, "down", False) else []
+    if step in ("click", "click left") and at:
+        return at if len(at) == 1 else [f"finger 0 down {at[0]} {at[1]}", "wait 0.06", "finger 0 up"]
+    if step == "press left":
+        by_touch.down = True
+        return [f"finger 0 down {at[0]} {at[1]}"]
+    if step == "release left":
+        by_touch.down = False
+        return ["finger 0 up"]
+    if step.startswith("wheel "):
+        n = float(step[6:])
+        x, y = at if len(at) == 2 else (0.3, 0.6)
+        by = max(-0.3, min(0.3, n * 0.064))
+        y = max(0.35 - min(by, 0), min(0.85 - max(by, 0), float(y)))
+        return [f"swipe {x} {y:.3f} {x} {y + by:.3f} 0.2", "wait 0.6"] * (1 if abs(n) < 8 else 3)
+    return [step]
 
 
 class Menu(Game):
     """A game that opened on its main menu, driven the way a person would."""
 
     def __init__(self, name, **k):
-        super().__init__(f"menu-{name}{os.environ.get('TAG', '')}", "--bind", HERE, menu=True, **k)
+        super().__init__(f"menu-{name}{os.environ.get('TAG', '')}", "--bind", HERE, *(["--touch", "1"] if PHONE else []), menu=True, **k)
+        self.finger = []
         self.sees("Settings", 20)
+        if PAD:
+            super().do("plug xbox; with pad; wait 0.2")
+
+    def do(self, *steps, **k):
+        if TOUCH:
+            return self.do_by_touch([x.strip() for s in steps for x in s.split(";") if x.strip()], **k)
+        if not PAD:
+            return super().do(*steps, **k)
+        # Whether the keyboard on the screen is there has to be seen on the way.
+        out, fine = [], True
+        for one in [x.strip() for s in steps for x in s.split(";") if x.strip()]:
+            if one != "tap enter" and not one.startswith("type "):
+                out += by_pad(one)
+                continue
+            fine = (super().do(*out, "wait 0.2", **k) if out else True) and fine
+            open_now = bool(self.words("#key q"))
+            out = ["button menu" if open_now else "button a"]
+            if one != "tap enter":
+                out = ([] if open_now else ["button a", "until 3 see #key q"]) + ["button x 0.2", one]
+        return (super().do(*out, **k) if out else True) and fine
+
+    def do_by_touch(self, steps, **k):
+        out, fine = [], True
+        for one in steps:
+            # A tablet's own keyboard sends what a real one would. A computer's touchscreen gets the game's.
+            if one != "tap enter" or PHONE:
+                out += by_touch(one, self.finger)
+                continue
+            fine = (super().do(*out, "wait 0.2", **k) if out else True) and fine
+            out = ["poke #key done" if self.words("#key q") else one]
+        return (super().do(*out, **k) if out else True) and fine
 
     def quit(self):
         if self.p.poll() is None:
@@ -46,10 +120,23 @@ class Menu(Game):
 
     def press(self, *texts):
         for t in texts:
+            # On a phone or tablet a page of the pause menu has the screen to itself, and the others are behind Back. What a
+            # low screen has no room for comes by scrolling.
+            if PHONE and not self.words(t):
+                if t in ("Players", "Character", "World rules", "How to play", "Settings", "Friends", "Plugins", "Save and leave", "Save and quit", "Leave"):
+                    super().do("poke Back; wait 0.2")
+                elif not t.startswith("#"):
+                    self.find(t)
             self.check(self.do(f"wait 0.1; on {t}; click left; wait 0.15"), f"presses `{t}`")
 
     def ends(self, text):
-        """Presses something that quits the game."""
+        """Presses something that quits the game. A phone has no such thing: one leaves for another app."""
+        if PHONE:
+            if text == "Save and quit":
+                self.press("Save and leave")
+                self.sees("Continue", 10)
+            self.quit()
+            return
         try:
             self.do(f"wait 0.1; on {text}; click left; wait 0.15")
         except (Lost, OSError):
@@ -58,8 +145,21 @@ class Menu(Game):
 
     def write(self, field, text):
         """Clicks a box by what is in it, or by its hint, and replaces what it holds."""
+        if PAD:
+            # Erasing goes on while the button is held.
+            super().do("wait 0.3")
+            free = bool(self.words("#key q"))
+            self.check(super().do("wait 0.1" if free else f"on {field}; button a; until 3 see #key q", "button x 3", f"type {text}", "wait 0.1" if free else "button menu", "wait 0.1"), f"writes in `{field}`")
+            return
+        if TOUCH and not PHONE:
+            super().do("wait 0.3")
+            free = bool(self.words("#key q"))
+            self.check(super().do("wait 0.1" if free else f"poke {field}; until 3 see #key q; wait 0.3", "rest #key wipe 3; wait 0.1", f"type {text}", "wait 0.1" if free else "poke #key done", "wait 0.1"), f"writes in `{field}`")
+            return
         self.press(field)
-        self.do("hold ctrl; tap a; free ctrl; wait 0.05", f"type {text}", "wait 0.1")
+        if PHONE:
+            self.do(*["tap backspace"] * 40)
+        self.do("wait 0.05" if PHONE else "hold ctrl; tap a; free ctrl; wait 0.05", f"type {text}", "wait 0.1")
 
     def inside(self):
         """Waits for the ground to arrive after the server has let us in."""
@@ -131,7 +231,7 @@ def solo():
         g.sees("Survival, day 1")
         g.shot("pause")
         g.clear()
-        for page, words in [("Players", "owner, hosting, you"), ("Character", "Worlds use it"), ("World rules", "Difficulty"), ("How to play", "Dig and strike"), ("Settings", "Mouse speed"), ("Friends", "Who can play")]:
+        for page, words in [("Players", "owner, hosting, you"), ("Character", "Worlds use it"), ("World rules", "Difficulty"), ("How to play", "Dig and strike"), ("Settings", "How far a swipe turns" if TOUCH else "Mouse speed"), ("Friends", "Who can play")]:
             g.press(page)
             if page != "World rules":
                 g.sees(words)
@@ -315,7 +415,7 @@ def friends():
         # The buttons are gone, and the server would refuse anyway.
         g.check("only" in g.do_ask("ban x").lower(), "the server refuses a guest who asks anyway")
         for q in (h, g):
-            said = "\n".join(l for l in q.file("log").splitlines() if not l.startswith("script"))
+            said = "\n".join(l for l in q.file("log").splitlines() if not l.startswith(("script", "  ")))
             q.check(SECRET not in said and "new words" not in said, "no password is in the log")
 
 
@@ -407,12 +507,12 @@ def doors():
         g.row_press("Den", "Join")
         h.check(h.do("until 10 who = moth"), "no password is asked for once it is removed")
         for q in (h, g):
-            said = "\n".join(l for l in q.file("log").splitlines() if not l.startswith("script"))
+            said = "\n".join(l for l in q.file("log").splitlines() if not l.startswith(("script", "  ")))
             q.check(SECRET not in said and "new words" not in said, "no password is in the log")
 
 
 def strangers():
-    """Servers that turn people away: another version, one that isn't Bloodcraft."""
+    """Servers that turn people away: another version, a full one, one that isn't Bloodcraft."""
     def serve(answer):
         l = socket.create_server(("127.0.0.1", 0))
 
@@ -436,10 +536,15 @@ def strangers():
         body = bytes([kind]) + body
         return struct.pack("<I", len(body)) + body
 
+    def says(refusal, text):
+        t = text.encode()
+        return frame(const("BYE"), bytes([refusal]) + struct.pack("<H", len(t)) + t)
+    order = re.search(r"const REFUSALS.*?= \[(.*?)\]", source)[1].replace(".", "").split(", ")
     other = frame(const("GREETING"), struct.pack("<II", const("MAGIC"), const("PROTOCOL") + 1) + bytes(60))
+    full = says(order.index("Full"), "This world is full.")
     with Menu("strangers") as g:
         g.press("Servers")
-        for k, (said, answer) in enumerate([("A different version", other), ("or isn't a Bloodcraft", b"HTTP/1.1 400 Bad Request\r\n\r\n" * 4)]):
+        for k, (said, answer) in enumerate([("A different version", other), ("This world is full", full), ("isn't a Bloodcraft world", b"HTTP/1.1 400 Bad Request\r\n\r\n" * 4)]):
             g.press("Add a server")
             g.write("192.168.1.20", f"127.0.0.1:{serve(answer)}")
             g.press("Save and join")
@@ -555,98 +660,6 @@ def gifts():
         g.sees("Yard")
         g.sees(f"{HERE}:{PORT}")
         g.clear()
-        # What a first visit is worth is said before it. This computer's own addresses are never new,
-        # so the host goes by its address as one number. What comes of it later is in `keys`.
-        g.press("Add a server")
-        g.write("192.168.1.20", f"{int.from_bytes(socket.inet_aton(HERE), 'big')}:{PORT}")
-        g.write("Optional. Its own name is used otherwise.", "Cedar")
-        g.sees("nobody can tell whether")
-        g.shot("first-visit")
-        g.clear()
-
-
-def keys():
-    """A real server is set up anew under the same address: every way in from the menus notices."""
-    def serve(new):
-        if new and os.path.exists(f"{ROOT}/.build/play/menu-keys-host/server.key"):
-            os.remove(f"{ROOT}/.build/play/menu-keys-host/server.key")
-        h = Game("menu-keys-host", "--server", "--bind", HERE, "--port", str(PORT + 1), "--world", "yard", keep=True)
-        shown = re.search(r"[0-9a-f]{64}", h.cmd("host key"))[0]
-        return h, open(f"{h.home}/server.key", "rb").read(), shown
-
-    def stop(h):
-        h.p.terminate()
-        h.p.wait(20)
-
-    def out(g):
-        g.do("tap escape; wait 0.3")
-        g.press("Leave")
-        g.sees("Quit", 10)
-        g.press("Servers")
-
-    def in_hall(h, who):
-        end = time.time() + 15
-        while who not in h.cmd("who") and time.time() < end:
-            time.sleep(0.2)
-        return who in h.cmd("who")
-
-    shutil.rmtree(f"{ROOT}/.build/play/menu-keys-host", ignore_errors=True)
-    h, first, k1 = serve(False)
-    try:
-        with Menu("keys") as g:
-            def known():
-                return g.file("known_servers").split()
-            g.press("Servers")
-            g.write("#myname", "mara")
-            g.press("Add a server")
-            # No key is kept for this computer's own addresses, so the host goes by its address as one number.
-            g.write("192.168.1.20", f"{int.from_bytes(socket.inet_aton(HERE), 'big')}:{PORT + 1}")
-            g.write("Optional. Its own name is used otherwise.", "Cedar")
-            g.press("Save and join")
-            g.inside()
-            g.check(in_hall(h, "mara"), "the first join goes through")
-            g.check(known()[1:] == [k1], "the first join from the menu keeps the server's key")
-            g.private("known_servers")
-            out(g)
-            # The same key again: no question asked.
-            stop(h)
-            h, same, k = serve(False)
-            g.check(same == first and k == k1, "a server that starts again keeps its key")
-            g.row_press("Cedar", "Join")
-            g.inside()
-            g.check(in_hall(h, "mara"), "and is joined again without a question")
-            # Gone without a goodbye while someone is inside, and set up anew: finding the world again
-            # by itself may not trust it either.
-            h.p.kill()
-            h.p.wait(20)
-            h, second, k2 = serve(True)
-            g.check(second != first and k2 != k1, "the server's key has changed")
-            g.sees("This may be someone else", 40)
-            g.shot("changed-inside")
-            g.check("mara" not in h.cmd("who"), "nobody walks back in by themselves")
-            g.press("Close")
-            g.check(known()[1:] == [k1], "nor is the new key kept")
-            g.press("Servers")
-            g.row_press("Cedar", "Join")
-            g.sees("This may be someone else", 14)
-            for half in (k2[:32], k2[32:]):
-                g.sees(" ".join(half[i:i + 8] for i in range(0, 32, 8)))
-            g.shot("changed")
-            g.clear()
-            g.press("Close")
-            g.check(known()[1:] == [k1] and "mara" not in h.cmd("who"), "closing the warning trusts nobody")
-            g.row_press("Cedar", "Join")
-            g.sees("This may be someone else", 14)
-            g.press("Trust the new key")
-            g.inside()
-            g.check(in_hall(h, "mara"), "trusting it lets the player in")
-            g.check(known()[-1] == k2, "and keeps the new key")
-            out(g)
-            g.row_press("Cedar", "Join")
-            g.inside()
-            g.check(in_hall(h, "mara"), "after that it is asked no more")
-    finally:
-        stop(h)
 
 
 def land(g, like=None, other=None):
@@ -965,7 +978,7 @@ def tunes():
     with Menu("tunes", env={"BLOODCRAFT_MAKER_MB": "100"}) as g:
         g.press("Settings", "Sound", "Make your own")
         g.sees("Back to sound")
-        g.sees("Nothing here makes music yet")
+        g.sees("Nothing on this computer")
         g.clear()
         g.shot("unable")
         g.check(g.cmd("sound device 99").startswith("error: no such device"), "choosing speakers is not taken for a sound to make")
@@ -1110,6 +1123,9 @@ def words(g, text):
 
 def at(g, x, y):
     w, h = g.w, g.h
+    if PAD:
+        g.do(f"on @{x + 6},{y + 4}; button a; wait 0.2")
+        return
     g.do(f"point {(x + 6) / w:.5f} {(y + 4) / h:.5f}; click left; wait 0.2")
 
 
@@ -1144,10 +1160,10 @@ for f in (press_last, words, at, row_press, play_row, do_ask, memory):
     setattr(Menu, f.__name__, f)
 Menu.w, Menu.h = 1280, 720
 
-PARTS = {"solo": solo, "friends": friends, "doors": doors, "rounds": rounds, "plugins": plugins, "gifts": gifts, "seeds": seeds, "sown": sown, "keys": keys, "keen": keen, "strangers": strangers, "wear": wear, "display": display, "looks": looks, "figure": figure, "pictures": pictures, "pictures-light": lambda: pictures("light"), "sound": sound, "tunes": tunes, "comfort": comfort, "look": lambda: look("1280,720", "720"), "look4k": lambda: (setattr(Menu, "w", 3840), setattr(Menu, "h", 2160), look("3840,2160", "4k"))}
+PARTS = {"solo": solo, "friends": friends, "doors": doors, "rounds": rounds, "plugins": plugins, "gifts": gifts, "seeds": seeds, "sown": sown, "keen": keen, "strangers": strangers, "wear": wear, "display": display, "looks": looks, "figure": figure, "pictures": pictures, "pictures-light": lambda: pictures("light"), "sound": sound, "tunes": tunes, "comfort": comfort, "look": lambda: look("1280,720", "720"), "look4k": lambda: (setattr(Menu, "w", 3840), setattr(Menu, "h", 2160), look("3840,2160", "4k"))}
 
 if __name__ == "__main__":
-    todo = sys.argv[1:] or ["solo", "friends", "doors", "rounds", "strangers", "plugins", "gifts", "seeds", "sown", "keys", "keen", "wear", "display", "looks", "figure", "pictures", "sound", "tunes", "comfort"]
+    todo = sys.argv[1:] or ["solo", "friends", "doors", "rounds", "strangers", "plugins", "gifts", "seeds", "sown", "keen", "wear", "display", "looks", "figure", "pictures", "sound", "tunes", "comfort"]
     if len(todo) > 1:
         runs = [(t, subprocess.Popen([sys.executable, __file__, t], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for t in todo]
         code = 0

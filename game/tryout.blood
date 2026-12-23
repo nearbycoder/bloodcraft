@@ -1,0 +1,99 @@
+/// Numbers for whoever tries a new build on a phone: a few lines at the edge of the screen and a text to send back. Only a
+/// build made for trying things shows them (BLOODCRAFT_TRIAL), and nothing leaves the phone unless the player pastes it.
+namespace game
+
+/// One minute of play.
+struct Minute { frames: u32 = 0, secs: f32 = 0.0, worst: f32 = 0.0, late: u32 = 0, chip: f32 = 0.0, scale: f32 = 0.0, mem: i32 = 0, heat: i32 = -1 }
+
+pub struct Tryout {
+    pub on: bool = false
+    pub desk: Desk
+    open: bool = true
+    now: Minute = Minute {}
+    past: Vec<Minute> = []
+    look: f32 = 0.0
+    /// The chip's part of the last frame, in milliseconds.
+    chip: f32 = 0.0
+    lines: Vec<(str, str)> = []
+    size: str = ""
+    sizes: Vec<str> = []
+    /// Where the game was when it last said so, and how long ago that is.
+    place: str = ""
+    said: f32 = 0.0
+    shown: u32 = 0
+}
+
+pub fn Tryout.new(on: bool) -> Tryout { Tryout { on, desk: Desk.new() } }
+
+const HEATS: [str; 7] = ["cool", "warm", "getting hot", "hot", "very hot", "far too hot", "shutting down"]
+fn heat_text(n: i32) -> str { if n >= 0 && n < 7 { HEATS[n.to_u64()].clone() } else { "not told" } }
+
+fn Tryout.fact(t: Tryout, key: str) -> str { for (k, v) in t.lines { if k == key { return v.clone() } }; "" }
+
+fn Minute.line(m: Minute) -> str {
+    let n = std.f32.max(m.frames.to_f32(), 1.0)
+    "${(n / std.f32.max(m.secs, 0.001)).round().to_i32()} fps, worst ${(m.worst * 1000.0).round().to_i32()} ms, late ${m.late}, chip ${(m.chip / n * 10.0).round() / 10.0} ms, scale ${((m.scale / n) * 100.0).round().to_i32()}%, ${m.mem} MB, ${heat_text(m.heat)}"
+}
+
+/// Call it once a frame. `chip` is the graphics chip's part of the last frame in milliseconds, 0 when it isn't known.
+pub fn Tryout.tick(mut t: Tryout, real: f32, chip: f32, scale: f32, w: i32, h: i32, every: f32) needs { Win } {
+    if !t.on { return }
+    t.chip = chip
+    t.said += real
+    // A pause is not a slow frame.
+    if real < 1.0 {
+        t.now.frames += 1
+        t.now.secs += real
+        t.now.chip += chip
+        t.now.scale += scale
+        if real > t.now.worst { t.now.worst = real }
+        if real > every * 1.5 { t.now.late += 1 }
+    }
+    t.look -= real
+    if t.look <= 0.0 {
+        t.look = 1.0
+        let b: Vec<u8> = Vec.zeroed_u8(1200)
+        let n = Win.facts(mut b)
+        t.lines = pairs(std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()]))
+        t.now.mem = (std.num.parse_f64(t.fact("memory")) ?? 0.0).to_i32()
+        t.now.heat = (std.num.parse_f64(t.fact("heat")) ?? -1.0).to_i32()
+        // Every shape the window has had, for screens that fold.
+        let size = "${w}x$h at ${t.fact("density")}"
+        if size != t.size { t.size = size.clone(); if t.sizes.len() < 24 { t.sizes.push(size) } }
+    }
+    if t.now.secs >= 60.0 { let m = t.now; t.now = Minute { mem: m.mem, heat: m.heat }; if t.past.len() < 60 { t.past.push(m) } }
+}
+
+/// What the button puts on the clipboard.
+fn Tryout.report(t: Tryout, about: str) -> str {
+    let out: Vec<str> = ["Bloodcraft on a phone", about.clone()]
+    for (k, v) in t.lines { if k != "memory" && k != "heat" { out.push("$k: $v") } }
+    out.push("window: ${std.text.join(t.sizes, ", then ")}")
+    for i in 0..t.past.len() { out.push("minute ${i + 1}: ${t.past[i].line()}") }
+    if t.now.frames > 0 { out.push("now: ${t.now.line()}") }
+    std.text.join(out, "\n")
+}
+
+pub fn Tryout.draw(mut t: Tryout, mut u: Ui, fps: f32, scale: f32, place: str, about: str, sure: bool, list: bool) needs { Win, std.sys.Stdio } {
+    if !t.on { return }
+    // For whoever watches from outside: that a picture came at all, and every ten seconds how many.
+    t.shown += 1
+    if place != t.place { std.sys.Stdio.eprintln("trial: $place"); t.place = place.clone(); t.said = 0.0; t.shown = 0 }
+    if t.said >= 10.0 { std.sys.Stdio.eprintln("trial: ${t.shown} pictures in ${t.said.round().to_i32()} s, ${u.w.round().to_i32()}x${u.h.round().to_i32()}, ${t.now.mem} MB"); t.said = 0.0; t.shown = 0 }
+    let s = u.s
+    // The menus' first pages leave room below, in a window tall enough. Everywhere else they would lie over something.
+    if sure && !(list && u.h >= 420.0 * s) { return }
+    let m = t.now
+    let a = "${fps.round().to_i32()} fps  ${(10000.0 / std.f32.max(fps, 1.0)).round() / 10.0} ms  worst ${(m.worst * 1000.0).round().to_i32()}  chip ${(t.chip * 10.0).round() / 10.0} ms"
+    let b = "${(u.w * scale).round().to_i32()}x${(u.h * scale).round().to_i32()} of ${u.w.round().to_i32()}x${u.h.round().to_i32()}  ${m.mem} MB  ${heat_text(m.heat)}"
+    let c = t.fact("drawing")
+    let c = if c.len() > 48 { c[0..48].clone() } else { c }
+    // In play on the left, below the goal and the round buttons and above the stick, where no thumb rests. On a page at the
+    // bottom right, away from what it lists, with the button, which there never catches a finger meant for the world.
+    let at = if sure { u.h - 78.0 * s } else { std.f32.max(u.h * 0.36, 138.0 * s) }
+    for line in [a, b, c] {
+        u.shadow_text(if sure { u.w - 16.0 * s - u.text_width(line, 7.0) } else { 16.0 * s }, at, line, 7.0, BONE, 0.9)
+        at += 10.0 * s
+    }
+    if sure { u.copier(mut t.desk, "tryout/copy", u.w - 120.0 * s, at + 6.0 * s, 104.0 * s, 26.0 * s, t.report(about)) }
+}

@@ -1,0 +1,499 @@
+/// Playing with fingers. The left thumb walks on a stick that appears where it lands, the right one looks about; a tap
+/// uses, a finger that rests breaks. All of it becomes deeds (input.blood), so the game never asks what it was pressed with.
+///
+/// Each finger is given one role when it lands and keeps it until it lifts: walking, looking, one button, the belt. The
+/// roles never look at each other's fingers, which is all there is to several at once.
+///
+/// Aiming has two styles. At the finger: what is touched is what is meant, and the view stays. At the ring: as with a mouse,
+/// what is in the middle. Things that are aimed over a distance, such as bows, always use the ring.
+namespace game
+
+const ON_STICK: u32 = 1
+const ON_WORLD: u32 = 2
+const ON_BELT: u32 = 3
+const ON_MAP: u32 = 4
+const ON_OFFER: u32 = 50
+/// Landed on something that isn't ours to use.
+const ON_NOTHING: u32 = 9
+const ON_STUD: u32 = 100
+
+/// Seconds a finger rests before it begins to break.
+const DIG_AFTER: f32 = 0.27
+/// How far out the stick reaches, in points.
+const STICK_R: f32 = 54.0
+
+/// What a player can change about it. Kept with the settings, as lines that begin with `touch.`
+pub struct Grasp {
+    /// Everything for the other hand.
+    pub mirror: bool = false
+    /// Aim at the ring in the middle rather than at the finger.
+    pub ring: bool = false
+    pub buzz: bool = true
+    /// How large the buttons are, how much of them one sees, and how far a swipe turns.
+    pub size: f32 = 1.0
+    pub ink: f32 = 0.55
+    pub speed: f32 = 1.0
+    /// Buttons moved by hand: name, how far from where they start out (points), how large, and whether they are there.
+    pub moved: Vec<Shifted> = []
+    /// Which kind of screen is in front now: buttons moved on one stay where they are on the other. Not kept.
+    pub open: bool = false
+    /// Asked to move the buttons about. Not kept.
+    pub arrange: bool = false
+}
+pub struct Shifted { pub name: str, pub open: bool = false, pub x: f32 = 0.0, pub y: f32 = 0.0, pub k: f32 = 1.0, pub off: bool = false }
+
+/// A button there can be: its name, which is a deed's or one of ours; its picture; where its middle is, in points from the
+/// lower right corner (or, with `top`, from the upper left); and how large.
+struct Stud { name: str, sign: str, x: f32, y: f32, r: f32, top: bool = false, tells: str, extra: bool = false }
+
+const STUDS: [Stud; 13] = [
+    Stud { name: "jump", sign: "up", x: 56.0, y: 58.0, r: 35.0, tells: "Jump" },
+    Stud { name: "sink", sign: "down", x: 48.0, y: 132.0, r: 25.0, tells: "Sneak" },
+    Stud { name: "strike", sign: "sword", x: 122.0, y: 134.0, r: 34.0, tells: "Strike" },
+    Stud { name: "use", sign: "shield", x: 194.0, y: 150.0, r: 28.0, tells: "Guard" },
+    Stud { name: "alight", sign: "stride", x: 62.0, y: 190.0, r: 25.0, tells: "Dodge" },
+    Stud { name: "pause", sign: "pause", x: 32.0, y: 32.0, r: 21.0, top: true, tells: "Menu" },
+    Stud { name: "journal", sign: "book", x: 86.0, y: 32.0, r: 21.0, top: true, tells: "Journal" },
+    Stud { name: "talk", sign: "keys", x: 32.0, y: 86.0, r: 21.0, top: true, tells: "Talk" },
+    Stud { name: "satchel", sign: "satchel", x: 0.0, y: 0.0, r: 22.0, tells: "Satchel" },
+    Stud { name: "map", sign: "map", x: 140.0, y: 32.0, r: 21.0, top: true, tells: "Map" },
+    Stud { name: "sight", sign: "eye", x: 248.0, y: 32.0, r: 21.0, top: true, tells: "Camera", extra: true },
+    Stud { name: "picture", sign: "camera", x: 302.0, y: 32.0, r: 21.0, top: true, tells: "Picture", extra: true },
+    Stud { name: "console", sign: "more", x: 356.0, y: 32.0, r: 21.0, top: true, tells: "Command line", extra: true },
+]
+
+/// What the moment calls for, asked of the game once a frame.
+@derive(Copy) pub struct Moment {
+    pub armed: bool = false
+    pub guards: bool = false
+    /// A bow or a throwing arm is in hand.
+    pub draws: bool = false
+    pub flying: bool = false
+    pub riding: bool = false
+    pub creative: bool = false
+    pub mini: bool = true
+    /// A line of rails is being laid.
+    pub laying: bool = false
+}
+
+pub fn moment_of(g: core.Game, mini: bool) -> Moment {
+    let k = if g.held().n > 0 && g.r.item(g.held().item) is .Some(it) { it.kind } else { core.Use.Material }
+    Moment { armed: k is .Blade, guards: k is .Blade, draws: k is .Bow | .Throw, flying: g.p.flying, riding: g.p.mount != 0 || g.p.perch.seat >= 0, creative: g.p.mode is .Creative, mini, laying: g.fleet.track.on }
+}
+
+/// Something on screen that does a deed when it is tapped.
+pub struct Offer { pub at: Box, pub deed: str }
+pub fn Ui.offer(mut u: Ui, x: f32, y: f32, w: f32, h: f32, deed: str) { if u.touched { u.taps.push(Offer { at: Box { x, y, w, h }, deed: deed.clone() }) } }
+
+/// A button where it is this frame, in pixels.
+@derive(Copy) pub struct Placed { pub at: u64, pub x: f32, pub y: f32, pub r: f32, pub down: bool = false, pub lit: bool = false, pub off: bool = false }
+
+/// A spot in pixels, and how far it reaches.
+@derive(Copy) pub struct Dot { pub x: f32 = 0.0, pub y: f32 = 0.0, pub r: f32 = 0.0 }
+
+pub struct Touch {
+    pub f: Fingers
+    /// Fingers were the last thing used, so the buttons show.
+    pub on: bool = false
+    pub studs: Vec<Placed> = []
+    /// Sneaking stays on until it is pressed again.
+    low: bool = false
+    /// The stick: its middle and the thumb, in pixels.
+    pub base: Option<(f32, f32)> = .None
+    pub thumb: Dot = Dot {}
+    pub rim: bool = false
+    /// The finger that breaks, where it is, and how long it has.
+    pub dig: Option<(f32, f32)> = .None
+    dig_t: f32 = 0.0
+    /// A finger about to: how far along, 0 to 1.
+    pub soon: Option<(f32, f32, f32)> = .None
+    /// Where on the screen the next step should aim. Kept until a step was taken with it.
+    pub aim: Option<(f32, f32)> = .None
+    /// A tap in the world, to be told apart by what is there.
+    pub tap: Option<(f32, f32)> = .None
+    told: bool = true
+    /// How far the body has to look away from the view to mean what is touched, once `turn` has worked it out.
+    pub lean: Option<(f32, f32)> = .None
+    /// The buttons are being moved about. See touch_screen.blood.
+    pub arranging: bool = false
+    desk: Option<Desk> = .None
+    picked: str = ""
+    /// Whether this frame's fingers play, or turn pages.
+    playing: bool = false
+    /// Where a tap was, and for how long it still shows.
+    pub mark: Dot = Dot {}
+    pub mark_t: f32 = 0.0
+    pub seen: f32 = 0.0
+    /// The belt's first place and the step to the next, in pixels, as last drawn; and the small map.
+    pub belt: Box = Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    pub abreast: u64 = 8
+    /// Pixels to a unit of the interface, which is what the belt is measured in, and the size of the screen, to see it change.
+    pub unit: f32 = 1.0
+    was_w: f32 = 0.0
+    was_h: f32 = 0.0
+    was_pt: f32 = 0.0
+    /// What on screen offers a tap: the card of the next goal, a gate's question.
+    pub offers: Vec<Offer> = []
+    pub round: Dot = Dot {}
+    /// The place on the belt a finger rests on, and for how long.
+    pub rest: Option<(u64, f32)> = .None
+    drops: u32 = 0
+    digger: u32 = 0
+    /// Which place on the belt was touched last, for how long without a change, and one to choose now.
+    chosen: u64 = 99
+    still_t: f32 = 0.0
+    pub choose: Option<u64> = .None
+    pub page: PageHand = PageHand {}
+}
+
+pub fn Touch.new() -> Touch { Touch { f: Fingers.new() } }
+
+pub fn Grasp.lines(q: Grasp) -> str {
+    let out = "touch.mirror ${q.mirror}\ntouch.ring ${q.ring}\ntouch.buzz ${q.buzz}\ntouch.size ${q.size}\ntouch.ink ${q.ink}\ntouch.speed ${q.speed}\n"
+    for m in q.moved { out.push("touch.${if m.open { "open" } else { "at" }}.${m.name} ${m.x} ${m.y} ${m.k} ${m.off}\n") }
+    out
+}
+
+pub fn Grasp.take(mut q: Grasp, key: str, v: str, x: Option<f32>) {
+    if key == "mirror" { q.mirror = v == "true" }
+    else if key == "ring" { q.ring = v == "true" }
+    else if key == "buzz" { q.buzz = v != "false" }
+    else if key == "size" { if x is .Some(n) { q.size = core.clampf(n, 0.7, 1.5) } }
+    else if key == "ink" { if x is .Some(n) { q.ink = core.clampf(n, 0.15, 1.0) } }
+    else if key == "speed" { if x is .Some(n) { q.speed = core.clampf(n, 0.25, 4.0) } }
+    else if key.starts_with("at.") || key.starts_with("open.") {
+        let open = key.starts_with("open.")
+        let name = key[(if open { 5u64 } else { 3 })..key.len()].clone()
+        let w = core.words(v)
+        if w.len() != 4 || !STUDS.any({ s => s.name == name }) { return }
+        let n = [core.clampf((std.num.parse_f64(w[k]) ?? 0.0).to_f32(), -2000.0, 2000.0) for k in 0..3u64]
+        q.moved.retain { m => m.name != name || m.open != open }
+        q.moved.push(Shifted { name, open, x: n[0], y: n[1], k: core.clampf(n[2], 0.6, 2.0), off: w[3] == "true" })
+    }
+}
+
+fn Grasp.of(q: Grasp, name: str) -> Option<u64> { q.moved.find_index { m => m.name == name && m.open == q.open } }
+
+/// Which buttons there are now, in order of the table.
+fn wanted(name: str, now: Moment) -> bool {
+    match name {
+        "strike" => now.armed || now.draws,
+        "use" => now.guards || now.draws,
+        "alight" => now.riding || now.armed,
+        "map" => !now.mini,
+        _ => true,
+    }
+}
+
+/// Where the lower buttons go on a wide open screen, from its corner across and up from the glass around the belt, in points.
+const OPEN_SEATS: [(str, f32, f32); 5] = [("jump", 58.0, 54.0), ("sink", 140.0, 40.0), ("strike", 146.0, 118.0), ("use", 60.0, 138.0), ("alight", 74.0, 208.0)]
+
+/// Puts the buttons where they belong on a screen of `w` by `h` pixels. Those beside the belt keep off it.
+pub fn Touch.lay(mut t: Touch, set: Grasp, now: Moment, all: bool, w: f32, h: f32) {
+    let was = std.mem.take(mut t.studs)
+    let pt = t.f.pt
+    let k = pt * set.size
+    for i in 0..STUDS.len() {
+        let q: view Stud = STUDS[i]
+        let m = if set.of(q.name) is .Some(j) { Shifted { name: "", x: set.moved[j].x, y: set.moved[j].y, k: set.moved[j].k, off: set.moved[j].off } } else { Shifted { name: "", off: q.extra } }
+        if !all && (m.off || !wanted(q.name, now)) || !all && q.name == "journal" && t.offers.any({ o => o.deed == "journal" }) { continue }
+        let r = q.r * k * m.k
+        let by = t.belt
+        let turned_over = set.mirror && !q.top
+        let (x, y) = if q.name == "satchel" {
+            // Beside the belt, on the side where there is room; the belt has already gone over to the other hand.
+            let past = 10.0 * pt + r
+            if set.open { (if set.mirror { by.x + by.w + past } else { by.x - past - 9.0 * t.unit }, by.y + by.h - r) } else { (if set.mirror { by.x - past } else { by.x + by.w + past }, by.y + by.h * 0.5) }
+        } else if q.top { (q.x * k, q.y * k) } else {
+            let (a, b) = (w - q.x * k, h - q.y * k)
+            if set.open { for (n, ox, oy) in OPEN_SEATS { if n == q.name { a = w - ox * k; b = by.y - 66.0 * t.unit - oy * k } } }
+            (if turned_over { w - a } else { a }, b)
+        }
+        x = core.clampf(x + m.x * pt * (if turned_over { -1.0 } else { 1.0 }), r + 2.0 * pt, w - r - 2.0 * pt)
+        y = core.clampf(y + m.y * pt, r + 2.0 * pt, h - r - 2.0 * pt)
+        // The belt is never covered.
+        let b = by
+        if b.w > 0.0 && x + r > b.x && x - r < b.x + b.w && y + r > b.y - 4.0 * pt { y = b.y - r - 4.0 * pt }
+        t.studs.push(Placed { at: i, x, y, r, down: was.any({ p => p.at == i && p.down }), off: m.off, lit: q.name == "sink" && t.low })
+    }
+}
+
+/// Where a button is now, or nowhere.
+pub fn Touch.where_is(t: Touch, name: str) -> Dot { if t.studs.find({ b => STUDS[b.at].name == name }) is .Some(b) { Dot { x: b.x, y: b.y, r: b.r } } else { Dot {} } }
+
+/// The button under a point, if any: the nearest whose edge is within reach. Each is at least a fingertip wide.
+fn Touch.stud_at(t: Touch, x: f32, y: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let far: f32 = 1.0e9
+    for i in 0..t.studs.len() {
+        let q = t.studs[i]
+        let d = hypot(x - q.x, y - q.y)
+        if d < std.f32.max(q.r + 6.0 * t.f.pt, TARGET * 0.5 * t.f.pt) && d - q.r < far { far = d - q.r; best = .Some(i) }
+    }
+    best
+}
+
+/// Where a finger that slides or rests is the walking thumb: the lower part of its side, as far as a thumb goes. A quick tap
+/// there still touches the world, as everywhere.
+fn stick_side(mirror: bool, x: f32, y: f32, w: f32, h: f32, pt: f32) -> bool { (if mirror { w - x } else { x }) < std.f32.min(w * 0.38, 300.0 * pt) && y > h * 0.36 }
+
+fn way_of(v: f32) -> f32 { if v < 0.0 { -1.0 } else { 1.0 } }
+
+/// Decides whose a finger is, as it lands.
+fn Touch.claim(t: Touch, set: Grasp, x: f32, y: f32, w: f32, h: f32) -> u32 {
+    if t.stud_at(x, y) is .Some(i) { return ON_STUD + t.studs[i].at.to_u32() }
+    let b = t.belt
+    if b.w > 0.0 && x >= b.x && x < b.x + b.w && y >= b.y - 4.0 * t.f.pt { return ON_BELT }
+    if t.round.r > 0.0 && hypot(x - t.round.x, y - t.round.y) < t.round.r { return ON_MAP }
+    for i in 0..t.offers.len() { if t.offers[i].at.holds(x, y) { return ON_OFFER + i.to_u32() } }
+    // One thumb walks. A second finger on that side is a palm, or a slip.
+    if stick_side(set.mirror, x, y, w, h, t.f.pt) { return if t.f.of(ON_STICK).is_some() { ON_NOTHING } else { ON_STICK } }
+    ON_WORLD
+}
+
+/// Everything let go, as when a page opens under the fingers.
+pub fn Touch.calm(mut t: Touch) {
+    for i in 0..t.f.all.len() { t.f.all[i].role = ON_NOTHING }
+    t.base = .None
+    t.rim = false
+    t.dig = .None
+    t.soon = .None
+    t.tap = .None
+    t.aim = .None
+    t.rest = .None
+    for i in 0..t.studs.len() { t.studs[i].down = false }
+}
+
+/// The screen changed under the fingers: folded, unfolded, turned or split. Nothing they held means anything on the new one.
+pub fn Touch.refold(mut t: Touch, w: f32, h: f32) {
+    if w == t.was_w && h == t.was_h && t.f.pt == t.was_pt { return }
+    let first = t.was_w == 0.0
+    t.was_w = w
+    t.was_h = h
+    t.was_pt = t.f.pt
+    if first { return }
+    t.f.let_go()
+    t.calm()
+    t.turn_page()
+    t.belt = Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    t.round = Dot {}
+    t.offers = []
+    t.studs = []
+}
+
+/// A frame of fingers, whatever is open. `own` while the world itself is touched and no page.
+pub fn Touch.turn(mut t: Touch, mut set: Settings, c: core.Client, cam: Cam, u: view Ui, own: bool, mini: bool, dt: f32) needs { Win } {
+    // What was held when a page opened or closed means nothing to what comes after.
+    if own != t.playing { t.playing = own; t.calm(); t.turn_page() }
+    t.on = set.deeds.device == .Touch
+    t.lean = .None
+    if !t.on && !t.f.any() { return }
+    if !own { t.leaf(mut set.deeds, u.catches, 46.0 * u.s, dt); return }
+    let now = moment_of(c.g, mini)
+    t.lay(set.touch, now, false, u.w, u.h)
+    let knocks = t.play(mut set.deeds, set.touch, now, u.w, u.h, dt)
+    knock(knocks, set.touch)
+    let beast: Option<u64> = .None
+    if t.aim is .Some((x, y)) {
+        let (yaw, pitch, on) = meant(c.g, cam, x + u.ox, y + u.oy, u.fw, u.fh, t.f.pt)
+        t.lean = .Some((nearest_turn(yaw - c.g.p.yaw), pitch - c.g.p.pitch))
+        beast = on
+    }
+    if t.told || t.tap.is_none() { return }
+    t.told = true
+    // A tap on a foe is a blow; on anything else it is the hand.
+    let foe = false
+    let i = if t.lean.is_some() { beast } else { c.g.mob_in_view(4.2) }
+    if i is .Some(k) { let m = c.g.mobs[k]; foe = !m.tame && (m.angry || c.g.kinds[m.kind.to_u64()].hostile || !c.g.eats(m.kind, c.g.held().item)) }
+    set.deeds.tap(if foe { "strike" } else { "use" })
+}
+
+/// Whether the middle of the view aims now, whatever the player prefers.
+pub fn Touch.at_ring(t: Touch, set: Grasp, now: Moment) -> bool { set.ring || now.draws || now.riding }
+
+/// The game took a step with what was meant, so a tap is done with.
+pub fn Touch.heard(mut t: Touch) { t.tap = .None; if t.dig.is_none() { t.aim = .None } }
+
+fn nearest_turn(a: f32) -> f32 { let x = a % 6.2831855; if x > 3.1415927 { x - 6.2831855 } else if x < -3.1415927 { x + 6.2831855 } else { x } }
+
+/// Turns fingers into deeds, for a frame of playing.
+fn Touch.play(mut t: Touch, mut q: Deeds, set: Grasp, now: Moment, w: f32, h: f32, dt: f32) -> Vec<Knock> {
+    let knocks: Vec<Knock> = []
+    let pt = t.f.pt
+    let was_dig = t.dig.is_some()
+    t.mark_t = std.f32.max(t.mark_t - dt, 0.0)
+    t.base = .None
+    t.soon = .None
+    t.rest = .None
+    let digs = false
+    if t.f.all.any({ p => p.fresh }) { q.used(.Touch); t.on = true }
+    for i in 0..t.studs.len() { t.studs[i].down = false }
+    for i in 0..t.f.all.len() {
+        if t.f.all[i].fresh { let role = t.claim(set, t.f.all[i].x0, t.f.all[i].y0, w, h); t.f.all[i].role = role }
+        let p = t.f.all[i]
+        if p.role == ON_STICK { if p.taps() { t.tap = .Some((p.x, p.y)); t.told = false; t.mark = Dot { x: p.x, y: p.y }; t.mark_t = 0.25; knocks.push(.Light) } else { t.walk(mut q, i, set, now) } }
+        else if p.role == ON_BELT { t.pick(mut q, p, dt, mut knocks) }
+        else if p.role == ON_MAP { if p.taps() { q.tap("map") } }
+        else if p.role >= ON_OFFER && p.role < ON_STUD { let k = (p.role - ON_OFFER).to_u64(); if p.taps() && k < t.offers.len() { q.tap(t.offers[k].deed) } }
+        else if p.role >= ON_STUD { t.push_stud(mut q, p, set, now, mut knocks) }
+        else if p.role == ON_WORLD {
+            let at_ring = set.ring || now.draws || now.riding
+            if p.taps() { t.tap = .Some((p.x, p.y)); t.told = false; t.mark = Dot { x: p.x, y: p.y }; t.mark_t = 0.25; knocks.push(.Light) }
+            if p.gone { continue }
+            // Rests: it breaks, or draws a bow. The first finger to do so has the hand.
+            let mine = !digs && (p.role == ON_WORLD) && (was_dig && t.dig_t > 0.0 && t.digging(p) || !was_dig && p.rests(DIG_AFTER))
+            if mine {
+                digs = true
+                let begun = !was_dig
+                t.dig = .Some((p.x, p.y))
+                t.f.all[i].strayed = false
+                if begun { t.dig_t = 0.0; t.digger = p.id; knocks.push(.Firm) }
+                t.dig_t += dt
+                q.push(if now.draws || now.laying { "use" } else { "strike" }, 1.0)
+                // Where things cost nothing each press takes one block, so a resting finger presses again and again.
+                if begun { q.tap(if now.draws || now.laying { "use" } else { "strike" }) } else if now.creative && !now.draws && !now.laying && (t.dig_t / 0.24).floor() != ((t.dig_t - dt) / 0.24).floor() { q.tap("strike") }
+                if at_ring { t.look(mut q, p, set, w) }
+                continue
+            }
+            if p.strayed { t.look(mut q, p, set, w) } else if p.t > 0.09 { t.soon = .Some((p.x, p.y, core.clampf((p.t - 0.09) / (DIG_AFTER - 0.09), 0.0, 1.0))) }
+        }
+    }
+    if !digs { t.dig = .None; t.dig_t = 0.0 }
+    // Aim where the breaking finger is, else where the tap was until it was heard.
+    let ring = set.ring || now.draws || now.riding
+    t.aim = if ring { .None } else if t.dig.is_some() { t.dig } else { t.tap }
+    if t.low && (now.flying || now.riding) { t.low = false }
+    if t.low { q.push("sink", 1.0) }
+    knocks
+}
+
+fn Touch.digging(t: Touch, p: Finger) -> bool { t.digger == p.id && p.t > DIG_AFTER }
+
+/// A swipe turns the view: slowly for aiming, further the quicker it is.
+fn Touch.look(t: Touch, mut q: Deeds, p: Finger, set: Grasp, w: f32) {
+    let _ = w
+    let pt = t.f.pt
+    let fast = hypot(p.vx, p.vy) / pt
+    let k = 0.0056 * set.speed * (1.0 + 0.7 * core.clampf((fast - 250.0) / 900.0, 0.0, 1.0)) / pt
+    q.turn(p.dx * k, -p.dy * k)
+}
+
+fn Touch.walk(mut t: Touch, mut q: Deeds, i: u64, set: Grasp, now: Moment) {
+    let p = t.f.all[i]
+    if p.gone { return }
+    let r = STICK_R * t.f.pt * set.size
+    let (dx, dy) = (p.x - p.x0, p.y - p.y0)
+    // The stick comes along when the thumb goes far, so turning back is always as near.
+    let far = hypot(dx, dy)
+    if far > r * 1.35 { let k = 1.0 - r * 1.35 / far; t.f.all[i].x0 += dx * k; t.f.all[i].y0 += dy * k; dx = p.x - t.f.all[i].x0; dy = p.y - t.f.all[i].y0 }
+    let (side, fwd, rim) = stick_of(dx, dy, r)
+    // A helm knows eight ways; legs know them all.
+    if now.riding { side = if side.abs() > 0.38 { way_of(side) } else { 0.0 }; fwd = if fwd.abs() > 0.38 { way_of(fwd) } else { 0.0 } }
+    q.stroll(side, fwd)
+    t.rim = rim && fwd > 0.5
+    if t.rim { q.push("sprint", 1.0) }
+    t.base = .Some((t.f.all[i].x0, t.f.all[i].y0))
+    t.thumb = Dot { x: p.x, y: p.y }
+}
+
+/// The place on the belt nearest to a point, and the middle of a place.
+fn Touch.place_at(t: Touch, x: f32, y: f32) -> u64 {
+    let step = t.belt.w / t.abreast.to_f32()
+    let lines = 8 / t.abreast
+    core.clampf((x - t.belt.x) / step, 0.0, (t.abreast - 1).to_f32()).to_u64() + core.clampf((y - t.belt.y) / t.belt.h * lines.to_f32(), 0.0, (lines - 1).to_f32()).to_u64() * t.abreast
+}
+fn Touch.place_mid(t: Touch, i: u64) -> (f32, f32) {
+    let (step, lines) = (t.belt.w / t.abreast.to_f32(), 8 / t.abreast)
+    (t.belt.x + step * ((i % t.abreast).to_f32() + 0.5), t.belt.y + t.belt.h * ((i / t.abreast).to_f32() + 0.5) / lines.to_f32())
+}
+
+fn Touch.pick(mut t: Touch, mut q: Deeds, p: Finger, dt: f32, mut knocks: Vec<Knock>) {
+    let _ = q
+    if p.lost { return }
+    let k = t.place_at(p.x, p.y)
+    if p.fresh || k != t.chosen { t.chosen = k; t.choose = .Some(k); t.drops = 0; t.still_t = 0.0; knocks.push(.Light) } else { t.still_t += dt }
+    if p.gone { return }
+    // Resting drops one, and goes on dropping.
+    if t.still_t > 0.45 { let n = 1 + ((t.still_t - 0.45) / 0.30).to_u32(); if n > t.drops { t.drops = n; q.tap("toss"); knocks.push(.Firm) } }
+    t.rest = .Some((k, core.clampf(t.still_t / 0.45, 0.0, 1.0)))
+}
+
+fn Touch.push_stud(mut t: Touch, mut q: Deeds, p: Finger, set: Grasp, now: Moment, mut knocks: Vec<Knock>) {
+    let at = (p.role - ON_STUD).to_u64()
+    let name = STUDS[at].name.clone()
+    if t.studs.find_index({ s => s.at == at }) is .Some(i) { if !p.gone { t.studs[i].down = true } } else { return }
+    if p.fresh { knocks.push(.Light) }
+    match name {
+        // These act while they are down, and the finger on them still looks about.
+        "strike" | "use" => {
+            // One button draws a bow; the other is a plain blow with it.
+            if !p.gone || p.fresh { q.push(name, 1.0) }
+            if p.fresh { q.tap(name) }
+            t.look(mut q, p, set, 0.0)
+        }
+        "jump" => {
+            if p.fresh { q.tap("jump") }
+            if !p.gone { q.push("jump", 1.0) }
+            if p.strayed { t.look(mut q, p, set, 0.0) }
+        }
+        "sink" => {
+            // Down is held in the air and at a helm, and stays on for walking.
+            if now.flying || now.riding { if !p.gone { q.push("sink", 1.0) } } else if p.fresh { t.low = !t.low }
+        }
+        "alight" => { if p.fresh { q.tap("alight") } }
+        // The rest open something, so they wait for the finger to lift where it landed.
+        _ => { if p.gone && !p.lost && !p.strayed { q.tap(name) } }
+    }
+}
+
+/// Knocks a phone can give back.
+@derive(Copy, Eq) pub enum Knock { Light, Firm }
+pub fn knock(all: Vec<Knock>, set: Grasp) needs { Win } { if !set.buzz { return }; for k in all { if k == .Firm { Win.buzz(0.55, 18) } else { Win.buzz(0.25, 8) } } }
+
+/// The way from the eye through a point on the screen.
+pub fn Cam.through(c: Cam, x: f32, y: f32, w: f32, h: f32) -> core.V3 {
+    let t = (c.fov * 0.5).tan()
+    let (u, v) = ((x / w * 2.0 - 1.0) * t * w / h, (1.0 - y / h * 2.0) * t)
+    let f = core.look_dir(c.yaw, c.pitch)
+    let r = core.v3(c.yaw.cos(), 0.0, c.yaw.sin())
+    let up = cross(r, f)
+    f.add(r.mul(u)).add(up.mul(v)).unit()
+}
+
+/// Where a spot in the world is on the screen, or nothing behind the eye.
+pub fn Cam.place(c: Cam, p: core.V3, w: f32, h: f32) -> Option<(f32, f32)> {
+    let d = p.sub(c.eye)
+    let f = core.look_dir(c.yaw, c.pitch)
+    let r = core.v3(c.yaw.cos(), 0.0, c.yaw.sin())
+    let z = d.dot(f)
+    if z < 0.05 { return .None }
+    let t = (c.fov * 0.5).tan()
+    .Some(((d.dot(r) / z / (t * w / h) + 1.0) * 0.5 * w, (1.0 - d.dot(cross(r, f)) / z / t) * 0.5 * h))
+}
+
+/// Which way the player has to look to mean what is under a finger, and which creature that is, if it is one. Their eye and the
+/// camera's differ a little while walking and a lot from behind, so this goes by the spot that was touched.
+pub fn meant(g: core.Game, c: Cam, x: f32, y: f32, w: f32, h: f32, pt: f32) -> (f32, f32, Option<u64>) {
+    let d = c.through(x, y, w, h)
+    let eye = g.eye()
+    let more = c.eye.sub(eye).len()
+    let hit = core.raycast(g.w, g.r, c.eye, d, core.REACH + more + 1.0)
+    let wall = if hit is .Some(q) { q.d } else { core.REACH + more + 1.0 }
+    // A finger is thick and creatures move, so one beside it counts too. A block has to be touched itself.
+    let slack = 18.0 * pt / h * 2.0 * (c.fov * 0.5).tan()
+    let best: Option<(f32, core.V3, u64)> = .None
+    for i in 0..g.mobs.len() {
+        let m: view core.Mob = g.mobs[i]
+        let mid = core.v3(m.body.p.x, m.body.p.y + m.body.tall * 0.55, m.body.p.z)
+        let far = mid.sub(c.eye).len()
+        if far > 5.4 + more || far - m.body.half > wall + 0.3 || m.id == g.p.mount { continue }
+        if m.body.crossed(c.eye, d, wall + 0.6, 0.05 + slack * far) is .Some(at) { if best is .Some((b, _p, _i)) { if at < b { best = .Some((at, mid, i)) } } else { best = .Some((at, mid, i)) } }
+    }
+    let beast: Option<u64> = if best is .Some((_t, _p, i)) { .Some(i) } else { .None }
+    let to = if best is .Some((_t, p, _i)) { p } else { c.eye.add(d.mul(if hit is .Some(q) { q.d + 0.02 } else { 40.0 })) }
+    let v = to.sub(eye)
+    (v.x.atan2(-v.z), core.clampf(v.y.atan2((v.x * v.x + v.z * v.z).sqrt()), -1.55, 1.55), beast)
+}
+
+/// Controls given for one way of looking, for a body that looks another way: the feet still go where the thumb points.
+pub fn turned(side: f32, fwd: f32, by: f32) -> (f32, f32) { let (s, c) = (by.sin(), by.cos()); (side * c - fwd * s, side * s + fwd * c) }

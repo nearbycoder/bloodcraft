@@ -48,8 +48,6 @@ pub struct Plugin {
 
 pub struct Host {
     pub root: str
-    /// Where `bcraft` is, when not among what was built here.
-    pub cli: str = ""
     pub list: Vec<Plugin>
     pub next: u32 = 0
     /// Plugins built at once. Whoever may add plugins could otherwise keep the whole machine busy.
@@ -83,7 +81,7 @@ pub fn plugin_name_ok(s: str) -> bool {
     let b: [u8] = s
     if b.len() == 0 || b.len() > 32 || !(b[0] >= 'a' && b[0] <= 'z') { return false }
     for c in b { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false } }
-    for r in ["std", "blood", "compiler", "core", "sdk", "game", "cli", "package", "workspace", "shell", "plug", "main", "plugin_shell"] { if s == r { return false } }
+    for r in ["std", "blood", "compiler", "core", "sdk", "game", "cli"] { if s == r { return false } }
     !s.ends_with("_api")
 }
 
@@ -141,10 +139,6 @@ fn fill(dir: str, files: Vec<(str, str)>, keep: str, mut key: u64) needs { std.s
 
 /// The plugin's author writes only the plugin. This writes the packages and entry points around it,
 /// and returns a key for exactly this content.
-///
-/// The author's packages have no capabilities and no `ffi`, so the compiler refuses anything in them
-/// that reaches for files, the network, a process, C or raw memory. The C entry points live in a
-/// package of their own, `plugin_shell`, which no author's file can get into.
 fn Host.scaffold(h: Host, name: str, man: Manifest) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = "${h.root}/.build/plugins/$name"
     let key: u64 = 0xcbf29ce484222325
@@ -161,27 +155,25 @@ fn Host.scaffold(h: Host, name: str, man: Manifest) -> str needs { std.sys.Fs } 
         let src = h.sources(w, "/api")
         if src.len() == 0 { continue }
         fill("$dir/${w}_api", src, "", mut key)?
-        put_file("$dir/${w}_api/package.blood", "Package { name: \"${w}_api\", caps: [], deps: [Dep { name: \"sdk\" }] }\n")?
+        put_file("$dir/${w}_api/package.blood", "Package { name: \"${w}_api\", caps: [], deps: [Dep { name: \"sdk\", allow_ffi: true }] }\n")?
         apis.push("${w}_api")
     }
-    let deps = "Dep { name: \"sdk\" }"
-    let members = "\"plug\", \"sdk\", \"shell\""
-    for a in apis { deps.push(", Dep { name: \"$a\" }"); members.push(", \"$a\"") }
+    let deps = "Dep { name: \"sdk\", allow_ffi: true }"
+    let members = "\"plug\", \"sdk\""
+    for a in apis { deps.push(", Dep { name: \"$a\", allow_ffi: true }"); members.push(", \"$a\"") }
     put_file("$dir/workspace.blood", "Workspace { members: [$members] }\n")?
-    fill("$dir/plug", h.sources(name, ""), "", mut key)?
-    put_file("$dir/plug/package.blood", "Package { name: \"$name\", caps: [], deps: [$deps] }\n")?
+    fill("$dir/plug", h.sources(name, ""), "bc_glue.blood", mut key)?
+    put_file("$dir/plug/package.blood", "Package { name: \"$name\", caps: [], deps: [$deps], ffi: Ffi { symbols: [\"plugin_*\"] } }\n")?
     fnv(mut key, deps)
-    std.sys.Fs.make_dir_all("$dir/shell")?
-    put_file("$dir/shell/package.blood", "Package { name: \"plugin_shell\", caps: [], deps: [Dep { name: \"$name\" }, Dep { name: \"sdk\", allow_ffi: true }], ffi: Ffi { symbols: [\"plugin_bind\", \"plugin_event\"] } }\n")?
     let glue = """
-        namespace plugin_shell
+        namespace $name
         @export("plugin_bind") pub fn plugin_bind(table: u64) { provide { sdk.Game } { sdk.Game.bind(table) } }
         @export("plugin_event") pub fn plugin_event(e: [u8]) -> i32 {
-            provide { sdk.Game } { $name.on_event(sdk.Event.parse(e)) }
+            provide { sdk.Game } { on_event(sdk.Event.parse(e)) }
             7
         }
         """
-    put_file("$dir/shell/shell.blood", glue)?
+    put_file("$dir/plug/bc_glue.blood", glue)?
     fnv(mut key, glue)
     let out: Vec<u8> = []
     out.push_hex(key, 16, .Lower)
@@ -343,7 +335,7 @@ fn Host.start_builds(mut h: Host) needs { Plug } {
             h.list[i].queued = 0
             let dir = "${h.root}/.build/plugins/${h.list[i].name}"
             let file = "$dir/${h.list[i].name}-${h.session}-${h.list[i].gen}"
-            if want == 1 { h.list[i].pid = Plug.build(dir, "plugin_shell", "$file.so", "$dir/build.log", 1) } else { h.list[i].tune = Plug.build(dir, "plugin_shell", "$file-fast.so", "$dir/tune.log", 0) }
+            if want == 1 { h.list[i].pid = Plug.build(dir, h.list[i].name, "$file.so", "$dir/build.log", 1) } else { h.list[i].tune = Plug.build(dir, h.list[i].name, "$file-fast.so", "$dir/tune.log", 0) }
         }
     }
 }

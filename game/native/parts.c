@@ -35,7 +35,7 @@ void hg_stuff(const float *d, size_t n) {
   glBindVertexArray(a); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib);
   if (q > cap) {
     cap = q < 2048 ? 2048 : q * 2; glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(cap * 24), NULL, GL_STATIC_DRAW);
-    uint32_t *o = glMapBuffer(GL_ELEMENT_ARRAY_BUFFER, GL_WRITE_ONLY); if (!o) { cap = 0; return; }
+    uint32_t *o = glMapBufferRange(GL_ELEMENT_ARRAY_BUFFER, 0, (GLsizeiptr)(cap * 24), GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT); if (!o) { cap = 0; return; }
     for (size_t i = 0; i < cap; i++) { uint32_t v = (uint32_t)i * 4, *p = o + i * 6; p[0] = v; p[1] = v + 1; p[2] = v + 2; p[3] = v; p[4] = v + 2; p[5] = v + 3; }
     glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
   }

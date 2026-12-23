@@ -3,13 +3,16 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <time.h>
+#include <unistd.h>
 #include "port.h"
 
 typedef const uint8_t *B;
@@ -20,32 +23,32 @@ static int thread(void *(*f)(void *)) {
 }
 
 // ---- lines ----
-// Two bytes of 255 mean "still here" (core/veil.blood). They may only go between two whole sealed records, so a line takes
-// part once the main loop says that everything it had was sent (hn_rest), and stops as soon as it sends again. Nobody is
-// vouched for longer than PATIENCE: a program that hangs for good should be missed.
+// An empty frame means "still here". It may only go between two whole frames, so a line takes part once the main loop
+// says that everything it had was sent (hn_rest), and stops as soon as it sends again. Nobody is vouched for longer than
+// PATIENCE: a program that hangs for good should be missed.
 enum { LINES = 1024, HUSHED = 1000, PATIENCE = 30000 };
 static struct { int on, owe; int64_t at; } line[LINES];
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER; static int keeper; static int64_t seen;
-static const uint8_t beat[2] = {255, 255};
+static const uint8_t zero[4];
 static void *keep_lines(void *x) {
   (void)x;
   for (;;) {
     struct timespec t = {0, 250000000}; nanosleep(&t, NULL); int64_t n = now_ms(); pthread_mutex_lock(&gate);
     if (n - seen < PATIENCE) for (int f = 0; f < LINES; f++) {
       if (!line[f].on || n - line[f].at < HUSHED) continue;
-      ssize_t r = send(f, beat, 2, MSG_NOSIGNAL | MSG_DONTWAIT); line[f].at = n;
-      if (r > 0) line[f].owe = 2 - (int)r; else if (r < 0 && errno != EAGAIN && errno != EINTR) line[f].on = 0;
+      ssize_t r = send(f, zero, 4, MSG_NOSIGNAL | MSG_DONTWAIT); line[f].at = n;
+      if (r > 0) line[f].owe = 4 - (int)r; else if (r < 0 && errno != EAGAIN && errno != EINTR) line[f].on = 0;
       if (line[f].owe) line[f].on = 0;
     }
     pthread_mutex_unlock(&gate);
   }
   return NULL;
 }
-// Around every write of the main loop. False while the end of a beat still has to go first.
+// Around every write of the main loop. False while the end of an empty frame still has to go first.
 int line_take(int f) {
   if (f < 0 || f >= LINES) return 1;
   pthread_mutex_lock(&gate); line[f].on = 0; line[f].at = now_ms();
-  if (line[f].owe) { ssize_t r = send(f, beat + 2 - line[f].owe, line[f].owe, MSG_NOSIGNAL | MSG_DONTWAIT); if (r > 0) line[f].owe -= (int)r; }
+  if (line[f].owe) { ssize_t r = send(f, zero, line[f].owe, MSG_NOSIGNAL | MSG_DONTWAIT); if (r > 0) line[f].owe -= (int)r; }
   int ok = !line[f].owe; pthread_mutex_unlock(&gate); return ok;
 }
 void line_gone(int f) { if (f < 0 || f >= LINES) return; pthread_mutex_lock(&gate); line[f].on = line[f].owe = 0; line[f].at = 0; pthread_mutex_unlock(&gate); }
@@ -61,17 +64,9 @@ void hn_rest(int32_t f) {
 struct job { struct job *next; char *path; uint8_t *data; size_t n; int64_t id; };
 static struct job *head, **tail = &head; static pthread_mutex_t desk = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t more = PTHREAD_COND_INITIALIZER, less = PTHREAD_COND_INITIALIZER;
 static int clerk; static int64_t given, done; static int64_t failed[16]; static unsigned nfailed;
-#ifdef _WIN32
-// A folder can't be flushed there; port_rename waits until its change is on the disk instead.
-static int flush_dir(const char *p) { (void)p; return 1; }
-// Only a file open for writing can be.
-enum { TO_FLUSH = O_RDWR };
-#else
-enum { TO_FLUSH = O_RDONLY };
 static int flush_dir(const char *p) { char d[4096]; snprintf(d, sizeof d, "%s", p); char *s = strrchr(d, '/'); if (s == d) s++; if (s) *s = 0; int f = open(s ? d : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (f < 0) return 0; int r = fsync(f); close(f); return !r; }
-#endif
 static int put(struct job *j) {
-  if (!j->data) { int f = open(j->path, TO_FLUSH | O_CLOEXEC); if (f < 0) return errno == ENOENT; fsync(f); close(f); return flush_dir(j->path); }
+  if (!j->data) { int f = open(j->path, O_RDONLY | O_CLOEXEC); if (f < 0) return errno == ENOENT; fsync(f); close(f); return flush_dir(j->path); }
   // Written beside the old one and then swapped in, so a crash can't leave half a file.
   char t[4096]; if (snprintf(t, sizeof t, "%s.new", j->path) >= (int)sizeof t) return 0;
   int f = open(t, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (f < 0) return 0;

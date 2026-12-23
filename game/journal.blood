@@ -5,6 +5,8 @@ namespace game
 
 pub struct Book {
     pub chapter: u64 = 0
+    /// How far its list is pushed up by a finger, in pixels.
+    pub scroll: f32 = 0.0
     /// The goal shown on the right leaf, by key.
     pub pick: str = ""
     /// The goal shown while playing; empty follows the journal's order.
@@ -39,6 +41,16 @@ pub fn Book.turn(mut b: Book, g: core.Game, by: i32) {
     if k >= 0 && k < g.chapters.len().to_i32() { b.chapter = k.to_u64(); b.pick = "" }
 }
 
+/// The goal above or below in the chapter that is open.
+pub fn Book.step(mut b: Book, g: core.Game, by: i32) {
+    let list = chapter_goals(g, b.chapter)
+    let at = (list.find_index({ i => g.goals[i].key == b.pick }) ?? 0).to_i32() + by
+    if at >= 0 && at < list.len().to_i32() { b.pick = g.goals[list[at.to_u64()]].key.clone() }
+}
+
+/// Follows the goal on the right leaf, as its button there does.
+pub fn Book.keep_to(mut b: Book, g: core.Game) { if b.pick.len() > 0 && !g.p.journal.has(b.pick) { b.follow = b.pick.clone(); b.hint_t = 0.0 } }
+
 /// The goal to show while playing.
 fn Book.now(b: Book, g: core.Game) -> Option<u64> {
     if b.follow.len() > 0 && !g.p.journal.has(b.follow) { if g.goals.find_index({ q => q.key == b.follow }) is .Some(i) { return .Some(i) } }
@@ -68,10 +80,12 @@ fn leaf(mut u: Ui, x: f32, y: f32, w: f32, h: f32, left: bool) {
 
 fn ink_button(mut u: Ui, f: Face, x: f32, y: f32, w: f32, t: str) -> bool {
     let s = u.s
-    let on = hover(f, x, y, w, 26.0 * s)
-    u.panel(x, y, w, 26.0 * s, if on { VEIN } else { WORDS }, 1.0)
+    let h = if u.phone { std.f32.max(26.0 * s, 38.0 * u.pt) } else { 26.0 * s }
+    let on = hover(f, x, y, w, h)
+    u.catch(x, y, w, h, .Tap)
+    u.panel(x, y, w, h, if on { VEIN } else { WORDS }, 1.0)
     let tw = u.text_width(t, 8.5)
-    u.text(x + (w - tw) * 0.5, y + 9.0 * s, t, 8.5, LEAF_PALE, 1.0)
+    u.text(x + (w - tw) * 0.5, y + h * 0.5 - 4.0 * s, t, 8.5, LEAF_PALE, 1.0)
     on && f.click
 }
 
@@ -83,17 +97,18 @@ fn journal(mut u: Ui, c: core.Client, mut f: Face) {
         if f.book.now(g) is .Some(i) { f.book.pick = g.goals[i].key.clone(); f.book.chapter = g.chapters.find_index({ q => q.key == g.goals[i].chapter }) ?? 0 }
     }
     if f.book.chapter >= g.chapters.len() { f.book.chapter = 0 }
-    u.rect(0.0, 0.0, u.w, u.h, INK, 0.62)
-    let w = 456.0 * s
-    let h = 560.0 * s
+    u.whole(INK, 0.62)
+    // For fingers both leaves fill what there is, and what doesn't fit scrolls; arrows turn the chapters.
+    let w = if u.phone { std.f32.min(456.0 * s, (u.w - 28.0 * s) * 0.5) } else { 456.0 * s }
+    let h = if u.phone { std.f32.min(560.0 * s, u.h - 14.0 * s) } else { 560.0 * s }
     let x = u.w * 0.5 - w
     let y = u.h * 0.5 - h * 0.5
     let rx = x + w
-    tabs(mut u, g, mut f, x, y)
+    if !u.phone { tabs(mut u, g, mut f, x, y) }
     leaf(mut u, x, y, w, h, true)
     leaf(mut u, rx, y, w, h, false)
     // Red thread through both leaves.
-    for k in 0..7u32 { let q = y + (46.0 + k.to_f32() * 78.0) * s; u.stroke(rx - 7.0 * s, q, rx + 7.0 * s, q + 5.0 * s, 1.5 * s, VEIN, 1.0); u.stroke(rx, q + 4.0 * s, rx, q + 34.0 * s, 1.0 * s, VEIN, 0.55) }
+    for k in 0..7u32 { let q = y + (46.0 + k.to_f32() * 78.0) * s; if q > y + h - 40.0 * s { break }; u.stroke(rx - 7.0 * s, q, rx + 7.0 * s, q + 5.0 * s, 1.5 * s, VEIN, 1.0); u.stroke(rx, q + 4.0 * s, rx, q + 34.0 * s, 1.0 * s, VEIN, 0.55) }
     left_leaf(mut u, g, mut f, x, y, w, h)
     right_leaf(mut u, g, mut f, rx, y, w, h)
     f.click = false
@@ -137,13 +152,35 @@ fn left_leaf(mut u: Ui, g: core.Game, mut f: Face, x: f32, y: f32, w: f32, h: f3
     let ty = y + 58.0 * s
     for l in u.wrap(g.chapters[k].about, 7.6, w - 82.0 * s) { u.text(x + 34.0 * s, ty, l, 7.6, FADED, 1.0); ty += 13.0 * s }
     let list = chapter_goals(g, k)
+    if u.phone {
+        // The chapter before and the one after.
+        for (by, sign, at) in [(-1i32, "<", 104.0f32), (1, ">", 54.0)] {
+            let (bx, z) = (x + w - at * s, 44.0 * s)
+            let more = false
+            for n in 0..g.chapters.len() { if chapter_goals(g, n).len() > 0 && (if by < 0 { n < k } else { n > k }) { more = true } }
+            if !more { continue }
+            let on = hover(f, bx, y + 12.0 * s, z, z)
+            u.catch(bx, y + 12.0 * s, z, z, .Tap)
+            u.mark("chapter $sign", bx, y + 12.0 * s, z, z)
+            u.panel(bx + 5.0 * s, y + 17.0 * s, z - 10.0 * s, z - 10.0 * s, if on { 0xd9b999 } else { 0xe2cdb1 }, 1.0)
+            let (mx, my, d) = (bx + z * 0.5, y + 34.0 * s, by.to_f32() * 4.0 * s)
+            for dy in [-7.0f32, 7.0] { u.stroke(mx - d, my + dy * s, mx + d, my, 2.0 * s, WORDS, 1.0) }
+            if on && f.click { f.book.turn(g, by); f.book.scroll = 0.0; return }
+        }
+    }
     if list.len() == 0 { return }
     if f.book.pick.len() == 0 {
         f.book.pick = g.goals[list[0]].key.clone()
         for i in list { if !g.p.journal.has(g.goals[i].key) { f.book.pick = g.goals[i].key.clone(); break } }
     }
     let top = ty + 20.0 * s
-    let gap = core.clampf((y + h - 44.0 * s - top) / list.len().to_f32(), 18.0 * s, 44.0 * s)
+    let gap = core.clampf((y + h - 44.0 * s - top) / list.len().to_f32(), if u.phone { 44.0 * u.pt } else { 18.0 * s }, std.f32.max(44.0 * s, 44.0 * u.pt))
+    let room = y + h - 14.0 * s - top
+    let most = std.f32.max(list.len().to_f32() * gap - room, 0.0)
+    if f.mx < x + w && u.pan != 0.0 { f.book.scroll -= u.pan; u.slid = f.book.scroll > 0.0 && f.book.scroll < most }
+    f.book.scroll = core.clampf(f.book.scroll, 0.0, most)
+    u.clip(x, top - 4.0 * s, w, room + 4.0 * s)
+    top -= f.book.scroll
     let now = f.book.now(g)
     // The vein: bright as far as the last goal met in a row, dull beyond.
     let lit = true
@@ -163,8 +200,10 @@ fn left_leaf(mut u: Ui, g: core.Game, mut f: Face, x: f32, y: f32, w: f32, h: f3
         let by = gy + gap * 0.4
         let done = g.p.journal.has(g.goals[i].key)
         let picked = g.goals[i].key == f.book.pick
-        let over = hover(f, x + 24.0 * s, gy, w - 60.0 * s, gap)
+        let over = hover(f, x + 24.0 * s, gy, w - 60.0 * s, gap) && gy + gap > top + f.book.scroll
+        u.catch(x + 24.0 * s, gy, w - 60.0 * s, gap, .Tap)
         if picked || over { u.panel(x + 74.0 * s, by - 13.0 * s, w - 118.0 * s, 26.0 * s, if picked { 0xd9b999 } else { 0xe2cdb1 }, 1.0) }
+        if picked && u.hand == .Pad { u.edge(x + 74.0 * s, by - 13.0 * s, w - 118.0 * s, 26.0 * s, 13.0 * s, 13.0 * s, 2.0 * s, VEIN, 1.0); u.mark("focus", x + 74.0 * s, by - 13.0 * s, w - 118.0 * s, 26.0 * s) }
         u.disc(bx, by, 8.0 * s, if done { VEIN } else { WORDS }, 1.0)
         if done { u.stroke(bx - 3.2 * s, by, bx - 0.8 * s, by + 2.8 * s, 1.3 * s, LEAF_PALE, 1.0); u.stroke(bx - 0.8 * s, by + 2.8 * s, bx + 3.6 * s, by - 3.0 * s, 1.3 * s, LEAF_PALE, 1.0) }
         else { u.disc(bx, by, 5.4 * s, if now == .Some(i) { 0xffb84a } else { LEAF_PALE }, 1.0) }
@@ -173,6 +212,7 @@ fn left_leaf(mut u: Ui, g: core.Game, mut f: Face, x: f32, y: f32, w: f32, h: f3
         if !done && g.goals[i].n > 1 && have > 0 { let t = "$have of ${g.goals[i].n}"; let tw = u.text_width(t, 7.0); u.text(x + w - 56.0 * s - tw, by - 3.5 * s, t, 7.0, FADED, 1.0) }
         if over && f.click { f.book.pick = g.goals[i].key.clone() }
     }
+    u.unclip()
 }
 
 fn right_leaf(mut u: Ui, g: core.Game, mut f: Face, x: f32, y: f32, w: f32, h: f32) {
@@ -198,10 +238,10 @@ fn right_leaf(mut u: Ui, g: core.Game, mut f: Face, x: f32, y: f32, w: f32, h: f
     }
     let tx = ax + z + 22.0 * s
     let ty = ay + 6.0 * s
-    for l in u.wrap(g.goals[i].title, 14.0, x + w - 34.0 * s - tx) { u.text_in(.Display, tx, ty, l, 14.0, 0.0, WORDS, 1.0); ty += 21.0 * s }
+    for l in u.wrap(g.goals[i].title, 14.0, x + w - (if u.phone { 62.0 } else { 34.0 }) * s - tx) { u.text_in(.Display, tx, ty, l, 14.0, 0.0, WORDS, 1.0); ty += 21.0 * s }
     u.text(tx, ty + 6.0 * s, if done { "Done" } else { "Not yet" }, 8.0, if done { 0x2f6b40 } else { VEIN }, 1.0)
     let at = ay + z + 34.0 * s
-    for l in u.wrap(g.goals[i].hint, 9.4, wide) { u.text(left, at, l, 9.4, WORDS, 1.0); at += 19.0 * s }
+    for l in u.wrap(u.told_as(g.goals[i].hint), 9.4, wide) { u.text(left, at, l, 9.4, WORDS, 1.0); at += 19.0 * s }
     at += 20.0 * s
     if g.goals[i].n > 1 {
         let have = if done { g.goals[i].n } else { g.p.journal.progress(g.goals[i].key) }
@@ -220,7 +260,7 @@ fn right_leaf(mut u: Ui, g: core.Game, mut f: Face, x: f32, y: f32, w: f32, h: f
     if !done {
         let on = f.book.follow == g.goals[i].key || (f.book.follow.len() == 0 && f.book.now(g) == .Some(i))
         if on { u.text(left, y + h - 74.0 * s, "You are following this", 8.0, VEIN, 1.0) }
-        else if ink_button(mut u, f, left, y + h - 82.0 * s, 128.0 * s, "Follow this") { f.book.follow = g.goals[i].key.clone(); f.book.hint_t = 0.0 }
+        else if ink_button(mut u, f, left, y + h - (if u.phone { 88.0 } else { 82.0 }) * s, 128.0 * s, "Follow this") { f.book.follow = g.goals[i].key.clone(); f.book.hint_t = 0.0 }
     }
 }
 
@@ -232,7 +272,8 @@ fn trail(mut u: Ui, mut c: core.Client, mut f: Face, vp: [f32; 16]) {
     if f.screen is .Play | .Console { for k in 0..c.g.p.graves.len() { grave(mut u, c, c.g.p.graves[k], vp) } }
     good_news(mut u, mut c, mut f)
     if !(f.screen is .Play) { return }
-    let x = 18.0 * s
+    // Beside the buttons in the corner, where there are any.
+    let x = if u.touched { 66.0 * u.pt } else { 18.0 * s }
     let y = (if f.debug { 52.0 } else { 18.0 }) * s
     if c.g.p.mode is .Survival && c.g.rule_on("journal") {
         if f.book.now(c.g) is .Some(i) {
@@ -241,19 +282,20 @@ fn trail(mut u: Ui, mut c: core.Client, mut f: Face, vp: [f32; 16]) {
             f.book.hint_t += u.dt
             let t = if g.goals[i].n > 1 { "${g.goals[i].title}   ${g.p.journal.progress(g.goals[i].key)} of ${g.goals[i].n}" } else { g.goals[i].title.clone() }
             let more = g.goals[i].chapter == "first_day" || f.book.hint_t < 15.0
-            let ls = if more { u.wrap(g.goals[i].hint, 7.8, std.f32.min(330.0 * s, u.w * 0.5 - compass_half(u) - 72.0 * s)) } else { [] }
+            let ls = if more { u.wrap(u.told_as(g.goals[i].hint), 7.8, std.f32.min((if u.touched { 270.0 } else { 330.0 }) * s, u.w * 0.5 - compass_half(u) - 72.0 * s)) } else { [] }
             let wide = u.text_width(t, 9.0)
             for l in ls { let lw = u.text_width(l, 7.8); if lw > wide { wide = lw } }
-            u.pane_of(x - 7.0 * s, y - 7.0 * s, wide + 38.0 * s, (if more { 54.0 + ls.len().to_f32() * 14.0 } else { 26.0 }) * s, 10.0 * s, 0.4)
+            let tall = (if !more { 26.0 } else if u.touched { 34.0 + ls.len().to_f32() * 14.0 } else { 54.0 + ls.len().to_f32() * 14.0 }) * s
+            u.pane_of(x - 7.0 * s, y - 7.0 * s, wide + 38.0 * s, tall, 10.0 * s, 0.4)
+            u.offer(x - 7.0 * s, y - 7.0 * s, wide + 38.0 * s, tall, "journal")
             u.sign("flag", x + 6.0 * s, y + 6.0 * s, 13.0, u.look.accent, 1.0)
             u.strong(x + 19.0 * s, y + 1.5 * s, t, 9.0, u.look.words)
             y += 19.0 * s
             // The first chapter keeps explaining itself; later ones leave the hint in the book.
             if more {
                 for l in ls { u.text(x + 19.0 * s, y, l, 7.8, u.look.faint, 1.0); y += 14.0 * s }
-                // On a touchscreen there is no key to name.
-                if f.book.key.len() > 0 { let _ = u.hints(x + 19.0 * s, y + 11.0 * s, [(f.book.key.clone(), "opens your journal")]) }
-                y += 22.0 * s
+                // Fingers tap the card itself: no key to name.
+                if !u.touched && f.book.key.len() > 0 { let _ = u.hints(x + 19.0 * s, y + 11.0 * s, [(f.book.key.clone(), "opens your journal")]); y += 22.0 * s }
             }
             y += 6.0 * s
         }
@@ -288,6 +330,8 @@ fn good_news(mut u: Ui, mut c: core.Client, mut f: Face) {
     let x = (u.w * 0.5 - w * 0.5).round()
     // From above the screen, or out of the air just under the compass when it is on: it never slides across it.
     let y = (if f.strip { if u.still { 78.0 } else { 70.0 + drop * 8.0 } } else if u.still { 62.0 } else { drop * 102.0 - 40.0 }) * s
+    // Clear of the goal's card, which lies further in beside the buttons.
+    if u.touched { y += 30.0 * s }
     let a = if u.still || f.strip { drop } else { 1.0 }
     u.faded(x, y, w, 34.0 * s, 11.0 * s, a)
     u.disc(x + 21.0 * s, y + 17.0 * s, 9.0 * s, u.look.act, a)
@@ -304,8 +348,8 @@ fn grave(mut u: Ui, c: core.Client, at: (i32, i32, i32), vp: [f32; 16]) {
     if far < 3.0 { return }
     let w = vp[3] * p.x + vp[7] * p.y + vp[11] * p.z + vp[15]
     let k = if w.abs() < 0.01 { 0.01f32 } else { w.abs() }
-    let sx = ((vp[0] * p.x + vp[4] * p.y + vp[8] * p.z + vp[12]) / k * 0.5 + 0.5) * u.w
-    let sy = (0.5 - (vp[1] * p.x + vp[5] * p.y + vp[9] * p.z + vp[13]) / k * 0.5) * u.h
+    let sx = ((vp[0] * p.x + vp[4] * p.y + vp[8] * p.z + vp[12]) / k * 0.5 + 0.5) * u.fw - u.ox
+    let sy = (0.5 - (vp[1] * p.x + vp[5] * p.y + vp[9] * p.z + vp[13]) / k * 0.5) * u.fh - u.oy
     // Behind the player: keep to whichever side is the shorter turn.
     if w < 0.0 { sx = if sx > u.w * 0.5 { u.w } else { 0.0 }; sy = u.h * 0.5 }
     let t = "Your things, ${far.to_i32()} m"

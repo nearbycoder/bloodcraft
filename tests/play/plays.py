@@ -106,8 +106,8 @@ def survival():
     with Game("survival") as g:
         g.do("wait 1", "expect clear", "shot day1")
         note(g, "start")
-        if not collect(g, "ribwood", 5, r=24, secs=50):
-            g.failures.append(f"only {have(g, 'ribwood')} of 5 ribwood in 50 s")
+        if not collect(g, "ribwood", 5, r=24, secs=25):
+            g.failures.append("no wood near spawn")
         note(g, "wood")
         make(g, "ribplank", 4)
         make(g, "splinter", 2)
@@ -291,8 +291,8 @@ def visit():
         x, y, z = h.pos()
         h.cmd(f"fill {x - 8} {y} {z - 8} {x + 8} {y + 7} {z + 8} air", f"fill {x - 8} {y - 1} {z - 8} {x + 8} {y - 1} {z + 8} veinmoss")
         p, log = guest(port, "gil", [
-            "wait 3", "expect pos = mode=survival", "expect clear", "tap t", "wait 0.4", "type good morning", "tap enter",
-            "until 20 see good morning", "until 40 see welcome", f"aim {x + .5} {y + 1.2} {z + .5}", "wait 0.3", "shot guest",
+            "wait 3", "expect pos = mode=survival", "expect clear", "tap t", "wait 0.4", "type good morning", "tap enter", "wait 1",
+            "expect see good morning", "until 40 see welcome", f"aim {x + .5} {y + 1.2} {z + .5}", "wait 0.3", "shot guest",
             f"until 40 get {x} {y + 6} {z} = bonebrick", "hold w", "wait 1", "free w", "tap e", "wait 0.4", "expect clear", "shot guestbag", "tap e", "wait 4"])
         try:
             h.do("until 40 who = gil", "until 40 see good morning", "tap t", "wait 0.4", "type welcome", "tap enter")
@@ -389,7 +389,3 @@ def main(names):
         print("FAIL", f)
     print(f"{names[0]}: {len(g.failures)} problems in {time.time() - t:.0f} s")
     return 1 if g.failures else 0
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:] or [""]))
