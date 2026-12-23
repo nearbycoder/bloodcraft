@@ -1,0 +1,123 @@
+/// The verbs plugins are made of, and brands on items.
+namespace core
+
+test "a brand stays with its item through splitting, dropping, dying, saving and the network" {
+    let (s, cs, ids) = party(2)
+    let two = s.name_of(ids[1])
+    assert s.command(0, "defbrand frost label=frostbound color=8fd8ff power=2") == "ok"
+    assert s.command(0, "as $two give clotjelly 9") == "ok"
+    assert s.command(0, "as $two brand frost hemite").starts_with("error")
+    assert s.command(0, "as $two brand frost clotjelly") == "ok"
+    let b = s.g.seats[1].p.bag.clone()
+    assert b[0].n == 1 && b[0].brand == 1 && b[1].n == 8 && b[1].brand == 0
+    // Marked and plain never join.
+    s.g.sit(1)
+    s.g.bag_click(0, false)
+    s.g.bag_click(1, false)
+    s.g.sit(-1)
+    assert s.g.seats[1].p.carried.brand == 0 && s.g.seats[1].p.bag[1].brand == 1
+    turns(mut s, mut cs, ids, 4, Input {})
+    assert cs[1].g.p.bag[1].brand == 1 && cs[1].g.r.stack_label(cs[1].g.p.bag[1]) == "clotjelly, frostbound"
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    let found = false
+    for v in t.vault { for q in v.p.bag { if q.brand == 1 && q.item == CLOTJELLY && q.n == 1 { found = true } } }
+    assert found
+}
+
+test "spending takes all or nothing, and knows a branded thing from a plain one" {
+    let (s, _cs, ids) = party(1)
+    let _ = s.command(0, "defbrand frost")
+    let _ = s.command(ids[0], "give hemite 120")
+    let _ = s.command(ids[0], "give hemite#frost 3")
+    assert s.command(ids[0], "spend hemite 99") == "ok" && s.g.seats[0].p.bag.any({ q => q.n == 21 && q.brand == 0 })
+    assert s.command(ids[0], "spend hemite 22").starts_with("error")
+    assert s.command(ids[0], "spend hemite#frost 3") == "ok"
+    assert s.command(ids[0], "spend hemite 21") == "ok"
+    for q in s.g.seats[0].p.bag { assert q.n == 0 }
+    assert s.command(ids[0], "spend held 1").starts_with("error")
+}
+
+test "one creature can be led, slowed, hurt and sent away by its id" {
+    let (s, cs, ids) = party(1)
+    s.g.mobs.clear()
+    let p = s.g.seats[0].p.body.p
+    let r = s.command(ids[0], "spawn loper ~2 ~ ~2 1 1 ids=yes")
+    assert r.starts_with("ok 1 spawned ")
+    let id = r[13..r.len()].clone()
+    assert s.command(0, "mob $id slow 5") == "ok"
+    assert s.command(0, "mob $id hurt 4") == "ok 20"
+    assert s.command(0, "mob $id mend 2") == "ok 22"
+    assert s.command(0, "mob $id push 0 9 0") == "ok" && s.g.mobs[0].body.v.y == 9.0
+    assert s.command(0, "mob $id go ${p.x + 9.0} ${p.y} ${p.z} 3") == "ok"
+    assert s.command(0, "mob $id fly").starts_with("error")
+    turns(mut s, mut cs, ids, 6, Input {})
+    assert s.command(0, "mob $id gone") == "ok" && s.command(0, "mob $id gone").starts_with("error")
+}
+
+test "a shield stops damage until it is spent" {
+    let (s, _cs, ids) = party(1)
+    assert s.command(ids[0], "shield 15") == "ok"
+    assert s.command(ids[0], "hurt 10") == "ok" && s.g.seats[0].p.health == 100.0
+    assert s.command(ids[0], "hurt 10") == "ok" && s.g.seats[0].p.health == 95.0
+    assert s.command(ids[0], "mend 3") == "ok" && s.g.seats[0].p.health == 98.0
+}
+
+test "digging respects how hard a block is and leaves its drop" {
+    let (s, _cs, ids) = party(1)
+    let p = s.g.seats[0].p.body.p
+    let at = "${p.x.floor().to_i32() + 3} ${p.y.floor().to_i32() + 4} ${p.z.floor().to_i32()}"
+    let _ = s.command(0, "set $at sunshard_ore")
+    let n = s.g.drops.len()
+    assert s.command(ids[0], "dig $at 1").starts_with("error")
+    assert s.command(ids[0], "dig $at 3") == "ok" && s.g.drops.len() == n + 1
+    assert s.command(ids[0], "pull $at 6").starts_with("ok")
+}
+
+test "one numbered item differs from all others and keeps its number everywhere" {
+    let (s, cs, ids) = party(2)
+    let two = s.name_of(ids[1])
+    assert s.command(0, "defbrand rune label=runed") == "ok" && s.command(0, "as $two brand rune~new").starts_with("error")
+    assert s.command(0, "as $two give hemite_blade 1").starts_with("ok") && s.command(0, "as $two brand rune~new") == "ok rune~1"
+    let first = s.g.seats[1].p.bag[s.g.seats[1].p.held]
+    assert s.g.r.stack_name(first) == "hemite_blade#rune~1" && s.g.r.find_stack("hemite_blade#rune~1") == .Some(first)
+    assert s.command(0, "as $two brand rune~new") == "ok rune~2" && s.command(0, "as $two brand rune~70000") == "ok"
+    turns(mut s, mut cs, ids, 4, Input {})
+    assert cs[1].g.r.stack_name(cs[1].g.p.bag[cs[1].g.p.held]) == "hemite_blade#rune~70000" && cs[1].g.r.stack_label(cs[1].g.p.bag[cs[1].g.p.held]) == "hemite blade, runed"
+    let t = Server.load(s.save()) ?? Server.new(1)
+    assert t.command(0, "defbrand rune label=runed") == "ok" && t.vault.any({ v => v.p.bag.any({ q => t.g.r.stack_name(q) == "hemite_blade#rune~70000" }) })
+    assert !s.g.r.brand_ok(4096) && !s.g.r.brand_ok(2) && s.g.r.brand_ok(1) && s.g.r.find_brand("rune~0").is_none()
+}
+
+test "words about a thing reach everyone, and a brand's come first" {
+    let (s, cs, ids) = party(2)
+    assert s.command(0, "defbrand frost") == "ok" && s.command(0, "deflore hemite_blade Cut from a vein, and warm.") == "ok" && s.command(0, "deflore hemite_blade#frost Cold.") == "ok" && s.command(0, "deflore nothing x").starts_with("error")
+    turns(mut s, mut cs, ids, 3, Input {})
+    let r = cs[1].g.r
+    assert r.lore_of(r.find_stack("hemite_blade") ?? Stack {}) == "Cut from a vein, and warm." && r.lore_of(r.find_stack("hemite_blade#frost") ?? Stack {}) == "Cold." && r.lore_of(Stack { item: LOAM, n: 1 }) == ""
+}
+
+test "a kill names its player, dug blocks say so, words reach one player, worn things stay worn" {
+    let (s, cs, ids) = party(2)
+    let two = s.name_of(ids[1])
+    let at = s.g.seats[1].p.body.p
+    let x = fi(at.x)
+    let y = fi(at.y)
+    let z = fi(at.z)
+    let r = s.command(0, "spawn loper $x ${y + 1} ${z + 3} 1 1 ids=yes").split(" ")
+    let id = r[r.len() - 1].clone()
+    s.g.events = []
+    assert s.command(0, "as $two mob $id hurt 9999").starts_with("ok")
+    turns(mut s, mut cs, ids, 4, Input {})
+    assert s.g.events.filter({ e => e.starts_with("kill loper") && e.ends_with(" $two") }).len() == 1
+    let _ = s.command(0, "set $x ${y + 5} $z bonestone")
+    s.g.events = []
+    assert s.command(0, "as $two dig $x ${y + 5} $z 3") == "ok"
+    assert s.g.events.any({ e => e == "break bonestone $x ${y + 5} $z $two dig" })
+    let n = s.g.drops.len()
+    assert s.command(0, "drop $x ${y + 2} $z hemite 40") == "ok" && s.g.drops.len() == n + 1
+    assert s.command(0, "drop $x $y $z nothing_like_it").starts_with("error")
+    assert s.command(0, "as $two tell only you hear this") == "ok"
+    turns(mut s, mut cs, ids, 4, Input {})
+    assert cs[1].g.msgs.any({ l => l.text.contains("only you hear this") }) && !cs[0].g.msgs.any({ l => l.text.contains("only you hear this") })
+    assert s.command(0, "as $two give hemite_blade 1 used=40") == "ok" && s.g.seats[1].p.bag.any({ q => q.wear == 40 })
+}

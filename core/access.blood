@@ -1,0 +1,146 @@
+/// Who may come in: bans, invitations, and the lines that change them. They go by key, so a new name
+/// doesn't get around them. What people may do once inside is in roles.blood.
+namespace core
+
+pub struct Ban { pub name: str, token: str, from: str }
+/// Someone who may come in while the world is by invitation. The first to use the name keeps it.
+pub struct Invite { pub name: str, token: str = "" }
+
+pub struct Access { pub bans: Vec<Ban> = [], pub invites: Vec<Invite> = [], pub closed: bool = false, pub held: Vec<Held> = [] }
+
+/// One row of the player list.
+pub struct Guest {
+    pub id: u32
+    pub name: str
+    pub role: Rank
+    /// The player whose machine this is.
+    pub host: bool
+    /// An AI companion.
+    pub agent: bool
+    /// Milliseconds there and back.
+    pub ping: u32
+    /// Where they connect from; only the host may see it.
+    pub from: str
+}
+
+/// Everyone here, for the host's menu. A client on another machine has `Client.names` and `pings`.
+pub fn Server.guests(s: Server) -> Vec<Guest> {
+    let out: Vec<Guest> = []
+    for q in s.g.seats {
+        let .Some(i) = s.peer(q.id) else { continue }
+        out.push(Guest { id: q.id, name: q.name.clone(), role: s.role(q.id), host: s.at_home(q.id), agent: s.peers[i].agent, ping: s.peers[i].ping, from: s.peers[i].from.clone() })
+    }
+    out
+}
+
+/// Whether a line comes from this machine: its console, its tools, or the player in its window.
+pub fn Server.at_home(s: Server, id: u32) -> bool { id == 0 || (if s.peer(id) is .Some(i) { s.peers[i].link < 0 && !s.peers[i].agent } else { false }) }
+
+/// Lines about who may be here. `.None` when the line is about something else.
+fn Server.exec_access(mut s: Server, by: Speaker, id: u32, a: Vec<str>, line: str) -> Option<str> {
+    let c = a[0].clone()
+    if c == "players" {
+        let out = "ok"
+        for q in s.guests() { out.push("\n${q.name} ${if q.host { "host" } else if q.agent { "companion" } else { q.role.name() }} ${q.ping} ms") }
+        return .Some(out)
+    }
+    if c == "far" {
+        // An invite code lets anyone in, so it is shown only on the machine it leads to, whatever the role.
+        if !by.here { return .Some("error: invite codes are made on the machine this world runs on") }
+        s.errands.push(Errand { id, line: line.clone() })
+        return .Some("host")
+    }
+    if !" kick ban unban bans invite uninvite invites host port password address ".contains(" $c ") { return .None }
+    if c == "host" || c == "port" || c == "address" { s.errands.push(Errand { id, line: line.clone() }); return .Some("host") }
+    if c == "password" {
+        if a.len() < 2 { return .Some(if s.locked() { "ok this world has a password" } else { "ok this world has no password" }) }
+        let word = line[9..line.len()].trim().clone()
+        if word == "off" { s.lock(""); return .Some("ok anyone who can reach this world may join") }
+        if word.len() > 100 { return .Some("error: a password is up to 100 letters") }
+        s.lock(word)
+        return .Some("ok joining now needs the new password; whoever is here stays")
+    }
+    if c == "bans" { return .Some("ok ${std.text.join([b.name.clone() for b in s.access.bans], " ")}") }
+    if c == "invites" { return .Some("ok ${if s.access.closed { "by invitation" } else { "open to everyone" }}: ${std.text.join([b.name.clone() for b in s.access.invites], " ")}") }
+    if a.len() < 2 { return .Some("error: $c NAME") }
+    if c == "unban" {
+        let n = s.access.bans.len()
+        s.access.bans.retain { b => b.name != a[1] }
+        return .Some(if s.access.bans.len() < n { "ok" } else { "error: ${a[1]} is not banned" })
+    }
+    if c == "invite" {
+        if a[1] == "only" { s.access.closed = true; return .Some("ok only people you invite may join; whoever is here stays") }
+        if a[1] == "everyone" { s.access.closed = false; return .Some("ok") }
+        let n = clean_name(a[1])
+        if s.access.invites.any({ q => q.name == n }) { return .Some("ok") }
+        if s.access.invites.len() >= 1000 { return .Some("error: too many invitations") }
+        s.access.invites.push(Invite { name: n })
+        return .Some("ok")
+    }
+    if c == "uninvite" { s.access.invites.retain { q => q.name != a[1] }; return .Some("ok") }
+    let found = s.named(a[1])
+    if c == "ban" && found is .None {
+        // Someone who has left can still be banned, by the key they came with.
+        let .Some(k) = s.vault.find_index({ v => v.name == a[1] }) else { return .Some("error: no player named ${a[1]}") }
+        let token = s.vault[k].token.clone()
+        if !s.above(by, token, false) { return .Some("error: ${a[1]} stands as high as you do") }
+        s.access.held.retain { q => q.token != token }
+        s.shut_out(Ban { name: a[1].clone(), token, from: "" })
+        return .Some("ok")
+    }
+    let .Some(i) = found else { return .Some("error: no player named ${a[1]}") }
+    if s.peers[i].agent { return .Some("error: ${a[1]} is a companion") }
+    let token = s.peers[i].token.clone()
+    if s.at_home(s.peers[i].id) { return .Some("error: this world runs on ${a[1]}'s machine") }
+    if !s.above(by, token, false) { return .Some("error: ${a[1]} stands as high as you do") }
+    let why = std.text.join([a[k].clone() for k in 2..a.len()], " ")
+    if c == "kick" { s.bye(i, .Kicked, why); return .Some("ok") }
+    // The address too, or a new key would be all it takes to come back.
+    s.access.held.retain { q => q.token != token }
+    s.shut_out(Ban { name: a[1].clone(), token, from: s.peers[i].from.clone() })
+    s.bye(i, .Banned, why)
+    .Some("ok")
+}
+
+/// Adds a ban, once for each key. The oldest makes way for the two thousand and first.
+fn Server.shut_out(mut s: Server, move b: Ban) {
+    s.access.bans.retain { q => q.token != b.token }
+    if s.access.bans.len() >= 2000 { s.access.bans.drop_front(1) }
+    s.access.bans.push(b)
+}
+
+/// Why this visitor may not come in, if so.
+fn Server.unwelcome(mut s: Server, i: u64, token: str, name: str) -> Option<Refusal> {
+    let from = s.peers[i].from.clone()
+    if s.access.bans.any({ b => b.token == token || (from.len() > 0 && !relayed(from) && b.from == from) }) { return .Some(.Banned) }
+    if !s.access.closed || s.role_of(token) != .Guest { return .None }
+    let n = clean_name(name)
+    if s.access.invites.any({ q => q.token == token }) { return .None }
+    let .Some(k) = s.access.invites.find_index({ q => q.name == n && q.token.len() == 0 }) else { return .Some(.NotInvited) }
+    s.access.invites[k].token = token.clone()
+    .None
+}
+
+fn put_access(mut b: Vec<u8>, s: Server) {
+    b.push(if s.access.closed { 1 } else { 0 })
+    b.push_u16_le(s.access.bans.len().to_u16())
+    for q in s.access.bans { put_s(mut b, q.name); put_s(mut b, q.token); put_s(mut b, q.from) }
+    b.push_u16_le(s.access.invites.len().to_u16())
+    for q in s.access.invites { put_s(mut b, q.name); put_s(mut b, q.token) }
+    b.push_u16_le(s.access.held.len().to_u16())
+    for q in s.access.held { put_s(mut b, q.name); put_s(mut b, q.token); b.push(q.role.level()) }
+    // The key made from the password, never the password.
+    b.push(s.key.len().to_u8())
+    if s.key.len() > 0 { b.push_bytes(s.salt); b.push_bytes(s.key) }
+}
+
+fn Server.get_access(mut s: Server, mut r: std.bytes.Reader) -> Option<()> {
+    s.access.closed = r.u8()? != 0
+    for _i in 0..r.u16_le()? { s.access.bans.push(Ban { name: get_s(mut r)?, token: get_s(mut r)?, from: get_s(mut r)? }) }
+    for _i in 0..r.u16_le()? { s.access.invites.push(Invite { name: get_s(mut r)?, token: get_s(mut r)? }) }
+    for _i in 0..r.u16_le()? { s.access.held.push(Held { name: get_s(mut r)?, token: get_s(mut r)?, role: rank_of(r.u8()?) }) }
+    let n = r.u8()?
+    if n != 0 && n != 32 { return .None }
+    if n == 32 { s.salt.clear(); s.salt.push_bytes(r.take(16)?); s.key.clear(); s.key.push_bytes(r.take(32)?) }
+    .Some(())
+}

@@ -1,0 +1,132 @@
+/// Invite codes for playing with friends anywhere. A code is a tailcat address, version 0.8.0's form:
+/// `tc` and then base64url of a small CBOR map holding the host's public keys, a shared secret, and
+/// which relay to meet at. Holding one is what lets somebody connect, so it is treated like a password.
+///
+/// Codes come from strangers' chat windows, so one is read here in full, down to the last byte, before
+/// any other program sees it. A relay it names is shown to the player: that is a machine they will contact.
+namespace core
+
+pub struct FarCode {
+    pub text: str
+    /// The host's public key in hex. The same for as long as the code is, whatever port it is reached by.
+    pub host: str = ""
+    /// The relay it names itself, when that isn't one of Tailscale's. Empty otherwise.
+    pub relay: str = ""
+    /// Meant for tests on one machine: it asks not to check who the relay is.
+    pub unsafe_relay: bool = false
+}
+
+/// Whether text was meant as an invite code rather than an address. No host name is this long without
+/// a dot, so nothing that could be an address lands here.
+pub fn far_looks(raw: str) -> bool { let s = raw.trim(); s.len() >= 40 && s.starts_with("tc") && !s.contains(".") && !s.contains(":") }
+
+/// A code with all but its ends taken out, for any line that might be kept.
+pub fn far_hush(raw: str) -> str { if far_looks(raw) { "(invite code)" } else { raw.clone() } }
+
+/// Reads a code strictly. `.None` for anything version 0.8.0 would not have printed itself.
+pub fn far_code(raw: str) -> Option<FarCode> {
+    let s = raw.trim()
+    if !far_looks(s) || s.len() > 1200 { return .None }
+    let body: [u8] = s[2..s.len()]
+    let b = (try std.enc.base64_decode_vec_with(body, .UrlNoPad, .Strict)).ok()?
+    // One spelling for each code, so two that differ are two codes.
+    if std.enc.base64_str(b, .UrlNoPad) != s[2..s.len()] { return .None }
+    let r = std.bytes.Reader.new(b.view_of())
+    let c = FarCode { text: s.clone() }
+    let seen = ""
+    let short = false
+    let secret: u64 = 0
+    for _i in 0..cbor(mut r, 5)? {
+        let k = cbor_text(mut r, 1)?
+        if k.len() != 1 || seen.contains(k) { return .None }
+        seen.push(k)
+        if k == "p" || k == "k" { if cbor(mut r, 2)? != 32 { return .None }; let key = r.take(32)?; if k == "p" { c.host = hex_of(key) } }
+        else if k == "q" { secret = cbor(mut r, 2)?; if secret != 32 && secret != 16 { return .None }; let _ = r.take(secret)? }
+        else if k == "y" { if r.u8()? != 0xf5 { return .None }; short = true }
+        else if k == "i" { let n = cbor(mut r, 0)?; if n == 0 || n > 65535 { return .None } }
+        else if k == "r" { if cbor(mut r, 4)? != 1 { return .None }; far_region(mut c, mut r)? }
+        else { return .None }
+    }
+    // Without the secret, whoever runs the relay could walk in, so those codes are no use to us.
+    if !r.is_empty() || !seen.contains("p") || !seen.contains("k") || secret != (if short { 16 } else { 32 }) { return .None }
+    if seen.contains("i") == seen.contains("r") { return .None }
+    .Some(c)
+}
+
+fn far_region(mut c: FarCode, mut r: std.bytes.Reader) -> Option<()> {
+    let nodes: u64 = 0
+    for _i in 0..cbor(mut r, 5)? {
+        let k = cbor_text(mut r, 1)?
+        if k == "i" { let _ = cbor(mut r, 0)? }
+        else if k == "c" || k == "m" { let _ = cbor_text(mut r, 64)? }
+        else if k == "N" { nodes = cbor(mut r, 4)?; if nodes == 0 || nodes > 8 { return .None }; for _n in 0..nodes { far_node(mut c, mut r)? } }
+        else { return .None }
+    }
+    if nodes == 0 { .None } else { .Some(()) }
+}
+
+fn far_node(mut c: FarCode, mut r: std.bytes.Reader) -> Option<()> {
+    let host = ""
+    let near = false
+    for _i in 0..cbor(mut r, 5)? {
+        let k = cbor_text(mut r, 1)?
+        if k == "h" { host = cbor_text(mut r, 253)? }
+        else if k == "n" || k == "t" { let _ = cbor_text(mut r, 253)? }
+        else if k == "i" { let _ = cbor(mut r, 0)? }
+        else if k == "s" || k == "d" { if k == "s" && r.peek_u8()? == 0x20 { let _ = r.u8()? } else if cbor(mut r, 0)? > 65535 { return .None } }
+        else if k == "4" || k == "6" {
+            let a = cbor_text(mut r, 45)?
+            if a != "none" && !far_plain(a, if k == "4" { "." } else { ":" }) { return .None }
+            // A code must not send the helper knocking on doors inside the player's own network.
+            if k == "4" && a != "none" && far_inside(a) { near = true }
+            if k == "6" && a != "none" && (a.starts_with("::") || a.starts_with("f")) { near = true }
+        }
+        else if k == "x" { if r.u8()? != 0xf5 { return .None }; c.unsafe_relay = true }
+        else { return .None }
+    }
+    if c.unsafe_relay { c.relay = "this machine"; return .Some(()) }
+    if near || !relay_host_ok(host) { return .None }
+    if !host.ends_with(".ipn.dev") && !host.ends_with(".tailscale.com") && c.relay.len() == 0 { c.relay = move host }
+    .Some(())
+}
+
+/// A relay's own name, the only way to name one: letters, digits, dashes and at least one dot.
+pub fn relay_host_ok(h: str) -> bool {
+    if h.len() < 4 || h.len() > 253 || !h.contains(".") || h.starts_with(".") || h.ends_with(".") || h.starts_with("-") || h.contains("..") { return false }
+    let b: [u8] = h
+    let letters = false
+    for x in b { if x >= 'a' && x <= 'z' { letters = true } else if !((x >= '0' && x <= '9') || x == '-' || x == '.') { return false } }
+    letters && !h.ends_with(".local") && !h.ends_with(".internal")
+}
+
+fn far_plain(a: str, dot: str) -> bool {
+    if a.len() < 2 || !a.contains(dot) { return false }
+    let b: [u8] = a
+    for x in b { if !((x >= '0' && x <= '9') || (dot == ":" && ((x >= 'a' && x <= 'f') || x == ':')) || (dot == "." && x == '.')) { return false } }
+    true
+}
+
+fn far_inside(a: str) -> bool {
+    let p = [std.num.parse_u64(q) ?? 999 for q in a.split(".")]
+    if p.len() != 4 || p.any({ q => q > 255 }) { return true }
+    p[0] == 0 || p[0] == 10 || p[0] == 127 || p[0] >= 224 || (p[0] == 192 && p[1] == 168) || (p[0] == 169 && p[1] == 254) || (p[0] == 172 && p[1] >= 16 && p[1] < 32) || (p[0] == 100 && p[1] >= 64 && p[1] < 128)
+}
+
+/// The number at the head of one CBOR item of the kind asked for, in its shortest form.
+fn cbor(mut r: std.bytes.Reader, kind: u8) -> Option<u64> {
+    let h = r.u8()?
+    if h >> 5 != kind { return .None }
+    let n = (h & 31).to_u64()
+    if n < 24 { return .Some(n) }
+    if n == 24 { let v = r.u8()?.to_u64(); return if v < 24 { .None } else { .Some(v) } }
+    if n == 25 { let v = r.u16_be()?.to_u64(); return if v < 256 { .None } else { .Some(v) } }
+    .None
+}
+
+fn cbor_text(mut r: std.bytes.Reader, most: u64) -> Option<str> {
+    let n = cbor(mut r, 3)?
+    if n > most { return .None }
+    let b = r.take(n)?
+    for x in b { if x < 32 || x > 126 { return .None } }
+    .Some(std.text.from_utf8_lossy(b))
+}

@@ -1,0 +1,436 @@
+/// Rails that feel and rails that are told. What a rail hears sets its LIVE bit, and what the bit
+/// means is up to the rail:
+///
+///   pulse    runs carts on; dark, it brakes them. A pulse goes on to pulse rails up to 8 along
+///   fork     thrown over
+///   one-way  its arrow turned round
+///   grip     holds whatever is on it
+///   hold     lets carts through
+///   load, drop   lets carts through without stopping
+///   tip      lets riders and cargo off
+///
+/// A sensing rail gives a pulse instead. Every setting is in the three bits above LIVE.
+namespace core
+
+/// What a rail last heard, and what it gives and until when. `of` is the kind of rail that heard it.
+@derive(Copy) pub struct RailMind { of: u32 = 0, heard: u8 = 0, says: u8 = 0, until: u32 = 0 }
+
+/// How far a pulse runs along pulse rails.
+const PASS_ON: u32 = 8
+
+pub fn mode_of(cell: u32) -> u32 { (cell >> (STATE + 1)) & 7 }
+fn with_mode(cell: u32, m: u32) -> u32 { (cell & (ID | LIVE)) | (m << (STATE + 1)) }
+
+fn hears(b: u32) -> bool { b == PULSERAIL || b == FORKRAIL || b == LOADRAIL || b == DROPRAIL || b == HOLDRAIL || b == TIPRAIL || b == WAYRAIL || b == GRIPRAIL }
+
+/// The pulse at a rail: the strongest given by anything touching it, nerve or lever or box.
+fn Game.rail_hears(g: Game, x: i32, y: i32, z: i32) -> u8 { g.heard(x, y, z) }
+
+fn Game.rail_mind(g: Game, k: u64) -> RailMind { g.fleet.minds.lookup(k) ?? RailMind {} }
+fn Game.think(mut g: Game, k: u64, m: RailMind) { if m.heard == 0 && m.says == 0 { let _ = g.fleet.minds.remove(k) } else { g.fleet.minds.insert(k, m) } }
+
+fn Game.set_live(mut g: Game, x: i32, y: i32, z: i32, on: bool) {
+    let cell = g.w.rail_cell(x, y, z)
+    if (cell & LIVE != 0) != on { let _ = g.w.write(x, y, z, cell ^ LIVE, false) }
+}
+
+/// Something near a place changed what it gives. Rails there listen again.
+pub fn Game.rail_heard(mut g: Game, k: u64) {
+    let (x, y, z) = unspot(k)
+    let cell = g.w.rail_cell(x, y, z)
+    if !hears(cell & ID) { return }
+    let v = g.rail_hears(x, y, z)
+    let m = g.rail_mind(k)
+    if m.heard == v { return }
+    let rose = m.heard == 0
+    m.heard = v
+    m.of = cell & ID
+    g.think(k, m)
+    if cell & ID == PULSERAIL { g.spread_pulse(x, y, z); return }
+    if rose || v == 0 { g.set_live(x, y, z, v > 0) }
+    if rose && cell & ID == HOLDRAIL { g.release_train(k, cell) }
+}
+
+/// Lights every pulse rail near enough to one with a pulse or power of its own, and darkens the rest.
+fn Game.spread_pulse(mut g: Game, x: i32, y: i32, z: i32) {
+    let .Some(from) = rung_at(g.w, x, y, z) else { return }
+    let all: Vec<Rung> = [from]
+    let far: Vec<u32> = [0]
+    let at: Map<u64, u64> = Map.new()
+    at.insert(spot(x, y, z), 0)
+    // The rails it could have an effect on, and those that could have one on them.
+    let i: u64 = 0
+    while i < all.len() && all.len() < 600 {
+        if far[i] < PASS_ON * 2 {
+            for d in 0..6u8 {
+                let .Some(j) = rail_join(g.w, all[i], d) else { continue }
+                let k = spot(j.at.x, j.at.y, j.at.z)
+                if at.contains(k) || g.w.rail_cell(j.at.x, j.at.y, j.at.z) & ID != PULSERAIL { continue }
+                at.insert(k, all.len())
+                all.push(j.at)
+                far.push(far[i] + 1)
+            }
+        }
+        i += 1
+    }
+    let lit: Vec<u32> = []
+    let todo: Vec<u64> = []
+    for q in 0..all.len() {
+        let k = spot(all[q].x, all[q].y, all[q].z)
+        let own = g.rail_mind(k).heard > 0 || g.fleet.fed.contains(k)
+        lit.push(if own { PASS_ON + 1 } else { 0 })
+        if own { todo.push(q) }
+    }
+    let h: u64 = 0
+    while h < todo.len() {
+        let q = todo[h]
+        h += 1
+        if lit[q] < 2 { continue }
+        for d in 0..6u8 {
+            let .Some(j) = rail_join(g.w, all[q], d) else { continue }
+            let .Some(o) = at.lookup(spot(j.at.x, j.at.y, j.at.z)) else { continue }
+            if lit[o] < lit[q] - 1 { lit[o] = lit[q] - 1; todo.push(o) }
+        }
+    }
+    for q in 0..all.len() { if far[q] <= PASS_ON { g.set_live(all[q].x, all[q].y, all[q].z, lit[q] > 0) } }
+}
+
+/// Pulse rails take power from wires like any machine.
+fn Game.charge_rails(mut g: Game) {
+    for i in 0..g.f.units.len() {
+        if g.f.units[i].block & ID != PULSERAIL { continue }
+        let x = g.f.units[i].x
+        let y = g.f.units[i].y
+        let z = g.f.units[i].z
+        let live = g.f.units[i].power >= 1.0
+        if live { g.f.units[i].power -= 0.4 }
+        let k = spot(x, y, z)
+        if g.fleet.fed.contains(k) == live { continue }
+        if live { g.fleet.fed.insert(k, 1) } else { let _ = g.fleet.fed.remove(k) }
+        g.spread_pulse(x, y, z)
+    }
+}
+
+/// Whether a block is solid. Where nobody is near, only what was built is known.
+fn Game.holds_up(g: Game, x: i32, y: i32, z: i32) -> bool { g.r.blocks[(g.w.rail_cell(x, y, z) & ID).to_u64()].shape is .Cube | .Rig }
+
+/// A gripping rail put down by a command names no side. With nothing under it, it takes the wall
+/// beside it, or else the ceiling.
+fn Game.find_hold(mut g: Game, x: i32, y: i32, z: i32) {
+    let cell = g.w.rail_cell(x, y, z)
+    if cell & ID != GRIPRAIL || face_of_rail(cell) != 1 || g.holds_up(x, y - 1, z) { return }
+    for f in [2u8, 3, 4, 5, 0] {
+        let (dx, dy, dz) = WAYS6[f.to_u64()]
+        if g.holds_up(x + dx, y + dy, z + dz) { let _ = g.w.set(x, y, z, (cell & (ID | LIVE)) | grip_state(f)); return }
+    }
+}
+
+/// A rail came, went or changed: what stood there before says nothing any more, and what stands
+/// there now listens.
+fn Game.new_rail(mut g: Game, x: i32, y: i32, z: i32) {
+    let k = spot(x, y, z)
+    g.find_hold(x, y, z)
+    let b = g.w.rail_cell(x, y, z) & ID
+    let m = g.rail_mind(k)
+    if m.says > 0 && b != SENSERAIL { g.set_signal(x, y, z, 0); g.think(k, RailMind { heard: m.heard }) }
+    if hears(b) && m.heard > 0 && m.of != b { g.think(k, RailMind { says: g.rail_mind(k).says, until: m.until }) }
+    if !hears(b) { if m.heard > 0 { g.think(k, RailMind { says: g.rail_mind(k).says }) } } else { g.rail_heard(k) }
+    if b != PULSERAIL {
+        if g.fleet.fed.contains(k) { let _ = g.fleet.fed.remove(k) }
+        // Pulse rails that were fed through here may not be any more.
+        for (dx, dy, dz) in AXES { if g.w.rail_cell(x + dx, y + dy, z + dz) & (ID | LIVE) == PULSERAIL | LIVE { g.spread_pulse(x + dx, y + dy, z + dz) } }
+    } else if !(g.rail_mind(k).heard > 0) { g.spread_pulse(x, y, z) }
+}
+
+// ---- what is on a rail ----
+
+/// How full a cart is, 0 to 15: anything at all is at least 1.
+pub fn Game.cart_level(g: Game, i: u64) -> u8 {
+    let have: f32 = 0.0
+    let most: f32 = 0.0
+    for s in g.fleet.list[i].hold { have += s.n.to_f32(); most += if s.n > 0 { g.r.most(s.item).to_f32() } else { 99.0 } }
+    let cap = g.fleet.craft_of(i).tank
+    if cap > 0 { have += g.fleet.list[i].tank.n.to_f32(); most += cap.to_f32() }
+    if have <= 0.0 || most <= 0.0 { return 0 }
+    clampf((have / most * 15.0 + 0.001).ceil(), 1.0, 15.0).to_u8()
+}
+
+/// How full the cart on a rail is, for a gut eye beside it. Nothing when that is no rail.
+fn Game.cart_full(g: Game, x: i32, y: i32, z: i32) -> Option<u8> {
+    if g.fleet.trains.len() == 0 || !is_rail(g.w.rail_cell(x, y, z) & ID) { return .None }
+    for i in 0..g.fleet.list.len() {
+        let p = g.fleet.list[i].m.body.p
+        if (p.x - x.to_f32() - 0.5).abs() > 1.5 || (p.y - y.to_f32()).abs() > 1.5 || (p.z - z.to_f32() - 0.5).abs() > 1.5 { continue }
+        let .Some((t, c)) = g.fleet.on_rail(i) else { continue }
+        let at = g.fleet.trains[t].path[g.fleet.trains[t].spot(c).0].at
+        if at.x == x && at.y == y && at.z == z { return .Some(g.cart_level(i)) }
+    }
+    .Some(0)
+}
+
+fn Game.is_ridden(g: Game, i: u64) -> bool { for s in 0..g.fleet.craft_of(i).seats.to_i32() { if g.rider(g.fleet.list[i].id, s) { return true } }; false }
+
+/// Which carts a sensing rail minds.
+const MINDS: [str; 5] = ["any cart", "carts with someone in them", "carts with cargo", "how full a cart is", "engines"]
+
+fn Game.sensed(g: Game, i: u64, mode: u32) -> u8 {
+    match mode {
+        1 => if g.is_ridden(i) { 15 } else { 0 }
+        2 => if g.cart_level(i) > 0 { 15 } else { 0 }
+        3 => g.cart_level(i)
+        4 => if g.fleet.craft_of(i).haul > 0.0 { 15 } else { 0 }
+        _ => 15
+    }
+}
+
+/// Lets sensing rails feel what is on them. A pulse lasts a third of a second at least, so nothing
+/// rolls over one too fast to be noticed.
+fn Game.sense_rails(mut g: Game) {
+    let felt: Vec<(u64, u8)> = []
+    for k in 0..g.fleet.trains.len() {
+        for c in 0..g.fleet.trains[k].cars.len() {
+            let d = g.fleet.trains[k].s - g.fleet.trains[k].back_of(c)
+            let h = g.fleet.trains[k].cars[c].half * 0.9
+            let last: u64 = 0
+            for e in [d - h, d, d + h] {
+                let at = g.fleet.trains[k].path[g.fleet.trains[k].find(e).0].at
+                let q = spot(at.x, at.y, at.z)
+                if q == last { continue }
+                last = q
+                let cell = g.w.rail_cell(at.x, at.y, at.z)
+                if cell & ID != SENSERAIL { continue }
+                let .Some(i) = g.fleet.car_at(k, c) else { continue }
+                let v = g.sensed(i, mode_of(cell))
+                if v == 0 { continue }
+                if felt.find_index({ x => x.0 == q }) is .Some(j) { if felt[j].1 < v { felt[j] = (q, v) } } else { felt.push((q, v)) }
+            }
+        }
+    }
+    for (q, v) in felt {
+        let m = g.rail_mind(q)
+        if m.says == 0 { g.fleet.speaking.push(q) }
+        let was = m.says
+        m.says = v
+        m.until = g.fleet.t + 20
+        g.think(q, m)
+        if was != v { let (x, y, z) = unspot(q); g.set_live(x, y, z, true); g.set_signal(x, y, z, v) }
+    }
+    let i: u64 = 0
+    while i < g.fleet.speaking.len() {
+        let q = g.fleet.speaking[i]
+        let m = g.rail_mind(q)
+        if m.says > 0 && m.until > g.fleet.t { i += 1; continue }
+        let _ = g.fleet.speaking.swap_remove(i) ?? 0
+        if m.says == 0 { continue }
+        g.think(q, RailMind { heard: m.heard })
+        let (x, y, z) = unspot(q)
+        if g.w.rail_cell(x, y, z) & ID == SENSERAIL { g.set_live(x, y, z, false) }
+        g.set_signal(x, y, z, 0)
+    }
+}
+
+// ---- holding ----
+
+const SENDS: [str; 6] = ["on the way they were going", "back the way they came", "east", "west", "south", "north"]
+
+/// Sends off the train a holding rail holds, the way the rail is set.
+fn Game.release_train(mut g: Game, at: u64, cell: u32) {
+    for k in 0..g.fleet.trains.len() {
+        if g.fleet.trains[k].duty.held != at { continue }
+        g.fleet.trains[k].duty.held = 0
+        g.fleet.trains[k].duty.passed.push(at)
+        let v: f32 = 5.0 * g.fleet.trains[k].way
+        let m = mode_of(cell)
+        if m == 1 { v = -v }
+        if m > 1 {
+            let (q, _t) = g.fleet.trains[k].spot(if v > 0.0 { 0 } else { g.fleet.trains[k].cars.len() - 1 })
+            // The end of the line it sits on that points most nearly there.
+            let f = dot(g.fleet.trains[k].path[q].head(0.5), axis(m.to_u8()))
+            v = if f < -0.3 { -5.0 } else if f > 0.3 { 5.0 } else { v }
+        }
+        g.fleet.trains[k].send(v)
+    }
+}
+
+/// Starts a train off, one with an engine by its throttle.
+fn Train.send(mut k: Train, v: f32) {
+    k.way = if v < 0.0 { -1.0 } else { 1.0 }
+    if k.engine().is_some() && k.hand == 0 { k.throttle = k.way * k.throttle.abs() }
+    k.v = v
+    k.ahead = FREE
+    k.behind = FREE
+    k.calm = 0
+    k.rev += 1
+}
+
+/// The room a train has before something on the line stops it, going forward: a holding rail, a place
+/// where it loads or tips. Looks `see` ahead.
+fn Game.rail_room(g: Game, k: u64, see: f32) -> f32 {
+    let t = g.fleet.trains[k]
+    let tail = t.s - t.reach()
+    let room = FREE
+    let start: f32 = 0.0
+    for q in t.path {
+        let mid = start + q.long * 0.5
+        start += q.long
+        if mid > t.s + see { break }
+        if mid < tail - 0.3 { continue }
+        let cell = g.w.rail_cell(q.at.x, q.at.y, q.at.z)
+        let b = cell & ID
+        if t.duty.goal != 0 && spot(q.at.x, q.at.y, q.at.z) == t.duty.goal && mid > t.s - 0.3 { let d = mid - t.s; if d < room { room = if d < 0.0 { 0.0 } else { d } } }
+        if cell & LIVE != 0 || !(b == HOLDRAIL || b == LOADRAIL || b == DROPRAIL) { continue }
+        let at = spot(q.at.x, q.at.y, q.at.z)
+        if b == HOLDRAIL {
+            if t.duty.passed.contains(at) || mid < t.s - 0.3 { continue }
+            let d = mid - t.s
+            if d < room { room = if d < 0.0 { 0.0 } else { d } }
+            continue
+        }
+        for c in 0..t.cars.len() {
+            let d = mid - (t.s - t.back_of(c))
+            if d < -0.3 || d > see { continue }
+            let .Some(i) = g.fleet.find(t.cars[c].id) else { continue }
+            if !g.has_business(i, b) || g.fleet.list[i].served == at { continue }
+            if d < room { room = if d < 0.0 { 0.0 } else { d } }
+        }
+    }
+    room
+}
+
+/// Whether a cart carries anything a loading or a dropping rail deals in.
+fn Game.has_business(g: Game, i: u64, b: u32) -> bool {
+    if g.fleet.craft_of(i).haul > 0.0 { return false }
+    g.fleet.list[i].hold.len() > 0 || g.fleet.craft_of(i).tank > 0
+}
+
+/// A train standing at a holding rail is held there, until the rail lets go.
+fn Game.note_holds(mut g: Game) {
+    for k in 0..g.fleet.trains.len() {
+        let t = g.fleet.trains[k].duty.held
+        if t != 0 {
+            let (x, y, z) = unspot(t)
+            let cell = g.w.rail_cell(x, y, z)
+            // The rail went, or opened, or the train was dragged off it.
+            if cell & ID != HOLDRAIL || cell & LIVE != 0 { g.release_train(t, cell) }
+            continue
+        }
+        if g.fleet.trains[k].v != 0.0 { continue }
+        let c = if g.fleet.trains[k].way < 0.0 { g.fleet.trains[k].cars.len() - 1 } else { 0 }
+        let (q, u) = g.fleet.trains[k].spot(c)
+        let at = g.fleet.trains[k].path[q].at
+        if g.w.rail_cell(at.x, at.y, at.z) & (ID | LIVE) != HOLDRAIL || (u - 0.5).abs() > 0.3 { continue }
+        let s = spot(at.x, at.y, at.z)
+        if g.fleet.trains[k].duty.passed.contains(s) { continue }
+        g.fleet.trains[k].duty.held = s
+        g.note_at(NOTE_BRAKE, 0.7, g.fleet.trains[k].point(g.fleet.trains[k].s))
+        g.events.push("rail hold ${g.fleet.trains[k].id} ${at.x} ${at.y} ${at.z}")
+    }
+}
+
+/// Forgets rails a train was let past once its last cart is off them.
+fn Game.forget_passed(mut g: Game) {
+    for k in 0..g.fleet.trains.len() {
+        if g.fleet.trains[k].duty.passed.len() == 0 { continue }
+        let a = g.fleet.trains[k].find(g.fleet.trains[k].s - g.fleet.trains[k].reach() - 0.4).0
+        let b = g.fleet.trains[k].find(g.fleet.trains[k].s + 0.4).0
+        let under: Vec<u64> = []
+        for q in a..=b { let r = g.fleet.trains[k].path[q].at; under.push(spot(r.x, r.y, r.z)) }
+        let kept = [p for p in g.fleet.trains[k].duty.passed if under.contains(p)]
+        g.fleet.trains[k].duty.passed = move kept
+    }
+}
+
+// ---- tipping ----
+
+const TIPS: [str; 3] = ["riders and cargo", "riders", "cargo"]
+
+/// Carts on a live tipping rail let go of what they carry: into whatever box stands by, or beside
+/// the line.
+fn Game.tip_carts(mut g: Game) {
+    for k in 0..g.fleet.trains.len() {
+        for c in 0..g.fleet.trains[k].cars.len() {
+            let (q, _t) = g.fleet.trains[k].spot(c)
+            let at = g.fleet.trains[k].path[q].at
+            let cell = g.w.rail_cell(at.x, at.y, at.z)
+            if cell & (ID | LIVE) != TIPRAIL | LIVE { continue }
+            let .Some(i) = g.fleet.car_at(k, c) else { continue }
+            let mode = mode_of(cell)
+            if mode != 2 { g.turn_out(i) }
+            if mode != 1 && g.fleet.craft_of(i).haul <= 0.0 { g.pour_out(i, at) }
+        }
+    }
+}
+
+fn Game.turn_out(mut g: Game, i: u64) {
+    let id = g.fleet.list[i].id
+    let was = g.turn
+    if g.seats.len() == 0 { if g.p.perch.on == id && g.p.perch.seat >= 0 { g.dismount() }; return }
+    for s in 0..g.seats.len() {
+        let q = if was == s.to_i32() { g.p.perch } else { g.seats[s].p.perch }
+        if q.on != id || q.seat < 0 { continue }
+        g.sit(s.to_i32())
+        g.dismount()
+        g.sit(was)
+    }
+}
+
+fn Game.pour_out(mut g: Game, i: u64, at: Rung) {
+    let moved = false
+    for (dx, dy, dz) in TRACKSIDE { if g.unit_at(at.x + dx, at.y + dy, at.z + dz) is .Some(u) { while g.empty_cart(i, u, 99) { moved = true } } }
+    let side = cross(g.fleet.list[i].fore, g.fleet.list[i].over).mul(0.9).add(v3(0.0, 0.5, 0.0))
+    let p = g.fleet.list[i].m.body.p.add(side)
+    for s in 0..g.fleet.list[i].hold.len() {
+        let st = g.fleet.list[i].hold[s]
+        if st.n == 0 { continue }
+        g.toss(p, st)
+        g.fleet.list[i].hold[s] = Stack {}
+        moved = true
+    }
+    if moved { g.rouse_near(at); g.sound_at("break_soil", p, 1.0, 0.8); g.events.push("rail tip ${g.fleet.list[i].id} ${at.x} ${at.y} ${at.z}") }
+}
+
+// ---- hands ----
+
+const WAITS: [str; 2] = ["Carts wait here until nothing more moves.", "Carts wait here until the job is done."]
+
+/// A click on a rail that has a setting. False for the rest.
+fn Game.rail_click(mut g: Game, x: i32, y: i32, z: i32) -> bool {
+    if g.w.rail_cell(x, y, z) & ID == STATION { return g.greet_stop(x, y, z) }
+    if g.w.rail_cell(x, y, z) & ID == SIGNAL_POST {
+        let cell = g.w.rail_cell(x, y, z) ^ POST_HEARS
+        let _ = g.w.write(x, y, z, cell, false)
+        g.tell(if cell & POST_HEARS != 0 { "This post listens: a pulse closes it." } else { "This post gives a pulse while a train is in a stretch beside it." })
+        g.act_out(DEED_USE)
+        return true
+    }
+    let cell = g.w.rail_cell(x, y, z)
+    let m = mode_of(cell)
+    let say = ""
+    if cell & ID == FORKRAIL { let _ = g.w.write(x, y, z, cell ^ LIVE, false) }
+    else if cell & ID == SENSERAIL { m = (m + 1) % 5; say = "This rail feels ${MINDS[m.to_u64()]}." }
+    else if cell & ID == HOLDRAIL { m = (m + 1) % 6; say = "Carts held here leave ${SENDS[m.to_u64()]}." }
+    else if cell & ID == LOADRAIL || cell & ID == DROPRAIL { m = (m + 1) % 2; say = WAITS[m.to_u64()].clone() }
+    else if cell & ID == TIPRAIL { m = (m + 1) % 3; say = "A pulse here lets off ${TIPS[m.to_u64()]}." }
+    else if cell & ID == WAYRAIL {
+        // Round to the next way the line goes.
+        let .Some(at) = rung_at(g.w, x, y, z) else { return false }
+        for _k in 0..4u32 { m = (m + 1) & 3; let d = m.to_u8() + 2; if rail_join(g.w, at, d).is_some() || rail_join(g.w, at, d ^ 1).is_some() { break } }
+    } else { return false }
+    if cell & ID != FORKRAIL { let _ = g.w.write(x, y, z, with_mode(cell, m), false) }
+    if say.len() > 0 { g.tell(say) }
+    g.sound_at("lever_on", cell_mid(x, y, z), 1.0, 0.8)
+    g.act_out(DEED_USE)
+    true
+}
+
+/// The state a rail starts with when it is put down by hand: a one-way rail points where its builder
+/// looks, and a gripping one keeps to the side it was put on.
+pub fn Game.rail_facing(g: Game, b: u32, t: Hit) -> u32 {
+    if b == WAYRAIL {
+        let l = look_dir(g.p.yaw, 0.0)
+        let d: u32 = if l.x.abs() > l.z.abs() { if l.x > 0.0 { 0 } else { 1 } } else if l.z > 0.0 { 2 } else { 3 }
+        return d << (STATE + 1)
+    }
+    if b == GRIPRAIL { return grip_state(if t.ny > 0 { 1 } else if t.ny < 0 { 0 } else if t.nx > 0 { 3 } else if t.nx < 0 { 2 } else if t.nz > 0 { 5 } else { 4 }) }
+    0
+}

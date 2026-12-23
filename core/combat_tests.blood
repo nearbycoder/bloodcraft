@@ -1,0 +1,345 @@
+namespace core
+
+/// An arena in daylight with one creature standing `far` blocks in front of the player.
+fn duel(kind: str, far: f32) -> Game {
+    let g = arena()
+    let k = g.find_kind(kind) ?? 0
+    let _ = g.spawn(k, v3(0.5, 41.0, 0.5 - far), 1.0)
+    g.p.pitch = -0.2
+    g
+}
+
+fn hold(mut g: Game, item: u32) { g.p.held = 0; g.p.bag[0] = Stack { item, n: 1 } }
+
+test "a quick strike hurts once per swing, and a held one hurts more" {
+    let g = duel("loper", 2.0)
+    g.mobs[0].hp = 500.0
+    hold(mut g, RIB_BLADE)
+    g.tick(Input { hit: true, mine: true }, STEP)
+    assert g.mobs[0].hp == 486.0
+    // Clicking faster than the blade swings does nothing extra.
+    for _i in 0..12u32 { g.tick(Input { hit: true, mine: true }, STEP); g.mobs[0].body = Body { p: v3(0.5, 41.0, -1.5), half: 0.42, tall: 1.7 } }
+    assert g.mobs[0].hp == 486.0
+    g.tick(Input {}, 0.5)
+    for _i in 0..60u32 { g.tick(Input { mine: true }, STEP); g.mobs[0].body.p = v3(0.5, 41.0, -1.5) }
+    let was = g.mobs[0].hp
+    g.tick(Input {}, STEP)
+    assert was - g.mobs[0].hp > 14.0 * 1.5
+    assert g.p.bag[0].wear == 3
+}
+
+test "a creature warns before it strikes, and stepping back saves you" {
+    let g = duel("clot", 1.2)
+    g.time = 0.75
+    let t: u32 = 0
+    while g.p.health == 100.0 && t < 300 { g.tick(Input {}, STEP); t += 1 }
+    assert t.to_f32() * STEP > 0.4 && t < 300
+    let h = duel("clot", 1.2)
+    h.time = 0.75
+    let u: u32 = 0
+    while h.mobs[0].wind <= 0.0 && u < 300 { h.tick(Input {}, STEP); u += 1 }
+    h.p.body.p = v3(0.5, 41.0, 6.5)
+    for _i in 0..40u32 { h.tick(Input {}, STEP) }
+    assert h.p.health == 100.0
+}
+
+test "guarding softens a blow, a late guard turns it back, and a dodge avoids it" {
+    let g = arena()
+    let front = v3(0.5, 41.0, -2.0)
+    hold(mut g, BONE_BLADE)
+    assert g.hit_seat(-1, 20.0, V3 {}, front, Boon {}, "x") == .Landed
+    let full = 100.0 - g.p.health
+    g.p.health = 100.0
+    for _i in 0..40u32 { g.tick(Input { hold: true }, STEP) }
+    assert g.hit_seat(-1, 20.0, V3 {}, front, Boon {}, "x") == .Guarded
+    assert 100.0 - g.p.health < full * 0.5 && g.p.stamina < 95.0
+    // From behind a guard is no use.
+    for _i in 0..40u32 { g.tick(Input { hold: true }, STEP) }
+    assert g.hit_seat(-1, 5.0, V3 {}, v3(0.5, 41.0, 4.0), Boon {}, "x") == .Landed
+    g.tick(Input {}, STEP)
+    g.tick(Input { hold: true }, STEP)
+    let was = g.p.health
+    assert g.hit_seat(-1, 20.0, V3 {}, front, Boon {}, "x") == .Parried
+    assert g.p.health >= was
+    g.tick(Input {}, STEP)
+    g.p.body.grounded = true
+    g.p.stamina = 100.0
+    let from = g.p.body.p
+    g.tick(Input { side: 1.0, dodge: true }, STEP)
+    assert g.hit_seat(-1, 20.0, V3 {}, front, Boon {}, "x") == .Missed
+    for _i in 0..30u32 { g.tick(Input { side: 1.0 }, STEP) }
+    assert g.p.body.p.x - from.x > 2.5 && g.p.stamina < 95.0
+    assert g.hit_seat(-1, 20.0, V3 {}, front, Boon {}, "x") == .Landed
+}
+
+test "armor turns blows aside, wears, and a whole set gives its gift" {
+    let g = arena()
+    for k in 0..4u32 { g.p.bag[0] = Stack { item: BONE_ARMOR + k, n: 1 }; g.p.carried = Stack {}; g.bag_click(0, false); g.worn_click(((k + 1) % 4).to_u64(), false); assert g.p.carried.n == 1; g.worn_click(k.to_u64(), false); assert g.p.carried.n == 0 }
+    let (guard, warm) = g.r.cover(g.p.worn)
+    assert guard == 14.0 && warm == 12.0
+    let _ = g.hit_seat(-1, 20.0, V3 {}, V3 {}, Boon {}, "x")
+    assert (100.0 - g.p.health - 20.0 * through(14.0)).abs() < 0.01
+    assert g.p.worn[1].wear >= 1
+    g.tick(Input {}, STEP)
+    assert g.p.ails.of(REGROWTH) > 0.0
+    g.p.worn[3] = Stack {}
+    run(mut g, Input {}, 3.0)
+    assert g.p.ails.of(REGROWTH) == 0.0
+    g.p.worn[0].wear = 219
+    let _ = g.hit_seat(-1, 5.0, V3 {}, V3 {}, Boon {}, "x")
+    assert g.p.worn[0].n == 0
+    // Right-clicking with armor in hand swaps it on.
+    hold(mut g, HEMITE_ARMOR + 1)
+    g.p.pitch = 1.2
+    g.tick(Input { place: true, hold: true }, STEP)
+    assert g.p.worn[1].item == HEMITE_ARMOR + 1 && g.p.bag[0].item == BONE_ARMOR + 1
+}
+
+test "warm clothes keep the night out" {
+    let g = arena()
+    g.time = 0.75
+    let h = arena()
+    h.time = 0.75
+    for k in 0..4u64 { h.p.worn[k] = Stack { item: WOVEN_ARMOR + k.to_u32(), n: 1 } }
+    run(mut g, Input {}, 15.0)
+    run(mut h, Input {}, 15.0)
+    assert 100.0 - h.p.warmth < (100.0 - g.p.warmth) * 0.5
+}
+
+fn darts(g: Game, item: u32) -> u32 { let n = all_of(g, item); for s in g.shots { if s.s.item == item { n += s.s.n } }; n }
+
+test "a dart flies, sticks where it lands and can be taken back" {
+    let g = arena()
+    hold(mut g, RIBBOW)
+    let _ = g.give(RIB_DART, 5)
+    let _ = g.exec("fill -3 41 -9 3 46 -9 bonebrick")
+    for _i in 0..60u32 { g.tick(Input { hold: true }, STEP) }
+    assert g.p.fight.draw == 1.0 && g.shots.len() == 0
+    g.tick(Input {}, STEP)
+    assert g.shots.len() == 1 && g.count(RIB_DART) == 4 && g.p.bag[0].wear == 1
+    run(mut g, Input {}, 1.0)
+    assert g.shots[0].stuck && (g.shots[0].p.z + 8.0).abs() < 0.3
+    assert darts(g, RIB_DART) == 5
+    g.p.body.p = v3(0.5, 41.0, -7.2)
+    run(mut g, Input {}, 0.5)
+    assert g.shots.len() == 0 && g.count(RIB_DART) == 5
+    // Too short a pull lets nothing go.
+    for _i in 0..4u32 { g.tick(Input { hold: true }, STEP) }
+    g.tick(Input {}, STEP)
+    assert g.shots.len() == 0
+}
+
+test "a stuck dart falls when its block goes" {
+    let g = arena()
+    let _ = g.w.set(0, 44, -5, BONESTONE)
+    let _ = g.shoot(0, v3(0.5, 44.5, 0.5), v3(0.0, 0.5, -30.0), 5.0, 1, 0, Stack { item: RIB_DART, n: 1 })
+    run(mut g, Input {}, 0.6)
+    assert g.shots[0].stuck
+    let _ = g.w.set(0, 44, -5, AIR)
+    run(mut g, Input {}, 1.0)
+    assert g.shots[0].stuck && g.shots[0].p.y < 41.5
+}
+
+test "a piercing shot goes through a line and a plain one stops at the first" {
+    for piercing in [false, true] {
+        let g = duel("loper", 4.0)
+        let k = g.find_kind("loper") ?? 0
+        let _ = g.spawn(k, v3(0.5, 41.0, -5.0), 1.0)
+        let _ = g.spawn(k, v3(0.5, 41.0, -7.0), 1.0)
+        for i in 0..3u64 { g.mobs[i].hp = 100.0 }
+        let s = g.r.find_shot(if piercing { "shard_dart" } else { "rib_dart" }) ?? 0
+        let _ = g.shoot(s, v3(0.5, 42.0, 0.5), v3(0.0, 0.0, -40.0), 20.0, 1, 0, Stack {})
+        run(mut g, Input {}, 0.5)
+        let hit: u32 = 0
+        for m in g.mobs { if m.hp < 100.0 { hit += 1 } }
+        assert hit == (if piercing { 3 } else { 1 })
+    }
+}
+
+test "a thrown spear comes back worn, never doubled" {
+    let g = duel("loper", 5.0)
+    g.mobs[0].hp = 200.0
+    g.p.pitch = 0.0
+    hold(mut g, RIB_SPEAR)
+    for _i in 0..50u32 { g.tick(Input { hold: true }, STEP) }
+    g.mobs[0].body.p = v3(0.5, 41.0, -4.5)
+    g.tick(Input {}, STEP)
+    assert g.p.bag[0].n == 0 && darts(g, RIB_SPEAR) == 1
+    run(mut g, Input {}, 1.0)
+    assert g.mobs[0].hp < 200.0 && darts(g, RIB_SPEAR) == 1
+    let worn: u32 = 0
+    for d in g.drops { if d.s.item == RIB_SPEAR { worn = d.s.wear } }
+    for s in g.shots { if s.s.item == RIB_SPEAR { worn = s.s.wear } }
+    if g.p.bag[0].item == RIB_SPEAR { worn = g.p.bag[0].wear }
+    assert worn >= 1
+}
+
+test "a hook pulls you to where it holds and lets go on a jump" {
+    let g = arena()
+    let _ = g.exec("fill -2 41 -14 2 56 -14 bonebrick")
+    hold(mut g, SINEW_HOOK)
+    g.p.pitch = 0.6
+    for _i in 0..20u32 { g.tick(Input { hold: true }, STEP) }
+    g.tick(Input {}, STEP)
+    let t: u32 = 0
+    while !g.p.fight.hooked && t < 90 { g.tick(Input {}, STEP); t += 1 }
+    assert g.p.fight.hooked
+    run(mut g, Input {}, 0.5)
+    assert g.p.body.p.y > 42.5 && g.p.body.p.z < -2.0
+    g.tick(Input { jump: true }, STEP)
+    assert !g.p.fight.hooked
+    run(mut g, Input {}, 0.1)
+    assert g.shots.len() == 0
+}
+
+test "effects bite, heal, slow and end" {
+    let g = arena()
+    assert g.exec("effect bleeding 5") == "ok"
+    run(mut g, Input {}, 1.0)
+    assert g.p.health < 99.7
+    assert g.exec("effect clear") == "ok"
+    g.p.health = 50.0
+    g.p.food = 0.0
+    g.p.ails.add(Boon { kind: REGROWTH, secs: 2.0, k: 2.0 })
+    run(mut g, Input {}, 1.0)
+    assert g.p.health > 52.0
+    assert Ails {}.pace() == 1.0
+    let a = Ails {}
+    a.add(Boon { kind: CHILLED, secs: 3.0 })
+    assert a.pace() < 0.8
+    a.add(Boon { kind: BURNING, secs: 3.0 })
+    a.pass(false, STEP)
+    assert a.bits() == 0
+    assert g.exec("effect chilled 3 1 0 41 0 5").starts_with("ok 1")
+    hold(mut g, QUICKDRAUGHT)
+    g.p.pitch = 1.0
+    g.p.food = 100.0
+    g.tick(Input { place: true }, STEP)
+    assert g.p.ails.of(SWIFT) > 0.0 && g.p.bag[0].n == 0
+}
+
+test "burning creatures die of it and leave what they carry" {
+    let g = duel("lampling", 6.0)
+    assert g.exec("effect burning 10 1 0 41 -6 3").starts_with("ok")
+    run(mut g, Input {}, 4.0)
+    assert g.mobs.len() == 0
+}
+
+test "players cannot hurt each other until the rule says so" {
+    let (s, cs, ids) = party(2)
+    // Up in clear air, so no slope or trunk stands between them.
+    let at = s.g.seats[0].p.body.p.add(v3(0.0, 30.0, 0.0))
+    for on in [false, true] {
+        assert s.command(0, "rule pvp ${if on { "on" } else { "off" }}") == "ok"
+        s.g.seats[1].p.health = 100.0
+        s.g.seats[1].p.body.p = at.add(v3(0.0, 0.0, -1.5))
+        s.g.seats[0].p.body.p = at
+        s.g.sit(0)
+        g_strike(mut s.g)
+        s.g.sit(-1)
+        assert (s.g.seats[1].p.health < 100.0) == on
+        s.g.seats[1].p.fight.mercy = 0.0
+        s.g.seats[1].p.health = 100.0
+        let _ = s.g.shoot(0, at.add(v3(0.0, 1.0, 0.0)), v3(0.0, 0.0, -30.0), 10.0, s.g.seats[0].id, 0, Stack {})
+        for _i in 0..10u32 { s.g.tick_shots(s.g.people(), STEP) }
+        assert (s.g.seats[1].p.health < 100.0) == on
+    }
+}
+
+fn g_strike(mut g: Game) { g.p.yaw = 0.0; g.p.pitch = -0.2; g.p.fight = Fight {}; let _ = g.fight(Input { hit: true }, STEP) }
+
+test "armor, effects, stance and shots reach other players, and the kit is saved" {
+    let (s, cs, ids) = party(2)
+    s.g.seats[0].p.worn[0] = Stack { item: HEMITE_ARMOR, n: 1, wear: 9 }
+    s.g.seats[0].p.ails.add(Boon { kind: BURNING, secs: 30.0 })
+    let _ = s.g.shoot(0, s.g.seats[0].p.body.p.add(v3(0.0, 12.0, 0.0)), v3(3.0, 6.0, 0.0), 5.0, ids[0], 0, Stack {})
+    turns(mut s, mut cs, ids, 6, Input {})
+    assert cs[1].others[0].worn[0] == HEMITE_ARMOR && cs[1].others[0].ails == 4
+    assert cs[0].g.p.worn[0].wear == 9 && cs[0].g.p.ails.of(BURNING) > 0.0
+    assert cs[1].g.shots.len() == 1
+    for _i in 0..4u32 { cs[1].animate(STEP) }
+    assert cs[1].g.shots[0].p.add(cs[1].g.shots[0].slip).sub(s.g.shots[0].p).len() < 1.2
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    assert t.vault.any({ v => v.p.worn[0] == s.g.seats[0].p.worn[0] && v.p.ails.of(BURNING) > 0.0 })
+}
+
+test "a client predicts guarding, dodging and drawing as the server does them" {
+    let (s, cs, ids) = party(1)
+    s.g.seats[0].p.bag[0] = Stack { item: BONE_BLADE, n: 1 }
+    turns(mut s, mut cs, ids, 10, Input {})
+    turns(mut s, mut cs, ids, 30, Input { fwd: 1.0, hold: true })
+    assert s.g.seats[0].p.fight.guard > 0.3
+    turns(mut s, mut cs, ids, 1, Input { side: 1.0, dodge: true })
+    turns(mut s, mut cs, ids, 12, Input { side: 1.0 })
+    assert cs[0].g.p.body.p.sub(s.g.seats[0].p.body.p).len() < 0.25
+    assert s.g.seats[0].p.fight.dodge > 0.0
+}
+
+test "weapons, shots, armor and sets can all be defined live" {
+    let g = arena()
+    for l in [
+        "defshot thorn speed=50 power=9 effect=bleeding:3:2 trail=ff0000 item=thorn", "defitem thorn shoots=thorn", "defitem thorn_bow kind=bow power=2 pace=0.3 life=50",
+        "defset thorny effect=swift:1:2 guard=5", "defitem thorn_cap kind=armor slot=head power=4 warm=9 set=thorny life=80", "defitem thorn_pike kind=throw shoots=thorn power=8", "defitem sap kind=food effect=regrowth:5",
+    ] { assert g.exec(l).starts_with("ok") }
+    for bad in ["defshot", "defshot x effect=nope:1", "defitem q slot=tail", "defitem q effect=x", "defset", "effect", "effect sleepy", "effect swift -1", "shoot", "shoot nope 0 0 0 1 0 0", "shoot thorn 0 50 0 0 0 0"] { assert g.exec(bad).starts_with("error") }
+    hold(mut g, g.r.find_item("thorn_bow") ?? 0)
+    let _ = g.give(g.r.find_item("thorn") ?? 0, 3)
+    for _i in 0..30u32 { g.tick(Input { hold: true }, STEP) }
+    g.tick(Input {}, STEP)
+    assert g.shots.len() == 1 && g.r.shots[g.shots[0].kind.to_u64()].name == "thorn" && g.shots[0].power == 18.0
+    assert g.exec("shoot thorn 0 50 0 0 -1 0").starts_with("ok")
+    assert g.r.recipes.len() > 0
+}
+
+test "random fighting never makes an item" (seed: u64) {
+    let q = Rng { s: seed.to_u32() + 31 }
+    let g = arena()
+    g.time = 0.7
+    let _ = g.exec("fill -9 41 -9 9 45 -9 bonebrick")
+    let things = [RIB_SPEAR, HEMITE_SPEAR, RIBBOW, RIB_DART, BONE_BLADE, BONE_ARMOR, SINEW_HOOK]
+    let have: Vec<u32> = []
+    for i in 0..7u64 { let _ = g.give(things[i], if things[i] == RIB_DART { 30 } else { 1 }); have.push(if things[i] == RIB_DART { 30 } else { 1 }) }
+    for _i in 0..70u32 {
+        g.p.yaw = (q.next() % 628).to_f32() / 100.0
+        g.p.pitch = (q.next() % 200).to_f32() / 100.0 - 1.0
+        if q.next() % 3 == 0 { g.p.held = (q.next() % 7).to_u64() }
+        if q.next() % 5 == 0 { let _ = g.exec("spawn clot ~2 41 ~2") }
+        if q.next() % 6 == 0 { g.bag_click((q.next() % 8).to_u64(), false); g.worn_click((q.next() % 4).to_u64(), q.next() % 2 == 0) }
+        let k = q.next() % 256
+        run(mut g, Input { fwd: if k & 1 == 1 { 1.0 } else { 0.0 }, side: if k & 2 == 2 { 1.0 } else { -1.0 }, jump: k & 4 == 4, mine: k & 8 == 8, hit: k & 16 == 16, place: k & 32 == 32, hold: k & 64 == 64, dodge: k & 128 == 128 }, 0.3)
+        run(mut g, Input {}, 0.05)
+        for i in 0..7u64 { let n = darts(g, things[i]); for w in g.p.worn { if w.item == things[i] { n += w.n } }; assert n <= have[i]; have[i] = n }
+    }
+}
+
+test "a plugin can define a whole way of fighting" {
+    let g = arena()
+    for l in ["defshot thorn speed=45 power=9 pierce=1 trail=88ff66 effect=bleeding:4 item=thorn", "defitem thorn color=88ff66 shoots=thorn", "defitem thorn_bow kind=bow power=2 pace=0.5 life=300 shoots=thorn", "defitem bark_helm kind=armor slot=head power=3 warm=6 life=200 set=bark", "defset bark effect=regrowth:1:0.5 guard=4", "defmob spitter build=biped hostile=yes shoots=thorn wind=0.6 effect=chilled:3"] { let a = g.exec(l); assert a.starts_with("ok") }
+    assert g.exec("defmob bad effect=nonsense:3").starts_with("error")
+    let k = g.kinds[(g.find_kind("spitter") ?? 0).to_u64()].clone()
+    assert k.shoots == "thorn" && k.wind == 0.6 && k.boon.kind == CHILLED
+    hold(mut g, g.r.find_item("thorn_bow") ?? 0)
+    g.p.bag[1] = Stack { item: g.r.find_item("thorn") ?? 0, n: 5 }
+    run(mut g, Input { hold: true }, 0.7)
+    run(mut g, Input {}, 0.05)
+    assert g.shots.len() == 1 && g.p.bag[1].n == 4 && g.p.bag[0].wear == 1
+    assert g.r.shots[g.shots[0].kind.to_u64()].name == "thorn" && g.shots[0].power == 18.0
+}
+
+test "a hunter stays in front of a raised guard" {
+    for seed in 1..=6u32 {
+        let g = arena()
+        g.rng = Rng { s: seed * 31 }
+        g.time = 0.75
+        hold(mut g, BONE_BLADE)
+        let _ = g.spawn(g.find_kind("clot") ?? 0, v3(0.5, 41.0, -3.5), 1.0)
+        for _i in 0..420u32 {
+            g.p.stamina = 100.0
+            g.p.body.v = V3 {}
+            g.p.body.p = v3(0.5, 41.0, 0.5)
+            g.tick(Input { hold: true }, STEP)
+            for m in g.mobs { assert m.body.p.z < 0.6 }
+        }
+        assert g.p.health > 80.0
+    }
+}

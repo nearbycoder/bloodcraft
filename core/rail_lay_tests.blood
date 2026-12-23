@@ -1,0 +1,220 @@
+namespace core
+
+fn laid(mut g: Game, line: str) { let said = g.exec(line); if !said.starts_with("ok") { assert "$line: $said" == "" }; g.events = [] }
+
+/// Sends a cart along from (x, y, z) going `yaw` and says where it was after `secs`, checking no jolt.
+fn sent(mut g: Game, x: i32, y: i32, z: i32, yaw: f32, v: f32, secs: f32) -> V3 {
+    assert g.park(2, v3(x.to_f32() + 0.5, y.to_f32() + 0.1, z.to_f32() + 0.5), yaw) != 0
+    let k = g.fleet.trains.len() - 1
+    g.fleet.trains[k].v = v
+    let was = g.fleet.list[g.fleet.list.len() - 1].m.body.p
+    let most: f32 = 0.0
+    for i in 0..(secs * 60.0).to_i32() {
+        g.tick(Input {}, STEP)
+        let p = g.fleet.list[g.fleet.list.len() - 1].m.body.p
+        let d = p.sub(was).len()
+        if d > most { most = d }
+        was = p
+    }
+    assert most < 0.5
+    was
+}
+
+test "a line is laid over the ground with ramps, round a corner, and carts run it end to end" {
+    let g = arena()
+    say_all(mut g, ["fill 2 41 -8 8 42 -14 bonestone"])
+    laid(mut g, "rail 5 41 4 to 15 41 -24")
+    // Up onto the step and down again.
+    assert is_rail(g.w.get(5, 43, -10))
+    assert is_rail(g.w.get(5, 42, -7))
+    assert is_rail(g.w.get(15, 41, -24))
+    let q = sent(mut g, 5, 41, 4, 0.0, 9.0, 9.0)
+    assert q.x > 9.0 || q.z < -10.0
+    assert g.exec("rail undo").starts_with("ok")
+    assert g.w.get(5, 41, 4) == AIR
+    assert g.w.get(5, 42, -10) != AIR
+}
+
+test "bridges hold an even slope on legs, tunnels go through, and laying says what it needs first" {
+    let g = arena()
+    laid(mut g, "rail 0 41 0 to 0 51 -30 bridge")
+    let low: i32 = 41
+    for z in 0..31i32 { let y = low; while y < 53 && !is_rail(g.w.get(0, y, -z)) { y += 1 }; assert y - low <= 1; low = y }
+    assert low == 51
+    assert g.w.get(0, 50, -30) != AIR
+    say_all(mut g, ["fill 10 41 -5 16 50 -15 bonestone"])
+    // A thin floor beyond a deep gap is found again.
+    say_all(mut g, ["fill 20 50 0 24 50 -8 bonestone", "fill 20 50 -14 24 50 -24 bonestone"])
+    let over = plan_line(g.w, g.r, (22, 51, 0), (22, 51, -24), 0)
+    assert over.fault == ""
+    for q in over.rails { assert q.y >= 47 }
+    // Unasked it goes over the hill.
+    let p = plan_line(g.w, g.r, (13, 41, 20), (13, 41, -30), 0)
+    assert p.fault == ""
+    assert p.rails.len() == 51
+    assert p.dig.len() == 0
+    laid(mut g, "rail 13 41 0 to 13 41 -20 tunnel")
+    assert is_rail(g.w.get(13, 41, -10))
+    assert g.w.get(13, 43, -10) == AIR
+    assert g.w.get(13, 44, -10) != AIR
+}
+
+test "a line climbs walls on gripping rails and a cart goes all the way" {
+    let g = arena()
+    say_all(mut g, ["fill -4 41 -8 4 48 -20 bonestone"])
+    laid(mut g, "rail 0 41 2 to 0 49 -16 climb powered")
+    assert g.w.get(0, 45, -7) == GRIPRAIL
+    let q = sent(mut g, 0, 41, 2, 0.0, 9.0, 8.0)
+    assert q.y > 41.5
+}
+
+test "a line crosses an old one, forks off it, and keeps to itself beside it" {
+    let g = arena()
+    laid(mut g, "rail 0 41 10 to 0 41 -20")
+    laid(mut g, "rail -8 41 0 to 8 41 0")
+    assert g.w.get(0, 41, 0) == CROSSRAIL
+    laid(mut g, "rail 0 41 -10 to 9 41 -10")
+    assert g.w.get(0, 41, -10) == FORKRAIL
+    laid(mut g, "rail 1 41 -12 to 1 41 -19")
+    let q = sent(mut g, 0, 41, 9, 0.0, 9.0, 4.0)
+    assert (q.x - 0.5).abs() < 0.1 || q.x > 1.4
+    assert g.w.get(1, 41, -15) == SPINERAIL
+}
+
+test "laying by hand takes from the bag, says what is missing, and undo gives it back" {
+    let g = arena()
+    g.p.body.p = v3(0.5, 41.0, 3.5)
+    g.p.bag[0] = Stack { item: SPINERAIL, n: 9 }
+    g.p.held = 0
+    g.lay_by_hand((0, 41, 0), (0, 41, -14), 0)
+    assert g.w.get(0, 41, 0) == AIR
+    assert g.count(SPINERAIL) == 9
+    g.p.swing = 0.0
+    g.p.bag[1] = Stack { item: SPINERAIL, n: 20 }
+    g.lay_by_hand((0, 41, 0), (0, 41, -14), 0)
+    assert is_rail(g.w.get(0, 41, -14))
+    assert g.count(SPINERAIL) == 14
+    assert g.exec("rail undo").starts_with("ok")
+    assert g.count(SPINERAIL) == 29
+    assert g.w.get(0, 41, -14) == AIR
+}
+
+/// The world and the bag together never hold more after laying and taking back than before.
+test "taking a line back makes nothing out of nothing" {
+    let g = arena()
+    g.p.body.p = v3(0.5, 41.0, 3.5)
+    let ore = g.r.blocks[HEMITE_ORE.to_u64()].name
+    say_all(mut g, ["fill 0 41 -4 0 41 -6 $ore"])
+    let b = g.w.get(0, 41, -5)
+    let drop = if g.r.blocks[b.to_u64()].drop != 0 { g.r.blocks[b.to_u64()].drop } else { b }
+    let best = HEMITE_PICK
+    g.p.bag[0] = Stack { item: SPINERAIL, n: 40 }
+    g.p.bag[3] = Stack { item: best, n: 1 }
+    g.p.held = 0
+    for _k in 0..3u32 {
+        g.p.swing = 0.0
+        g.lay_by_hand((0, 41, 0), (0, 41, -14), LAY_TUNNEL)
+        assert is_rail(g.w.get(0, 41, -5)) && g.count(drop) == 3 && g.count(SPINERAIL) == 25
+        assert g.exec("rail undo").starts_with("ok")
+        assert g.w.get(0, 41, -5) == b && g.count(drop) == 0 && g.count(SPINERAIL) == 40
+    }
+    // Rails picked up since, and stone that was used up, don't come back.
+    g.p.swing = 0.0
+    g.lay_by_hand((0, 41, 0), (0, 41, -14), LAY_TUNNEL)
+    for z in 0..3i32 { let _ = g.w.set(0, 41, -z, AIR) }
+    g.take(drop, 2)
+    assert g.exec("rail undo") == "ok 13 blocks"
+    assert g.count(SPINERAIL) == 37 && g.count(drop) == 0
+    let left: u32 = 0
+    for z in 4..7i32 { if g.w.get(0, 41, -z) == b { left += 1 } }
+    assert left == 1
+}
+
+test "a line is laid over an old one for the price of what is new, and only a few times a second" {
+    let g = arena()
+    g.p.body.p = v3(0.5, 41.0, 3.5)
+    g.p.bag[0] = Stack { item: SPINERAIL, n: 40 }
+    g.p.held = 0
+    g.lay_by_hand((0, 41, 0), (0, 41, -9), 0)
+    assert g.count(SPINERAIL) == 30
+    g.lay_by_hand((0, 41, 0), (0, 41, -14), 0)
+    assert g.count(SPINERAIL) == 30
+    g.p.swing = 0.0
+    g.lay_by_hand((0, 41, 0), (0, 41, -14), 0)
+    assert g.count(SPINERAIL) == 25
+    g.unlay_by_hand()
+    assert g.count(SPINERAIL) == 25
+    g.p.swing = 0.0
+    g.unlay_by_hand()
+    assert g.count(SPINERAIL) == 30 && g.w.get(0, 41, -9) == SPINERAIL && g.w.get(0, 41, -10) == AIR
+}
+
+test "taking a line back leaves alone what lies on land that is somebody's now" {
+    let g = arena()
+    g.p.body.p = v3(0.5, 41.0, 3.5)
+    g.p.bag[0] = Stack { item: SPINERAIL, n: 40 }
+    g.p.held = 0
+    g.lay_by_hand((0, 41, 0), (0, 41, -14), 0)
+    g.w.fence.all = true
+    assert g.exec("rail undo").starts_with("error")
+    g.w.fence.all = false
+    assert g.w.get(0, 41, -9) == SPINERAIL && g.count(SPINERAIL) == 25
+}
+
+test "a line runs over slabs and stairs, and through a fence but not a door" {
+    let g = arena()
+    say_all(mut g, ["fill 0 41 -3 0 41 -6 ribplank_slab"])
+    laid(mut g, "rail 0 41 0 to 0 41 -10")
+    assert is_rail(g.w.get(0, 42, -4)) && g.w.get(0, 41, -4) != AIR && !is_rail(g.w.get(0, 41, -4))
+    run(mut g, Input {}, 0.1)
+    assert sunk(g.w, Rung { x: 0, y: 42, z: -4 }) == 0.5
+    say_all(mut g, ["fill 4 41 -3 4 44 -3 ribplank_fence", "fill 7 41 -3 7 44 -3 ribplank_door"])
+    assert g.exec("rail 4 41 0 to 4 41 -10 bridge").starts_with("error") || is_rail(g.w.get(4, 45, -3))
+    laid(mut g, "rail 4 41 0 to 4 41 -10 tunnel")
+    assert is_rail(g.w.get(4, 41, -3))
+    assert g.exec("rail 7 41 0 to 7 41 -10 tunnel").contains("in the way")
+}
+
+test "a powered line has pulse rails that work with nothing else" {
+    let g = arena()
+    laid(mut g, "rail 0 41 0 to 0 41 -30 powered")
+    run(mut g, Input {}, 0.3)
+    let k: u32 = 0
+    for z in 0..31i32 { if g.w.get(0, 41, -z) == PULSERAIL { k += 1; assert g.w.get(0, 40, -z) == THRUMSTONE; assert g.w.cell(0, 41, -z) & LIVE != 0 } }
+    assert k == 3
+}
+
+test "rails dragged out by a player show what they take, are laid when let go, and come back" {
+    let (s, cs, ids) = party(1)
+    let p = s.g.seats[0].p.body.p
+    let x = p.x.floor().to_i32()
+    let y = p.y.floor().to_i32() + 20
+    let z = p.z.floor().to_i32()
+    say_all(mut s.g, ["fill ${x - 3} ${y - 1} ${z - 20} ${x + 3} ${y - 1} ${z + 3} bonestone", "fill ${x - 3} $y ${z - 20} ${x + 3} ${y + 4} ${z + 3} air"])
+    s.g.seats[0].p.body.p = v3(x.to_f32() + 0.5, y.to_f32(), z.to_f32() + 1.5)
+    s.g.seats[0].p.mode = .Survival
+    s.g.seats[0].p.bag[0] = Stack { item: SPINERAIL, n: 30 }
+    s.g.seats[0].p.held = 0
+    turns(mut s, mut cs, ids, 30, Input {})
+    cs[0].g.p.held = 0
+    cs[0].g.p.yaw = 0.0
+    cs[0].g.p.pitch = -0.7
+    assert !cs[0].drag(true, true, 0, false)
+    cs[0].g.p.pitch = -0.14
+    assert !cs[0].drag(false, true, 0, false)
+    assert cs[0].g.fleet.track.far && cs[0].g.fleet.track.good
+    let n = cs[0].g.fleet.track.plan.rails.len()
+    assert n > 6 && n <= 20
+    assert !cs[0].drag(false, false, 0, false)
+    turns(mut s, mut cs, ids, 20, Input {})
+    assert s.g.seats[0].p.bag[0].n == 30 - n.to_u32()
+    cs[0].lay((0, 0, 0), (0, 0, 0), 255)
+    turns(mut s, mut cs, ids, 20, Input {})
+    let back: u32 = 0
+    for q in s.g.seats[0].p.bag { if q.item == SPINERAIL { back += q.n } }
+    assert back == 30
+    // Off with it: nothing is laid.
+    let _ = cs[0].drag(true, true, 0, false)
+    let _ = cs[0].drag(false, true, 0, true)
+    assert !cs[0].drag(false, false, 0, false)
+}

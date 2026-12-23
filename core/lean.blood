@@ -1,0 +1,65 @@
+/// Frames sent over and over with little changed in them go as what changed: a bit for each four
+/// bytes, then those that differ. Nobody who writes or reads such a frame has to know. One exactly
+/// like the last isn't sent at all.
+namespace core
+
+/// The kinds treated so. Each must mean the same thing when read twice.
+fn is_lean(kind: u8) -> bool { kind == ME || kind == FLEET || kind == SADDLE }
+
+/// Rewrites the frames in `b` from `at` on for one client.
+fn Server.lean(mut s: Server, mut b: Vec<u8>, i: u64, at: u64) {
+    let raw = [b[k] for k in at..b.len()]
+    b.truncate(at)
+    let p: u64 = 0
+    while p < raw.len() {
+        let .Got(from, to) = next_frame(raw, p, 16000000) else { break }
+        let kind = raw[from]
+        if !is_lean(kind) { b.push_bytes(raw.view_of()[p..to]); p = to; continue }
+        let now = [raw[k] for k in from + 1..to]
+        let small: Vec<u8> = []
+        let whole = true
+        if s.peers[i].last.index_of_opt(kind) is .Some(q) {
+            if s.peers[i].last.values_view()[q] == now { p = to; continue }
+            whole = !put_changed(mut small, s.peers[i].last.values_view()[q], now)
+        }
+        if whole { b.push_bytes(raw.view_of()[p..to]) } else { let w = begin(mut b, LEAN); b.push(kind); b.append_copy(small); end(mut b, w) }
+        s.peers[i].last.insert(kind, move now)
+        p = to
+    }
+}
+
+/// False when the whole thing would be as short.
+fn put_changed(mut b: Vec<u8>, was: Vec<u8>, now: Vec<u8>) -> bool {
+    if was.len() != now.len() { return false }
+    let n = (now.len() + 3) / 4
+    let bits: Vec<u8> = Vec.filled<u8>((n + 7) / 8, 0)
+    let body: Vec<u8> = []
+    for w in 0..n {
+        let from = w * 4
+        let to = if from + 4 < now.len() { from + 4 } else { now.len() }
+        let same = true
+        for k in from..to { if was[k] != now[k] { same = false; break } }
+        if same { continue }
+        bits[w / 8] = bits[w / 8] | (1u8 << (w % 8).to_u8())
+        for k in from..to { body.push(now[k]) }
+    }
+    if bits.len() + body.len() + 1 >= now.len() { return false }
+    b.append_copy(bits)
+    b.append_copy(body)
+    true
+}
+
+/// The whole frame again: its kind and body.
+fn Client.fatten(mut c: Client, mut r: std.bytes.Reader) -> Option<(u8, Vec<u8>)> {
+    let kind = r.u8()?
+    let at = c.last.index_of_opt(kind)?
+    let v = c.last.values_view()[at].clone()
+    let n = (v.len() + 3) / 4
+    let bits = bytes_of(r.take((n + 7) / 8)?)
+    for w in 0..n {
+        if bits[w / 8] & (1u8 << (w % 8).to_u8()) == 0 { continue }
+        for k in w * 4..w * 4 + 4 { if k < v.len() { v[k] = r.u8()? } }
+    }
+    if !r.is_empty() { return .None }
+    .Some((kind, move v))
+}

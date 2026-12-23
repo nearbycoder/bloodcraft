@@ -1,0 +1,456 @@
+/// Things people ride. A craft is a kind of vehicle, all data; a vehicle is one of them in the world.
+///
+/// `Motion` is everything a step of driving reads and writes. `steer` is a pure function of it, the
+/// world and the driver's controls, so the driver's client runs the same steps ahead of the server's
+/// answer and the two agree. Everyone else sees vehicles where the server last put them, carried on
+/// by their own speed in between.
+namespace core
+
+@derive(Copy, Eq) pub enum Drive { Skiff, Cart, Walker, Ship }
+const DRIVES: [str; 4] = ["skiff", "cart", "walker", "ship"]
+
+pub struct Craft {
+    pub name: str
+    pub drive: Drive = .Skiff
+    pub seats: u32 = 1
+    pub speed: f32 = 8.0
+    /// How quickly it reaches that speed, per second.
+    pub pull: f32 = 1.0
+    pub turn: f32 = 1.6
+    pub size: f32 = 1.0
+    /// Slots for cargo.
+    pub hold: u32 = 0
+    /// How hard an engine pulls. Zero for anything that isn't one.
+    pub haul: f32 = 0.0
+    /// How much liquid it holds, in the measure machines use.
+    pub tank: u32 = 0
+    pub wagon: Wagon = .Tub
+    pub color: u32 = 0xb08f6c
+    pub accent: u32 = 0xffb04a
+    /// The item that sets one down, and that it breaks into.
+    pub item: u32 = 0
+}
+
+/// What is built on a cart's wheels.
+@derive(Copy, Eq) pub enum Wagon { Tub, Engine, Coach, Vat, Flat }
+const WAGONS: [str; 5] = ["tub", "engine", "coach", "vat", "flat"]
+
+@derive(Copy) pub struct Motion {
+    pub body: Body = Body {}
+    pub yaw: f32 = 0.0
+    pub spin: f32 = 0.0
+    /// Nose up or down: a cart on a slope, a skiff on a swell.
+    pub tilt: f32 = 0.0
+}
+
+pub struct Vehicle {
+    pub id: u32
+    pub craft: u32
+    pub m: Motion = Motion {}
+    pub hp: f32 = 20.0
+    pub hold: Vec<Stack> = []
+    /// A ship's blocks, in a world of their own with its keel at (8, 64, 8). Empty for the rest.
+    pub hull: Vec<World> = []
+    /// Raised when the hull changes, so clients know to ask for nothing and be told.
+    pub cut: u32 = 0
+    /// Cubes in the hull, and how many of them lift.
+    pub mass: f32 = 1.0
+    pub lift: f32 = 0.0
+    /// Seconds a cargo cart still waits at a loading rail.
+    pub dock: f32 = 0.0
+    /// The loading or dropping rail that is done with it.
+    served: u64 = 0
+    /// The train it is in, or 0 off the rails; and then which way it faces and which way is up for it.
+    pub train: u32 = 0
+    pub fore: V3 = V3 {}
+    pub over: V3 = V3 {}
+    /// Liquid aboard, and how long the fire still burns.
+    pub tank: Sip = Sip {}
+    pub fire: f32 = 0.0
+    // A client's: what is left of the last correction to where it is drawn.
+    slip: V3 = V3 {}
+    /// The color of what is in its tank.
+    pub tint: u32 = 0
+    pub calm: u32 = 0
+    /// The rail it was last heard on.
+    pub tie: u64 = 0
+    // What a client draws.
+    pub show: V3 = V3 {}
+    pub show_yaw: f32 = 0.0
+    pub goal: V3 = V3 {}
+    pub goal_yaw: f32 = 0.0
+    pub age: f32 = 0.0
+    pub gait: f32 = 0.0
+    pub fill: f32 = 0.0
+    pub feet: Vec<Foot> = []
+}
+
+/// One leg of a walking machine: where it stands and, while it moves, where from and how far.
+@derive(Copy) pub struct Foot { pub at: V3 = V3 {}, pub from: V3 = V3 {}, pub to: V3 = V3 {}, pub t: f32 = 1.0 }
+
+/// Where a player is aboard something: a seat, or -1 for standing on a ship's deck. `rel` is their
+/// place on that deck, which is what stays put when the ship moves.
+@derive(Copy) pub struct Perch { pub on: u32 = 0, pub seat: i32 = -1, pub rel: V3 = V3 {} }
+
+pub struct Fleet { pub crafts: Vec<Craft> = [], pub list: Vec<Vehicle> = [], pub trains: Vec<Train> = [], pub next: u32 = 1, next_train: u32 = 1, loaded: Vec<u32> = [], minds: Map<u64, RailMind> = Map.new(), fed: Map<u64, u8> = Map.new(), speaking: Vec<u64> = [], pub stops: Vec<Stop> = [], stops_rev: u32 = 0, posts: Vec<Arm> = [], relaid: bool = false, laid: Vec<Laid> = [], pub track: Drag = Drag {}, stones: Map<u64, u8> = Map.new(), zones: Map<u64, u32> = Map.new(), gates: Map<u64, u32> = Map.new(), knots: Map<u32, u8> = Map.new(), taken: Map<u32, u32> = Map.new(), t: u32 = 0 }
+
+pub const FLEET_MOST: u64 = 200
+
+pub fn standard_crafts() -> Vec<Craft> {
+    [
+        Craft { name: "rindskiff", drive: .Skiff, seats: 2, speed: 9.5, pull: 1.1, turn: 1.9, color: 0x8a9a3c, accent: 0xf3d9a0, item: RINDSKIFF },
+        Craft { name: "trundle", drive: .Cart, seats: 1, speed: 8.0, pull: 1.0, color: 0xcfc3b4, accent: 0xd1122f, item: TRUNDLE },
+        Craft { name: "hodcart", drive: .Cart, seats: 0, speed: 8.0, pull: 1.0, hold: 18, color: 0x7a5a50, accent: 0xffc83d, item: HODCART },
+        Craft { name: "palanquin", drive: .Walker, seats: 2, speed: 6.6, pull: 4.0, turn: 2.2, color: 0xe8d9c4, accent: 0x46d6c8, item: PALANQUIN },
+        Craft { name: "skyraft", drive: .Ship, seats: 1, speed: 8.5, pull: 0.8, item: SKYRAFT },
+        Craft { name: "heartwagon", drive: .Cart, seats: 1, speed: 11.0, pull: 1.0, hold: 3, haul: 24.0, wagon: .Engine, color: 0xb03048, accent: 0xffc06a, item: HEARTWAGON },
+        Craft { name: "pewcart", drive: .Cart, seats: 4, speed: 5.0, pull: 0.6, wagon: .Coach, color: 0x3f6a78, accent: 0xf3d9a0, item: PEWCART },
+        Craft { name: "vatcart", drive: .Cart, seats: 0, tank: 16000, wagon: .Vat, color: 0xb8c4b0, accent: 0x46d6c8, item: VATCART },
+        Craft { name: "slatcart", drive: .Cart, seats: 0, hold: 9, wagon: .Flat, color: 0x9a7a58, accent: 0xcfc3b4, item: SLATCART },
+    ]
+}
+
+pub fn Fleet.find(f: Fleet, id: u32) -> Option<u64> { if id == 0 { .None } else { f.list.find_index { v => v.id == id } } }
+pub fn Fleet.craft_of(f: Fleet, i: u64) -> view Craft { f.crafts[f.list[i].craft.to_u64()] }
+
+pub fn ahead(yaw: f32) -> V3 { v3(yaw.sin(), 0.0, -(yaw.cos())) }
+pub fn right_of(yaw: f32) -> V3 { v3(yaw.cos(), 0.0, yaw.sin()) }
+
+pub fn Craft.half_length(c: Craft) -> f32 { match c.wagon { .Tub => 0.55, .Flat => 0.62, _ => 0.72 } }
+
+/// Where a rider's feet go, across, up and forward from the middle of the vehicle.
+pub fn seat_at(d: Drive, size: f32, seat: i32) -> V3 {
+    let back = if seat > 0 { seat.to_f32() } else { 0.0 }
+    match d {
+        .Skiff => v3(0.0, 0.08, (-0.45 + back * 0.95) * size)
+        .Cart => v3(0.0, 0.30, -0.05 - back * 0.7)
+        .Walker => v3(0.0, 0.62 * size, (0.30 - back * 0.85) * size)
+        .Ship => v3(0.0, 1.0, 1.0)
+    }
+}
+
+/// The same, for this kind: a coach has pews two abreast, an engine a perch at the back.
+pub fn Craft.seat(c: Craft, seat: i32) -> V3 {
+    if c.wagon is .Coach { return v3((seat % 2).to_f32() * 0.46 - 0.23, 0.34, 0.22 - (seat / 2).to_f32() * 0.62) }
+    if c.wagon is .Engine { return v3(0.0, 0.42, -0.42) }
+    if c.wagon is .Flat { return v3(0.0, 0.26, 0.0) }
+    seat_at(c.drive, c.size, seat)
+}
+
+/// From a rider's feet to their eyes.
+pub const EYES_UP: f32 = 1.58
+
+/// Where someone in a seat of this vehicle is, on whatever slope or wall it lies. Their head is where
+/// it belongs, out from the wall, though the feet that go with it hang straight down as feet do.
+pub fn Game.seat_place(g: Game, i: u64, at: V3, yaw: f32, seat: i32) -> V3 {
+    if g.fleet.list[i].train == 0 { return g.fleet.craft_of(i).place(at, yaw, seat) }
+    let s = g.fleet.craft_of(i).seat(seat)
+    let f = g.fleet.list[i].fore
+    let u = g.fleet.list[i].over
+    at.add(cross(f, u).mul(s.x)).add(f.mul(s.z)).add(u.mul(s.y + EYES_UP)).sub(v3(0.0, EYES_UP, 0.0))
+}
+
+pub fn Craft.place(c: Craft, at: V3, yaw: f32, seat: i32) -> V3 {
+    let s = c.seat(seat)
+    at.add(right_of(yaw).mul(s.x)).add(ahead(yaw).mul(s.z)).add(v3(0.0, s.y, 0.0))
+}
+
+fn Craft.body(c: Craft, p: V3) -> Body {
+    match c.drive {
+        .Skiff => Body { p, half: 0.7 * c.size, tall: 0.6 }
+        .Cart => Body { p, half: 0.42, tall: 0.8 }
+        .Walker => Body { p, half: 0.75 * c.size, tall: 1.5 * c.size }
+        .Ship => Body { p, half: 1.0, tall: 1.0 }
+    }
+}
+
+/// Who sits where. Seats are kept by the riders, so someone who leaves the game leaves theirs too.
+pub fn Game.rider(g: Game, id: u32, seat: i32) -> bool {
+    let here = g.p.perch
+    if here.on == id && here.seat == seat { return true }
+    for i in 0..g.seats.len() { let q = g.seats[i].p.perch; if g.turn != i.to_i32() && q.on == id && q.seat == seat { return true } }
+    false
+}
+
+/// Puts a vehicle in the world.
+pub fn Game.park(mut g: Game, craft: u32, at: V3, yaw: f32) -> u32 {
+    if craft.to_u64() >= g.fleet.crafts.len() || g.fleet.list.len() >= FLEET_MOST { return 0 }
+    let id = g.fleet.next
+    g.fleet.next += 1
+    let c = craft.to_u64()
+    let v = Vehicle { id, craft, m: Motion { body: g.fleet.crafts[c].body(at), yaw }, hold: Vec.filled<Stack>(g.fleet.crafts[c].hold.to_u64(), Stack {}), show: at, show_yaw: yaw }
+    match g.fleet.crafts[c].drive {
+        .Ship => { v.m.yaw = 0.0; v.show_yaw = 0.0; v.hull = [new_hull(g.r)]; weigh(mut v, g.r) }
+        _ => {}
+    }
+    let cart = g.fleet.crafts[c].drive is .Cart
+    g.fleet.list.push(move v)
+    if cart { let _ = g.board_rail(g.fleet.list.len() - 1) }
+    id
+}
+
+/// Sits the acting player down, if the seat is free.
+pub fn Game.mount(mut g: Game, id: u32, seat: i32) -> bool {
+    let .Some(i) = g.fleet.find(id) else { return false }
+    if seat < 0 || seat >= g.fleet.craft_of(i).seats.to_i32() || g.rider(id, seat) { return false }
+    g.climb_off()
+    g.p.perch = Perch { on: id, seat }
+    g.p.flying = false
+    g.p.foot = Stride { jump_was: true, sink_was: true }
+    g.p.body.tall = TALL
+    g.p.body.v = V3 {}
+    g.p.body.p = g.seat_place(i, g.fleet.list[i].m.body.p, g.fleet.list[i].m.yaw, seat)
+    g.sound_at("equip", g.p.body.p, 0.9, 0.8)
+    true
+}
+
+/// Steps off beside the vehicle, wherever there is room.
+pub fn Game.dismount(mut g: Game) {
+    let was = g.p.perch
+    if was.on == 0 || was.seat < 0 { return }
+    let v = V3 {}
+    if g.fleet.find(was.on) is .Some(i) {
+        let m = g.fleet.list[i].m
+        v = m.body.v
+        let half = m.body.half + 0.45
+        let r = right_of(m.yaw)
+        let f = ahead(m.yaw)
+        let base = m.body.p
+        let deck = g.fleet.list[i].hull.len() > 0
+        for up in [0.05f32, 1.05, -1.0, -2.2, 2.0] {
+            let done = false
+            for d in [r.mul(-half), r.mul(half), f.mul(-half - 0.4), f.mul(half + 0.4), V3 {}] {
+                if done || deck { continue }
+                let q = base.add(d).add(v3(0.0, up, 0.0))
+                // Not inside anything, and not over a drop when there is ground on another side.
+                if collides(g.w, g.r, q, 0.3, TALL) || (up < 1.5 && !collides(g.w, g.r, q.sub(v3(0.0, 1.2, 0.0)), 0.3, 1.0) && !g.liquid_at(q)) { continue }
+                g.p.body.p = q
+                done = true
+            }
+            if done { break }
+        }
+    }
+    g.p.perch = Perch {}
+    g.p.body.v = v
+    g.p.foot = Stride { jump_was: true, sink_was: true }
+}
+
+fn Game.liquid_at(g: Game, p: V3) -> bool { g.r.blocks[g.w.get(p.x.floor().to_i32(), (p.y - 0.3).floor().to_i32(), p.z.floor().to_i32()).to_u64()].shape is .Liquid }
+
+/// Moves the acting player's vehicle, or carries them if someone else drives. False if they are on foot.
+fn Game.ride(mut g: Game, input: Input, dt: f32) -> bool {
+    let here = g.p.perch
+    if here.on == 0 || here.seat < 0 { return false }
+    let at = g.fleet.find(here.on)
+    // The vehicle is gone, or a command or a death took its rider elsewhere.
+    let lost = if at is .Some(i) { !g.replica && g.seat_place(i, g.fleet.list[i].m.body.p, g.fleet.list[i].m.yaw, here.seat).sub(g.p.body.p).len() > 6.0 } else { !g.replica }
+    if lost { g.p.perch = Perch {}; return false }
+    let .Some(i) = at else { return true }
+    g.p.flying = false
+    if here.seat == 0 { if g.fleet.train(g.fleet.list[i].train) is .Some(k) {
+        if g.fleet.trains[k].hand == here.on { g.cord(k, input.jump); g.roll_train(k, reins_of(input, g.p.yaw), dt) }
+    } else {
+        let m = g.fleet.list[i].m
+        g.steer(i, mut m, input, dt)
+        g.fleet.list[i].m = m
+        g.fleet.list[i].calm = 0
+    } }
+    let p = g.seat_place(i, g.fleet.list[i].m.body.p, g.fleet.list[i].m.yaw, here.seat)
+    g.p.body.p = p
+    g.p.body.v = g.fleet.list[i].m.body.v
+    g.p.body.grounded = false
+    g.p.body.wet = false
+    g.p.body.tall = TALL
+    g.p.foot = Stride { jump_was: input.jump, sink_was: input.sink }
+    g.p.stamina = clampf(g.p.stamina + dt * 16.0, 0.0, 100.0)
+    true
+}
+
+/// One step of driving. Reads the world, writes only `m`.
+fn Game.steer(g: Game, i: u64, mut m: Motion, input: Input, dt: f32) {
+    if !g.w.has(m.body.p.x.floor().to_i32() >> 4, m.body.p.z.floor().to_i32() >> 4) { m.body.v = V3 {}; return }
+    let manned = input.fwd != 0.0 || input.side != 0.0
+    match g.fleet.craft_of(i).drive {
+        .Skiff => sail_skiff(g.w, g.r, g.fleet.craft_of(i), mut m, input, dt)
+        .Walker => walk_machine(g.w, g.r, g.fleet.craft_of(i), mut m, input, g.p.yaw, manned, dt)
+        .Cart => tumble_cart(g.w, g.r, mut m, dt)
+        .Ship => fly_ship(g.w, g.r, g.fleet.craft_of(i), g.fleet.list[i].hull[0], g.fleet.list[i].mass, g.fleet.list[i].lift, mut m, input, g.p.yaw, dt)
+    }
+}
+
+/// The top of the liquid near `p`, or `.None` over dry ground.
+fn surface(w: World, r: Registry, p: V3) -> Option<f32> {
+    let x = p.x.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    let from = (p.y - 0.6).floor().to_i32()
+    let top: Option<f32> = .None
+    for y in from..=from + 3 {
+        if r.blocks[w.get(x, y, z).to_u64()].shape is .Liquid { top = .Some(y.to_f32() + 0.87) } else if top.is_some() || y > from + 1 { break }
+    }
+    top
+}
+
+/// Floats on what is under it, runs along its keel and slides a little sideways.
+fn sail_skiff(w: World, r: Registry, c: Craft, mut m: Motion, input: Input, dt: f32) {
+    let f = ahead(m.yaw)
+    let s = right_of(m.yaw)
+    let n: f32 = 0.0
+    let sum: f32 = 0.0
+    let nose: f32 = 0.0
+    let stern: f32 = 0.0
+    for (a, b) in [(0.0f32, 0.0f32), (0.55, 0.9), (-0.55, 0.9), (0.55, -0.9), (-0.55, -0.9)] {
+        if surface(w, r, m.body.p.add(s.mul(a * c.size)).add(f.mul(b * c.size))) is .Some(y) { n += 1.0; sum += y; if b > 0.0 { nose += y } else if b < 0.0 { stern += y } }
+    }
+    let afloat = n > 1.0
+    let vf = m.body.v.x * f.x + m.body.v.z * f.z
+    let vs = m.body.v.x * s.x + m.body.v.z * s.z
+    let top = c.speed * (if input.sprint && input.fwd > 0.0 { 1.35 } else { 1.0 })
+    let grip = m.body.grounded && !afloat
+    let want = input.fwd * (if grip { 0.9 } else if input.fwd < 0.0 { top * 0.4 } else { top })
+    let k = if grip { 6.0 } else if input.fwd != 0.0 { c.pull } else if input.sink { 2.4 } else { 0.45 }
+    if afloat || grip { vf += (want - vf) * clampf(k * dt, 0.0, 1.0) }
+    vs *= 1.0 - clampf((if grip { 8.0 } else if afloat { 2.6 } else { 0.1 }) * dt, 0.0, 1.0)
+    let bite = if afloat { clampf(vf / 4.0, -1.0, 1.0) } else { 0.0 }
+    let helm = input.side * c.turn * (if bite.abs() < 0.3 && afloat { 0.3 } else { bite })
+    m.spin += (helm - m.spin) * clampf(dt * 4.0, 0.0, 1.0)
+    m.yaw += m.spin * dt
+    let f2 = ahead(m.yaw)
+    let s2 = right_of(m.yaw)
+    m.body.v.x = f2.x * vf + s2.x * vs
+    m.body.v.z = f2.z * vf + s2.z * vs
+    let gravity: f32 = 22.0
+    if afloat {
+        // A spring toward the waterline. It never pulls down harder than falling would.
+        let lift = (sum / n - 0.22 - m.body.p.y) * 46.0 - m.body.v.y * 7.0
+        m.body.v.y += clampf(lift, -14.0, 34.0) * dt
+        gravity = 0.0
+    }
+    let slope = if afloat && nose > 0.0 && stern > 0.0 { clampf((nose - stern) * 0.2, -0.3, 0.3) } else { 0.0 }
+    m.tilt += (slope + vf * 0.012 * (if afloat { 1.0 } else { 0.0 }) - m.tilt) * clampf(dt * 5.0, 0.0, 1.0)
+    push_box(w, r, w, V3 {}, false, mut m.body, dt, Gait { gravity, rise: 0.56 })
+}
+
+/// Height of the hips above the ground, for a machine of size one.
+pub const LEGS: f32 = 2.15
+
+/// The ground a leg could stand on near `p`: the top of the first solid below the body.
+fn foothold(w: World, r: Registry, p: V3, up: f32, down: i32) -> Option<f32> {
+    let x = p.x.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    let from = (p.y + up).floor().to_i32()
+    for k in 0..down {
+        if solid_at(w, r, x, from - k, z) { return if k == 0 { .None } else { .Some((from - k).to_f32() + 1.0) } }
+    }
+    .None
+}
+
+/// Carried by legs that find their own footing: the body rides a spring over the ground they reach.
+fn walk_machine(w: World, r: Registry, c: Craft, mut m: Motion, input: Input, look: f32, manned: bool, dt: f32) {
+    let f = ahead(look)
+    let s = right_of(look)
+    let go = f.mul(input.fwd * (if input.fwd < 0.0 { 0.55 } else { 1.0 })).add(s.mul(input.side * 0.7))
+    let size = go.len()
+    if size > 1.0 { go = go.mul(1.0 / size) }
+    let pace = c.speed * (if input.sprint { 1.35 } else { 1.0 })
+    // Turns to face where its driver looks, but only on the move.
+    if manned {
+        let d = turn_to(m.yaw, look)
+        m.spin += (clampf(d * 4.0, -c.turn, c.turn) - m.spin) * clampf(dt * 8.0, 0.0, 1.0)
+    } else { m.spin *= 1.0 - clampf(dt * 8.0, 0.0, 1.0) }
+    m.yaw += m.spin * dt
+    // Footing under the body and one stride ahead, so it is already rising when it meets a ledge.
+    let high: f32 = -1000.0
+    let sum: f32 = 0.0
+    let n: f32 = 0.0
+    let e = m.body.half
+    let on = m.body.p
+    let lead = v3(m.body.v.x, 0.0, m.body.v.z).mul(0.28)
+    let reach = (LEGS * c.size + 3.0).to_i32()
+    for q in [on, on.add(lead), on.add(v3(e, 0.0, e)), on.add(v3(-e, 0.0, e)), on.add(v3(e, 0.0, -e)), on.add(v3(-e, 0.0, -e))] {
+        if foothold(w, r, q, 0.0, reach) is .Some(y) { n += 1.0; sum += y; if y > high { high = y } }
+    }
+    let legs = LEGS * c.size
+    let stand = n > 0.0 && on.y - high < legs + 0.9
+    let grip = clampf(dt * (if stand { c.pull } else { 0.4 }), 0.0, 1.0)
+    m.body.v.x += (go.x * pace - m.body.v.x) * grip
+    m.body.v.z += (go.z * pace - m.body.v.z) * grip
+    let gravity: f32 = 25.0
+    if stand {
+        let want = high * 0.65 + sum / n * 0.35 + legs - (if input.sink { 1.1 } else { 0.0 })
+        m.body.v.y += clampf((want - on.y) * 70.0 - m.body.v.y * 13.0, -25.0, 60.0) * dt
+        gravity = 0.0
+        if input.jump && m.body.v.y < 2.0 && on.y - want > -0.4 { m.body.v.y = 9.5 }
+    }
+    let was = m.body.grounded
+    push_box(w, r, w, V3 {}, false, mut m.body, dt, Gait { gravity })
+    m.body.grounded = stand || (was && m.body.grounded)
+    m.tilt = 0.0
+}
+
+/// The short way round from one heading to another.
+fn turn_to(from: f32, to: f32) -> f32 {
+    let d = (to - from) % 6.2831853
+    if d > 3.14159265 { d - 6.2831853 } else if d < -3.14159265 { d + 6.2831853 } else { d }
+}
+
+/// Off the rails a cart is a heavy box.
+fn tumble_cart(w: World, r: Registry, mut m: Motion, dt: f32) {
+    let drag = clampf(dt * (if m.body.grounded { 5.0 } else { 0.1 }), 0.0, 1.0)
+    m.body.v.x *= 1.0 - drag
+    m.body.v.z *= 1.0 - drag
+    m.tilt *= 1.0 - clampf(dt * 6.0, 0.0, 1.0)
+    push_box(w, r, w, V3 {}, false, mut m.body, dt, Gait {})
+    if v3(m.body.v.x, 0.0, m.body.v.z).len() > 0.5 { m.yaw += turn_to(m.yaw, m.body.v.x.atan2(-m.body.v.z)) }
+}
+
+/// Everything about vehicles that isn't their driver's doing. The server runs this once a step.
+pub fn Game.tick_fleet(mut g: Game, dt: f32) {
+    g.fleet.t += 1
+    if g.fleet.t % 12 == 0 { g.charge_rails() }
+    if g.fleet.list.len() == 0 { g.tick_trains(dt); return }
+    let held: Vec<u32> = []
+    for i in 0..g.seats.len() { let q = if g.turn == i.to_i32() { g.p.perch } else { g.seats[i].p.perch }; if q.seat == 0 && q.on != 0 { held.push(q.on) } }
+    if g.seats.len() == 0 && g.p.perch.seat == 0 { held.push(g.p.perch.on) }
+    for i in 0..g.fleet.list.len() {
+        let id = g.fleet.list[i].id
+        g.fleet.list[i].hp = clampf(g.fleet.list[i].hp + dt * 4.0, 0.0, 20.0)
+        if g.fleet.list[i].train != 0 || held.contains(id) { continue }
+        // Things at rest are looked at now and then, in case the ground went away.
+        if g.fleet.list[i].calm > 60 && (g.fleet.t + id) % 15 != 0 { continue }
+        let m = g.fleet.list[i].m
+        let from = m
+        g.steer(i, mut m, Input {}, dt)
+        g.fleet.list[i].m = m
+        let still = m.body.p.sub(from.body.p).len() < 0.0008 && m.body.v.len() < 0.06
+        g.fleet.list[i].calm = if still { g.fleet.list[i].calm + 1 } else { 0 }
+        if g.fleet.craft_of(i).drive is .Cart { let _ = g.board_rail(i) }
+    }
+    g.tick_trains(dt)
+    // Whatever the vehicles did, their riders did too.
+    for s in 0..(if g.seats.len() == 0 { 1u64 } else { g.seats.len() }) {
+        let alone = g.seats.len() == 0
+        let q = if alone { g.p.perch } else { g.seats[s].p.perch }
+        let .Some(i) = g.fleet.find(q.on) else { continue }
+        let at = if q.seat < 0 { g.fleet.list[i].m.body.p.add(q.rel) } else { g.seat_place(i, g.fleet.list[i].m.body.p, g.fleet.list[i].m.yaw, q.seat) }
+        if alone { g.p.body.p = at } else { g.seats[s].p.body.p = at }
+    }
+    let k: u64 = 0
+    while k < g.fleet.list.len() { if g.fleet.list[k].m.body.p.y < -30.0 { g.wreck(k, false) } else { k += 1 } }
+}
+
+/// Takes a vehicle out of the world, leaving what it was made of and what it held.
+pub fn Game.wreck(mut g: Game, i: u64, leave: bool) {
+    let at = g.fleet.list[i].m.body.p.add(v3(0.0, 0.6, 0.0))
+    let item = g.fleet.craft_of(i).item
+    let color = g.fleet.craft_of(i).color
+    let hold = g.fleet.list[i].hold.clone()
+    let spare = if leave { hull_blocks(g.fleet.list[i].hull, g.r) } else { [] }
+    g.uncar(i)
+    let gone = g.fleet.list.swap_remove(i) ?? Vehicle { id: 0, craft: 0 }
+    if !leave || gone.id == 0 { return }
+    g.burst(at, color, 24, 2.6, 0.0)
+    g.sound_at("break_wood", at, 1.2, 0.75)
+    if item != 0 { g.toss(at, Stack { item, n: 1 }) }
+    for s in hold { if s.n > 0 { g.toss(at, s) } }
+    for s in spare { g.toss(at, s) }
+}

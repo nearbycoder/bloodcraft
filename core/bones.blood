@@ -1,0 +1,73 @@
+/// Frames for limbs: turning them, and bending an arm or a leg so its end reaches a point.
+/// A frame's axes are x to the right, y up and z the way it faces. See `Pose3` in skin.blood.
+namespace core
+
+@inline fn v_cross(a: V3, b: V3) -> V3 { v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+
+/// Someone standing at `o` and facing `yaw`.
+pub fn upright(o: V3, yaw: f32) -> Pose3 { let (s, c) = (yaw.sin(), yaw.cos()); Pose3 { o, x: v3(c, 0.0, s), y: v3(0.0, 1.0, 0.0), z: v3(s, 0.0, -c) } }
+
+@inline pub fn Pose3.at(f: Pose3, o: V3) -> Pose3 { Pose3 { o, ..f } }
+/// Leans the top of a frame forward.
+pub fn Pose3.tip(f: Pose3, a: f32) -> Pose3 { let (s, c) = (a.sin(), a.cos()); Pose3 { o: f.o, x: f.x, y: f.y.mul(c).add(f.z.mul(s)), z: f.z.mul(c).sub(f.y.mul(s)) } }
+/// Turns it to its right.
+pub fn Pose3.spin(f: Pose3, a: f32) -> Pose3 { let (s, c) = (a.sin(), a.cos()); Pose3 { o: f.o, x: f.x.mul(c).sub(f.z.mul(s)), y: f.y, z: f.z.mul(c).add(f.x.mul(s)) } }
+/// Lifts its right side, so what hangs from it swings to the right.
+pub fn Pose3.roll(f: Pose3, a: f32) -> Pose3 { let (s, c) = (a.sin(), a.cos()); Pose3 { o: f.o, x: f.x.mul(c).add(f.y.mul(s)), y: f.y.mul(c).sub(f.x.mul(s)), z: f.z } }
+/// The same turn as `d`, a direction, seen from inside the frame.
+@inline pub fn Pose3.dir(f: Pose3, d: V3) -> V3 { f.x.mul(d.x).add(f.y.mul(d.y)).add(f.z.mul(d.z)) }
+/// A direction of the world, as the frame sees it.
+@inline pub fn Pose3.into(f: Pose3, d: V3) -> V3 { v3(d.dot(f.x), d.dot(f.y), d.dot(f.z)) }
+
+/// A frame whose y is `y` and whose z is as near `z` as that allows.
+pub fn framed(o: V3, y: V3, z: V3) -> Pose3 {
+    let u = y.unit()
+    let f = z.sub(u.mul(u.dot(z)))
+    if f.len() < 0.0001 { f = if u.x.abs() < 0.9 { v3(1.0, 0.0, 0.0) } else { v3(0.0, 0.0, 1.0) }; f = f.sub(u.mul(u.dot(f))) }
+    let q = f.unit()
+    Pose3 { o, x: v_cross(q, u), y: u, z: q }
+}
+
+/// Between two frames that are not far apart.
+pub fn Pose3.toward(a: Pose3, b: Pose3, t: f32) -> Pose3 {
+    if t <= 0.0 { return a }
+    if t >= 1.0 { return b.at(a.o.add(b.o.sub(a.o).mul(t))) }
+    let o = a.o.add(b.o.sub(a.o).mul(t))
+    // At a steady rate about one axis, so that nothing whips round when the two are far apart.
+    let q = a.angle(b)
+    let k = v_cross(a.x, b.x).add(v_cross(a.y, b.y)).add(v_cross(a.z, b.z))
+    if q < 0.3 || k.len() < 0.02 { return framed(o, a.y.mul(1.0 - t).add(b.y.mul(t)), a.z.mul(1.0 - t).add(b.z.mul(t))) }
+    let u = k.unit()
+    let (s, c) = ((q * t).sin(), (q * t).cos())
+    framed(o, about_axis(a.y, u, s, c), about_axis(a.z, u, s, c))
+}
+
+/// The angle that turns one frame into another.
+pub fn Pose3.angle(a: Pose3, b: Pose3) -> f32 { clampf((a.x.dot(b.x) + a.y.dot(b.y) + a.z.dot(b.z) - 1.0) * 0.5, -1.0, 1.0).acos() }
+
+/// Turns `a` toward `b`, by no more than `most`.
+pub fn Pose3.reach(a: Pose3, b: Pose3, most: f32) -> Pose3 { let q = a.angle(b); if q <= most { b.at(a.o) } else { a.toward(b.at(a.o), most / q) } }
+
+/// A bent limb: the frames of its two halves, each with its origin at the upper end and hanging
+/// along -y, and where it ends.
+@derive(Copy) pub struct Bent { pub a: Pose3, pub b: Pose3, pub mid: V3, pub end: V3 }
+
+/// Bends a limb of lengths `la` and `lb` from `from` toward `to`, its joint on the side of `pole`.
+/// `front` is 1 when the joint points forward, as a knee does, and -1 when it points back like an elbow.
+pub fn bend_limb(from: V3, to: V3, la: f32, lb: f32, pole: V3, front: f32) -> Bent {
+    let d = to.sub(from)
+    let far = clampf(d.len(), (la - lb).abs() + 0.02, (la + lb) * 0.9998)
+    let u = if d.len() > 0.0001 { d.unit() } else { v3(0.0, -1.0, 0.0) }
+    let k = pole.sub(u.mul(u.dot(pole)))
+    if k.len() < 0.0001 { k = v_cross(u, v3(1.0, 0.0, 0.0)) }
+    let q = k.unit()
+    let along = (la * la - lb * lb + far * far) / (2.0 * far)
+    let out = std.f32.max(la * la - along * along, 0.0).sqrt()
+    let mid = from.add(u.mul(along)).add(q.mul(out))
+    let end = from.add(u.mul(far))
+    Bent { a: framed(from, from.sub(mid), q.mul(front)), b: framed(mid, mid.sub(end), q.mul(front)), mid, end }
+}
+
+
+/// `v` turned about `u` by the angle with this sine and cosine.
+fn about_axis(v: V3, u: V3, s: f32, c: f32) -> V3 { v.mul(c).add(v_cross(u, v).mul(s)).add(u.mul(u.dot(v) * (1.0 - c))) }

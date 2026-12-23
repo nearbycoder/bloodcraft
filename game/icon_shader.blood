@@ -1,0 +1,215 @@
+/// Item pictures, drawn by a shader into their own texture array. Each is built from shapes given as
+/// distances; `put` lays one over the last, rounds its edge and lights it from the upper left.
+namespace game
+
+const ICON_KIT: str = """
+    const float PI = 3.14159265;
+    in vec2 q; layout(location=0) out vec4 o0; layout(location=1) out vec4 o1;
+    uniform ivec3 what; uniform vec4 base;
+    vec4 pic = vec4(0.0); float all = 9.0;
+    float ss(float a, float b, float x) { return smoothstep(a, b, x); }
+    float hash(vec2 p) { p = fract(p * vec2(0.1031, 0.1030) * 7.3); p += dot(p, p.yx + 33.33); return fract((p.x + p.y) * p.x); }
+    float cloud(vec2 p) { vec2 i = floor(p), f = p - i; f = f * f * (3.0 - 2.0 * f); return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y); }
+    vec2 turn(vec2 p, float a) { float c = cos(a), s = sin(a); return vec2(c * p.x + s * p.y, c * p.y - s * p.x); }
+    vec3 dark(vec3 c, float k) { return c * mix(vec3(1.0), vec3(0.34, 0.28, 0.40), k); }
+    vec3 lite(vec3 c, float k) { return mix(c, vec3(1.0, 0.98, 0.93), k); }
+    float ball(vec2 p, float r) { return length(p) - r; }
+    float egg(vec2 p, vec2 r) { float k = length(p / r); return k * (k - 1.0) / max(length(p / (r * r)), 1e-3); }
+    float side(vec2 p, vec2 a, vec2 b) { vec2 d = normalize(b - a); return dot(p - a, vec2(d.y, -d.x)); }
+    // Four corners, anticlockwise.
+    float quad(vec2 p, vec2 a, vec2 b, vec2 c, vec2 d) { return max(max(side(p, a, b), side(p, b, c)), max(side(p, c, d), side(p, d, a))); }
+    float slab(vec2 p, vec2 b, float r) { vec2 d = abs(p) - b + r; return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r; }
+    // A bar whose thickness runs from ra at a to rb at b.
+    float bar(vec2 p, vec2 a, vec2 b, float ra, float rb) { vec2 d = b - a; float t = clamp(dot(p - a, d) / dot(d, d), 0.0, 1.0); return length(p - a - d * t) - mix(ra, rb, t); }
+    float tri(vec2 p, vec2 a, vec2 b, vec2 c) {
+        vec2 e0 = b - a, e1 = c - b, e2 = a - c, v0 = p - a, v1 = p - b, v2 = p - c; float s = sign(e0.x * e2.y - e0.y * e2.x);
+        vec2 q0 = v0 - e0 * clamp(dot(v0, e0) / dot(e0, e0), 0.0, 1.0), q1 = v1 - e1 * clamp(dot(v1, e1) / dot(e1, e1), 0.0, 1.0), q2 = v2 - e2 * clamp(dot(v2, e2) / dot(e2, e2), 0.0, 1.0);
+        vec2 d = min(min(vec2(dot(q0, q0), s * (v0.x * e0.y - v0.y * e0.x)), vec2(dot(q1, q1), s * (v1.x * e1.y - v1.y * e1.x))), vec2(dot(q2, q2), s * (v2.x * e2.y - v2.y * e2.x))); return -sqrt(d.x) * sign(d.y);
+    }
+    float join(float a, float b, float k) { float h = max(k - abs(a - b), 0.0) / k; return min(a, b) - h * h * k * 0.25; }
+    // `round_` is how far in the edge curves; `gloss` how sharp the light on it is.
+    void put(float d, vec3 c, float round_, float gloss) {
+        float aa = max(fwidth(d), 0.004), a = ss(aa * 0.6, -aa * 0.6, d); vec2 g = vec2(dFdx(d), dFdy(d)); g /= max(length(g), 1e-5); all = min(all, d); if (d > aa) return;
+        float t = clamp(1.0 + d / round_, 0.0, 1.0); vec3 n = normalize(vec3(g * t * 1.25, 1.0 - t * t * 0.75 + 0.12)), l = normalize(vec3(-0.50, 0.68, 0.62)); float k = max(dot(n, l), 0.0), s = pow(max(dot(n, normalize(l + vec3(0, 0, 1))), 0.0), mix(6.0, 60.0, gloss)) * gloss;
+        vec3 o = mix(c * vec3(0.46, 0.40, 0.56), c * 1.14, ss(0.05, 0.95, k)) + 0.80 * s + c * vec3(0.10, 0.12, 0.20) * max(-n.y, 0.0); pic = vec4(mix(pic.rgb, o, a), max(pic.a, a));
+    }
+    // A flat mark that lies on what is already there.
+    void mark(float d, vec3 c, float k) { float aa = max(fwidth(d), 0.004); pic.rgb = mix(pic.rgb, c, ss(aa * 0.6, -aa * 0.6, d) * k * pic.a); }
+    void haft(vec2 a, vec2 b, float r) { vec2 p = q * 2.0 - 1.0; p.y = -p.y; vec3 w = vec3(0.60, 0.40, 0.27); float t = dot(p - a, normalize(b - a)); put(bar(p, a, b, r * 1.12, r), w * (0.86 + 0.24 * cloud(vec2(t * 5.0, dot(p, vec2(9.0, 9.0))))), r, 0.18); }
+    // Cut stone or metal facets across a shape.
+    vec3 cut(vec2 p, vec3 c, float n) { vec2 g = p * n; vec2 i = floor(g + 0.35 * vec2(cloud(g.yx), cloud(g))); return c * (0.72 + 0.55 * hash(i + 3.0)); }
+    """
+
+const ICON_SET: str = """
+    void draw(vec2 p, vec3 C) {
+        #if KIND == 0
+        // Splinters.
+        for (int i = 0; i < 3; i++) { float f = float(i) - 1.0; vec2 u = turn(p - vec2(f * 0.24, f * 0.05), 0.55 + f * 0.30); float d = max(slab(u, vec2(0.105, 0.66), 0.02), abs(u.x + 0.03) + (abs(u.y) - 0.62) * 0.6 - 0.07); put(d, C * (0.88 + 0.12 * f) * (0.84 + 0.26 * cloud(vec2(u.x * 26.0, u.y * 2.5 + f))), 0.05, 0.12); }
+        #elif KIND == 1
+        // A lump: coal, clots, raw ore.
+        vec2 u = p + 0.05 * vec2(cloud(p * 3.0), cloud(p.yx * 3.0)); float d = join(join(ball(u - vec2(-0.20, -0.18), 0.42), ball(u - vec2(0.24, -0.10), 0.40), 0.12), ball(u - vec2(0.02, 0.24), 0.38), 0.12); d += 0.05 * (hash(floor(turn(p, 0.4) * 4.2)) - 0.5); put(d, cut(turn(p, 0.4), lite(C, 0.10), 4.2), 0.16, 0.55);
+        #elif KIND == 2
+        // Shards: three standing crystals.
+        for (int i = 0; i < 3; i++) { float f = i == 0 ? -1.0 : i == 1 ? 1.0 : 0.0; vec2 u = turn(p - vec2(f * 0.20, -0.66 + 0.06 * abs(f)), -f * 0.50); float h = i == 2 ? 1.40 : 0.98, w = i == 2 ? 0.27 : 0.22; float d = max(max(abs(u.x) - w * (0.72 + 0.28 * u.y / h), -u.y), abs(u.x) * 0.92 + u.y - h) * 0.8; vec3 k = u.x < -0.03 ? lite(C, 0.35) : u.x < w * 0.45 ? C : dark(C, 0.45); if (u.y > h - 0.30 - abs(u.x)) k = lite(k, 0.30); put(d, k, 0.05, 0.9); mark(abs(u.x + 0.03) - 0.012, lite(C, 0.75), 0.75); }
+        #elif KIND == 3
+        // An ingot, seen from above one end.
+        vec2 a = vec2(-0.78, -0.38), b = vec2(0.28, -0.42), c = vec2(0.14, 0.04), d = vec2(-0.62, 0.07), e = vec2(0.76, 0.02), f = vec2(0.56, 0.42), g = vec2(-0.16, 0.43);
+        put(quad(p, b, e, f, c), dark(C, 0.40), 0.05, 0.5); put(quad(p, a, b, c, d), C * 0.90, 0.07, 0.7); put(quad(p, d, c, f, g), lite(C, 0.25), 0.05, 0.8); vec2 m = (d + c + f + g) * 0.25; mark(quad((p - m) * 1.75 + m, d, c, f, g) / 1.75, C * 0.88, 0.85); mark(quad((p - m) * 2.1 + m, d, c, f, g) / 2.1, lite(C, 0.12), 0.9);
+        #elif KIND == 4
+        // A pick: haft, socket and a long curved head.
+        haft(vec2(-0.62, -0.72), vec2(0.36, 0.40), 0.085); vec2 u = turn(p - vec2(0.30, 0.32), -PI * 0.25); float bow = u.y + 0.62 * u.x * u.x, w = 0.175 * (1.0 - pow(abs(u.x) / 0.92, 1.6)); float d = max(abs(bow) - w - 0.015, abs(u.x) - 0.88) * 0.72; put(d, (u.y + 0.62 * u.x * u.x > 0.0 ? lite(C, 0.16) : C * 0.84) * (0.90 + 0.18 * cloud(u * 9.0)), 0.07, 0.75); put(slab(u, vec2(0.12, 0.17), 0.03), dark(C, 0.35), 0.04, 0.5); mark(slab(u, vec2(0.05, 0.05), 0.02), vec3(0.60, 0.40, 0.27), 1.0);
+        #elif KIND == 5
+        // A blade: broad, waisted, with a ridge.
+        vec2 u = turn(p, -PI * 0.25); haft(vec2(-0.72, -0.72), vec2(-0.40, -0.40), 0.085); put(ball(u - vec2(0.0, -1.02), 0.115), dark(C, 0.2), 0.08, 0.7);
+        float y = u.y + 0.42, w = 0.150 + 0.045 * sin(clamp(y / 1.2, 0.0, 1.0) * PI * 1.35); float d = max(max(abs(u.x) - w, -y), (abs(u.x) * 1.9 + y - 1.42) * 0.5); put(d, (u.x < 0.0 ? lite(C, 0.28) : C * 0.80), 0.045, 0.85); mark(max(abs(u.x) - 0.020, abs(y - 0.52) - 0.44), dark(C, 0.55), 0.6); mark(abs(abs(u.x) - w + 0.035) - 0.010, lite(C, 0.7), 0.45);
+        float g = abs(u.y + 0.46 - 0.22 * u.x * u.x) - 0.065; put(max(g, abs(u.x) - 0.36), dark(lite(C, 0.1), 0.35), 0.05, 0.7); put(ball(u - vec2(0.0, -0.46), 0.085), lite(C, 0.35), 0.07, 0.95);
+        #elif KIND == 6
+        // A haunch on its bone.
+        vec3 b = vec3(0.95, 0.89, 0.78); put(join(bar(p, vec2(0.10, 0.10), vec2(0.58, 0.58), 0.10, 0.08), min(ball(p - vec2(0.56, 0.72), 0.125), ball(p - vec2(0.72, 0.56), 0.125)), 0.06), b, 0.09, 0.4);
+        vec2 u = turn(p - vec2(-0.16, -0.16), PI * 0.25); float d = join(egg(u - vec2(0.0, -0.10), vec2(0.47, 0.46)), ball(u - vec2(0.0, 0.30), 0.25), 0.25); put(d, C * (0.84 + 0.32 * cloud(p * 5.0)), 0.30, 0.45); mark(abs(length(u - vec2(-0.02, -0.12)) - 0.31 + 0.03 * cloud(p * 8.0)) - 0.022, lite(C, 0.42), 0.55); mark(ball(u - vec2(0.17, -0.26), 0.07), dark(C, 0.7), 0.4);
+        #elif KIND == 7
+        // A bowl, steaming.
+        float s1 = abs(p.x - 0.18 - 0.07 * sin(p.y * 9.0)), s2 = abs(p.x + 0.16 - 0.07 * sin(p.y * 9.0 + 2.0)); float st = min(max(s1 - 0.035, abs(p.y - 0.52) - 0.24), max(s2 - 0.035, abs(p.y - 0.60) - 0.24)); put(st, lite(C, 0.72), 0.04, 0.1);
+        vec3 w = vec3(0.56, 0.36, 0.25); float bowl = max(egg(p - vec2(0.0, 0.02), vec2(0.74, 0.70)), p.y - 0.02); put(bowl, w * (0.86 + 0.26 * cloud(vec2(p.x * 3.0, p.y * 16.0))), 0.20, 0.35); put(slab(p - vec2(0.0, -0.68), vec2(0.27, 0.055), 0.03), dark(w, 0.3), 0.05, 0.2); put(egg(p - vec2(0.0, 0.04), vec2(0.76, 0.21)), lite(w, 0.10), 0.05, 0.4); put(egg(p - vec2(0.0, 0.03), vec2(0.64, 0.145)), C, 0.05, 0.75);
+        mark(egg(p - vec2(-0.24, 0.05), vec2(0.13, 0.045)), lite(C, 0.6), 0.9); mark(egg(p - vec2(0.16, -0.01), vec2(0.16, 0.05)), dark(C, 0.45), 0.7); mark(egg(p - vec2(0.34, 0.07), vec2(0.08, 0.03)), lite(C, 0.5), 0.8);
+        #elif KIND == 8
+        // Jelly: a quivering dome with something inside.
+        float d = join(egg(p - vec2(0.0, -0.20), vec2(0.66, 0.46)), egg(p - vec2(-0.02, 0.18), vec2(0.42, 0.42)), 0.24); put(d, lite(C, 0.10), 0.36, 0.95); mark(ball(p - vec2(0.06, -0.10), 0.20), dark(C, 0.6), 0.55); mark(ball(p - vec2(0.02, -0.05), 0.09), lite(C, 0.55), 0.75); mark(egg(turn(p - vec2(-0.26, 0.30), 0.6), vec2(0.13, 0.06)), vec3(1.0), 0.80);
+        #elif KIND == 9
+        // Seeds or berries on a sprig.
+        vec3 g = vec3(0.35, 0.50, 0.30); put(bar(p, vec2(-0.05, 0.05), vec2(0.16, 0.76), 0.035, 0.045), dark(g, 0.2), 0.04, 0.2); vec2 u = turn(p - vec2(0.42, 0.50), -0.9); put(max(ball(u - vec2(0.16, 0.0), 0.36), ball(u + vec2(0.16, 0.0), 0.36)), g, 0.14, 0.4); mark(max(abs(u.x) - 0.012, abs(u.y) - 0.26), lite(g, 0.4), 0.8);
+        for (int i = 0; i < 4; i++) { vec2 o = i == 0 ? vec2(-0.36, 0.06) : i == 1 ? vec2(0.24, -0.02) : i == 2 ? vec2(-0.20, -0.46) : vec2(0.30, -0.50); put(ball(p - o, 0.29), C, 0.27, 0.9); mark(ball(p - o - vec2(-0.09, 0.11), 0.055), vec3(1.0), 0.8); mark(ball(p - o - vec2(0.10, -0.14), 0.035), dark(C, 0.8), 0.6); }
+        #elif KIND == 10
+        // A heap of powder.
+        float h = 0.40 - 0.95 * p.x * p.x * (0.8 + 0.4 * p.x) - 0.55 * abs(p.x) + 0.05 * cloud(p.xx * 9.0); float d = max(p.y - h, -(p.y + 0.52 + 0.10 * (1.0 - p.x * p.x))) * 0.72; put(d, C * (0.76 + 0.44 * hash(floor(p * 34.0))), 0.22, 0.10); for (int i = 0; i < 7; i++) { vec2 o = vec2(hash(vec2(i, 3)) * 1.5 - 0.75, -0.66 + 0.12 * hash(vec2(i, 8))); put(ball(p - o, 0.03 + 0.025 * hash(vec2(i, 5))), C, 0.03, 0.2); }
+        #elif KIND == 11
+        // A stoppered jar.
+        vec3 gl = vec3(0.70, 0.84, 0.88); put(slab(p - vec2(0.0, 0.66), vec2(0.17, 0.12), 0.04), vec3(0.60, 0.42, 0.28), 0.06, 0.2); float d = join(ball(p - vec2(0.0, -0.18), 0.56), slab(p - vec2(0.0, 0.40), vec2(0.19, 0.18), 0.04), 0.14); put(d, gl * 0.80, 0.10, 0.95); put(max(ball(p - vec2(0.0, -0.18), 0.47), p.y - 0.05 - 0.03 * sin(p.x * 9.0)), C, 0.22, 0.6); mark(ball(p - vec2(0.12, -0.28), 0.06), lite(C, 0.5), 0.7); mark(ball(p - vec2(-0.12, -0.42), 0.04), lite(C, 0.5), 0.7); mark(max(abs(length(p - vec2(0.0, -0.18)) - 0.42) - 0.03, max(p.x + 0.12, -p.y - 0.18)), vec3(1.0), 0.75); put(slab(p - vec2(0.0, 0.55), vec2(0.25, 0.055), 0.03), gl, 0.05, 0.9);
+        #elif KIND == 12
+        // A coin with a hole.
+        vec2 u = p * vec2(1.0, 1.05); float r = length(u), d = max(r - 0.72, 0.17 - max(abs(u.x), abs(u.y))); put(max(length(p - vec2(0.07, -0.07)) - 0.72, 0.17 - max(abs(u.x), abs(u.y))), dark(C, 0.5), 0.05, 0.4); put(d, C, 0.09, 0.85); mark(abs(r - 0.56) - 0.022, dark(C, 0.65), 0.7); float a = atan(u.y, u.x); mark(max(abs(r - 0.40) - 0.075, abs(fract(a / (2.0 * PI) * 8.0) - 0.5) * r - 0.055), dark(C, 0.6), 0.65);
+        #elif KIND == 13
+        // A tooth.
+        vec2 u = turn(p, -0.45); float y = (u.y + 0.80) / 1.46, x = u.x - 0.24 * (1.0 - y) * (1.0 - y) + 0.06; float d = max(abs(x) - 0.33 * pow(clamp(y, 0.0, 1.0), 0.62), max(u.y - 0.52, -y * 1.46)) * 0.72; put(d, mix(lite(C, 0.35), C, cloud(vec2(x * 14.0, y * 2.0))), 0.15, 0.75); put(egg(u - vec2(-0.05, 0.56), vec2(0.36, 0.17)), C * vec3(0.80, 0.62, 0.52), 0.10, 0.2); mark(abs(x + 0.09) - 0.015, dark(C, 0.5), 0.35 * ss(0.1, 0.5, y));
+        #elif KIND == 14
+        // A seal: a disc of wax with a sign in it.
+        float a = atan(p.y, p.x), d = length(p) - 0.66 - 0.035 * sin(a * 7.0) - 0.02 * sin(a * 11.0 + 1.0); put(d, C, 0.12, 0.65); put(abs(length(p) - 0.45) - 0.035, C * 0.95, 0.03, 0.7); vec2 u = vec2(abs(p.x), p.y); float s = min(bar(u, vec2(0.0, 0.30), vec2(0.20, 0.0), 0.040, 0.040), min(bar(u, vec2(0.20, 0.0), vec2(0.0, -0.30), 0.040, 0.040), ball(p, 0.075))); put(s, lite(C, 0.25), 0.04, 0.7);
+        #elif KIND == 15
+        // A loaf, scored.
+        vec2 u = turn(p, 0.35); float d = slab(u, vec2(0.72, 0.38), 0.36); put(d, mix(C, dark(C, 0.35), ss(0.1, -0.35, u.y)) * (0.90 + 0.18 * cloud(p * 9.0)), 0.26, 0.30); for (int i = 0; i < 3; i++) { vec2 v = turn(u - vec2(float(i) * 0.38 - 0.38, 0.08), 0.55); mark(egg(v, vec2(0.07, 0.25)), lite(C, 0.48), 0.95); mark(egg(v - vec2(0.035, 0.0), vec2(0.03, 0.22)), dark(C, 0.45), 0.55); }
+        #elif KIND == 16
+        // A fruit or pod with a leaf.
+        vec3 g = vec3(0.34, 0.52, 0.30); put(bar(p, vec2(0.02, 0.42), vec2(0.10, 0.80), 0.045, 0.035), vec3(0.45, 0.32, 0.24), 0.04, 0.2); vec2 u = turn(p - vec2(0.36, 0.62), -1.15); put(max(ball(u - vec2(0.17, 0.0), 0.34), ball(u + vec2(0.17, 0.0), 0.34)), g, 0.12, 0.4); float d = join(ball(p - vec2(-0.17, -0.12), 0.48), ball(p - vec2(0.17, -0.12), 0.48), 0.10); put(d, C * (0.92 + 0.12 * cloud(vec2(atan(p.x, p.y + 1.6) * 40.0, p.y))), 0.40, 0.80); mark(egg(turn(p - vec2(-0.30, 0.10), 0.7), vec2(0.13, 0.065)), vec3(1.0), 0.65);
+        #elif KIND == 17
+        // A tiller: a long haft and a bent, toothed blade.
+        haft(vec2(-0.70, -0.76), vec2(0.42, 0.52), 0.080); vec2 u = turn(p - vec2(0.42, 0.50), -PI * 0.25); put(slab(u - vec2(0.0, 0.02), vec2(0.13, 0.12), 0.04), dark(C, 0.3), 0.05, 0.5); float d = 9.0; for (int i = 0; i < 3; i++) d = min(d, bar(u, vec2(-0.12 - 0.0 * float(i), 0.12 - 0.13 * float(i)), vec2(-0.76, -0.08 - 0.20 * float(i)), 0.075, 0.035)); d = join(d, bar(u, vec2(-0.10, 0.16), vec2(-0.12, -0.22), 0.07, 0.07), 0.08); put(d, C, 0.07, 0.75);
+        #elif KIND == 18
+        // An axe.
+        haft(vec2(-0.60, -0.78), vec2(0.40, 0.62), 0.085); vec2 u = turn(p - vec2(0.24, 0.40), -0.62); float d = max(max(abs(u.y) - 0.20 - 0.42 * clamp(-u.x, 0.0, 1.0), length(u - vec2(0.18, 0.0)) - 0.80), u.x - 0.18) * 0.8; put(d, C * (0.85 + 0.2 * cloud(u * 7.0)), 0.07, 0.75); mark(max(-(length(u - vec2(0.18, 0.0)) - 0.68), d), lite(C, 0.6), 0.85); put(slab(u - vec2(0.02, 0.0), vec2(0.13, 0.22), 0.04), dark(C, 0.35), 0.05, 0.5);
+        #elif KIND == 19
+        // Rope or silk in a coil.
+        for (int i = 0; i < 4; i++) { float y = 0.36 - float(i) * 0.23; vec2 u = p - vec2(0.0, y); float d = abs(egg(u, vec2(0.62, 0.24))) - 0.095; put(d, C * (0.80 + 0.34 * ss(0.3, 0.7, fract((atan(u.y * 2.4, u.x) * 5.0) + length(u) * 6.0))), 0.09, 0.25); } put(bar(p, vec2(0.50, -0.42), vec2(0.70, -0.74), 0.085, 0.060), C, 0.08, 0.25);
+        #elif KIND == 20
+        // Folded cloth, or a sail pack.
+        vec2 u = p; put(slab(u - vec2(0.0, -0.40), vec2(0.70, 0.22), 0.12), dark(C, 0.30), 0.14, 0.15); put(slab(u - vec2(0.0, -0.06), vec2(0.68, 0.22), 0.12), C * 0.90, 0.14, 0.15); float d = slab(u - vec2(0.0, 0.28), vec2(0.66, 0.24), 0.12); put(d, C * (0.94 + 0.10 * sin(u.x * 60.0) * sin(u.y * 60.0)), 0.16, 0.18); for (int i = 0; i < 2; i++) put(slab(u - vec2(float(i) * 0.64 - 0.32, -0.04), vec2(0.075, 0.60), 0.04), vec3(0.50, 0.33, 0.23), 0.05, 0.35); for (int i = 0; i < 2; i++) put(slab(u - vec2(float(i) * 0.64 - 0.32, 0.06), vec2(0.105, 0.085), 0.03), vec3(0.88, 0.72, 0.42), 0.04, 0.9);
+        #elif KIND == 21
+        // A gear.
+        float a = atan(p.y, p.x) + 0.2, r = length(p), t = abs(fract(a / (2.0 * PI) * 9.0) - 0.5) * 2.0, rim = 0.60 + 0.17 * ss(0.62, 0.42, t); float d = max((r - rim) * 0.75, 0.20 - r); put(max((length(p - vec2(0.06, -0.06)) - rim) * 0.75, 0.20 - r), dark(C, 0.6), 0.05, 0.4); put(d, C, 0.06, 0.75); put(abs(r - 0.29) - 0.065, lite(C, 0.12), 0.06, 0.8); for (int i = 0; i < 5; i++) { float b = float(i) * 1.2566; mark(ball(p - 0.455 * vec2(cos(b), sin(b)), 0.052), dark(C, 0.85), 0.75); }
+        #elif KIND == 22
+        // A mask.
+        float d = join(egg(p - vec2(0.0, 0.14), vec2(0.58, 0.62)), egg(p - vec2(0.0, -0.40), vec2(0.34, 0.42)), 0.20); put(d, C, 0.26, 0.50); vec2 u = vec2(abs(p.x), p.y); mark(egg(turn(u - vec2(0.25, 0.14), 0.25), vec2(0.155, 0.075)), vec3(0.10, 0.06, 0.09), 1.0); mark(max(abs(u.x) - 0.022, abs(p.y + 0.05) - 0.22), dark(C, 0.5), 0.45); mark(slab(p - vec2(0.0, -0.48), vec2(0.13, 0.016), 0.01), vec3(0.20, 0.10, 0.14), 0.9); mark(abs(length(u - vec2(0.25, 0.10)) - 0.27) - 0.014, C * vec3(0.80, 0.35, 0.40), 0.8 * ss(0.16, 0.30, p.y)); mark(bar(u, vec2(0.25, 0.0), vec2(0.23, -0.30), 0.022, 0.006), C * vec3(0.80, 0.35, 0.40), 0.9);
+        #elif KIND == 23
+        // A leaf.
+        vec2 u = turn(p, -0.70); float d = max(ball(u - vec2(0.42, 0.06), 0.80), ball(u + vec2(0.42, -0.06), 0.80)); put(bar(p, vec2(-0.72, -0.78), vec2(-0.32, -0.34), 0.05, 0.04), dark(C, 0.4), 0.04, 0.2); put(d, (u.x < 0.0 ? lite(C, 0.10) : C * 0.84), 0.12, 0.40); mark(max(abs(u.x) - 0.022, abs(u.y) - 0.64), lite(C, 0.5), 0.9); mark(max(abs(fract(u.y * 4.0 - abs(u.x) * 2.6) - 0.5) - 0.07, abs(u.x) - 0.32), lite(C, 0.4), 0.55);
+        #elif KIND == 24
+        // An orb or lens in a ring.
+        put(ball(p, 0.72), vec3(0.74, 0.58, 0.34), 0.10, 0.85); put(ball(p, 0.57), C, 0.50, 0.95); mark(ball(p - vec2(0.12, -0.14), 0.27), lite(C, 0.45), 0.40); mark(max(ball(p, 0.50), -ball(p - vec2(0.12, -0.14), 0.53)), vec3(1.0), 0.75); for (int i = 0; i < 4; i++) { float b = float(i) * PI * 0.5 + 0.785; put(ball(p - 0.67 * vec2(cos(b), sin(b)), 0.075), vec3(0.88, 0.74, 0.46), 0.06, 0.9); }
+        #elif KIND == 25
+        // Something worn on the body.
+        vec2 u = vec2(abs(p.x), p.y); float d = join(slab(u - vec2(0.0, -0.12), vec2(0.46, 0.60), 0.16), slab(turn(u - vec2(0.50, 0.40), 0.55), vec2(0.24, 0.17), 0.10), 0.12); d = max(d, 0.23 - length(p - vec2(0.0, 0.62))); put(d, C, 0.14, 0.55); mark(max(abs(p.x) - 0.014, p.y - 0.36), dark(C, 0.7), 0.7); for (int i = 0; i < 3; i++) mark(max(abs(p.y + 0.10 + float(i) * 0.20 + 0.10 * u.x) - 0.014, u.x - 0.42), dark(C, 0.6), 0.6); put(slab(p - vec2(0.0, -0.44), vec2(0.47, 0.065), 0.03), vec3(0.45, 0.30, 0.22), 0.05, 0.3); put(slab(p - vec2(0.0, -0.44), vec2(0.10, 0.095), 0.03), vec3(0.88, 0.72, 0.42), 0.04, 0.9);
+        #elif KIND == 26
+        // A helm.
+        vec2 u = vec2(abs(p.x), p.y); float d = max(join(egg(p - vec2(0.0, 0.10), vec2(0.62, 0.62)), slab(p - vec2(0.0, -0.22), vec2(0.60, 0.42), 0.10), 0.10), -slab(p - vec2(0.0, -0.44), vec2(0.17, 0.36), 0.05)); put(d, C, 0.20, 0.70); mark(slab(u - vec2(0.26, 0.0), vec2(0.17, 0.060), 0.03), vec3(0.09, 0.06, 0.09), 1.0); put(slab(p - vec2(0.0, 0.28), vec2(0.075, 0.46), 0.05), lite(C, 0.15), 0.06, 0.8); put(slab(p - vec2(0.0, 0.16), vec2(0.62, 0.050), 0.03), lite(C, 0.08), 0.05, 0.8);
+        #elif KIND == 27
+        // Boots.
+        for (int i = 0; i < 2; i++) { vec2 u = p - vec2(float(i) * 0.40 - 0.24, float(i) * -0.16 + 0.08); float d = join(slab(u - vec2(-0.12, 0.16), vec2(0.21, 0.48), 0.09), slab(u - vec2(0.07, -0.36), vec2(0.40, 0.18), 0.15), 0.14); put(d, C * (0.84 + 0.16 * float(i)), 0.14, 0.40); put(slab(u - vec2(0.07, -0.54), vec2(0.42, 0.060), 0.03), dark(C, 0.65), 0.05, 0.2); put(slab(u - vec2(-0.12, 0.58), vec2(0.25, 0.085), 0.05), lite(C, 0.28), 0.07, 0.3); }
+        #elif KIND == 28
+        // A sheet: map, letter or plan.
+        vec2 u = turn(p, 0.16); vec3 pa = mix(vec3(0.93, 0.85, 0.70), C, 0.18); float d = slab(u, vec2(0.60, 0.68), 0.04) + 0.02 * cloud(p * 7.0); put(d, pa * (0.92 + 0.12 * cloud(p * 6.0)), 0.06, 0.1); mark(abs(length(u - vec2(-0.12, 0.10)) - 0.26 - 0.06 * cloud(p * 6.0)) - 0.024, dark(C, 0.35), 0.9); mark(bar(u, vec2(0.02, 0.02), vec2(0.34, -0.34), 0.022, 0.022), dark(C, 0.35), 0.8 * step(0.45, fract((u.x - u.y) * 7.0))); vec2 v = u - vec2(0.38, -0.40); mark(min(bar(v, vec2(-0.09), vec2(0.09), 0.028, 0.028), bar(v, vec2(-0.09, 0.09), vec2(0.09, -0.09), 0.028, 0.028)), vec3(0.75, 0.12, 0.16), 1.0); put(slab(u - vec2(0.0, 0.70), vec2(0.66, 0.075), 0.07), pa * 0.90, 0.07, 0.2);
+        #elif KIND == 29
+        // A bell.
+        float t = clamp((0.52 - p.y) / 0.98, 0.0, 1.0), w = 0.14 + 0.24 * sqrt(t) + 0.24 * pow(t, 5.0); put(ball(p - vec2(0.0, -0.56), 0.13), dark(C, 0.4), 0.12, 0.6); put(abs(length(p - vec2(0.0, 0.64)) - 0.12) - 0.045, dark(C, 0.2), 0.04, 0.6);
+        put(max(abs(p.x) - w, abs(p.y - 0.03) - 0.49) * 0.85, C, 0.16, 0.85); mark(abs(p.y + 0.20) - 0.016, dark(C, 0.6), 0.6); mark(abs(p.y + 0.26) - 0.010, dark(C, 0.6), 0.5); put(slab(p - vec2(0.0, -0.45), vec2(0.66, 0.055), 0.05), lite(C, 0.10), 0.05, 0.85);
+        #elif KIND == 30
+        // Wired board.
+        vec2 u = turn(p, 0.0); put(slab(p, vec2(0.68, 0.68), 0.08), dark(C, 0.72), 0.06, 0.4); for (int i = 0; i < 5; i++) { float f = float(i) * 0.24 - 0.48; mark(min(slab(p - vec2(f, 0.0), vec2(0.022, 0.60), 0.01), slab(p - vec2(0.0, f), vec2(0.60, 0.022), 0.01)), C, 0.85); mark(ball(p - vec2(f, 0.60), 0.045), vec3(0.95, 0.80, 0.45), 1.0); mark(ball(p - vec2(f, -0.60), 0.045), vec3(0.95, 0.80, 0.45), 1.0); } put(slab(p, vec2(0.34, 0.34), 0.05), vec3(0.17, 0.15, 0.19), 0.06, 0.6); mark(slab(p, vec2(0.17, 0.17), 0.03), C, 0.9); mark(slab(p, vec2(0.09, 0.09), 0.02), lite(C, 0.6), 1.0);
+        #elif KIND == 31
+        // A bow.
+        vec2 u = turn(p, PI * 0.25); float x = u.x - 0.34 + 0.78 * u.y * u.y; put(slab(u - vec2(-0.30, 0.0), vec2(0.014, 0.88), 0.01), vec3(0.93, 0.88, 0.80), 0.02, 0.1); put(max(abs(x) - 0.085 + 0.05 * abs(u.y), abs(u.y) - 0.90) * 0.72, C, 0.07, 0.45); put(slab(u - vec2(0.34, 0.0), vec2(0.105, 0.16), 0.05), vec3(0.45, 0.28, 0.22), 0.06, 0.3);
+        #elif KIND == 33
+        // Leggings.
+        vec2 u = vec2(abs(p.x), p.y); float d = join(slab(p - vec2(0.0, 0.50), vec2(0.44, 0.26), 0.10), slab(turn(u - vec2(0.27, -0.18), 0.07), vec2(0.205, 0.64), 0.09), 0.08); put(d, C, 0.14, 0.50); mark(max(abs(p.x) - 0.014, abs(p.y - 0.38) - 0.20), dark(C, 0.7), 0.7); put(egg(u - vec2(0.28, -0.24), vec2(0.150, 0.170)), lite(C, 0.24), 0.10, 0.75);
+        for (int i = 0; i < 2; i++) mark(max(abs(p.y + 0.52 + float(i) * 0.14) - 0.014, 0.10 - u.x), dark(C, 0.6), 0.6); put(slab(p - vec2(0.0, 0.66), vec2(0.46, 0.075), 0.03), vec3(0.45, 0.30, 0.22), 0.05, 0.3); put(slab(p - vec2(0.0, 0.66), vec2(0.10, 0.105), 0.03), vec3(0.88, 0.72, 0.42), 0.04, 0.9);
+        #elif KIND == 34
+        // A spear.
+        vec2 u = turn(p, -PI * 0.25); haft(vec2(-0.80, -0.80), vec2(0.34, 0.34), 0.055); float y = (u.y - 0.36) / 0.80, w = 0.215 * min(clamp(y * 4.5, 0.0, 1.0), (1.0 - y) * 1.25); float d = max(abs(u.x) - w, max(-y, y - 1.0) * 0.5) * 0.86; put(d, u.x < 0.0 ? lite(C, 0.26) : C * 0.78, 0.06, 0.85); mark(max(abs(u.x) - 0.014, abs(y - 0.45) - 0.36), dark(C, 0.5), 0.6);
+        for (int i = 0; i < 3; i++) put(slab(turn(u - vec2(0.0, 0.34 - float(i) * 0.085), 0.22), vec2(0.090, 0.036), 0.03), vec3(0.80, 0.70, 0.56) * (1.0 - 0.10 * float(i)), 0.04, 0.2);
+        #elif KIND == 35
+        // A hook with its line.
+        for (int i = 0; i < 3; i++) { float r = 0.40 - 0.115 * float(i); put(abs(egg(p - vec2(-0.36, -0.42), vec2(r, r * 0.82))) - 0.048, vec3(0.84, 0.74, 0.60) * (1.0 - 0.08 * float(i)), 0.05, 0.2); } put(bar(p, vec2(-0.10, -0.16), vec2(0.20, 0.16), 0.042, 0.042), vec3(0.84, 0.74, 0.60), 0.05, 0.2);
+        vec2 u = turn(p - vec2(0.44, 0.40), -PI * 0.25), v = vec2(abs(u.x), u.y); put(slab(u - vec2(0.0, -0.02), vec2(0.080, 0.38), 0.05), lite(C, 0.12), 0.07, 0.8); vec2 h = v - vec2(0.0, 0.12); float d = max(abs(length(h) - 0.36) - 0.070 * ss(0.45, -0.25, h.y + 0.02), -h.y * 0.0 + (abs(h.y - 0.20) - 0.22)); put(d, C, 0.06, 0.85); put(abs(ball(u - vec2(0.0, -0.44), 0.085)) - 0.035, lite(C, 0.3), 0.04, 0.9);
+        #elif KIND == 36
+        // Darts, two of them.
+        for (int i = 0; i < 2; i++) { float f = float(i); vec2 u = turn(p - vec2(-0.20 + 0.40 * f, 0.18 - 0.36 * f), -PI * 0.25); put(slab(u, vec2(0.032, 0.62), 0.02), vec3(0.62, 0.45, 0.32), 0.03, 0.2); put(tri(u, vec2(-0.135, 0.44), vec2(0.135, 0.44), vec2(0.0, 0.92)), C, 0.07, 0.85);
+            for (int k = 0; k < 2; k++) { float m = k == 0 ? 1.0 : -1.0; vec2 v = vec2(u.x * m, u.y); put(quad(v, vec2(0.02, -0.66), vec2(0.17, -0.80), vec2(0.17, -0.50), vec2(0.02, -0.34)), vec3(0.90, 0.84, 0.78) * (k == 0 ? 0.82 : 1.0), 0.04, 0.2); } }
+        #elif KIND == 37
+        // A boat.
+        put(slab(p - vec2(-0.06, 0.30), vec2(0.030, 0.56), 0.02), vec3(0.62, 0.45, 0.32), 0.03, 0.2); { vec2 u = p - vec2(0.0, 0.32); float b = 0.10 * sin((u.y + 0.40) * 3.4); put(quad(u - vec2(b, 0.0), vec2(0.0, -0.34), vec2(0.58, -0.30), vec2(0.30, 0.34), vec2(0.0, 0.48)), vec3(0.93, 0.87, 0.78), 0.10, 0.2); }
+        { float top = -0.22 + 0.22 * p.x * p.x, d = max(p.y - top, egg(p - vec2(0.0, -0.14), vec2(0.92, 0.58))) * 0.9; put(d, C, 0.12, 0.45); mark(abs(p.y - top + 0.17) - 0.012, dark(C, 0.65), 0.7); mark(abs(p.y - top + 0.32) - 0.012, dark(C, 0.65), 0.7); put(max(abs(p.y - top) - 0.045, abs(p.x) - 0.90), lite(C, 0.28), 0.04, 0.4); }
+        #elif KIND == 38
+        // A cart.
+        put(quad(p, vec2(-0.62, -0.34), vec2(0.62, -0.34), vec2(0.80, 0.34), vec2(-0.80, 0.34)), C, 0.10, 0.55); for (int i = 0; i < 3; i++) mark(abs(p.x * (1.0 - 0.24 * (p.y + 0.34)) - (float(i) - 1.0) * 0.34) - 0.014, dark(C, 0.7), 0.7); put(slab(p - vec2(0.0, 0.35), vec2(0.86, 0.075), 0.04), lite(C, 0.25), 0.05, 0.7);
+        for (int i = 0; i < 2; i++) { vec2 u = p - vec2(float(i) * 0.80 - 0.40, -0.52); put(ball(u, 0.25), vec3(0.42, 0.40, 0.46), 0.08, 0.7); put(ball(u, 0.155), vec3(0.24, 0.21, 0.27), 0.05, 0.3); put(ball(u, 0.075), vec3(0.80, 0.72, 0.56), 0.06, 0.8); }
+        #elif KIND == 39
+        // A seat that walks on four legs.
+        for (int i = 0; i < 2; i++) { vec2 v = vec2(abs(p.x), p.y); float o = float(i) * 0.26; vec3 k = vec3(0.86, 0.79, 0.69) * (0.70 + 0.30 * float(i)); put(join(bar(v, vec2(0.18 + o, -0.10), vec2(0.42 + o, 0.04 - o * 0.3), 0.070, 0.060), bar(v, vec2(0.42 + o, 0.04 - o * 0.3), vec2(0.38 + o, -0.80), 0.062, 0.030), 0.06), k, 0.06, 0.5); }
+        put(slab(p - vec2(0.0, -0.10), vec2(0.40, 0.15), 0.08), C, 0.10, 0.5); for (int i = 0; i < 2; i++) put(slab(p - vec2(float(i) * 0.60 - 0.30, 0.26), vec2(0.030, 0.30), 0.02), vec3(0.62, 0.45, 0.32), 0.03, 0.2); put(max(egg(p - vec2(0.0, 0.46), vec2(0.52, 0.40)), 0.50 - p.y) * 0.9, lite(C, 0.22), 0.12, 0.4); put(slab(p - vec2(0.0, 0.50), vec2(0.54, 0.050), 0.03), vec3(0.88, 0.72, 0.42), 0.04, 0.8);
+        #elif KIND == 40
+        // A pail; what it holds shows at the brim.
+        put(max(abs(egg(p - vec2(0.0, 0.34), vec2(0.60, 0.50))) - 0.028, 0.34 - p.y), vec3(0.62, 0.60, 0.66), 0.04, 0.8); put(quad(p, vec2(-0.40, -0.74), vec2(0.40, -0.74), vec2(0.62, 0.30), vec2(-0.62, 0.30)), vec3(0.78, 0.64, 0.48), 0.14, 0.4); put(egg(p - vec2(0.0, -0.72), vec2(0.40, 0.10)), vec3(0.70, 0.57, 0.43), 0.10, 0.3);
+        for (int i = 0; i < 4; i++) mark(abs(p.x * (1.0 - 0.20 * (p.y + 0.74)) - (float(i) - 1.5) * 0.22) - 0.012, vec3(0.30, 0.20, 0.17), 0.7); for (int i = 0; i < 2; i++) mark(abs(p.y + 0.52 - float(i) * 0.50 + 0.10 * (1.0 - p.x * p.x)) - 0.045, vec3(0.42, 0.40, 0.47), 0.9);
+        put(egg(p - vec2(0.0, 0.30), vec2(0.63, 0.17)), vec3(0.86, 0.73, 0.56), 0.05, 0.5); put(egg(p - vec2(0.0, 0.29), vec2(0.54, 0.125)), C, 0.05, 0.9);
+        #elif KIND == 41
+        // Nuggets: three small ones.
+        for (int i = 0; i < 3; i++) { vec2 o = i == 0 ? vec2(-0.34, -0.22) : i == 1 ? vec2(0.36, -0.30) : vec2(0.04, 0.32); float r = i == 2 ? 0.34 : 0.29; vec2 u = p - o + 0.03 * vec2(cloud(p * 4.0), cloud(p.yx * 4.0)); put(ball(u, r) + 0.04 * (hash(floor(turn(p, 0.4) * 5.0)) - 0.5), cut(turn(p, 0.4), lite(C, 0.12), 5.0), 0.12, 0.8); }
+        #elif KIND == 42
+        // A tuning fork with a crystal in its handle.
+        vec2 u = turn(p, -PI * 0.25), v = vec2(abs(u.x), u.y); vec3 M = vec3(0.86, 0.55, 0.36); put(slab(v - vec2(0.24, 0.42), vec2(0.075, 0.46), 0.04), lite(M, 0.15), 0.06, 0.9); put(max(abs(length(u - vec2(0.0, 0.02)) - 0.24) - 0.075, u.y), M, 0.06, 0.9); put(slab(u - vec2(0.0, -0.50), vec2(0.085, 0.28), 0.04), dark(M, 0.2), 0.06, 0.8); put(max(abs(u.x) * 1.3 + abs(u.y + 0.84) - 0.26, abs(u.x) - 0.17), u.x < 0.0 ? lite(C, 0.35) : dark(C, 0.15), 0.09, 0.9);
+        #elif KIND == 43
+        // A plume: a bowed shaft with a vane that is split once and frays to a light tip.
+        vec2 u = turn(p, -PI * 0.22); u.x += 0.22 * u.y * u.y - 0.08; float y = (u.y + 0.55) / 1.40, w = 0.33 * pow(max(sin(PI * clamp(y, 0.0, 1.0)), 0.0), 0.62) * (u.x < 0.0 ? 1.0 : 0.74);
+        float gap = u.x > 0.0 ? abs(u.y - 0.02 - u.x * 1.1) - 0.05 * u.x / 0.3 : 9.0; put(max(max(abs(u.x) - w, max(-y, y - 1.0) * 1.2), -gap) * 0.85, mix(C, lite(C, 0.55), ss(0.45, 1.0, y)) * (0.86 + 0.24 * step(0.5, fract((u.y - abs(u.x) * 1.1) * 7.0))), 0.08, 0.35);
+        put(bar(u, vec2(0.0, -0.98), vec2(0.0, 0.72), 0.042, 0.012), vec3(0.93, 0.88, 0.78), 0.04, 0.5);
+        #elif KIND == 44
+        // A small deep fish.
+        vec2 u = turn(p, 0.30); put(quad(u, vec2(-0.90, -0.42), vec2(-0.44, -0.06), vec2(-0.44, 0.06), vec2(-0.72, 0.0)), dark(C, 0.25), 0.06, 0.5); put(quad(u, vec2(-0.44, -0.06), vec2(-0.72, 0.0), vec2(-0.90, 0.42), vec2(-0.44, 0.06)), dark(C, 0.10), 0.06, 0.5);
+        put(tri(u, vec2(-0.30, 0.20), vec2(0.34, 0.24), vec2(-0.16, 0.62)), dark(C, 0.20), 0.05, 0.5); put(egg(u - vec2(0.12, 0.0), vec2(0.70, 0.36)), mix(lite(C, 0.45), C, ss(-0.16, 0.14, u.y)), 0.26, 0.85);
+        for (int i = 0; i < 3; i++) mark(abs(u.x + 0.26 - float(i) * 0.22 + 0.5 * u.y * u.y) - 0.035, dark(C, 0.75), ss(-0.12, 0.10, u.y) * 0.8); mark(abs(length(u - vec2(0.20, 0.0)) - 0.32) - 0.014, dark(C, 0.7), step(0.38, u.x) * 0.8);
+        put(ball(u - vec2(0.56, 0.07), 0.085), vec3(0.96, 0.86, 0.60), 0.05, 0.6); mark(ball(u - vec2(0.57, 0.07), 0.045), vec3(0.05, 0.03, 0.06), 1.0);
+        #elif KIND == 45
+        // Half a shell, ribbed like a fan.
+        vec2 u = p - vec2(0.0, -0.62); float a = atan(u.x, u.y), r = length(u), R = 1.28 + 0.045 * cos(a * 17.0); put(slab(p - vec2(0.0, -0.60), vec2(0.30, 0.13), 0.06), dark(C, 0.15), 0.08, 0.6);
+        put(max(r - R, (abs(a) - 0.86) * r) * 0.9, mix(lite(C, 0.35), C, ss(0.2, 1.1, r)) * (0.84 + 0.20 * cos(a * 17.0)) * (0.92 + 0.14 * sin(r * 19.0)), 0.20, 0.8);
+        #else
+        // A drill bit.
+        vec2 u = turn(p, -PI * 0.25); put(slab(u - vec2(0.0, 0.62), vec2(0.20, 0.20), 0.05), dark(C, 0.35), 0.07, 0.6); float y = (u.y + 0.92) / 1.40, w = 0.31 * clamp(y, 0.0, 1.0); float d = max(max(abs(u.x) - w, u.y - 0.48) * 0.9, -y * 1.4); put(d, C * (fract(u.y * 4.2 + u.x * 1.4) < 0.5 ? 1.08 : 0.66), 0.10, 0.85); put(slab(u - vec2(0.0, 0.45), vec2(0.36, 0.060), 0.03), lite(C, 0.15), 0.05, 0.8);
+        #endif
+    }
+    vec3 linear(vec3 c) { c = clamp(c, 0.0, 1.0); return mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(0.04045, c)); }
+    void main() {
+        vec2 p = (q * 2.0 - 1.0) * 1.06; p.y = -p.y; draw(p, base.rgb);
+        // A dark line around the whole keeps it readable on any background.
+        float aa = max(fwidth(all), 0.004), rim = ss(0.055 + aa, 0.055, all); vec3 ink = mix(vec3(0.07, 0.03, 0.05), base.rgb * 0.22, 0.4);
+        float a = max(pic.a, rim); o0 = vec4(linear(mix(ink, pic.rgb, pic.a)), a); o1 = vec4(0.0, 0.6, 0.0, 0.0);
+    }
+    """

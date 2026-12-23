@@ -1,0 +1,100 @@
+/// `bloodcraft --bot N --join HOST[:PORT] [--password WORD] [--hidden SECS]`: players with no window
+/// who join over the network and wander about, digging, building and talking a little. For trying a
+/// server with company in it. Every few seconds it prints how they are getting on.
+namespace game
+
+struct Bot { me: Me, j: Option<Join> = .None, c: core.Client, l: Line = Line {}, on: bool = false, input: core.Input = core.Input {}, turn: f32 = 0.0, mind: f32 = 0.0, wait: f32 = 0.0, drops: u32 = 0 }
+
+/// What a bot feels like doing next.
+fn Bot.think(mut b: Bot, mut rng: core.Rng, dt: f32) {
+    b.mind -= dt
+    b.input.hit = false
+    b.input.place = false
+    b.c.g.p.yaw += b.turn * dt
+    if b.mind > 0.0 { return }
+    b.mind = rng.range(0.4, 3.0)
+    b.turn = rng.range(-1.2, 1.2)
+    b.input.fwd = if rng.f() < 0.75 { 1.0 } else { 0.0 }
+    b.input.jump = rng.f() < 0.35
+    b.input.sprint = rng.f() < 0.3
+    b.input.mine = rng.f() < 0.25
+    b.input.hit = b.input.mine
+    b.input.place = rng.f() < 0.15
+    b.c.g.p.pitch = if b.input.mine || b.input.place { -0.9 } else { 0.0 }
+    b.c.g.p.held = (rng.next() % 8).to_u64()
+    if rng.f() < 0.02 { let _ = b.c.ask("say ${["hello", "what a place", "mind the edge", "more ribwood", "is it dusk yet"][(rng.next() % 5).to_u64()]}") }
+}
+
+pub fn bots(n: u32, place: Place, word: str, secs: f32) -> u8 needs { Net, Plug, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random } {
+    let seed: Vec<u8> = (try std.sys.Random.bytes(16)).ok() ?? Vec.zeroed_u8(16)
+    let rng = core.Rng { s: seed[0].to_u32() * 65537 + seed[1].to_u32() * 257 + 1 }
+    let all: Vec<Bot> = []
+    for k in 0..n {
+        // A key each, so a server sees strangers, and new ones every run.
+        let secret = seed.clone()
+        secret[0] = (k & 255).to_u8()
+        all.push(Bot { me: Me { secret, name: "bot${k + 1}" }, c: core.Client.new(), wait: k.to_f32() * 0.12 })
+    }
+    let last = std.perf.now_ns()
+    let start = last
+    let told = last
+    let got: u64 = 0
+    let lag: f32 = 0.0
+    let ever = false
+    while Net.quitting() == 0 {
+        let now = std.perf.now_ns()
+        let dt = core.clampf((now - last).to_f32() / 1000000000.0, 0.0, 0.1)
+        last = now
+        lag += dt
+        let steps: u32 = 0
+        while lag >= core.STEP { lag -= core.STEP; steps += 1 }
+        for i in 0..all.len() {
+            if !all[i].on {
+                all[i].wait -= dt
+                if all[i].wait > 0.0 { continue }
+                let me = Me { secret: all[i].me.secret.clone(), name: all[i].me.name.clone() }
+                let j = std.mem.replace(mut all[i].j, .None) ?? Join.start(place, me, word)
+                let q = j.poll(dt)
+                if q is .Ready { let (c, l) = j.take(); all[i].c = move c; all[i].l = move l; all[i].on = true; ever = true; continue }
+                if q is .Refused(why) {
+                    std.sys.Stdio.eprintln("${all[i].me.name}: ${j.why()}")
+                    if !why.passing() && why != .Full && why != .AlreadyHere { return 1 }
+                    all[i].wait = 3.0
+                    continue
+                }
+                all[i].j = .Some(move j)
+                continue
+            }
+            for _s in 0..steps {
+                let input = { all[i].think(mut rng, core.STEP); all[i].input }
+                all[i].c.step(input)
+            }
+            let _ = all[i].c.stream(4, 1)
+            all[i].c.trim(6, 6)
+            all[i].c.animate(dt)
+            all[i].c.g.notes.clear()
+            all[i].l.send(mut all[i].c)
+            let was = all[i].l.got
+            all[i].l.pull(mut all[i].c)
+            got += all[i].l.got - was
+            if all[i].c.refusal is .Some(_) { std.sys.Stdio.eprintln("${all[i].me.name}: ${all[i].c.ended}"); all[i].l.way.stop(); all[i].on = false; all[i].drops += 1; all[i].wait = 3.0 }
+        }
+        let t = (now - told).to_f32() / 1000000000.0
+        if t >= 5.0 {
+            told = now
+            let on: u32 = 0
+            let drops: u32 = 0
+            let ping: u32 = 0
+            for b in all { drops += b.drops; if b.on { on += 1; ping += b.c.pings.lookup(b.c.id) ?? 0 } }
+            std.sys.Stdio.eprintln("$on of $n here, ${if on > 0 { ping / on } else { 0 }} ms, ${(got.to_f32() / t / 1024.0 * 10.0).to_i32().to_f32() / 10.0} KB/s down altogether, $drops drops")
+            got = 0
+        }
+        if secs > 0.0 && (now - start).to_f32() / 1000000000.0 > secs { break }
+        std.sys.Clock.sleep(std.time.millis(4))
+    }
+    for i in 0..all.len() {
+        if std.mem.replace(mut all[i].j, .None) is .Some(j) { let k = j; k.cancel() }
+        if all[i].on { all[i].c.leave(); all[i].l.send(mut all[i].c); Net.close(all[i].l.wire) }
+    }
+    if ever { 0 } else { 1 }
+}

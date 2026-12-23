@@ -1,0 +1,56 @@
+/// How the map is drawn. Everything on it is a quad in one stream; `layer` says what kind.
+namespace game
+
+pub extern service Mapper {
+    fn tiles(n: i32) = "hm_tiles"
+    fn tile(i: i32, x: i32, y: i32, w: i32, h: i32, d: [u8]) = "hm_tile"
+    fn draw(d: [f32]) = "hm_draw"
+}
+
+const MAP_VS: str = """
+#version 330 core
+layout(location=0) in vec2 p; layout(location=1) in vec2 uv; layout(location=2) in vec4 c; layout(location=3) in float l;
+uniform vec4 size; out vec2 t; out vec4 col; flat out float layer;
+void main() { t = uv; col = c; layer = l; gl_Position = vec4(p.x / size.x * 2.0 - 1.0, 1.0 - p.y / size.y * 2.0, 0.0, 1.0); }
+"""
+
+/// At or above 0 a map tile; -1 the blank page, ruled every 16 and 128 blocks; -2 the rim of the
+/// round map; -3 a dot; -4 an arrow. `disc` cuts everything to a circle: middle, radius, or 0 for none.
+const MAP_FS: str = """
+#version 330 core
+in vec2 t; in vec4 col; flat in float layer; out vec4 o; uniform sampler2DArray tiles; uniform vec4 disc;
+float rule(vec2 p, float n) { vec2 q = p / n; vec2 f = max(fwidth(q), 0.00001); vec2 d = abs(fract(q - 0.5) - 0.5) / f; return (1.0 - min(min(d.x, d.y), 1.0)) * clamp(0.16 / max(f.x, f.y), 0.0, 1.0); }
+void main() {
+    vec4 c = col; float cut = 1.0;
+    if (disc.z > 0.0) cut = clamp(disc.z + 0.5 - length(gl_FragCoord.xy - disc.xy), 0.0, 1.0);
+    if (layer >= 0.0) {
+        // Square pixels up close with edges one screen pixel soft, at any turn.
+        vec2 p = t * 128.0; vec2 f = max(fwidth(p), 0.0001); vec2 s = floor(p + 0.5); p = s + clamp((p - s) / f, -0.5, 0.5);
+        vec4 q = texture(tiles, vec3(p / 128.0, layer)); c = vec4(q.rgb / max(q.a, 0.01), q.a * col.a);
+    } else if (layer > -1.5) c.rgb = mix(col.rgb, vec3(0.46, 0.28, 0.32), rule(t, 16.0) * 0.16 + rule(t, 128.0) * 0.30);
+    else if (layer > -2.5) { float d = length(t) * disc.w; float w = disc.w - disc.z; cut = 1.0; c.a *= clamp(disc.w - d, 0.0, 1.0) * clamp(d - disc.z + 1.0, 0.0, 1.0); c.rgb *= 0.75 + 0.5 * clamp((d - disc.z) / w, 0.0, 1.0); }
+    else if (layer > -3.5) { float d = length(t); float f = fwidth(d); c.rgb = mix(col.rgb, vec3(0.07, 0.03, 0.05), smoothstep(0.62 - f, 0.62 + f, d)); c.a *= 1.0 - smoothstep(1.0 - f * 1.5, 1.0, d); }
+    else { vec2 p = t * 1.15; float d = max(dot(vec2(abs(p.x), p.y + 1.0), vec2(0.932, -0.362)), dot(vec2(abs(p.x), p.y - 0.35), vec2(-0.496, 0.868))); float f = fwidth(d);
+        c.rgb = mix(col.rgb, vec3(0.07, 0.03, 0.05), smoothstep(-0.2 - f, -0.2 + f, d)); c.a *= 1.0 - smoothstep(-f, f * 0.5, d); }
+    if (disc.z > 0.0 && layer > -1.6) { float d = length(gl_FragCoord.xy - disc.xy) / disc.z; c.rgb *= 1.0 - 0.45 * smoothstep(0.72, 1.0, d); }
+    o = vec4(c.rgb, c.a * cut);
+}
+"""
+
+/// Beacons over waypoints: tall soft columns that face the eye. Runs in the scene, so land hides
+/// them and they bloom.
+const BEAM_VS: str = """
+#version 330 core
+layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec4 c; uniform mat4 vp; out vec3 t; out vec4 col;
+void main() { t = n; col = c; gl_Position = vp * vec4(p, 1.0); }
+"""
+const BEAM_FS: str = """
+#version 330 core
+in vec3 t; in vec4 col; out vec4 o; uniform vec4 clock;
+void main() {
+    float x = abs(t.x); float core = exp(-x * x * 60.0), halo = exp(-x * x * 7.0) * (1.0 - x);
+    float rise = 0.85 + 0.15 * sin(t.y * 26.0 - clock.x * 2.6);
+    float a = (core * 0.75 + halo * 0.30) * pow(1.0 - t.y, 1.4) * smoothstep(0.0, 0.01, t.y + 0.004) * rise;
+    o = vec4(pow(col.rgb, vec3(2.2)) * (1.2 + core * 2.6), a * col.a);
+}
+"""

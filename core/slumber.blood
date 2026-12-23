@@ -1,0 +1,88 @@
+/// Sleeping: a mat to lie on, a place to wake up in after dying, and a night that passes when
+/// everyone is asleep.
+namespace core
+
+/// Seconds everyone must be asleep before the night is over.
+const DOZE: f32 = 3.0
+
+/// Lies down on a mat. It becomes the place to wake up after dying, whatever the hour.
+fn Game.lie_down(mut g: Game, x: i32, y: i32, z: i32) {
+    let at = v3(x.to_f32() + 0.5, y.to_f32() + 0.02, z.to_f32() + 0.5)
+    if collides(g.w, g.r, at, 0.3, TALL) { g.tell("There is no room to stand up here."); return }
+    if g.p.spawn.sub(at).len() > 0.5 { g.p.spawn = at; g.tell("You will wake up here if you fall.") }
+    g.act_out(DEED_USE)
+    let .None = g.sleepless() else { return }
+    g.climb_off()
+    g.p.body.p = at
+    g.p.body.v = V3 {}
+    g.p.sat = false
+    g.p.abed = 0.01
+    g.sound_at("equip", at, 0.8, 0.7)
+    let who = g.actor()
+    g.events.push("sleep $who")
+    let (down, all) = g.sleepers()
+    if all > 1 { g.say("$who is asleep ($down of $all).") }
+}
+
+/// Why this is no time to sleep, after telling the player.
+fn Game.sleepless(mut g: Game) -> Option<()> {
+    let me = g.p.body.p
+    let why = if g.time < 0.5 || g.time > 0.985 { "It is too light to sleep." } else if g.red_hour() { "No one sleeps through the Red Hour." }
+        else if g.mobs.any({ m => !m.tame && m.angry && m.body.p.sub(me).len() < 12.0 }) { "Something is hunting you." } else { "" }
+    if why.len() == 0 { return .None }
+    g.tell(why)
+    .Some(())
+}
+
+/// How many are asleep, of how many who could be.
+pub fn Game.sleepers(g: Game) -> (u32, u32) {
+    if g.seats.len() == 0 { return (if g.p.abed > 0.0 { 1 } else { 0 }, 1) }
+    let down: u32 = 0
+    let all: u32 = 0
+    for i in 0..g.seats.len() {
+        let abed = if g.turn == i.to_i32() { g.p.abed } else { g.seats[i].p.abed }
+        // Companions keep watch. They are never in anyone's way.
+        if g.seats[i].helper { continue }
+        all += 1
+        if abed > 0.0 { down += 1 }
+    }
+    (down, all)
+}
+
+/// For whoever is acting: moving, being hurt or morning ends a sleep.
+fn Game.doze(mut g: Game, input: Input, dt: f32) {
+    if g.p.abed <= 0.0 { return }
+    g.p.abed += dt
+    let stir = input.fwd != 0.0 || input.side != 0.0 || input.jump || input.hit || g.p.hurt > 0.9
+    if (stir && g.p.abed > 0.4) || g.time < 0.5 || g.red_hour() { g.p.abed = 0.0 }
+}
+
+/// Passes the night once everyone has been asleep a little while.
+fn Game.tick_sleep(mut g: Game) {
+    let (down, all) = g.sleepers()
+    if all == 0 || down < all { return }
+    let least: f32 = if g.seats.len() == 0 { g.p.abed } else { 99.0 }
+    for i in 0..g.seats.len() { let t = if g.turn == i.to_i32() { g.p.abed } else { g.seats[i].p.abed }; if !g.seats[i].helper && t < least { least = t } }
+    if least < DOZE { return }
+    let night = (1.0 - g.time) * g.day_len
+    g.time = 0.0
+    g.day += 1
+    g.events.push("dawn ${g.day}")
+    g.say("Everyone slept. It is morning.")
+    // Fields and gardens near the sleepers had the night to grow in.
+    for q in g.people() { let _ = g.ripen(q.p, 20, (night / 70.0).round().to_u32()) }
+    // What the night would have done to a sleeper: some hunger, and rest.
+    let was = g.turn
+    let n: i32 = if g.seats.len() == 0 { 1 } else { g.seats.len().to_i32() }
+    for i in 0..n {
+        if g.seats.len() > 0 { if g.seats[i.to_u64()].helper { continue }; g.sit(i) }
+        g.p.abed = 0.0
+        g.p.food = clampf(g.p.food - night * 0.04 * g.want(), 10.0, 100.0)
+        g.p.health = clampf(g.p.health + 40.0, 0.0, 100.0)
+        g.p.stamina = 100.0
+        if g.p.warmth < 60.0 { g.p.warmth = 60.0 }
+    }
+    if g.seats.len() > 0 { g.sit(was) }
+    // Hunters that came with the dark leave with it.
+    g.mobs.retain { m => m.tame || !m.angry }
+}

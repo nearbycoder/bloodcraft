@@ -1,0 +1,271 @@
+/// The way in. The server speaks first: what it is, whether it wants a password, and a number used
+/// once. The client answers with proof that it knows the password and that it is who it was last
+/// time. Neither the password nor anything that could stand in for it crosses the wire.
+///
+///     greeting   server: magic, protocol, mode, locked, players, most, title, nonce, salt
+///     hello      client: magic, protocol, public key, signature, name, password proof
+///     welcome    server, or bye with a reason
+///
+/// A player is known by a public key and signs the server's nonce, so neither someone listening nor
+/// another server can come back as them.
+namespace core
+
+const GREETING: u8 = 19
+
+/// Why a world would not have us, or let us go. The menus decide what to offer by this.
+@derive(Copy, Eq) pub enum Refusal {
+    /// Nobody answered there.
+    Unreachable
+    /// It runs another version, or isn't Bloodcraft.
+    WrongVersion
+    /// It has a password and none was given. Ask, then join again with it.
+    PasswordNeeded
+    PasswordWrong
+    /// Too many wrong passwords from here. Wait a minute.
+    TooManyTries
+    Full
+    Banned
+    /// It keeps a list of who may come in, and we aren't on it.
+    NotInvited
+    /// We are in there already, from another window.
+    AlreadyHere
+    /// An operator asked us to leave.
+    Kicked
+    /// The host closed the world.
+    Closed
+    /// Nothing heard for too long. Worth trying again.
+    LostTouch
+    /// The other side made no sense.
+    Garbled
+    Other
+}
+
+pub const REFUSALS: [Refusal; 14] = [.Unreachable, .WrongVersion, .PasswordNeeded, .PasswordWrong, .TooManyTries, .Full, .Banned, .NotInvited, .AlreadyHere, .Kicked, .Closed, .LostTouch, .Garbled, .Other]
+
+/// A line for the player.
+pub fn Refusal.text(r: Refusal) -> str {
+    match r {
+        .Unreachable => "Nobody answered there.", .WrongVersion => "That world runs a different version of Bloodcraft.", .PasswordNeeded => "This world has a password.",
+        .PasswordWrong => "Wrong password.", .TooManyTries => "Too many wrong passwords. Wait a minute.", .Full => "This world is full.", .Banned => "You are banned from this world.",
+        .NotInvited => "This world is by invitation.", .AlreadyHere => "You are already in this world.", .Kicked => "You were asked to leave.", .Closed => "The host closed this world.",
+        .LostTouch => "The connection was lost.", .Garbled => "The other side made no sense.", .Other => "The connection ended.",
+    }
+}
+
+fn refusal_code(r: Refusal) -> u8 { for i in 0..14u64 { if REFUSALS[i] == r { return i.to_u8() } }; 13 }
+
+/// Whether joining again on its own could work.
+pub fn Refusal.passing(r: Refusal) -> bool { r == .LostTouch || r == .Unreachable }
+
+/// What a world says about itself before anyone joins.
+pub struct Greeting { pub title: str = "", pub creative: bool = false, pub locked: bool = false, pub players: u32 = 0, pub most: u32 = 0, nonce: Vec<u8> = [], salt: Vec<u8> = [] }
+
+/// How we introduce ourselves. `secret` never leaves this machine.
+struct Hello { secret: Vec<u8> = [], name: str = "", word: str = "" }
+
+/// A key made from a password, slow enough that guessing from a recording is a lot of work. The save
+/// file and the server hold only this.
+pub fn word_key(word: str, salt: [u8]) -> Vec<u8> { (try std.crypto.argon2id(word, salt, 8192, 2, 1, 32)).ok() ?? [] }
+
+fn proof_of(key: [u8], nonce: [u8], who: [u8]) -> [u8; 32] { let m: Vec<u8> = []; m.push_str("bloodcraft word"); m.push_bytes(nonce); m.push_bytes(who); std.crypto.hmac_sha256(key, m) }
+fn oath_of(nonce: [u8], name: str) -> Vec<u8> { let m: Vec<u8> = []; m.push_str("bloodcraft hello"); m.push_bytes(nonce); m.push_str(name); m }
+
+/// The 32-byte signing seed behind a player's saved secret, whatever length that was made.
+fn seed_of(secret: [u8]) -> [u8; 32] { let m: Vec<u8> = []; m.push_str("bloodcraft player"); m.push_bytes(secret); std.crypto.sha256(m) }
+
+// ---- client ----
+
+/// Sets who we are; the hello itself goes out once the server has greeted us.
+pub fn Client.hello(mut c: Client, secret: [u8], name: str, word: str) {
+    let s: Vec<u8> = []
+    s.push_bytes(secret)
+    c.me = Hello { secret: move s, name: name.clone(), word: word.clone() }
+}
+
+fn Client.take_greeting(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    if c.joined || c.greeting.nonce.len() > 0 || r.u32_le()? != MAGIC { return .None }
+    if r.u32_le()? != PROTOCOL { c.refuse(.WrongVersion, ""); return .Some(()) }
+    let k = r.u8()?
+    let g = Greeting { creative: k & 1 != 0, locked: k & 2 != 0, players: r.u16_le()?.to_u32(), most: r.u16_le()?.to_u32(), title: plain(get_s(mut r)?, 60) }
+    g.nonce.push_bytes(r.take(16)?)
+    g.salt.push_bytes(r.take(16)?)
+    c.greeting = move g
+    if c.greeting.locked && c.me.word.len() == 0 { c.refuse(.PasswordNeeded, ""); return .Some(()) }
+    let seed = seed_of(c.me.secret)
+    let public = std.crypto.ed25519_public(seed)
+    let sign = std.crypto.ed25519_sign_bytes(seed, oath_of(c.greeting.nonce, c.me.name))
+    let at = begin(mut c.out, HELLO)
+    c.out.push_u32_le(MAGIC)
+    c.out.push_u32_le(PROTOCOL)
+    c.out.push_bytes(public)
+    c.out.push_bytes(sign)
+    put_s(mut c.out, c.me.name)
+    if c.greeting.locked { let key = word_key(c.me.word, c.greeting.salt); c.out.push_bytes(proof_of(key, c.greeting.nonce, public)) }
+    end(mut c.out, at)
+    .Some(())
+}
+
+/// Ends the client's side of things, remembering the first reason given.
+pub fn Client.refuse(mut c: Client, why: Refusal, text: str) {
+    if c.refusal.is_some() { return }
+    c.refusal = .Some(why)
+    c.ended = if text.len() > 0 { text.clone() } else { why.text() }
+}
+
+/// Words from a server we may not trust, fit for a terminal or a menu: nothing that moves a cursor,
+/// and no longer than `most` letters.
+fn plain(s: str, most: u64) -> str {
+    let out: str = ""
+    let n: u64 = 0
+    for k in s.chars() {
+        if n >= most { break }
+        if k < 32 || (k >= 127 && k < 160) || (k >= 0x200b && k <= 0x200f) || (k >= 0x2028 && k <= 0x202e) || (k >= 0x2060 && k <= 0x206f) || k == 0xfeff { continue }
+        std.text.push_scalar(mut out, k)
+        n += 1
+    }
+    out
+}
+
+fn Client.take_bye(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let k = r.u8()?.to_u64()
+    let text = plain(get_s(mut r)?, 200)
+    c.refuse(if k < REFUSALS.len() { REFUSALS[k] } else { .Other }, text)
+    .Some(())
+}
+
+/// Tells the server we are going, so our place is free at once.
+pub fn Client.leave(mut c: Client) { let at = begin(mut c.out, LEAVE); end(mut c.out, at) }
+
+// ---- server ----
+
+/// Random bytes from outside, since nothing in here can make any. Without them, joining still works,
+/// but an old recording of a hello could be played back.
+pub fn Server.stir(mut s: Server, luck: [u8]) { s.pepper.push_bytes(luck); if s.pepper.len() > 4096 { s.pepper = [b for b in std.crypto.sha256(s.pepper)] } }
+
+fn Server.fresh_nonce(mut s: Server) -> Vec<u8> {
+    s.nonces += 1
+    let m = s.pepper.clone()
+    m.push_u64_le(s.nonces)
+    m.push_u64_le(std.perf.now_ns())
+    let h = std.crypto.sha256(m)
+    [h[k] for k in 0..16u64]
+}
+
+/// Sets, changes or (with an empty word) removes the password. Whoever is inside stays.
+pub fn Server.lock(mut s: Server, word: str) {
+    s.key.clear()
+    if word.len() == 0 { return }
+    s.salt = s.fresh_nonce()
+    s.key = word_key(word, s.salt)
+}
+
+pub fn Server.locked(s: Server) -> bool { s.key.len() > 0 }
+
+/// Whether this is the world's password.
+pub fn Server.opens(s: Server, word: str) -> bool { s.key.len() > 0 && std.crypto.ct_eq(word_key(word, s.salt), s.key) }
+
+/// Greets a new connection.
+fn Server.greet_first(mut s: Server, i: u64) {
+    s.peers[i].nonce = s.fresh_nonce()
+    let b = std.mem.take(mut s.peers[i].out)
+    let at = begin(mut b, GREETING)
+    b.push_u32_le(MAGIC)
+    b.push_u32_le(PROTOCOL)
+    b.push((if s.creative() { 1u8 } else { 0 }) | (if s.locked() && s.peers[i].link >= 0 { 2u8 } else { 0 }))
+    b.push_u16_le(s.crowd().to_u16())
+    b.push_u16_le(s.most.to_u16())
+    put_s(mut b, s.title)
+    b.push_bytes(s.peers[i].nonce)
+    if s.salt.len() == 16 { b.push_bytes(s.salt) } else { b.push_bytes(s.peers[i].nonce) }
+    end(mut b, at)
+    s.peers[i].out = move b
+}
+
+pub fn bytes_of(b: [u8]) -> Vec<u8> { let v: Vec<u8> = []; v.push_bytes(b); v }
+
+/// The mode everyone in this world plays in.
+pub fn Server.creative(s: Server) -> bool { s.g.mode is .Creative }
+
+/// Reads a hello. The signer's public key is who they are from now on.
+fn Server.read_hello(mut s: Server, i: u64, mut r: std.bytes.Reader) -> Option<Result<(str, str), Refusal>> {
+    if s.peers[i].joined || s.peers[i].nonce.len() != 16 || r.u32_le()? != MAGIC { return .None }
+    if r.u32_le()? != PROTOCOL { return .Some(.Err(.WrongVersion)) }
+    let public: [u8; 32] = [0; 32]
+    let raw = r.take(32)?
+    for k in 0..32u64 { public[k] = raw[k] }
+    let sign = bytes_of(r.take(64)?)
+    let name = get_s(mut r)?
+    let away = s.peers[i].link >= 0
+    if away && s.locked() {
+        let proof = bytes_of(r.take(32)?)
+        let from = s.peers[i].from.clone()
+        if s.tries_left(from) < 1.0 { return .Some(.Err(.TooManyTries)) }
+        if !std.crypto.ct_eq(proof, proof_of(s.key, s.peers[i].nonce, public)) { s.wrong_try(from); return .Some(.Err(.PasswordWrong)) }
+    }
+    if !(std.crypto.ed25519_verify_bytes(public, oath_of(s.peers[i].nonce, name), sign) is .Valid) { return .None }
+    // One hello for each greeting.
+    s.peers[i].nonce.clear()
+    .Some(.Ok((hex_of(public), move name)))
+}
+
+/// Whether an address says nothing about who is there: a tunnel's guests all arrive from this
+/// machine. Bans then go by key alone, and wrong passwords are counted for the tunnel as a whole.
+pub fn relayed(from: str) -> bool { from.starts_with("127.") || from == "::1" || from == "localhost" || from.starts_with("/") }
+
+/// Wrong passwords from one address; tries come back at six a minute.
+struct Tries { from: str, left: f32 }
+
+fn tries_for(from: str) -> f32 { if relayed(from) { 20.0 } else { 5.0 } }
+fn Server.tries_left(s: Server, from: str) -> f32 { for t in s.tries { if t.from == from { return t.left } }; tries_for(from) }
+fn Server.wrong_try(mut s: Server, from: str) {
+    if s.tries.find_index({ t => t.from == from }) is .Some(k) { s.tries[k].left -= 1.0; return }
+    if s.tries.len() >= 1000 { s.tries.drop_front(1) }
+    s.tries.push(Tries { from: from.clone(), left: tries_for(from) - 1.0 })
+}
+fn Server.tick_door(mut s: Server) {
+    if s.beat % 60 != 0 || s.tries.len() == 0 { return }
+    for k in 0..s.tries.len() { s.tries[k].left += 0.1 }
+    s.tries.retain { t => t.left < tries_for(t.from) }
+}
+
+/// Lets a connection go, saying why.
+fn Server.bye(mut s: Server, i: u64, why: Refusal, text: str) {
+    if s.peers[i].gone { return }
+    let b = std.mem.take(mut s.peers[i].out)
+    let at = begin(mut b, BYE)
+    b.push(refusal_code(why))
+    put_s(mut b, if text.len() > 0 { text.clone() } else { why.text() })
+    end(mut b, at)
+    s.peers[i].out = move b
+    s.peers[i].gone = true
+}
+
+/// Closes the world to some of those on another machine, politely.
+pub fn Server.dismiss_some(mut s: Server, ids: Vec<u32>, why: Refusal) { for i in 0..s.peers.len() { if s.peers[i].link >= 0 && ids.contains(s.peers[i].id) { s.bye(i, why, "") } } }
+
+/// Closes the world to everyone on another machine, politely.
+pub fn Server.dismiss(mut s: Server, why: Refusal, text: str) { for i in 0..s.peers.len() { if s.peers[i].link >= 0 { s.bye(i, why, text) } } }
+
+/// Moves what an older version kept under a player's bare secret to their public key.
+fn Server.adopt(mut s: Server, old: str, new: str) {
+    for i in 0..s.vault.len() { if s.vault[i].token == old { s.vault[i].token = new.clone() } }
+    for i in 0..s.access.held.len() { if s.access.held[i].token == old { s.access.held[i].token = new.clone() } }
+    for i in 0..s.access.bans.len() { if s.access.bans[i].token == old { s.access.bans[i].token = new.clone() } }
+    for i in 0..s.access.invites.len() { if s.access.invites[i].token == old { s.access.invites[i].token = new.clone() } }
+    for i in 0..s.marks.list.len() { if s.marks.list[i].owner == old { s.marks.list[i].owner = new.clone() } }
+}
+
+/// Asks everyone for an echo, and tells them how long the last ones took.
+fn Server.put_pings(mut s: Server) {
+    let all: Vec<(u32, u32, u8)> = [(q.id, if s.peer(q.id) is .Some(k) { s.peers[k].ping } else { 0 }, s.role(q.id).level()) for q in s.g.seats]
+    for i in 0..s.peers.len() {
+        if !s.peers[i].joined || s.peers[i].agent || s.peers[i].gone { continue }
+        let b = std.mem.take(mut s.peers[i].out)
+        let at = begin(mut b, PING)
+        b.push_u32_le(s.beat)
+        b.push(all.len().to_u8())
+        for (id, ms, rank) in all { b.push_u32_le(id); b.push_u16_le((if ms > 65535 { 65535u32 } else { ms }).to_u16()); b.push(rank) }
+        end(mut b, at)
+        s.peers[i].out = move b
+    }
+}

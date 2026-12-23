@@ -1,0 +1,98 @@
+/// A skin as bytes, for sending and for remembering. Everything read here may come from a stranger:
+/// it is bounded before anything is made, and whatever isn't exactly right is no skin at all.
+///
+///     1 version   5 build   1 number of extras   21 bytes each   2 length   deflated picture
+///
+/// Two skins with the same bytes are the same skin, so its name between machines is their hash.
+namespace core
+
+const PACK_VERSION: u8 = 1
+/// The most bytes a skin may take on the wire. A busy ready-made one takes about 9,000.
+pub const SKIN_PACK_MOST: u64 = 30000
+const EXTRA_BYTES: u64 = 25
+
+fn put_small(mut b: Vec<u8>, v: V3) { for x in [v.x, v.y, v.z] { b.push_u16_le((x * 64.0).round().to_i32().to_u16()) } }
+/// Three numbers in steps of a 64th, each within `most`.
+fn get_small(mut r: std.bytes.Reader, most: f32) -> Option<V3> {
+    let v: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 { v[i] = r.i16_le()?.to_f32() / 64.0; if v[i].abs() > most { return .None } }
+    .Some(v3(v[0], v[1], v[2]))
+}
+
+pub fn Skin.pack(s: Skin) -> Vec<u8> {
+    let b: Vec<u8> = [PACK_VERSION]
+    for v in s.build.list() { b.push(v) }
+    b.push(s.extras.len().to_u8())
+    for e in s.extras {
+        b.push(e.part)
+        b.push(e.on)
+        b.push(e.grow)
+        put_small(mut b, e.at)
+        put_small(mut b, e.size)
+        put_small(mut b, e.turn)
+        for i in 0..3u32 { b.push(((e.color >> (16 - i * 8)) & 255).to_u8()) }
+        for v in [e.glow, e.sway, e.taper] { b.push(unit_byte(v)) }
+    }
+    for e in s.extras { for v in [e.rect.x, e.rect.y, e.rect.w, e.rect.h] { b.push(v.to_u8()) } }
+    // One color channel after another packs much smaller.
+    let flat: Vec<u8> = Vec.with_capacity<u8>(SKIN_BYTES)
+    for k in 0..4u64 { for i in 0..16384u64 { flat.push(s.px[i * 4 + k]) } }
+    let small = std.compress.deflate.deflate(flat)
+    b.push_u16_le((if small.len() > 65535 { 65535u64 } else { small.len() }).to_u16())
+    b.append_copy(small)
+    b
+}
+
+/// Reads a skin a stranger may have written.
+pub fn unpack_skin(b: [u8]) -> Option<Skin> {
+    if b.len() > SKIN_PACK_MOST { return .None }
+    let r = std.bytes.Reader.new(b)
+    if r.u8()? != PACK_VERSION { return .None }
+    let v: [u8; 5] = [0; 5]
+    for i in 0..5u64 { v[i] = r.u8()?; if v[i] < FIGURE_LOW[i] || v[i] > FIGURE_HIGH[i] { return .None } }
+    let n = r.u8()?.to_u64()
+    if n > MOST_EXTRAS || r.remaining() < n * EXTRA_BYTES { return .None }
+    let s = Skin { px: [], build: figure_of(v) }
+    for i in 0..n {
+        let e = Extra { part: r.u8()?, on: r.u8()?, grow: r.u8()? }
+        if e.part > 15 || e.on.to_u64() > i || e.grow > 6 { return .None }
+        e.at = get_small(mut r, 48.0)?
+        e.size = get_small(mut r, 48.0)?
+        if e.size.x < 0.25 || e.size.y < 0.25 || e.size.z < 0.25 { return .None }
+        e.turn = get_small(mut r, 180.0)?
+        e.color = 0
+        for _k in 0..3u32 { e.color = (e.color << 8) | r.u8()?.to_u32() }
+        e.glow = r.u8()?.to_f32() / 255.0
+        e.sway = r.u8()?.to_f32() / 255.0
+        e.taper = r.u8()?.to_f32() / 255.0
+        s.extras.push(e)
+    }
+    for i in 0..n {
+        let q = Rect { x: r.u8()?.to_i32(), y: r.u8()?.to_i32(), w: r.u8()?.to_i32(), h: r.u8()?.to_i32() }
+        if q.x + q.w > 128 || q.y + q.h > 128 || (q.w == 0) != (q.h == 0) { return .None }
+        s.extras[i].rect = q
+        if !s.reaches(i) { return .None }
+    }
+    let long = r.u16_le()?.to_u64()
+    if long != r.remaining() { return .None }
+    // Never more than one picture's worth comes out, however much is promised.
+    let flat: Vec<u8> = (try std.compress.deflate.inflate_raw(r.take(long)?, SKIN_BYTES)).ok()?
+    if flat.len() != SKIN_BYTES { return .None }
+    s.px = Vec.filled<u8>(SKIN_BYTES, 0)
+    for k in 0..4u64 { for i in 0..16384u64 { s.px[i * 4 + k] = flat[k * 16384 + i] } }
+    s.seal()
+    .Some(s)
+}
+
+/// The body itself is always solid, so nobody can be see-through.
+fn Skin.seal(mut s: Skin) {
+    for p in 0..16u64 { for side in 0..6u64 { let r = face(p, 0, side); for y in 0..r.h { for x in 0..r.w { let i = ((r.y + y) * 128 + r.x + x).to_u64() * 4 + 3; if s.px[i] < 128 { s.px[i] = 255 } } } } }
+}
+
+/// What a packed skin is called between machines.
+pub fn skin_name(b: [u8]) -> str {
+    let h = std.hash.blake3(b)
+    let out = ""
+    for i in 0..16u64 { for k in [h[i] >> 4, h[i] & 15] { out.push("0123456789abcdef"[k.to_u64()..k.to_u64() + 1]) } }
+    out
+}

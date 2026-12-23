@@ -1,0 +1,286 @@
+/// What people wear, and what they hold as it looks from some way off; held.blood has the shapes for
+/// close by. A thing in the hand stands up along its frame's y and faces its z, with
+/// the fist around the frame's origin.
+namespace game
+
+/// How much bigger than its shape in held.blood a thing is in a fist, and how far up it sits there.
+fn fit_of(it: core.Item) -> (f32, f32) {
+    match it.kind {
+        .Tool => (1.55, 0.0), .Blade => (1.50, 0.0), .Throw => if it.shoots.contains("hook") { (1.30, 0.02) } else { (1.30, 0.0) },
+        .Food => if it.name.contains("haunch") || it.name.contains("meat") { (1.45, 0.045) } else { (1.35, 0.075) },
+        _ => if it.name.contains("dart") || it.name.contains("arrow") { (1.45, 0.0) } else if it.name.contains("splinter") || it.name.contains("stick") || it.name.contains("rod") { (1.40, 0.02) } else { (1.35, 0.050) },
+    }
+}
+
+/// Anything in a fist as it looks close by, measured from the eye. `forms` keeps shapes already made.
+fn draw_near(mut g: Vec<f32>, mut forms: Map<u64, Vec<f32>>, r: core.Registry, s: core.Stack, f: Frame, eye: core.V3, pull: f32, string: Option<core.V3>) {
+    if s.n == 0 { return }
+    let at = Frame { o: core.V3 {}, x: core.v3(1.0, 0.0, 0.0), y: core.v3(0.0, 1.0, 0.0), z: core.v3(0.0, 0.0, 1.0) }
+    let o = f.o.sub(eye)
+    if s.item < core.ITEM_BASE {
+        if s.item.to_u64() >= r.blocks.len() { return }
+        let raw: Vec<f32> = []
+        draw_item(mut raw, at, r, s, 0.0)
+        set_in(mut g, raw, f, o, if r.blocks[s.item.to_u64()].shape is .Plant { 1.9 } else { 2.05 }, 0.040)
+        return
+    }
+    let .Some(it) = r.item(s.item) else { return }
+    if it.kind is .Bow {
+        // It bends, so it is made afresh, with the string where the other hand has it.
+        let k: f32 = 1.18
+        let raw: Vec<f32> = []
+        let drawn = pull > 0.03 && string is .Some(_)
+        let nock = if string is .Some(p) { let d = p.sub(f.o); core.v3(dot(d, f.x), dot(d, f.y), dot(d, f.z)).mul(1.0 / k) } else { core.V3 {} }
+        let (color, glow) = look_of_item(r, s, it)
+        bow_shape(mut raw, at, Stuff { color, layer: if it.name.starts_with("rib") || it.name.starts_with("bone") { HORN } else { METAL }, glow, n: 6 }, pull, if drawn { .Some(nock) } else { .None })
+        if drawn {
+            let ahead = core.framed(nock, core.v3(0.0, 0.03, 0.0).sub(nock), at.x)
+            dart_shape(mut raw, Frame { o: nock, x: ahead.x, y: ahead.z, z: ahead.y }, 0.45, Stuff { color: 0xe2c9a6, layer: HORN })
+        }
+        set_in(mut g, raw, f, o, k, 0.0)
+        return
+    }
+    let (k, up) = fit_of(it)
+    let key = s.item.to_u64() << 40 ^ s.brand.to_u64() << 24 ^ it.color.to_u64()
+    if !forms.contains(key) {
+        if forms.len() > 64 { forms.clear() }
+        let raw: Vec<f32> = []
+        draw_item(mut raw, at, r, s, 0.0)
+        forms.insert(key, move raw)
+    }
+    if forms.get_view(key) is .Some(raw) { set_in(mut g, raw, f, o, k, up) }
+}
+
+/// Puts a made shape in its place: 13 numbers a corner, place and normal first.
+fn set_in(mut g: Vec<f32>, raw: Vec<f32>, f: Frame, o: core.V3, k: f32, up: f32) {
+    let i: u64 = 0
+    let n = raw.len()
+    while i + 12 < n {
+        let (a, b, c) = (raw[i] * k, raw[i + 1] * k + up, raw[i + 2] * k)
+        let (u, v, w) = (raw[i + 3], raw[i + 4], raw[i + 5])
+        let q: [f32; 13] = [o.x + f.x.x * a + f.y.x * b + f.z.x * c, o.y + f.x.y * a + f.y.y * b + f.z.y * c, o.z + f.x.z * a + f.y.z * b + f.z.z * c, f.x.x * u + f.y.x * v + f.z.x * w, f.x.y * u + f.y.y * v + f.z.y * w, f.x.z * u + f.y.z * v + f.z.z * w, raw[i + 6], raw[i + 7], raw[i + 8], raw[i + 9], raw[i + 10], raw[i + 11], raw[i + 12]]
+        for v in q { g.push(v) }
+        i += 13
+    }
+}
+
+/// A straight bar between two points, narrower at the far end by `taper`.
+fn strut(mut g: Vec<f32>, a: core.V3, b: core.V3, w: f32, d: f32, side: core.V3, taper: f32, color: u32, glow: f32) {
+    let f = core.framed(a.add(b.sub(a).mul(0.5)), b.sub(a), side)
+    boxy(mut g, frame_of(f), core.V3 {}, core.v3(w, b.sub(a).len() * 0.5, d), taper, color, glow)
+}
+
+/// A block's own textures on a small cube.
+fn draw_cube(mut g: Vec<f32>, r: core.Registry, block: u32, f: Frame, c: core.V3, h: f32) {
+    let b = r.blocks[block.to_u64()]
+    let glow: f32 = if b.glow > 0 { 0.35 } else { 0.03 }
+    let p = core.Pose3 { o: f.o, x: f.x, y: f.y, z: f.z }
+    for side in 0..6u64 {
+        let q: [core.V3; 4] = [core.V3 {}; 4]
+        for k in 0..4u64 { let n = CORNERS[side][k]; q[k] = p.p(c.add(core.v3(if n & 1 != 0 { h } else { -h }, if n & 4 != 0 { h } else { -h }, if n & 2 != 0 { h } else { -h }))) }
+        let layer = if side == core.SIDE_TOP { b.top } else if side == core.SIDE_BOTTOM { b.bottom } else { b.side }
+        patch(mut g, q, p.dir(core.NORMALS[side]), [0.0, 0.0, 1.0, 1.0], layer.to_f32(), 16.0 + glow)
+    }
+}
+
+/// Anything in a fist. `pull` is how far a bow is drawn and `string` where its string is held.
+fn draw_held(mut g: Vec<f32>, r: core.Registry, s: core.Stack, f: Frame, pull: f32, string: Option<core.V3>) {
+    if s.n == 0 { return }
+    if s.item < core.ITEM_BASE {
+        // Resting on the hand, not in it.
+        if s.item.to_u64() >= r.blocks.len() { return }
+        if r.blocks[s.item.to_u64()].shape is .Plant { draw_plant(mut g, r, s.item, f); return }
+        draw_cube(mut g, r, s.item, f, core.v3(0.0, 0.175, -0.01), 0.125)
+        return
+    }
+    let .Some(it) = r.item(s.item) else { return }
+    // A branded thing takes on some of its brand's color, and shines.
+    let (tint, shine): (u32, f32) = if r.brand(s.brand) is .Some(m) { (blend(it.color, m.color, 0.45), 0.35) } else { (it.color, 0.06) }
+    match it.kind {
+        .Tool => draw_tool(mut g, f, it.name, tint, shine),
+        .Blade => draw_blade(mut g, f, it.power, tint, shine),
+        .Bow => draw_bow(mut g, f, tint, shine, pull, string),
+        .Throw => if it.shoots.contains("hook") { draw_hook(mut g, f, tint) } else { draw_spear(mut g, f, tint, shine) },
+        .Food => draw_food(mut g, f, it.name, tint, shine),
+        _ => {
+            boxy(mut g, f, core.v3(0.0, 0.075, 0.02), core.v3(0.050, 0.060, 0.050), 0.35, tint, shine + 0.04)
+            boxy(mut g, f, core.v3(0.012, 0.015, 0.025), core.v3(0.040, 0.035, 0.044), 0.0, blend(tint, 0x1a0b11, 0.25), shine)
+        },
+    }
+}
+
+const WOOD: u32 = 0xb08a63
+const BIND: u32 = 0x7a3341
+
+/// A plant or anything flat: two crossed cards.
+fn draw_plant(mut g: Vec<f32>, r: core.Registry, block: u32, f: Frame) {
+    let p = core.Pose3 { o: f.o, x: f.x, y: f.y, z: f.z }
+    let layer = r.blocks[block.to_u64()].side.to_f32()
+    for a in [0.7854f32, 2.3562] {
+        let q = p.spin(a)
+        let h: f32 = 0.16
+        for back in [1.0f32, -1.0] { patch(mut g, [q.p(core.v3(-h * back, 0.02 + h * 2.0, 0.0)), q.p(core.v3(h * back, 0.02 + h * 2.0, 0.0)), q.p(core.v3(h * back, 0.0, 0.0)), q.p(core.v3(-h * back, 0.0, 0.0))], q.z.mul(back), [0.0, 0.0, 1.0, 1.0], layer, 16.06) }
+    }
+}
+
+fn draw_tool(mut g: Vec<f32>, f: Frame, name: str, tint: u32, shine: f32) {
+    let dark = blend(tint, 0x1a0b11, 0.4)
+    strut(mut g, f.p(0.0, -0.15, 0.0), f.p(0.0, 0.40, 0.0), 0.019, 0.022, f.z, 0.0, WOOD, 0.0)
+    boxy(mut g, f, core.v3(0.0, -0.005, 0.0), core.v3(0.023, 0.055, 0.026), 0.0, BIND, 0.0)
+    boxy(mut g, f, core.v3(0.0, -0.155, 0.0), core.v3(0.025, 0.016, 0.028), 0.0, dark, 0.0)
+    if name.contains("till") {
+        boxy(mut g, f, core.v3(0.0, 0.40, 0.015), core.v3(0.030, 0.034, 0.045), 0.0, dark, shine)
+        for x in [-0.055f32, 0.0, 0.055] { strut(mut g, f.p(x * 0.4, 0.405, 0.05), f.p(x, 0.345, 0.185), 0.013, 0.013, f.y, 0.7, tint, shine) }
+        return
+    }
+    // A pick: a bent head with two unlike points.
+    boxy(mut g, f, core.v3(0.0, 0.405, 0.0), core.v3(0.034, 0.040, 0.050), 0.0, dark, shine)
+    strut(mut g, f.p(0.0, 0.410, 0.03), f.p(0.0, 0.385, 0.15), 0.025, 0.031, f.y, 0.12, tint, shine)
+    strut(mut g, f.p(0.0, 0.390, 0.14), f.p(0.0, 0.300, 0.265), 0.022, 0.027, f.y, 0.85, tint, shine)
+    strut(mut g, f.p(0.0, 0.410, -0.03), f.p(0.0, 0.380, -0.17), 0.024, 0.029, f.y, 0.45, tint, shine)
+}
+
+/// A long tooth of a blade. Better ones are longer and barbed.
+fn draw_blade(mut g: Vec<f32>, f: Frame, power: f32, tint: u32, shine: f32) {
+    let light = blend(tint, 0xffffff, 0.35)
+    let dark = blend(tint, 0x1a0b11, 0.45)
+    let long = 0.50 + core.clampf(power, 0.0, 40.0) * 0.005
+    boxy(mut g, f, core.v3(0.0, 0.0, 0.0), core.v3(0.020, 0.080, 0.024), 0.0, BIND, 0.0)
+    boxy(mut g, f, core.v3(0.0, -0.095, 0.0), core.v3(0.027, 0.021, 0.031), 0.0, dark, 0.02)
+    strut(mut g, f.p(0.0, 0.088, -0.055), f.p(0.0, 0.112, 0.085), 0.024, 0.019, f.y, 0.25, dark, shine)
+    // The edge runs down the front; the back is thicker.
+    strut(mut g, f.p(0.0, 0.10, 0.004), f.p(0.0, 0.10 + long * 0.72, 0.010), 0.013, 0.041, f.z, 0.10, tint, shine)
+    strut(mut g, f.p(0.0, 0.10 + long * 0.71, 0.010), f.p(0.0, 0.10 + long, 0.040), 0.0115, 0.037, f.z, 0.88, tint, shine)
+    strut(mut g, f.p(0.0, 0.11, 0.046), f.p(0.0, 0.10 + long * 0.72, 0.049), 0.006, 0.010, f.z, 0.2, light, shine + 0.05)
+    if power >= 14.0 { for t in [0.28f32, 0.50] { strut(mut g, f.p(0.0, 0.10 + long * t, -0.03), f.p(0.0, 0.10 + long * (t - 0.09), -0.085), 0.010, 0.016, f.y, 0.85, dark, shine) } }
+}
+
+fn draw_spear(mut g: Vec<f32>, f: Frame, tint: u32, shine: f32) {
+    let light = blend(tint, 0xffffff, 0.35)
+    strut(mut g, f.p(0.0, -0.62, 0.0), f.p(0.0, 0.56, 0.0), 0.017, 0.017, f.z, 0.0, WOOD, 0.0)
+    boxy(mut g, f, core.V3 {}, core.v3(0.021, 0.075, 0.021), 0.0, BIND, 0.0)
+    for i in 0..3u32 { boxy(mut g, f, core.v3(0.0, 0.45 + i.to_f32() * 0.045, 0.0), core.v3(0.024, 0.012, 0.024), 0.0, BIND, 0.0) }
+    strut(mut g, f.p(0.0, 0.55, 0.0), f.p(0.0, 0.86, 0.0), 0.018, 0.044, f.z, 0.92, tint, shine)
+    for side in [-1.0f32, 1.0] { strut(mut g, f.p(0.0, 0.62, side * 0.02), f.p(0.0, 0.52, side * 0.09), 0.012, 0.016, f.y, 0.8, light, shine) }
+}
+
+fn draw_hook(mut g: Vec<f32>, f: Frame, tint: u32) {
+    let dark = blend(tint, 0x1a0b11, 0.45)
+    let bone: u32 = 0xf6e7d6
+    for i in 0..8u32 { let a = i.to_f32() * 0.7854; let b = a + 0.7854; strut(mut g, f.p(0.03, -0.05 + a.sin() * 0.075, a.cos() * 0.075), f.p(0.01, -0.05 + b.sin() * 0.075, b.cos() * 0.075), 0.011, 0.011, f.x, 0.0, tint, 0.0) }
+    strut(mut g, f.p(0.0, 0.0, 0.0), f.p(0.0, 0.20, 0.0), 0.012, 0.012, f.z, 0.0, dark, 0.0)
+    for i in 0..3u32 { let a = i.to_f32() * 2.094 + 0.5; let k = f.p(a.cos() * 0.075, 0.235, a.sin() * 0.075); strut(mut g, f.p(0.0, 0.19, 0.0), k, 0.011, 0.011, f.x, 0.0, bone, 0.0); strut(mut g, k, f.p(a.cos() * 0.095, 0.155, a.sin() * 0.095), 0.010, 0.010, f.x, 0.8, bone, 0.0) }
+}
+
+fn draw_food(mut g: Vec<f32>, f: Frame, name: str, tint: u32, shine: f32) {
+    let light = blend(tint, 0xffffff, 0.3)
+    if name.contains("haunch") {
+        strut(mut g, f.p(0.0, -0.06, 0.0), f.p(0.0, 0.10, 0.0), 0.017, 0.017, f.z, 0.0, 0xf1e3cd, 0.0)
+        boxy(mut g, f, core.v3(0.0, 0.15, 0.0), core.v3(0.060, 0.080, 0.052), 0.25, tint, shine)
+        boxy(mut g, f, core.v3(0.0, 0.07, 0.0), core.v3(0.040, 0.025, 0.036), 0.0, light, shine)
+        return
+    }
+    if name.contains("draught") || name.contains("stew") || name.contains("honey") {
+        boxy(mut g, f, core.v3(0.0, 0.055, 0.0), core.v3(0.045, 0.060, 0.045), 0.18, tint, shine + 0.15)
+        boxy(mut g, f, core.v3(0.0, 0.130, 0.0), core.v3(0.021, 0.024, 0.021), 0.0, light, shine)
+        boxy(mut g, f, core.v3(0.0, 0.160, 0.0), core.v3(0.027, 0.012, 0.027), 0.0, WOOD, 0.0)
+        return
+    }
+    if name.contains("bread") { boxy(mut g, f, core.v3(0.0, 0.07, 0.02), core.v3(0.048, 0.042, 0.095), 0.25, tint, shine); for z in [-0.04f32, 0.02, 0.08] { boxy(mut g, f, core.v3(0.0, 0.112, z), core.v3(0.034, 0.006, 0.010), 0.0, light, shine) }; return }
+    for (x, y, z, h) in [(-0.028f32, 0.05f32, 0.0f32, 0.034f32), (0.030, 0.055, 0.02, 0.032), (0.0, 0.095, -0.01, 0.031)] { boxy(mut g, f, core.v3(x, y, z), core.v3(h, h, h), 0.15, tint, shine + 0.05) }
+    strut(mut g, f.p(0.0, 0.10, -0.01), f.p(0.02, 0.165, 0.01), 0.006, 0.006, f.z, 0.0, 0x4c6b3a, 0.0)
+}
+
+/// A bow: two limbs that bend as the string comes back, and a dart once it does.
+fn draw_bow(mut g: Vec<f32>, f: Frame, tint: u32, shine: f32, pull: f32, string: Option<core.V3>) {
+    let light = blend(tint, 0xffffff, 0.35)
+    let dark = blend(tint, 0x1a0b11, 0.45)
+    let deep = 0.10 + pull * 0.09
+    let drawn = pull > 0.03
+    let nock = if drawn && string is .Some(p) { p } else { f.p(0.0, 0.0, -0.165) }
+    boxy(mut g, f, core.V3 {}, core.v3(0.022, 0.075, 0.028), 0.0, BIND, 0.0)
+    for up in [-1.0f32, 1.0] {
+        let knee = f.p(0.0, up * 0.25, 0.03 - deep * 0.30)
+        let tip = f.p(0.0, up * (0.47 - pull * 0.06), -deep - 0.065)
+        strut(mut g, f.p(0.0, up * 0.06, 0.0), knee, 0.019, 0.025, f.z, 0.1, tint, shine)
+        strut(mut g, knee, tip, 0.015, 0.021, f.z, 0.45, light, shine)
+        // A barb where each limb turns, so the shape reads from the side.
+        strut(mut g, knee, f.p(0.0, up * 0.31, 0.09), 0.012, 0.013, f.x, 0.8, dark, shine)
+        strut(mut g, tip, nock, 0.0024, 0.0024, f.x, 0.0, 0xf6e7d6, 0.05)
+    }
+    if !drawn { return }
+    let ahead = norm(f.p(0.0, 0.035, 0.0).sub(nock))
+    let point = nock.add(ahead.mul(0.70))
+    strut(mut g, nock, point, 0.008, 0.008, f.x, 0.0, 0xd8bd98, 0.0)
+    strut(mut g, point, point.add(ahead.mul(0.09)), 0.020, 0.020, f.x, 0.9, 0xf6e7d6, 0.1)
+    for k in 0..2u32 { let s = if k == 0 { f.x } else { f.y }; strut(mut g, nock.add(ahead.mul(0.03)), nock.add(ahead.mul(0.13)), 0.0035, 0.026, s, 0.2, light, 0.0) }
+}
+
+/// Armor over the body, each piece fixed to its part.
+fn draw_gear(mut g: Vec<f32>, r: core.Registry, worn: [u32; 4], b: core.Figure, o: core.Bones) {
+    for k in 0..4u64 {
+        if worn[k] == 0 { continue }
+        let .Some(it) = r.item(worn[k]) else { continue }
+        let c = it.color
+        let edge = blend(c, 0xffdcae, 0.45)
+        let dark = blend(c, 0x1a0b11, 0.4)
+        // Cloth hangs soft and thin; plates stand proud and get spikes as they get better.
+        let soft = it.warm >= 8.0
+        let fat: f32 = if soft { 0.022 } else { 0.034 }
+        let great = !soft && it.power >= [4.0f32, 7.0, 6.0, 4.0][k]
+        let shine: f32 = if great { 0.10 } else { 0.02 }
+        match k {
+            0 => {
+                let f = frame_of(o.part[core.PART_HEAD])
+                let h = b.half(core.PART_HEAD)
+                boxy(mut g, f, core.v3(0.0, h.y * 0.62, -0.004), core.v3(h.x + fat, h.y * 0.50, h.z + fat), 0.16, c, shine)
+                boxy(mut g, f, core.v3(0.0, h.y * 0.20, -0.004), core.v3(h.x + fat + 0.012, 0.024, h.z + fat + 0.012), 0.0, edge, shine)
+                boxy(mut g, f, core.v3(0.0, -h.y * 0.28, -h.z * 0.80), core.v3(h.x + fat, h.y * 0.52, h.z * 0.22 + fat), 0.0, dark, shine)
+                for side in [-1.0f32, 1.0] { boxy(mut g, f, core.v3(side * (h.x + fat * 0.5), -h.y * 0.30, 0.0), core.v3(fat * 0.6, h.y * 0.46, h.z * 0.52), 0.0, c, shine) }
+                if !soft { boxy(mut g, f, core.v3(0.0, -h.y * 0.05, h.z + fat), core.v3(0.022, h.y * 0.42, 0.016), 0.2, edge, shine) }
+                if great { for side in [-1.0f32, 1.0] { strut(mut g, f.p(side * h.x * 0.85, h.y * 0.75, -0.02), f.p(side * (h.x + 0.13), h.y * 1.75, -0.10), 0.034, 0.034, f.z, 0.85, edge, shine) } }
+            }
+            1 => {
+                let f = frame_of(o.part[core.PART_CHEST])
+                let h = b.half(core.PART_CHEST)
+                boxy(mut g, f, core.v3(0.0, 0.012, 0.0), core.v3(h.x + fat * 0.4, h.y - 0.012, h.z + fat), 0.02, c, shine)
+                if soft { boxy(mut g, f, core.v3(0.0, h.y * 0.88, 0.0), core.v3(h.x * 0.80, 0.045, h.z + fat + 0.012), 0.1, edge, shine) }
+                else {
+                    for i in 0..3i32 { boxy(mut g, f, core.v3(0.0, -h.y * 0.62 + i.to_f32() * 0.105, h.z + fat), core.v3(h.x * (0.80 - i.to_f32() * 0.04), 0.024, 0.018), 0.0, edge, shine) }
+                    boxy(mut g, f, core.v3(0.0, 0.0, h.z + fat + 0.014), core.v3(0.026, h.y * 0.80, 0.016), 0.0, dark, shine)
+                }
+                for s in 0..2u64 {
+                    let side: f32 = if s == 0 { -1.0 } else { 1.0 }
+                    let arm = frame_of(o.part[core.PART_ARM_L + s * 3])
+                    let fore = frame_of(o.part[core.PART_FOREARM_L + s * 3])
+                    let a = b.half(core.PART_ARM_L)
+                    let q = b.half(core.PART_FOREARM_L)
+                    boxy(mut g, arm, core.v3(side * 0.012, a.y - 0.055, 0.0), core.v3(a.x + fat, 0.080, a.z + fat + 0.008), 0.12, c, shine)
+                    boxy(mut g, fore, core.v3(0.0, -q.y * 0.35, 0.0), core.v3(q.x + fat * 0.7, q.y * 0.58, q.z + fat * 0.7), 0.0, dark, shine)
+                    if great { strut(mut g, arm.p(side * a.x * 0.6, a.y, 0.0), arm.p(side * (a.x + 0.10), a.y + 0.17, -0.02), 0.032, 0.032, arm.z, 0.85, edge, shine) }
+                }
+            }
+            2 => {
+                let f = frame_of(o.part[core.PART_HIPS])
+                let h = b.half(core.PART_HIPS)
+                boxy(mut g, f, core.v3(0.0, h.y * 0.45, 0.0), core.v3(h.x + fat, h.y * 0.42, h.z + fat), 0.0, edge, shine)
+                for s in 0..2u64 {
+                    let thigh = frame_of(o.part[core.PART_THIGH_L + s * 3])
+                    let t = b.half(core.PART_THIGH_L)
+                    boxy(mut g, thigh, core.v3(0.0, t.y * 0.22, 0.0), core.v3(t.x + fat * 0.6, t.y * 0.66, t.z + fat), 0.0, c, shine)
+                    if !soft { boxy(mut g, thigh, core.v3(0.0, t.y * 0.18, t.z + fat), core.v3(t.x * 0.72, t.y * 0.40, 0.016), 0.2, edge, shine) }
+                }
+            }
+            _ => for s in 0..2u64 {
+                let shin = frame_of(o.part[core.PART_SHIN_L + s * 3])
+                let sole = frame_of(o.part[core.PART_FOOT_L + s * 3])
+                let q = b.half(core.PART_SHIN_L)
+                let h = b.half(core.PART_FOOT_L)
+                boxy(mut g, shin, core.v3(0.0, -q.y * 0.32, 0.0), core.v3(q.x + fat * 0.6, q.y * 0.60, q.z + fat * 0.6), 0.0, c, shine)
+                boxy(mut g, shin, core.v3(0.0, q.y * 0.30, 0.0), core.v3(q.x + fat, 0.020, q.z + fat), 0.0, edge, shine)
+                boxy(mut g, sole, core.v3(0.0, 0.006, 0.004), core.v3(h.x + fat * 0.6, h.y, h.z + fat * 0.6), 0.05, dark, shine)
+                if !soft { boxy(mut g, sole, core.v3(0.0, 0.012, h.z), core.v3(h.x * 0.7, h.y * 0.7, 0.022), 0.1, edge, shine) }
+            },
+        }
+    }
+}

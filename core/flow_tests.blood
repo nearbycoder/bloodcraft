@@ -1,0 +1,290 @@
+namespace core
+
+fn ground_ticks(mut g: Game, n: u32) { for _i in 0..n { g.tick_world(STEP); assert g.flow.looks <= FLOW_LOOKS && g.flow.sets <= FLOW_SETS + 12 } }
+
+/// Runs until nothing is left to do. Returns how many steps that took.
+fn come_to_rest(mut g: Game, most: u32) -> u32 {
+    for i in 0..most { ground_ticks(mut g, 1); if i > 70 && g.flow.backlog() == 0 && g.flow.fallers.len() == 0 && g.w.log.len() == 0 { return i } }
+    most
+}
+
+fn pool_of(g: Game, b: u32) -> u32 {
+    let n: u32 = 0
+    for y in 35..100i32 { for z in -32..48i32 { for x in -32..48i32 { if g.w.get(x, y, z) == b { n += 1 } } } }
+    n
+}
+
+fn print_of(g: Game) -> u64 {
+    let h: u64 = 1469598103934665603
+    for y in 30..80i32 { for z in -32..48i32 { for x in -32..48i32 { h = (h ^ g.w.cell(x, y, z).to_u64()).wrapping_mul(1099511628211) } } }
+    h
+}
+
+test "liquid runs seven blocks over a floor, thinning, and drains when its source goes" {
+    let g = arena()
+    let _ = g.w.set(0, 41, 0, LYMPH)
+    assert come_to_rest(mut g, 900) < 900
+    for d in 1..=7i32 { assert g.w.cell(d, 41, 0) == LYMPH | (d.to_u32() << STATE) }
+    assert g.w.get(8, 41, 0) == AIR && g.w.get(4, 41, 3) == LYMPH && g.w.get(4, 41, 4) == AIR
+    assert pool_of(g, LYMPH) == 113
+    let _ = g.w.set(0, 41, 0, AIR)
+    assert come_to_rest(mut g, 900) < 900
+    assert pool_of(g, LYMPH) == 0
+}
+
+test "liquid falls before it spreads, and a wall holds it" {
+    let g = arena()
+    assert g.exec("hollow -3 50 -3 3 52 3 bonebrick").starts_with("ok")
+    assert g.exec("fill -2 51 -2 2 51 2 lymph").starts_with("ok")
+    let _ = come_to_rest(mut g, 900)
+    assert pool_of(g, LYMPH) == 25
+    // Knock out one floor block: a column falls and pools below, and the basin stays level.
+    let _ = g.w.set(2, 50, 2, AIR)
+    let _ = come_to_rest(mut g, 900)
+    for y in 41..=50i32 { assert g.w.cell(2, y, 2) == LYMPH | (POUR << STATE) }
+    assert g.w.cell(3, 45, 2) == AIR
+    assert g.w.get(9, 41, 2) == LYMPH && g.w.get(10, 41, 2) == AIR
+    assert g.exec("set 2 50 2 bonebrick").starts_with("ok")
+    let _ = come_to_rest(mut g, 900)
+    assert pool_of(g, LYMPH) == 25
+}
+
+test "lymph heals a gap between sources and ichor does not" {
+    let g = arena()
+    for (b, z) in [(LYMPH, 0i32), (ICHOR, 8)] {
+        assert g.exec("fill -3 41 ${z - 1} 3 41 ${z + 1} bonebrick").starts_with("ok")
+        for x in -1..=1i32 { let _ = g.w.set(x, 41, z, if x == 0 { AIR } else { b }) }
+    }
+    let _ = come_to_rest(mut g, 900)
+    assert g.w.cell(0, 41, 0) == LYMPH
+    assert g.w.cell(0, 41, 8) == ICHOR | (1 << STATE)
+}
+
+test "ichor crusts over where lymph reaches it, and no further" {
+    let g = arena()
+    let _ = g.w.set(0, 41, 0, ICHOR)
+    let _ = come_to_rest(mut g, 1500)
+    let _ = g.w.set(7, 41, 0, LYMPH)
+    assert come_to_rest(mut g, 2500) < 2500
+    assert pool_of(g, SCAB) > 0
+    // Nowhere do the two still touch.
+    for z in -12..12i32 { for x in -12..16i32 {
+        if g.w.get(x, 41, z) != ICHOR { continue }
+        for (dx, dz) in AROUND { assert g.w.get(x + dx, 41, z + dz) != LYMPH }
+    } }
+}
+
+test "a plugin's liquid runs as far and as slowly as it says, meets what it says and fits a pail" {
+    let g = arena()
+    assert g.exec("defblock tar shape=liquid paint=liquid base=201018 flow=2 thick=30").starts_with("ok")
+    assert g.exec("defmeet tar bonebrick marrow") == "ok"
+    assert g.exec("defmeet bonebrick tar marrow").starts_with("error")
+    assert g.exec("give tar_pail") == "ok"
+    let tar = g.r.find_block("tar") ?? 0
+    let _ = g.w.set(0, 41, 0, tar)
+    ground_ticks(mut g, 25)
+    assert pool_of(g, tar) == 1
+    let _ = come_to_rest(mut g, 900)
+    assert pool_of(g, tar) == 13
+    let _ = g.w.set(2, 41, 1, BONEBRICK)
+    let _ = come_to_rest(mut g, 900)
+    assert g.w.get(1, 41, 1) == MARROW && g.w.get(2, 41, 0) == MARROW
+}
+
+test "the same spills make the same ground, however they began" (seed: u64) {
+    let marks: Vec<u64> = []
+    for _k in 0..2u32 {
+        let q = Rng { s: seed.to_u32() | 1 }
+        let g = arena()
+        for i in 0..60u32 {
+            let x = (q.next() % 20).to_i32() - 10
+            let y = 41 + (q.next() % 9).to_i32()
+            let z = (q.next() % 20).to_i32() - 10
+            let b = [LYMPH, ICHOR, AIR, BONEBRICK, ASHSAND, RIBPLANK, AIR, LYMPH][(q.next() % 8).to_u64()]
+            let _ = g.w.set(x, y, z, b)
+            if i % 9 == 0 { let _ = g.ignite(x, y + 1, z, 5) }
+            ground_ticks(mut g, q.next() % 12)
+        }
+        let _ = come_to_rest(mut g, 4000)
+        marks.push(print_of(g))
+        // Nothing is owed: every cell is already what its neighbours say.
+        g.learn_kinds()
+        for y in 41..60i32 { for z in -24..24i32 { for x in -24..24i32 {
+            let c = g.w.cell(x, y, z)
+            let k = g.flow.kind[(c & ID).to_u64()]
+            if k & (LIQUID | VACANT) == 0 || c == CINDERFIRE || (k & LIQUID != 0 && c >> STATE == 0) { continue }
+            let want = g.claim(x, y, z, c)
+            assert want == c || (want == AIR && k & LIQUID == 0)
+        } } }
+    }
+    assert marks[0] == marks[1]
+}
+
+test "a huge spill never costs a step more than its budget" {
+    let g = arena()
+    assert g.exec("sphere 8 72 8 20 lymph").starts_with("ok")
+    assert g.exec("sphere 8 100 8 12 ichor").starts_with("ok")
+    let worst: u64 = 0
+    let busy: u32 = 0
+    for _i in 0..1500u32 {
+        ground_ticks(mut g, 1)
+        if g.flow.looks > worst.to_u32() { worst = g.flow.looks.to_u64() }
+        if g.flow.looks > 0 { busy += 1 }
+    }
+    assert worst == FLOW_LOOKS.to_u64() && busy > 300
+}
+
+test "liquid waits at the edge of the loaded world and goes on when it grows" {
+    let g = arena()
+    let _ = g.w.set(47, 41, 0, LYMPH)
+    let _ = come_to_rest(mut g, 900)
+    assert g.w.get(40, 41, 0) == LYMPH
+    let flat: Vec<u32> = Vec.filled<u32>(CELLS, AIR)
+    for z in 0..16i32 { for x in 0..16i32 { flat[cell_at(x, 40, z)] = BONESTONE } }
+    let _ = g.w.install(3, 0, flat)
+    let _ = come_to_rest(mut g, 900)
+    assert g.w.cell(48, 41, 0) == LYMPH | (1 << STATE) && g.w.get(54, 41, 0) == LYMPH
+}
+
+test "loose blocks fall when dug under, stack, and are never lost" {
+    let g = arena()
+    assert g.exec("fill 4 50 4 4 54 4 ashsand").starts_with("ok")
+    assert g.exec("set 4 49 4 bonebrick").starts_with("ok")
+    ground_ticks(mut g, 60)
+    assert g.w.get(4, 50, 4) == ASHSAND
+    let _ = g.w.set(4, 49, 4, AIR)
+    ground_ticks(mut g, 20)
+    assert g.flow.fallers.len() == 5
+    let _ = come_to_rest(mut g, 900)
+    for y in 41..46i32 { assert g.w.get(4, y, 4) == ASHSAND }
+    assert g.w.get(4, 46, 4) == AIR && pool_of(g, ASHSAND) == 5
+}
+
+test "an avalanche keeps every block" {
+    let g = arena()
+    assert g.exec("fill -4 52 -8 4 52 -5 bonebrick").starts_with("ok")
+    assert g.exec("fill -4 53 -8 4 57 -5 ashsand").starts_with("ok")
+    assert g.exec("fill -4 52 -8 4 52 -5 air").starts_with("ok")
+    let _ = come_to_rest(mut g, 900)
+    assert pool_of(g, ASHSAND) == 180 && g.drops.len() == 0
+}
+
+test "a loose block breaks on someone's head instead of burying them" {
+    let g = arena()
+    let _ = g.w.set(0, 50, 0, RATTLESTONE)
+    let _ = come_to_rest(mut g, 900)
+    assert g.p.health < 100.0 && g.w.get(0, 41, 0) == AIR
+    assert g.drops.len() == 1 && g.drops[0].s.item == RATTLESTONE
+}
+
+test "fire eats a hall of planks, stops at stone and goes out" {
+    let g = arena()
+    assert g.exec("fill 0 41 0 8 45 8 ribplank").starts_with("ok")
+    assert g.exec("set 20 41 0 ribplank").starts_with("ok")
+    assert g.exec("ignite 4 46 4") == "ok"
+    let most: u32 = 0
+    for _i in 0..9000u32 { ground_ticks(mut g, 1); if g.flow.fires > most { most = g.flow.fires } }
+    assert pool_of(g, RIBPLANK) < 200 && most > 10
+    assert pool_of(g, CINDERFIRE) == 0
+    assert g.w.get(20, 41, 0) == RIBPLANK && g.w.get(4, 40, 4) == BONESTONE
+}
+
+test "the fire rule puts fires out, and lymph does too" {
+    let g = arena()
+    assert g.exec("fill 0 41 0 6 41 6 ribplank").starts_with("ok")
+    assert g.exec("ignite 2 42 2") == "ok"
+    assert g.exec("rule fire off") == "ok"
+    ground_ticks(mut g, 120)
+    assert pool_of(g, CINDERFIRE) == 0 && g.exec("ignite 2 42 2").starts_with("error")
+    assert g.exec("rule fire on") == "ok" && g.exec("ignite 2 42 2") == "ok"
+    let _ = g.w.set(3, 42, 2, LYMPH)
+    ground_ticks(mut g, 30)
+    assert pool_of(g, CINDERFIRE) == 0 && pool_of(g, RIBPLANK) == 49
+}
+
+test "a swimmer floats, dives, runs out of air and recovers" {
+    let g = arena()
+    assert g.exec("fill -9 41 -9 9 52 9 bonebrick").starts_with("ok")
+    assert g.exec("fill -8 41 -8 8 51 8 lymph").starts_with("ok")
+    assert g.exec("fill -8 52 -8 8 52 8 air").starts_with("ok")
+    g.p.body.p = v3(0.5, 45.0, 0.5)
+    run(mut g, Input {}, 9.0)
+    assert !g.under() && g.p.air == 100.0 && (g.p.body.p.y - 50.52).abs() < 0.15
+    g.p.pitch = -1.2
+    run(mut g, Input { fwd: 1.0 }, 3.0)
+    assert g.p.body.p.y < 45.0 && g.p.air < 95.0
+    let hp = g.p.health
+    run(mut g, Input { sink: true }, 22.0)
+    assert g.p.air == 0.0 && g.p.health < hp
+    run(mut g, Input { jump: true }, 4.0)
+    assert g.p.air > 60.0
+}
+
+test "running liquid carries things along" {
+    let g = arena()
+    for z in -1..=1i32 { let _ = g.exec("fill -9 41 $z 9 41 $z ${if z == 0 { "air" } else { "bonebrick" }}") }
+    let _ = g.w.set(-1, 41, 0, LYMPH)
+    let _ = come_to_rest(mut g, 900)
+    g.p.body.p = v3(30.0, 41.0, 30.0)
+    g.toss(v3(1.5, 41.3, 0.5), Stack { item: COAL, n: 1 })
+    g.drops[0].body.v = V3 {}
+    ground_ticks(mut g, 180)
+    assert g.drops[0].body.p.x > 4.0
+}
+
+test "a pail lifts a source and sets it down" {
+    let g = arena()
+    let _ = g.w.set(0, 40, -2, LYMPH)
+    let _ = g.give(PAIL, 1)
+    g.p.pitch = -0.62
+    g.tick(Input { place: true }, STEP)
+    assert g.held().item == LYMPH_PAIL && g.w.get(0, 40, -2) == AIR
+    g.p.pitch = -0.9
+    g.tick(Input { place: true }, STEP)
+    assert g.held().item == PAIL && pool_of(g, LYMPH) > 0
+}
+
+test "clients end up with the server's liquid, cheaply" {
+    let (s, cs, ids) = party(2)
+    let p = s.g.seats[0].p.body.p
+    // Trees may stand here.
+    assert s.command(0, "fill ~-6 ~2 ~-4 ~6 ~12 ~6 air").starts_with("ok")
+    assert s.command(0, "set ~3 ~6 ~ lymph").starts_with("ok")
+    assert s.command(0, "set ~-4 ~8 ~2 ashsand").starts_with("ok")
+    let fell = false
+    for _i in 0..400u32 {
+        turns(mut s, mut cs, ids, 1, Input {})
+        cs[1].animate(STEP)
+        if cs[1].g.flow.fallers.len() > 0 { fell = true }
+    }
+    assert fell && cs[1].g.flow.fallers.len() == 0
+    let wet: u32 = 0
+    for y in 30..90i32 { for z in -16..16i32 { for x in -16..16i32 {
+        let wx = p.x.floor().to_i32() + x
+        let wz = p.z.floor().to_i32() + z
+        let c = s.g.w.cell(wx, y, wz)
+        if c & ID == LYMPH { wet += 1 }
+        assert cs[1].g.w.cell(wx, y, wz) == c
+    } } }
+    assert wet > 20
+}
+
+test "a saved flood and a saved avalanche go on after loading" {
+    let (s, cs, ids) = party(1)
+    let p = s.g.seats[0].p.body.p
+    // Trees may stand here.
+    assert s.command(0, "fill ~-6 ~2 ~-4 ~6 ~12 ~6 air").starts_with("ok")
+    assert s.command(0, "set ~2 ~9 ~ lymph").starts_with("ok")
+    assert s.command(0, "set ~-4 ~8 ~2 ashsand").starts_with("ok")
+    for _i in 0..14u32 { s.step() }
+    assert s.g.flow.fallers.len() == 1
+    let raw = s.save()
+    let .Some(t) = Server.load(raw) else { assert false; return }
+    assert t.g.flow.fallers.len() == 1
+    let _ = t.g.w.stream(t.g.r, p, 2, 40)
+    for _i in 0..600u32 { t.g.tick_world(STEP) }
+    assert t.g.flow.fallers.len() == 0 && t.g.flow.backlog() == 0
+    let x = p.x.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    assert t.g.w.get(x + 2, p.y.floor().to_i32() + 1, z) == LYMPH
+}

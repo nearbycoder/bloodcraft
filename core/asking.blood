@@ -1,0 +1,238 @@
+/// Questions and full answers over the game's own connection, for tools rather than people: the
+/// command line, the control API and companions on another machine. Kept apart from chat, and sent
+/// a piece at a time behind everything the game needs.
+///
+///     ask      client: ASK, id, flags (1 first, 2 last), [kind, mark, seconds since it was first asked], bytes
+///     drop     client: DROP_ASK, id
+///     answer   server: ANSWER, id, flags (1 first, 2 last, 4 it failed), [length in all], bytes
+///
+/// The asker chooses the id. A question is a command (`ASK_LINE`), answered here, or a tool call
+/// (`ASK_TOOL`, any text, usually JSON), left in `s.calls` for the program around the server, which
+/// checks `s.may(call.id, power)` for what is asked and answers with `s.reply`. The right to ask
+/// belongs to the connection: a role is looked up by the key that signed its hello, every time.
+///
+///     let id = c.request("query world")          let id = c.request_tool(json)
+///     if c.answer_to(id) is .Some(a) { .. a.ok, a.text .. }
+namespace core
+
+pub const ASK_LINE: u8 = 0
+pub const ASK_TOOL: u8 = 1
+/// A file on its way in or out. See bundle.blood.
+const ASK_BUNDLE: u8 = 2
+
+/// The longest question and answer, and how many questions may be open at once.
+pub const ASK_MOST: u64 = 262144
+pub const ANSWER_MOST: u64 = 1048576
+pub const ASKS_OPEN: u64 = 8
+/// Questions a second, and how many may come at once after a pause.
+const ASK_RATE: f32 = 10.0
+const ASK_BURST: f32 = 20.0
+/// Bytes to a piece, and how much game traffic may be waiting before a piece is held back.
+const PIECE: u64 = 4000
+const AFTER: u64 = 6000
+/// Seconds an unanswered question stays open.
+const ASK_LASTS: f32 = 900.0
+
+/// A question on the server, being read, being answered or being sent back.
+struct Ask { id: u32, kind: u8, body: Vec<u8> = [], whole: bool = false, answered: bool = false, ok: bool = false, sent: u64 = 0, started: bool = false, age: f32 = 0.0, mark: u64 = 0, since: u32 = 0 }
+
+/// A tool call waiting for the program around the server. `id` is who asks and `ask` their number for it.
+pub struct Call { pub id: u32, pub ask: u32, pub body: str }
+
+/// `data` instead of `text` when the answer is a file.
+pub struct Answer { pub id: u32, pub ok: bool, pub text: str, pub data: Vec<u8> = [] }
+
+/// A question on its way out of the client, and an answer on its way in.
+/// `mark` tells it from every other this player asks, on this connection or the next. See kept.blood.
+struct Asked { id: u32, hash: str = "", kind: u8, body: Vec<u8>, sent: u64 = 0, got: Vec<u8> = [], all: u64 = 0, mark: u64, born: f64 }
+
+// ---- client ----
+
+/// Sends a command and gets its whole answer, however long. Answers turn up in `answer_to`.
+pub fn Client.request(mut c: Client, line: str) -> u32 { c.put_ask(ASK_LINE, line) }
+pub fn Client.request_tool(mut c: Client, body: str) -> u32 { c.put_ask(ASK_TOOL, body) }
+
+fn Client.put_ask(mut c: Client, kind: u8, text: str) -> u32 { let b: Vec<u8> = []; b.push_str(text); c.put_ask_bytes(kind, move b) }
+
+fn Client.put_ask_bytes(mut c: Client, kind: u8, move b: Vec<u8>) -> u32 {
+    c.ask_id += 1
+    if b.len() > ASK_MOST { c.answers.push(Answer { id: c.ask_id, ok: false, text: "error: a question is up to $ASK_MOST bytes" }) } else { c.asks.push(Asked { id: c.ask_id, kind, body: move b, mark: std.perf.now_ns() ^ (c.ask_id.to_u64() << 40), born: wall() }) }
+    c.ask_id
+}
+
+/// Takes the answer to a question, once all of it is here.
+pub fn Client.answer_to(mut c: Client, id: u32) -> Option<Answer> {
+    let k = c.answers.find_index({ q => q.id == id })?
+    (try c.answers.remove(k)).ok()
+}
+
+/// How much of an answer has come and how long it is: (0, 0) until it starts.
+pub fn Client.answer_progress(c: Client, id: u32) -> Option<(u64, u64)> { for q in c.asks { if q.id == id { return .Some((q.got.len(), q.all)) } }; .None }
+
+/// Stops caring about an answer.
+pub fn Client.drop_ask(mut c: Client, id: u32) {
+    let n = c.asks.len()
+    c.asks.retain { q => q.id != id }
+    if c.asks.len() == n { return }
+    let at = begin(mut c.out, DROP_ASK)
+    c.out.push_u32_le(id)
+    end(mut c.out, at)
+}
+
+/// Sends a little more of what is being asked. The oldest `ASKS_OPEN` go first; the rest wait here.
+fn Client.send_asks(mut c: Client) {
+    let open: u64 = 0
+    for k in 0..c.asks.len() {
+        if open >= ASKS_OPEN || c.out.len() > AFTER { return }
+        open += 1
+        let n = c.asks[k].body.len()
+        let from = c.asks[k].sent
+        if from > n { continue }
+        let to = if n - from > PIECE { from + PIECE } else { n }
+        let at = begin(mut c.out, ASK)
+        c.out.push_u32_le(c.asks[k].id)
+        c.out.push((if from == 0 { 1u8 } else { 0 }) | (if to == n { 2u8 } else { 0 }))
+        if from == 0 { c.out.push(c.asks[k].kind); c.out.push_u64_le(c.asks[k].mark); c.out.push_u32_le((wall() - c.asks[k].born).to_u32()) }
+        c.out.push_bytes(c.asks[k].body.view_of()[from..to])
+        end(mut c.out, at)
+        c.asks[k].sent = if to == n { n + 1 } else { to }
+    }
+}
+
+fn Client.take_answer(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let id = r.u32_le()?
+    let flags = r.u8()?
+    let at = c.asks.find_index { q => q.id == id }
+    // An answer to something we never asked, or stopped caring about, is dropped.
+    let .Some(k) = at else { return .Some(()) }
+    if flags & 1 != 0 { c.asks[k].all = r.u32_le()?.to_u64(); c.asks[k].got.clear(); if c.asks[k].all > ANSWER_MOST { return .None } }
+    let part = bytes_of(r.take(r.remaining())?)
+    if c.asks[k].got.len() + part.len() > c.asks[k].all { return .None }
+    c.asks[k].got.append_copy(part)
+    if flags & 2 == 0 { return .Some(()) }
+    let q = (try c.asks.remove(k)).ok()?
+    let ok = flags & 4 == 0
+    if ok && q.hash.len() > 0 {
+        let whole = hash_of(q.got) == q.hash
+        c.answers.push(if whole { Answer { id, ok, text: "", data: q.got.clone() } } else { Answer { id, ok: false, text: "error: that isn't the file asked for" } })
+    } else { c.answers.push(Answer { id, ok, text: std.text.from_utf8_lossy(q.got) }) }
+    // Whoever asked may never come back for it.
+    if c.answers.len() > 64 { c.answers.drop_front(1) }
+    .Some(())
+}
+
+// ---- server ----
+
+fn Server.take_ask(mut s: Server, i: u64, mut r: std.bytes.Reader) -> Option<()> {
+    let ask = r.u32_le()?
+    let flags = r.u8()?
+    let id = s.peers[i].id
+    if flags & 1 != 0 {
+        let kind = r.u8()?
+        if kind > ASK_BUNDLE || s.peers[i].asks.any({ q => q.id == ask }) { return .None }
+        let mark = r.u64_le()?
+        let since = r.u32_le()?
+        s.peers[i].asks.push(Ask { id: ask, kind, mark, since })
+        if s.peers[i].asks.len() > ASKS_OPEN * 2 { return .None }
+        if s.peers[i].asks.len() > ASKS_OPEN { s.reply(id, ask, false, "error: $ASKS_OPEN questions at a time") }
+        else if s.peers[i].ask_left < 1.0 { s.reply(id, ask, false, "error: too many questions; wait a second") }
+        else { s.peers[i].ask_left -= 1.0 }
+    }
+    // The rest of a question already refused or dropped goes nowhere.
+    let .Some(k) = s.peers[i].asks.find_index({ q => q.id == ask }) else { return .Some(()) }
+    if s.peers[i].asks[k].answered { return .Some(()) }
+    if s.peers[i].asks[k].whole { return .None }
+    let part = bytes_of(r.take(r.remaining())?)
+    if s.peers[i].asks[k].body.len() + part.len() > ASK_MOST { s.reply(id, ask, false, "error: a question is up to $ASK_MOST bytes"); return .Some(()) }
+    s.peers[i].asks[k].body.append_copy(part)
+    if flags & 2 == 0 { return .Some(()) }
+    s.peers[i].asks[k].whole = true
+    let body = std.mem.take(mut s.peers[i].asks[k].body)
+    if s.peers[i].asks[k].kind == ASK_BUNDLE { return s.take_bundle(i, ask, body) }
+    if s.asked_before(i, ask, s.peers[i].asks[k].mark, s.peers[i].asks[k].since) { return .Some(()) }
+    let text = std.text.from_utf8_lossy(body)
+    if s.peers[i].asks[k].kind == ASK_TOOL {
+        if !s.may(id, .World) { s.reply(id, ask, false, "error: only operators can use tools here") } else { s.calls.push(Call { id, ask, body: move text }) }
+        return .Some(())
+    }
+    let n = s.errands.len()
+    let out = s.command(id, text)
+    if out == "host" { for e in n..s.errands.len() { s.errands[e].to = id; s.errands[e].ask = ask } } else { s.reply(id, ask, !out.starts_with("error"), out) }
+    .Some(())
+}
+
+fn Server.take_drop(mut s: Server, i: u64, mut r: std.bytes.Reader) -> Option<()> {
+    let ask = r.u32_le()?
+    if s.peers[i].asks.find_index({ q => q.id == ask }) is .Some(k) { let _ = (try s.peers[i].asks.remove(k)).ok() }
+    let id = s.peers[i].id
+    s.told.retain { q => q.now != (id, ask) }
+    .Some(())
+}
+
+/// Answers a question. It goes out in pieces, behind the game. Nothing happens if whoever asked has
+/// left or stopped caring.
+pub fn Server.reply(mut s: Server, id: u32, ask: u32, ok: bool, text: str) {
+    let b: Vec<u8> = []
+    let fits = text.len() <= ANSWER_MOST
+    b.push_str(if fits { text.clone() } else { "error: the answer is ${text.len()} bytes, and $ANSWER_MOST is the most that can be sent; ask for less" })
+    s.reply_bytes(id, ask, ok && fits, move b)
+}
+
+fn Server.reply_bytes(mut s: Server, id: u32, ask: u32, ok: bool, move b: Vec<u8>) {
+    let (to, n) = s.note_told(id, ask, ok, b)
+    s.deliver(to, n, ok, move b)
+}
+
+fn Server.deliver(mut s: Server, id: u32, ask: u32, ok: bool, move b: Vec<u8>) {
+    let .Some(i) = s.peer(id) else { return }
+    let .Some(k) = s.peers[i].asks.find_index({ q => q.id == ask && !q.answered }) else { return }
+    s.peers[i].asks[k].body = move b
+    s.peers[i].asks[k].ok = ok
+    s.peers[i].asks[k].answered = true
+}
+
+/// Whether somebody is still waiting for this answer, or may come back for it.
+pub fn Server.wanted(s: Server, id: u32, ask: u32) -> bool {
+    if s.peer(id) is .None && s.told.any({ q => q.from == (id, ask) && !q.done }) { return true }
+    if s.peer(id) is .Some(i) { s.peers[i].asks.any({ q => q.id == ask && !q.answered }) } else { false } }
+
+/// Delivers what an errand came to.
+pub fn Server.finish(mut s: Server, e: Errand, said: str) {
+    if e.to == 0 { return }
+    if e.ask != 0 { s.reply(e.to, e.ask, !said.starts_with("error"), said) } else { s.answer(e.to, e.tag, said) }
+}
+
+/// Sends one more piece to everyone who is waiting and has nothing better to receive.
+fn Server.push_answers(mut s: Server) {
+    s.age_told()
+    for i in 0..s.peers.len() {
+        s.peers[i].files_left = clampf(s.peers[i].files_left + FILES_A_MINUTE / 60.0 * STEP, 0.0, FILES_BURST)
+        s.peers[i].ask_left = clampf(s.peers[i].ask_left + ASK_RATE * STEP, 0.0, ASK_BURST)
+        s.peers[i].clicks = clampf(s.peers[i].clicks + 30.0 * STEP, 0.0, 30.0)
+        if s.peers[i].asks.len() == 0 { continue }
+        for k in 0..s.peers[i].asks.len() { s.peers[i].asks[k].age += STEP }
+        let id = s.peers[i].id
+        let late: Vec<u32> = [q.id for q in s.peers[i].asks if q.age > ASK_LASTS && !q.answered]
+        for q in late { s.reply(id, q, false, "error: nothing answered in time") }
+        if s.peers[i].out.len() > AFTER || s.peers[i].gone { continue }
+        // Whoever has had least so far, so a long answer doesn't hold up a short one.
+        let best: Option<u64> = .None
+        for k in 0..s.peers[i].asks.len() { if s.peers[i].asks[k].answered { if best is .Some(m) { if s.peers[i].asks[k].sent < s.peers[i].asks[m].sent { best = .Some(k) } } else { best = .Some(k) } } }
+        let .Some(k) = best else { continue }
+        let b = std.mem.take(mut s.peers[i].out)
+        let n = s.peers[i].asks[k].body.len()
+        let from = s.peers[i].asks[k].sent
+        let to = if n - from > PIECE { from + PIECE } else { n }
+        let first = !s.peers[i].asks[k].started
+        let at = begin(mut b, ANSWER)
+        b.push_u32_le(s.peers[i].asks[k].id)
+        b.push((if first { 1u8 } else { 0 }) | (if to == n { 2u8 } else { 0 }) | (if s.peers[i].asks[k].ok { 0u8 } else { 4 }))
+        if first { b.push_u32_le(n.to_u32()) }
+        b.push_bytes(s.peers[i].asks[k].body.view_of()[from..to])
+        end(mut b, at)
+        s.peers[i].asks[k].started = true
+        s.peers[i].asks[k].sent = to
+        s.peers[i].out = move b
+        if to == n { let _ = (try s.peers[i].asks.remove(k)).ok() }
+    }
+}

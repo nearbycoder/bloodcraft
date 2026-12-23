@@ -1,0 +1,128 @@
+/// Bodies carrying out what brains decide: turning, walking around things, hopping, flying, swimming.
+namespace core
+
+/// Turns toward a heading no faster than the body can.
+fn face_to(mut m: Mob, to: f32, rate: f32, dt: f32) { m.yaw = wrap(m.yaw + clampf(wrap(to - m.yaw), -rate * dt, rate * dt)) }
+
+fn carry_mob(mut g: Game, mut m: Mob, mut searches: u32, dt: f32) {
+    let kind = m.kind.to_u64()
+    let build = g.kinds[kind].build
+    let speed = g.kinds[kind].speed * (if m.slow > 0.0 { 0.15 } else { 1.0 }) * m.ails.pace()
+    if g.kinds[kind].body / 100 == 3 && deep_carry(mut g, mut m, speed, dt) { return }
+    if g.kinds[kind].body > 0 && own_carry(mut g, mut m, speed, dt) { return }
+    if build is .Kite | .Bell | .Ray || m.pose is .Fly { fly_body(mut g, mut m, speed, dt); return }
+    if build is .Swimmer { swim_body(mut g, mut m, speed, dt); return }
+    let hunting = m.pose is .Chase | .Buried | .Curl
+    // Standing still on solid ground needs no physics; it checks its footing now and then.
+    let rest = m.pace <= 0.0 && m.body.grounded && !m.body.wet && m.body.v.x.abs() + m.body.v.z.abs() < 0.02 && m.body.v.y.abs() < 0.6
+    let beat = (g.beat + m.id) % 8
+    if rest && beat != 0 { if m.pose is .Chase | .Alert | .Strike { face_to(mut m, m.aim, 6.0, dt) }; return }
+    if m.pace > 0.0 {
+        let goal = if m.pose is .Chase && m.mark != 0 { if find_mob(g, m.mark) is .Some(j) { g.mobs[j].body.p } else { m.last } } else { m.last }
+        if m.way_t > 0.0 && flat_len(m.way.sub(m.body.p)) < 0.7 {
+            // At the corner: straight on if the rest is clear, otherwise the next stretch.
+            let d = goal.sub(m.body.p)
+            let len = flat_len(d) + 0.01
+            m.way_t = 0.0
+            if !clear_way(g.w, g.r, m.body, d.x / len, d.z / len, clampf(len - m.body.half - 0.6, 0.2, 14.0), 4, m.body.wet) {
+                if searches == 0 { m.way_t = 0.1 } else { searches -= 1; if find_way(g.w, g.r, m.body, goal, 4, m.body.wet, 700) is .Some(p) { m.way = p; m.way_t = 2.5 } }
+            }
+        }
+        let want = m.aim
+        if m.way_t > 0.0 { let d = m.way.sub(m.body.p); want = d.x.atan2(-d.z) }
+        // One that hops touches down only for a moment, so it picks its way at each take-off.
+        if (beat % 4 == 0 || build is .Blob && m.hop <= 0.0) && m.body.grounded || m.body.wet && beat == 1 {
+            let wade = m.body.wet || build is .Wader || hunting && g.kinds[kind].habit is .Circle
+            let drop: i32 = if hunting { 4 } else if m.pose is .Flee { 3 } else { 1 }
+            if steer(g.w, g.r, m.body, want, drop, wade, m.bias) is .Some(h) {
+                m.head = h
+                let off = wrap(h - want).abs()
+                // In the way of something it wants: look for a way around, and turn the other way next time.
+                if off > 1.0 && m.pose is .Chase && m.way_t <= 0.0 && searches > 0 {
+                    searches -= 1
+                    if find_way(g.w, g.r, m.body, goal, drop, wade, 700) is .Some(p) { m.way = p; m.way_t = 2.5 } else { m.way_t = -0.1; m.mind = m.mind.min(3.0) }
+                }
+                if off > 0.5 && m.pose is .Calm { m.aim = h; m.bias = -m.bias }
+            } else { m.pace = 0.0; if m.pose is .Calm { m.think = 0.0; m.aim = m.yaw + 2.0 * m.bias } }
+        }
+        let rate = if build is .Giant { 0.9f32 } else if m.pose is .Curl { 5.0 } else { 7.0 / clampf(m.size, 0.6, 3.0) } / (1.0 + g.kinds[kind].heft)
+        face_to(mut m, m.head, rate, dt)
+    } else if m.pose is .Chase | .Alert | .Strike { face_to(mut m, m.aim, 6.0, dt) }
+    // It goes where it faces, and slows for a sharp turn.
+    let sharp = if m.pace > 0.0 { clampf((wrap(m.head - m.yaw)).cos(), 0.15, 1.0) } else { 0.0 }
+    let v = heading(m.yaw).mul(speed * m.pace * sharp)
+    if build is .Blob {
+        if m.body.grounded {
+            m.body.v.x *= 0.7
+            m.body.v.z *= 0.7
+            if m.pace > 0.0 && m.think < 90.0 && m.hop <= 0.0 { let leap = heading(m.head).mul(speed * m.pace * 1.7); m.body.v = v3(leap.x, 6.0 + m.pace.min(1.2) * 1.6, leap.z); m.hop = 0.45 + g.rng.f() * 0.4 }
+        }
+        m.hop -= dt
+        step_body(g.w, g.r, mut m.body, dt, 25.0, false)
+    } else {
+        let grip = clampf(dt * (if m.hurt > 0.3 { 2.0 } else if m.pose is .Curl { 3.0 } else { 8.0 / (1.0 + g.kinds[kind].heft) }), 0.0, 1.0)
+        m.body.v.x += (v.x - m.body.v.x) * grip
+        m.body.v.z += (v.z - m.body.v.z) * grip
+        step_body(g.w, g.r, mut m.body, dt, 25.0, true)
+    }
+    if m.body.wet && !(build is .Wader && m.body.p.y > SEA.to_f32() - 1.2) { m.body.v.y += 22.0 * dt }
+    m.gait += dt * flat_len(m.body.v)
+}
+
+/// The highest solid or liquid top at or below a flier, or just above it if it is inside a hill.
+fn floor_below(w: World, r: Registry, p: V3) -> f32 {
+    let x = p.x.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    let y = p.y.floor().to_i32() + 2
+    for k in 0..26i32 {
+        let s = r.blocks[w.get(x, y - k, z).to_u64()].shape
+        if s is .Cube | .Liquid { return (y - k + 1).to_f32() }
+    }
+    p.y - 24.0
+}
+
+fn fly_body(mut g: Game, mut m: Mob, speed: f32, dt: f32) {
+    let build = g.kinds[m.kind.to_u64()].build
+    let under = floor_below(g.w, g.r, m.body.p)
+    let ahead = m.body.p.add(heading(m.yaw).mul(2.5))
+    ahead.y += 1.0
+    let next = floor_below(g.w, g.r, ahead)
+    let high = under.max(next)
+    let want = if m.led > 0.0 { m.goal.y } else if m.pose is .Chase | .Strike { m.last.y + (if build is .Kite { 0.9 } else { 1.4 }) } else if build is .Bell { high + 2.6 } else if build is .Ray { g.under_cruise(m) } else if m.pose is .Fly { if m.busy > 0.0 { high + 8.0 + (m.id % 5).to_f32() * 0.7 } else { under - 0.5 } } else { high + 7.0 }
+    if m.pose is .Chase | .Strike && want < next + 0.3 { want = next + 0.3 }
+    if m.body.bumped { m.aim += m.bias * 0.9; want = m.body.p.y + 3.0 }
+    face_to(mut m, m.aim, if build is .Bell | .Ray { 1.4 } else { 3.6 }, dt)
+    let v = heading(m.yaw).mul(speed * m.pace)
+    let k = clampf(dt * 2.6, 0.0, 1.0)
+    m.body.v.x += (v.x - m.body.v.x) * k
+    m.body.v.z += (v.z - m.body.v.z) * k
+    m.body.v.y += (clampf(want - m.body.p.y, -1.0, 1.0) * (speed * 0.8 + 1.2) - m.body.v.y) * k
+    step_body(g.w, g.r, mut m.body, dt, 0.0, false)
+    m.gait += dt * flat_len(m.body.v)
+}
+
+fn wet_at(g: Game, p: V3) -> bool { g.r.blocks[g.w.get(p.x.floor().to_i32(), p.y.floor().to_i32(), p.z.floor().to_i32()).to_u64()].shape is .Liquid }
+
+/// Stays in the liquid and off the bottom. Stranded, it flops toward wherever it can.
+fn swim_body(mut g: Game, mut m: Mob, speed: f32, dt: f32) {
+    if m.body.wet {
+        let ahead = m.body.p.add(heading(m.aim).mul(1.6 + m.body.half))
+        if !wet_at(g, v3(ahead.x, m.body.p.y + 0.2, ahead.z)) { m.aim = m.aim + 0.7 * m.bias } else if g.rng.f() < 0.004 { m.bias = -m.bias }
+        face_to(mut m, m.aim, 4.5, dt)
+        let v = heading(m.yaw).mul(speed * m.pace.max(0.25))
+        let k = clampf(dt * 5.0, 0.0, 1.0)
+        m.body.v.x += (v.x - m.body.v.x) * k
+        m.body.v.z += (v.z - m.body.v.z) * k
+        // Near the surface it dips, near the bottom it rises, otherwise it drifts up and down.
+        let roof = wet_at(g, m.body.p.add(v3(0.0, 1.1, 0.0)))
+        let bed = wet_at(g, m.body.p.add(v3(0.0, -0.9, 0.0)))
+        let y: f32 = if !roof { -1.0 } else if !bed { 1.0 } else { (m.gait * 0.4 + m.id.to_f32()).sin() * 0.5 }
+        if m.body.v.y < 3.5 { m.body.v.y += (y - m.body.v.y) * k }
+        step_body(g.w, g.r, mut m.body, dt, 0.0, false)
+    } else {
+        if m.body.grounded { m.body.v.x *= 0.8; m.body.v.z *= 0.8; if g.rng.f() < 0.04 { m.body.v = v3(g.rng.range(-2.5, 2.5), 4.5, g.rng.range(-2.5, 2.5)); m.hp -= 0.25 } }
+        else if flat_len(m.body.v) > 0.5 { m.yaw = m.body.v.x.atan2(-m.body.v.z) }
+        step_body(g.w, g.r, mut m.body, dt, 16.0, false)
+    }
+    m.gait += dt * flat_len(m.body.v)
+}

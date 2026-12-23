@@ -1,0 +1,139 @@
+/// Small news at the edges of the view: what was just picked up, and where a blow came from.
+namespace game
+
+struct Got { item: u32, n: u32, t: f32, rise: f32 = 0.0 }
+@derive(Copy) struct Sting { from: f32, t: f32, k: f32 }
+
+pub struct Notices {
+    /// What the player carried last frame, by item.
+    had: Map<u32, u32>
+    settled: f32 = 0.0
+    got: Vec<Got>
+    blows: Vec<Sting>
+    hurt: f32 = 0.0
+    /// How many things the player had met when the recipes were last gone through, and what was known then.
+    met: u64 = 0
+    knew: Vec<bool> = []
+    /// Recipes that became known, told together: how many, one of them, and seconds left to show it.
+    lore: u32 = 0
+    lore_item: u32 = 0
+    lore_t: f32 = 0.0
+    lore_rise: f32 = 0.0
+}
+
+const GOT_SECS: f32 = 3.4
+const LORE_SECS: f32 = 4.5
+
+pub fn Notices.new() -> Notices { Notices { had: Map.new(), got: [], blows: [] } }
+
+fn carried_now(p: core.Player) -> Map<u32, u32> {
+    let m: Map<u32, u32> = Map.new()
+    for st in p.bag { if st.n > 0 { m.insert(st.item, (m.lookup(st.item) ?? 0) + st.n) } }
+    for k in 0..4u64 { let st = p.worn[k]; if st.n > 0 { m.insert(st.item, (m.lookup(st.item) ?? 0) + st.n) } }
+    if p.carried.n > 0 { m.insert(p.carried.item, (m.lookup(p.carried.item) ?? 0) + p.carried.n) }
+    m
+}
+
+/// `quiet` while the satchel or a machine is open, where things come and go in plain sight.
+fn Notices.follow(mut q: Notices, g: core.Game, quiet: bool, dt: f32) {
+    let now = carried_now(g.p)
+    // What someone arrives with is not news.
+    q.settled += dt
+    if q.settled > 1.0 && !quiet && g.p.mode is .Survival {
+        for i in 0..now.len() {
+            let item = now.keys_view()[i]
+            let n = now.values_view()[i]
+            let was = q.had.lookup(item) ?? 0
+            if n <= was { continue }
+            if q.got.find_index({ x => x.item == item }) is .Some(k) { q.got[k].n += n - was; q.got[k].t = GOT_SECS } else { q.got.push(Got { item, n: n - was, t: GOT_SECS }) }
+        }
+    }
+    q.had = now
+    q.learn(g, q.settled <= 1.0 || quiet || !(g.p.mode is .Survival))
+    q.lore_t -= dt
+    q.lore_rise = core.clampf(q.lore_rise + dt * 6.0, 0.0, 1.0)
+    if q.lore_t <= 0.0 { q.lore = 0; q.lore_rise = 0.0 }
+    for i in 0..q.got.len() { q.got[i].t -= dt; q.got[i].rise = core.clampf(q.got[i].rise + dt * 6.0, 0.0, 1.0) }
+    q.got.retain { x => x.t > 0.0 }
+    // A blow with a direction shows as the screen reddens.
+    if g.p.hurt > q.hurt + 0.02 && g.p.struck < 9.0 { q.blows.push(Sting { from: g.p.struck, t: 1.0, k: core.clampf(g.p.hurt, 0.35, 1.0) }) }
+    q.hurt = g.p.hurt
+    for i in 0..q.blows.len() { q.blows[i].t -= dt / 1.1 }
+    q.blows.retain { b => b.t > 0.0 }
+}
+
+/// Notes which recipes are newly known. Only looks when something new was met, and `hush` keeps it from being told.
+fn Notices.learn(mut q: Notices, g: core.Game, hush: bool) {
+    let met = g.p.journal.seen.len()
+    if met == q.met && q.knew.len() == g.r.recipes.len() { return }
+    let first = q.knew.len() != g.r.recipes.len()
+    q.met = met
+    for i in 0..g.r.recipes.len() {
+        let k = g.knows(g.r.recipes[i])
+        if first { if i < q.knew.len() { q.knew[i] = k } else { q.knew.push(k) }; continue }
+        if k && !q.knew[i] && !hush { q.lore += 1; q.lore_item = g.r.recipes[i].out.item; q.lore_t = LORE_SECS }
+        q.knew[i] = k
+    }
+}
+
+/// One small pane in the corner, `y` its top: a picture or a sign, a word that stands out, and the rest.
+fn Ui.tiding(mut u: Ui, r: core.Registry, y: f32, item: u32, lead: str, tone: u32, rest: str, rise: f32, a: f32) {
+    let s = u.s
+    let h = TIDING * s
+    let lw = u.text_width(lead, 9.4)
+    let w = tiding_wide(u, lead, rest)
+    let x = (u.w - 14.0 * s - w + (if u.still { 0.0 } else { (1.0 - rise) * 24.0 * s })).round()
+    u.faded(x, y, w, h, 9.0 * s, a)
+    if a > 0.4 {
+        if item > 0 { u.well(x + 3.0 * s, y + 3.0 * s, 25.0 * s, h - 6.0 * s, 6.0 * s, true); u.icon(r, item, x + 15.5 * s, y + h * 0.5, 8.6 * s) }
+        else { u.disc(x + 15.5 * s, y + h * 0.5, 8.0 * s, u.look.harm, a); u.text(x + 15.5 * s - u.text_width("!", 9.4) * 0.5, y + 8.3 * s, "!", 9.4, u.look.on, a) }
+    }
+    // One line, for a scripted player as for anyone.
+    u.mark("$lead  $rest", x, y, w, h)
+    u.text(x + 34.0 * s, y + 8.3 * s, lead, 9.4, tone, a)
+    u.text(x + 40.0 * s + lw, y + 8.6 * s, rest, 9.0, u.look.words, a)
+}
+
+const TIDING: f32 = 26.0
+
+fn tiding_wide(u: Ui, lead: str, rest: str) -> f32 { u.text_width(lead, 9.4) + u.text_width(rest, 9.0) + 52.0 * u.s }
+
+/// Things picked up, each on a small pane in the lower right: beside the instrument if there is room, else above it.
+/// `unsaved` stays for as long as the world can't be written down: nothing else here matters as much.
+fn Notices.draw(q: Notices, mut u: Ui, g: core.Game, right: f32, top: f32, unsaved: bool) {
+    let s = u.s
+    let y = u.h - 14.0 * s
+    let step = (TIDING + 5.0) * s
+    if unsaved {
+        let (lead, rest) = ("Not saved", "Is the disk full? Trying again.")
+        if u.w - 14.0 * s - tiding_wide(u, lead, rest) < right + 10.0 * s { y = std.f32.min(y, top - 8.0 * s) }
+        y -= step
+        u.tiding(g.r, y, 0, lead, u.look.lack, rest, 1.0, 1.0)
+    }
+    if q.lore > 0 {
+        let (lead, rest) = if q.lore == 1 { ("New recipe", capital(g.r.stack_label(core.Stack { item: q.lore_item, n: 1 }))) } else { ("${q.lore} new recipes", "in your satchel") }
+        let rise = q.lore_rise
+        if u.w - 14.0 * s - tiding_wide(u, lead, rest) < right + 10.0 * s { y = std.f32.min(y, top - 8.0 * s) }
+        y -= step * rise
+        u.tiding(g.r, y, q.lore_item, lead, u.look.accent, rest, rise, core.clampf(q.lore_t / 0.4, 0.0, 1.0) * rise)
+    }
+    for i in 0..q.got.len() {
+        let x = q.got[q.got.len() - 1 - i]
+        let name = capital(g.r.stack_label(core.Stack { item: x.item, n: 1 }))
+        if u.w - 14.0 * s - tiding_wide(u, "+${x.n}", name) < right + 10.0 * s { y = std.f32.min(y, top - 8.0 * s) }
+        y -= step * x.rise
+        if i >= 5 || y < u.h * 0.42 { break }
+        u.tiding(g.r, y, x.item, "+${x.n}", u.look.good, name, x.rise, core.clampf(x.t / 0.4, 0.0, 1.0) * x.rise)
+    }
+}
+
+/// An arc around the middle of the view on the side a blow came from, which stays put as they turn.
+fn Notices.draw_blows(q: Notices, mut u: Ui, yaw: f32) {
+    let s = u.s
+    for b in q.blows {
+        let far = (78.0 + (if u.still { 0.0 } else { (1.0 - b.t) * 9.0 })) * s
+        let thick = (9.0 + b.k * 11.0) * s
+        let r = far + thick + 4.0 * s
+        u.matter(0.0 - M_GASH, u.w * 0.5, u.h * 0.5, r, r, tinted(0xf0243c, core.clampf(b.t * 1.5, 0.0, 1.0)), [far, b.from - yaw - 1.5708, 0.34 + b.k * 0.30, thick])
+    }
+}

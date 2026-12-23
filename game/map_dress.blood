@@ -1,0 +1,75 @@
+/// The map in the colors of the texture packs worn. Tiles are kept, in memory and on disk, in
+/// Bloodcraft's own colors with the block each pixel shows; a pack only shifts what is sent to the
+/// graphics card. So switching packs recolors land seen long ago, and nothing has to be seen again.
+namespace game
+
+/// How far a pack moves a block's color, and how bright the block is in ours.
+@derive(Copy) struct Shift { r: f32 = 0.0, g: f32 = 0.0, b: f32 = 0.0, lum: f32 = 1.0, on: bool = false }
+
+/// Pixels recolored in one frame. A tile has 16,384.
+const RECOLOR: i32 = 70000
+
+/// Takes the colors of what is worn: one for each texture, 0xRRGGBB, or 0 where it is our own.
+pub fn MapBook.dress(mut b: MapBook, r: core.Registry, worn: Vec<u32>) {
+    b.tones.clear()
+    let own = tones_of(r)
+    let any = false
+    let all: Vec<Shift> = []
+    for i in 0..r.blocks.len() {
+        let t = r.blocks[i].top.to_u64()
+        let c: u32 = if t < worn.len() { worn[t] } else { 0 }
+        if c == 0 || own[i].kind == 0 || own[i].ore { all.push(Shift {}); continue }
+        any = true
+        let q = own[i]
+        all.push(Shift { r: channel(c, 0) - q.r, g: channel(c, 1) - q.g, b: channel(c, 2) - q.b, lum: 1.0 / (q.r * 0.3 + q.g * 0.6 + q.b * 0.1 + 1.0), on: true })
+    }
+    if !any && b.tiles.shift.len() == 0 { return }
+    b.tiles.shift = if any { move all } else { [] }
+    for i in 0..b.tiles.list.len() { if b.tiles.list[i].live { b.tiles.list[i].box = [0, 0, SIDE, SIDE] } }
+}
+
+/// The color shown for one pixel.
+@inline
+fn Tiles.shown(t: Tiles, i: u64, k: u64) -> [u8; 3] {
+    let o = k * 4
+    let c: [u8; 3] = [t.list[i].px[o], t.list[i].px[o + 1], t.list[i].px[o + 2]]
+    let id = t.list[i].ids[k].to_u64()
+    if id >= t.shift.len() || !t.shift[id].on || t.list[i].px[o + 3] == 0 { return c }
+    let s = t.shift[id]
+    // As light or dark as the land is here.
+    let l = (c[0].to_f32() * 0.3 + c[1].to_f32() * 0.6 + c[2].to_f32() * 0.1) * s.lum
+    [to_px(c[0].to_f32() + s.r * l), to_px(c[1].to_f32() + s.g * l), to_px(c[2].to_f32() + s.b * l)]
+}
+
+/// Sends changed parts to the graphics card, the ones in use first.
+fn Tiles.send(mut t: Tiles) needs { Mapper } {
+    let left = RECOLOR
+    for round in 0..2u32 { for i in 0..HELD {
+        let b = t.list[i].box
+        if b[2] == 0 || (round == 0 && t.list[i].used + 1 < t.frame) { continue }
+        if t.shift.len() == 0 { Mapper.tile(i.to_i32(), b[0], b[1], b[2] - b[0], b[3] - b[1], t.list[i].px); t.list[i].box = [0; 4]; continue }
+        if left <= 0 { return }
+        left -= (b[2] - b[0]) * (b[3] - b[1])
+        if t.wash.len() == 0 { t.wash = Vec.zeroed_u8((SIDE * SIDE * 4).to_u64()) }
+        for z in b[1]..b[3] { for x in b[0]..b[2] {
+            let k = (z * SIDE + x).to_u64()
+            let c = t.shown(i, k)
+            for j in 0..3u64 { t.wash[k * 4 + j] = c[j] }
+            t.wash[k * 4 + 3] = t.list[i].px[k * 4 + 3]
+        } }
+        Mapper.tile(i.to_i32(), b[0], b[1], b[2] - b[0], b[3] - b[1], t.wash)
+        t.list[i].box = [0; 4]
+    } }
+}
+
+/// The strongest of a color's parts, for tests to read.
+fn hue_word(c: [u8; 3]) -> str { if c[0] > c[1] && c[0] > c[2] { "red" } else if c[1] > c[2] { "green" } else { "blue" } }
+
+/// `map tone X Z`: the color the map shows for a spot, for tests.
+fn MapBook.tone_at(b: MapBook, x: i32, z: i32) -> str {
+    let .Some(i) = b.tiles.at.lookup(tile_key(SURFACE, x >> 7, z >> 7)) else { return "ok unseen" }
+    let k = ((z & 127) * 128 + (x & 127)).to_u64()
+    if b.tiles.list[i].px[k * 4 + 3] == 0 { return "ok unseen" }
+    let c = b.tiles.shown(i, k)
+    "ok ${hue_word(c)} ${c[0]} ${c[1]} ${c[2]}"
+}

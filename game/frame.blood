@@ -1,0 +1,656 @@
+/// One frame, pass by pass. Everything is drawn in floating point light and turned into a picture
+/// at the end. Positions reach the shaders measured from the eye, so far lands are as steady as home.
+///
+///     sky table, shadow maps -> blocks, creatures, sky -> occlusion and shafts at half size
+///     -> combine -> liquid -> blend with past frames -> bloom, exposure -> tone, sharpen
+namespace game
+
+// Surfaces, by number.
+const SHADOW: i32 = 0
+const NOISE: i32 = 1
+const SKYLUT: i32 = 2
+const SCENE: i32 = 3
+const SCENE_Z: i32 = 4
+const WHOLE: i32 = 5
+const WHOLE_Z: i32 = 6
+const HALF_Z: i32 = 7
+const VEIL: i32 = 8
+const VEIL2: i32 = 9
+const CLOUDS: i32 = 10
+const PAST: i32 = 11    // and 12
+const GLARE: i32 = 13   // to 18
+const EXPO: i32 = 19
+const PLAIN: i32 = 20
+
+const NEAR: f32 = 0.06
+/// The light volume's width in blocks. It wraps, so it always surrounds the player.
+const VOLUME: i32 = 512
+
+/// One shadow map: where it was measured from and how the world falls onto it.
+@derive(Copy) struct Cascade { anchor: core.V3 = core.V3 {}, x: core.V3 = core.V3 {}, y: core.V3 = core.V3 {}, z: core.V3 = core.V3 {}, cx: f32 = 0.0, cy: f32 = 0.0, cz: f32 = 0.0, half: f32 = 1.0, live: bool = false }
+/// Blocks a shadow map reaches toward and away from the light.
+const SPAN: f32 = 176.0
+
+@derive(Copy) struct Lamp { at: core.V3, reach: f32, c: Rgb }
+
+/// Programs, and what one frame leaves for the next.
+pub struct Lab {
+    pub gfx: Gfx
+    /// The shader file being worn.
+    pub look: Guise = Guise {}
+    built: u32 = 0
+    sky_lut: u32 = 0
+    sky: u32 = 0
+    cloud: u32 = 0
+    terrain: u32 = 0
+    body: u32 = 0
+    liquid: u32 = 0
+    glass: u32 = 0
+    /// Colored glass of any shape. See shape_shader.blood.
+    stained: u32 = 0
+    depth_t: u32 = 0
+    depth_b: u32 = 0
+    half: u32 = 0
+    veil: u32 = 0
+    smooth: u32 = 0
+    resolve: u32 = 0
+    blend: u32 = 0
+    down: u32 = 0
+    up: u32 = 0
+    expose: u32 = 0
+    last: u32 = 0
+    edge: u32 = 0
+    motes: u32 = 0
+    stuff: u32 = 0
+    pelt: u32 = 0
+    depth_p: u32 = 0
+    clay: u32 = 0
+    depth_c: u32 = 0
+    /// Which chunk each column of the volume holds, and the row looked at next.
+    holds: Vec<u64>
+    row: i32 = 0
+    data: Vec<f32>
+    maps: [Cascade; 4] = [Cascade {}; 4]
+    n: u32 = 0
+    flip: i32 = 0
+    was: [f32; 16] = [0.0; 16]
+    was_eye: core.V3 = core.V3 {}
+    was_w: i32 = 0
+    was_h: i32 = 0
+    was_clock: f32 = 0.0
+    /// How open to the sky the eye is, and the land's own haze; both ease from place to place.
+    open: f32 = 1.0
+    /// The weather as it looks here: cloud cover, standing wet, falling rain, thickness and color of the air.
+    cover: f32 = 0.46
+    wet: f32 = 0.0
+    rain: f32 = 0.0
+    fog: f32 = 0.0
+    dye: Rgb = Rgb { r: 1.0, g: 1.0, b: 1.0 }
+    tint: Rgb = Rgb { r: 1.0, g: 1.0, b: 1.0 }
+    ground: Rgb = Rgb { r: 0.2, g: 0.15, b: 0.15 }
+    fresh: bool = true
+}
+
+pub fn Lab.new() -> Lab needs { Gl } {
+    let _ = Gl.volume(2, VOLUME, core.CH)
+    Lab { gfx: Gfx {}, holds: Vec.filled<u64>(1024, 0), data: [] }
+}
+
+/// The volume wraps around every 32 chunks, so only what is nearer than that may be in it.
+const NEAR_CHUNKS: i32 = 15
+fn chunk_key(cx: i32, cz: i32) -> u64 { (cx + 0x40000000).to_u64() << 32 | (cz + 0x40000000).to_u64() }
+
+fn Lab.keep(mut l: Lab, cells: [u16], cx: i32, cz: i32, px: i32, pz: i32) needs { Gl } {
+    if (cx - px).abs() > NEAR_CHUNKS || (cz - pz).abs() > NEAR_CHUNKS { return }
+    Gl.volume_put(cx, cz, cells)
+    l.holds[((cx & 31) + (cz & 31) * 32).to_u64()] = chunk_key(cx, cz)
+}
+
+/// Chunks that were meshed too far away to keep are meshed again once near, a row a frame.
+fn Gpu.recall(mut u: Gpu, mut w: core.World, px: i32, pz: i32) {
+    u.lab.row = (u.lab.row + 1) % (NEAR_CHUNKS * 2 + 1)
+    let cz = pz + u.lab.row - NEAR_CHUNKS
+    for cx in (px - NEAR_CHUNKS)..=(px + NEAR_CHUNKS) {
+        if u.lab.holds[((cx & 31) + (cz & 31) * 32).to_u64()] == chunk_key(cx, cz) { continue }
+        // What isn't on screen yet brings its light along when it comes.
+        let .Some(k) = u.land.find(cx, cz) else { continue }
+        let i = w.find(cx, cz)
+        if i != core.TABLE && u.land.patches[k].step == 1 { w.slots[i].dirty = true }
+    }
+}
+
+/// The start of a program: settings, shared values, and what the shader file adds to this stage.
+fn Lab.stage(l: Lab, name: str, need: [u64]) -> str { "#version 330 core\n${l.gfx.defines()}$FRAME_FN$LOOK_FN\n${l.look.head(name, need)}\n#line 1000\n" }
+
+/// Compiles every program for the current settings and shader file. "" or what went wrong.
+fn Lab.build(mut l: Lab) -> str needs { Gl } {
+    for p in [l.sky_lut, l.sky, l.cloud, l.terrain, l.body, l.liquid, l.glass, l.stained, l.depth_t, l.depth_b, l.half, l.veil, l.smooth, l.resolve, l.blend, l.down, l.up, l.expose, l.last, l.edge, l.motes, l.stuff] { Gl.program_free(p) }
+    for p in [l.pelt, l.depth_p, l.clay, l.depth_c] { Gl.program_free(p) }
+    Gl.calm()
+    let v = l.stage("OTHER", [])
+    let deep = l.stage("DEPTH", [])
+    let bend = l.stage("SHAPE", [0])
+    let air = "${l.stage("AIR", [4])}$SKY_FN"
+    let heaven = "${l.stage("SKY", [4])}$SKY_FN"
+    let screen = SCREEN_VS
+    let blocks = "$bend$SHAPED_FN$SWAY_FN$TERRAIN_VS"
+    let waves = "$bend\n#define LIQUID 1\n#define ONLY_GLASS 0\n$SHAPED_FN$SWAY_FN$TERRAIN_VS"
+    let near = "${l.stage("BODIES", [1, 2, 3, 4])}$SKY_FN$LIGHT_FN"
+    l.sky_lut = Gl.program(screen, "$v$AIR_FN$SKYLUT_FS")
+    l.sky = Gl.program(screen, "$heaven$AIR_FN$ORB_FN$SKY_FS")
+    l.cloud = Gl.program(screen, "$heaven$CLOUD_FS")
+    l.terrain = Gl.program(blocks, "${l.stage("BLOCKS", [1, 2, 3, 4])}$SKY_FN$LIGHT_FN$SURFACE_FN$LEAN_FN$TERRAIN_FS")
+    l.stained = Gl.program(blocks, "${l.stage("BLOCKS", [1, 2, 3, 4])}$SKY_FN$LIGHT_FN$SURFACE_FN$LEAN_FN$TINT_FS")
+    l.body = Gl.program("$bend$BODY_VS", "$near$BODY_FS")
+    l.clay = Gl.program("$bend$HERD_KIT$CLAY_VS", "$near$BODY_FS")
+    l.depth_c = Gl.program("$deep$HERD_KIT$CLAY_VS", DEPTH_PELT_FS)
+    l.motes = Gl.program("$bend$MOTE_VS", "$near$MOTE_FS")
+    l.stuff = Gl.program("$bend$STUFF_VS", "$near$STUFF_FS")
+    l.pelt = Gl.program("$bend$HERD_KIT$PELT_VS", "$near$PELT_FS")
+    l.depth_p = Gl.program("$deep$HERD_KIT$PELT_VS", DEPTH_PELT_FS)
+    l.liquid = Gl.program(waves, "${l.stage("LIQUID", [2, 3, 4])}$SKY_FN$LIGHT_FN$SURFACE_FN$LIQUID_FS")
+    l.glass = Gl.program("$bend\n#define ONLY_GLASS 1\n$SHAPED_FN$SWAY_FN$TERRAIN_VS", "${l.stage("LIQUID", [2, 3, 4])}$SKY_FN$LIGHT_FN$SURFACE_FN$GLASS_FS")
+    l.depth_t = Gl.program("$deep$SHAPED_FN$SWAY_FN$TERRAIN_VS", DEPTH_FS)
+    l.depth_b = Gl.program("$deep$BODY_VS", DEPTH_BODY_FS)
+    l.half = Gl.program(screen, "$v$HALF_FS")
+    l.veil = Gl.program(screen, "$air$LIGHT_FN$VEIL_FS")
+    l.smooth = Gl.program(screen, "$v$SMOOTH_FS")
+    l.resolve = Gl.program(screen, "$v$RESOLVE_FS")
+    l.blend = Gl.program(screen, "$v$BLEND_FS")
+    l.down = Gl.program(screen, "$v$DOWN_FS")
+    l.up = Gl.program(screen, "$v$UP_FS")
+    l.expose = Gl.program(screen, "$v$EXPOSE_FS")
+    let (tools, pic) = l.look.picture()
+    l.last = Gl.program(screen, "#version 330 core\n${l.gfx.defines()}$FRAME_FN$LOOK_FN\n$tools\n#line 2000\n$FINAL_FN\n$pic\n#line 3000\n$FINAL_FS")
+    l.edge = Gl.program(screen, "$v$EDGE_FS")
+    let err: Vec<u8> = Vec.zeroed_u8(1600)
+    let bad = Gl.trouble(mut err)
+    if l.built == 0 {
+        let tile = Gl.program(screen, "$v$NOISE_FS")
+        let _ = Gl.surface(NOISE, 512, 512, 0, 1 + 16)
+        Gl.into(NOISE, -1, -1, 0)
+        Gl.mode(0, 0, 0, 0, 0, 0.0)
+        Gl.use_program(tile)
+        Gl.fullscreen()
+        Gl.program_free(tile)
+    }
+    l.built = l.gfx.version
+    l.fresh = true
+    for i in 0..4u64 { l.maps[i].live = false }
+    if bad > 0 { std.text.from_utf8_lossy(err.view_of()[0..bad.to_u64()]) } else { "" }
+}
+
+/// Puts on a shader file. If it doesn't compile, the one before stays on and the reason comes back.
+pub fn Lab.wear(mut l: Lab, k: Guise) -> str needs { Gl } {
+    let old = l.look.clone()
+    l.look = k.clone()
+    let bad = l.build()
+    if bad.len() == 0 { return "" }
+    l.look = move old
+    let _ = l.build()
+    l.look.version = k.version
+    bad
+}
+
+fn Lab.put(mut l: Lab, x: f32, y: f32, z: f32, w: f32) { l.data.push(x); l.data.push(y); l.data.push(z); l.data.push(w) }
+fn Lab.put3(mut l: Lab, v: core.V3, w: f32) { l.put(v.x, v.y, v.z, w) }
+fn Lab.put_rgb(mut l: Lab, c: Rgb, w: f32) { l.put(c.r, c.g, c.b, w) }
+
+/// Points spread evenly over a pixel, one a frame.
+fn halton(i: u32, base: u32) -> f32 {
+    let f: f32 = 1.0
+    let r: f32 = 0.0
+    let n = i
+    while n > 0 { f /= base.to_f32(); r += f * (n % base).to_f32(); n /= base }
+    r
+}
+
+/// Picks where a shadow map looks. Its edges sit on whole texels, counted from an anchor nearby, so
+/// nothing shimmers as the player moves and hardly anything as the sun does.
+fn aim(eye: core.V3, fwd: core.V3, sun: core.V3, half: f32, size: i32) -> Cascade {
+    let z = sun
+    let x = norm(cross(if z.y.abs() > 0.99 { core.v3(1.0, 0.0, 0.0) } else { core.v3(0.0, 1.0, 0.0) }, z))
+    let y = cross(z, x)
+    let anchor = core.v3((eye.x / 16.0).floor() * 16.0, (eye.y / 16.0).floor() * 16.0, (eye.z / 16.0).floor() * 16.0)
+    let c = eye.sub(anchor).add(fwd.mul(half * 0.55))
+    let texel = half * 2.0 / size.to_f32()
+    Cascade { anchor, x, y, z, cx: (dot(x, c) / texel).floor() * texel, cy: (dot(y, c) / texel).floor() * texel, cz: dot(z, c), half, live: true }
+}
+
+/// Rows of a matrix over positions measured from `from`. `unit` gives 0 to 1 for looking up, otherwise clip space.
+fn Cascade.matrix(k: Cascade, from: core.V3, unit: bool) -> [f32; 16] {
+    let d = from.sub(k.anchor)
+    let s: f32 = if unit { 0.5 } else { 1.0 }
+    let o: f32 = if unit { 0.5 } else { 0.0 }
+    let a = s / k.half
+    let b = -s / SPAN
+    [k.x.x * a, k.y.x * a, k.z.x * b, 0.0, k.x.y * a, k.y.y * a, k.z.y * b, 0.0, k.x.z * a, k.y.z * a, k.z.z * b, 0.0,
+     (dot(k.x, d) - k.cx) * a + o, (dot(k.y, d) - k.cy) * a + o, (dot(k.z, d) - k.cz) * b + o, 1.0]
+}
+
+/// How brightly a held block shines, 0 to 15, and in what color.
+fn shine(r: core.Registry, s: core.Stack) -> f32 { if s.n > 0 && s.item < core.ITEM_BASE { r.blocks[s.item.to_u64()].glow.to_f32() } else { 0.0 } }
+fn shine_hue(r: core.Registry, s: core.Stack) -> Rgb { let t = hue_of(r.texs[r.blocks[s.item.to_u64()].side.to_u64()].base); t.mul(1.0 / (t.lum() + 0.05)).toward(hue(1.0, 0.75, 0.5), 0.5) }
+
+/// Held lamps and creatures that shine, nearest first.
+fn find_lamps(g: core.Game, others: Vec<core.Other>, eye: core.V3, c: Cam) -> Vec<Lamp> {
+    let all: Vec<Lamp> = []
+    let mine = g.held()
+    if shine(g.r, mine) > 2.0 {
+        let f = core.look_dir(g.p.yaw, 0.0)
+        let at = g.eye().add(f.mul(0.45)).add(core.v3(-f.z * 0.35, -0.25, f.x * 0.35))
+        all.push(Lamp { at: at.sub(eye), reach: 4.0 + shine(g.r, mine) * 0.95, c: shine_hue(g.r, mine).mul(shine(g.r, mine) / 15.0 * 1.5) })
+    }
+    // The glow effect: light all around whoever has it.
+    if g.p.ails.of(core.GLOW) > 0.0 { all.push(Lamp { at: g.eye().sub(eye).add(core.v3(0.0, 0.3, 0.0)), reach: 13.0, c: hue(0.80, 0.56, 0.30) }) }
+    for q in others {
+        let v = shine(g.r, q.held)
+        if v > 2.0 && q.p.sub(g.p.body.p).len() > 0.7 { all.push(Lamp { at: q.p.add(core.v3(0.0, 1.0, 0.0)).sub(eye), reach: 4.0 + v * 0.95, c: shine_hue(g.r, q.held).mul(v / 15.0 * 1.4) }) }
+        else if q.agent { all.push(Lamp { at: q.p.add(core.v3(0.0, 1.2, 0.0)).sub(eye), reach: 7.0, c: hue(0.25, 0.9, 0.8).mul(0.6) }) }
+    }
+    for m in g.mobs {
+        let k = lit_by(g.kinds[m.kind.to_u64()], m)
+        if k < 0.3 || m.body.p.sub(eye).len() > 70.0 { continue }
+        let t = hue_of(if g.kinds[m.kind.to_u64()].glow > 0.8 { g.kinds[m.kind.to_u64()].color } else { g.kinds[m.kind.to_u64()].accent })
+        all.push(Lamp { at: m.body.p.add(core.v3(0.0, m.body.tall * 0.6, 0.0)).sub(eye), reach: 3.0 + m.size * 6.0 * k, c: t.mul(k * 0.9 / (t.lum() + 0.15)) })
+    }
+    all.sort_by_key({ l => (l.at.len() * 100.0).to_i32() })
+    all
+}
+
+/// Color the land gives to its haze and to light bouncing off it: its sky's own hue, and its soil's.
+fn land(g: core.Game, eye: core.V3, sky: core.Tint) -> (Rgb, Rgb) {
+    let low = even(sky.low)
+    let b = core.biome_at(g.w.seed, eye.x.floor().to_i32(), eye.z.floor().to_i32())
+    let soil = hue_of(g.r.texs[g.r.blocks[core.BIOMES[b].top.to_u64()].top.to_u64()].base)
+    (hue(1.10, 0.92, 0.98).toward(low, sky.tint * 0.7), soil.mul(0.8))
+}
+
+/// A color brought to an even brightness, so tinting with it makes nothing lighter or darker.
+fn even(c: core.V3) -> Rgb { let q = hue(c.x * c.x, c.y * c.y, c.z * c.z); q.mul(1.0 / (q.lum() + 0.02)) }
+
+/// What lights a realm that has no sky: its haze, its fill, its lamps, and what glows from below at `sea`.
+struct Den {
+    haze: Rgb
+    fill: Rgb
+    lamp: Rgb
+    glow: Rgb
+    sea: f32
+}
+
+fn den_at(g: core.Game, eye: core.V3) -> Option<Den> {
+    if core.realm_of(eye.x.floor().to_i32()) != 1 { return .None }
+    let a = core.under_air(g.w.seed, eye.x, eye.z)
+    .Some(Den { haze: Rgb { r: a.fog.x, g: a.fog.y, b: a.fog.z }, fill: Rgb { r: a.fill.x, g: a.fill.y, b: a.fill.z }, lamp: Rgb { r: a.lamp.x, g: a.lamp.y, b: a.lamp.z }, glow: Rgb { r: 0.30, g: 0.37, b: 0.035 }, sea: core.UNDER_SEA.to_f32() })
+}
+
+/// Lets the weather overhead settle in: fronts ease by themselves, but ground soaks slowly and dries slower.
+fn Lab.feel(mut l: Lab, a: core.Air, dt: f32, fresh: bool) {
+    let rain = core.clampf(a.wet, 0.0, 1.0)
+    let quick: f32 = if fresh { 1.0 } else { 1.0 - (-dt * 1.2).exp() }
+    l.cover += (core.clampf(0.46 + a.cloud * 0.56, 0.0, 1.0) - l.cover) * quick
+    l.rain += (rain - l.rain) * quick
+    l.fog += (a.fog - l.fog) * quick
+    let t = Rgb { r: a.tint.x * a.tint.x, g: a.tint.y * a.tint.y, b: a.tint.z * a.tint.z }
+    l.dye = l.dye.toward(t.mul(1.0 / (t.lum() + 0.05)), quick)
+    let soak = core.clampf(rain * 1.6, 0.0, 1.0)
+    l.wet += (soak - l.wet) * (if fresh { 1.0 } else if soak > l.wet { 1.0 - (-dt * 0.22).exp() } else { 1.0 - (-dt * 0.025).exp() })
+}
+
+pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut art: Painter, w: i32, h: i32) needs { Gl, Art, Pics, std.tasks.Tasks } {
+    if u.lab.built != u.lab.gfx.version { let _ = u.lab.build() }
+    u.stock_up(g, others, mut art)
+    let q = u.lab.gfx
+    let iw = core.clampf((w.to_f32() * q.scale).round(), 16.0, 16384.0).to_i32()
+    let ih = core.clampf((h.to_f32() * q.scale).round(), 16.0, 16384.0).to_i32()
+    let blend = q.smooth == 2
+    let eye = c.eye
+    if g.shake > 0.0 { eye = eye.add(u.feel.jolt(g.shake, c.clock)) }
+    let fwd = core.look_dir(c.yaw, c.pitch)
+    let reach = (c.radius * 16).to_f32() * 0.92
+    let far = core.clampf(reach * 1.6, 700.0, 4000.0)
+    let aspect = w.to_f32() / h.to_f32()
+    let lens = perspective(c.fov, aspect, NEAR, far)
+    u.vp = mul(lens, view(eye, fwd, core.v3(0.0, 1.0, 0.0)))
+    u.land.look(u.vp, eye)
+    let steady = mul(lens, view(core.V3 {}, fwd, core.v3(0.0, 1.0, 0.0)))
+    // Drawn at another size, the last picture is of no use, but nothing else has jumped.
+    let resized = u.lab.was_w != iw || u.lab.was_h != ih
+    if eye.sub(u.lab.was_eye).len() > 24.0 { u.lab.fresh = true }
+    let fresh = u.lab.fresh
+    u.lab.n += 1
+    let n = u.lab.n
+    let jx: f32 = if blend { (halton(n % 16 + 1, 2) - 0.5) * 2.0 / iw.to_f32() } else { 0.0 }
+    let jy: f32 = if blend { (halton(n % 16 + 1, 3) - 0.5) * 2.0 / ih.to_f32() } else { 0.0 }
+    lens[8] = -jx
+    lens[9] = -jy
+    let cam = mul(lens, view(core.V3 {}, fwd, core.v3(0.0, 1.0, 0.0)))
+    let was = if fresh || resized { steady } else { u.lab.was }
+    let moved = if fresh || resized { core.V3 {} } else { eye.sub(u.lab.was_eye) }
+    for k in 0..4u64 { was[12 + k] += was[k] * moved.x + was[4 + k] * moved.y + was[8 + k] * moved.z }
+    let dt = core.clampf(c.clock - u.lab.was_clock, 0.0, 0.25)
+
+    // ---- the hour, the place, the weather ----
+    let den = den_at(g, eye)
+    let deep = den.is_some()
+    let red: f32 = if deep { 0.0 } else { omen_red(g) }
+    u.lab.feel(g.air_at(eye), dt, fresh)
+    let cover = u.lab.cover
+    let rain = u.lab.rain
+    let ex = eye.x.floor().to_i32()
+    let ez = eye.z.floor().to_i32()
+    let over = core.tint_at(g.w.seed, ex, ez)
+    let (tint, ground) = land(g, eye, over)
+    let open: f32 = 0.0
+    for i in 0..9i32 { if g.w.ground(g.r, ex + (i % 3 - 1) * 5, ez + (i / 3 - 1) * 5).to_f32() <= eye.y + 1.0 { open += 1.0 } }
+    open = step_up(0.0, 3.5, open)
+    let ease: f32 = if fresh { 1.0 } else { 1.0 - (-dt * 2.5).exp() }
+    u.lab.open += (open - u.lab.open) * ease
+    u.lab.tint = u.lab.tint.toward(tint, ease)
+    u.lab.ground = u.lab.ground.toward(ground, ease)
+    let day = daylight_at(g.time, red, cover, u.lab.ground)
+    let omen = omen_light(g, mut day, red)
+    if den is .Some(d) { day.key = Rgb {}; day.glow = Rgb {}; day.night = 0.0; day.up = d.fill; day.side = d.fill.mul(0.7); day.down = d.glow }
+    let inside = (core.liquid_at(g.w, g.r, eye) & core.ID).to_u64()
+    let drowned = inside != core.AIR.to_u64()
+    let clear = drowned && g.r.texs[g.r.blocks[inside].top.to_u64()].paint is .Clear
+    let murk = if drowned { let t = hue_of(g.r.texs[g.r.blocks[inside].side.to_u64()].base); t.mul(0.8 / (t.lum() + 0.2)) } else { Rgb {} }
+    // Mist lies thickest at dawn, and rain fills the air.
+    let dawn = (-((g.time + 0.5).fract() - 0.52) * ((g.time + 0.5).fract() - 0.52) * 900.0).exp()
+    let mist = 0.0010 + dawn * 0.0026 + rain * 0.0030 + u.lab.fog * u.lab.fog * 0.060 + u.lab.fog * 0.004 + day.night * 0.0008 + (1.0 - over.clear) * 0.007
+
+    mist += omen.haze
+
+    // ---- shadow maps ----
+    let halves: [f32; 4] = if q.shadows >= 4 { [10.0, 28.0, 76.0, 190.0] } else if q.shadows == 3 { [13.0, 40.0, 116.0, 0.0] } else if q.shadows == 2 { [20.0, 84.0, 0.0, 0.0] } else { [48.0, 0.0, 0.0, 0.0] }
+    let draw: [bool; 4] = [false; 4]
+    for i in 0..q.shadows.to_u64() {
+        let m = u.lab.maps[i]
+        // Far maps change slowly, so they take turns: never more than two in a frame.
+        let due = i == 0 || (i == 1 && n % 2 == 1) || (i == 2 && n % 4 == 0) || (i == 3 && n % 4 == 2)
+        if deep && m.live && !fresh { continue }
+        if !fresh && m.live && !due && dot(m.z, day.sun) > 0.99985 { continue }
+        u.lab.maps[i] = aim(eye, fwd, day.sun, halves[i], q.shadow_size)
+        draw[i] = true
+    }
+
+    // ---- the block every shader reads ----
+    let half_t = (c.fov * 0.5).tan()
+    let sx = norm(cross(fwd, core.v3(0.0, 1.0, 0.0)))
+    let sy = cross(sx, fwd)
+    u.lab.data.clear()
+    for v in cam { u.lab.data.push(v) }
+    for v in was { u.lab.data.push(v) }
+    for i in 0..4u64 { for v in u.lab.maps[i].matrix(eye, true) { u.lab.data.push(v) } }
+    for i in 0..4u64 { let m = u.lab.maps[i]; u.lab.put(m.half * 2.0 / q.shadow_size.to_f32(), m.half * 2.0, SPAN * 2.0, if m.live { 1.0 } else { 0.0 }) }
+    u.lab.put3(eye, n.to_f32())
+    u.lab.put3(day.sun, g.daylight())
+    u.lab.put(red, day.by_day, day.night, core.realm_of(ex).to_f32())
+    u.lab.put(reach, if clear { 0.7 } else if drowned { 1.0 } else { 0.0 }, mist, u.lab.open)
+    u.lab.put(c.clock, if blend { (n % 64).to_f32() } else { 0.0 }, g.day.to_f32(), u.feel.glare())
+    u.lab.put_rgb(day.key, omen.eclipse)
+    u.lab.put_rgb(day.up, 0.0)
+    u.lab.put_rgb(day.side, 0.0)
+    u.lab.put_rgb(day.down, 0.0)
+    u.lab.put_rgb(day.glow, 0.0)
+    u.lab.put3(day.star, (g.day % 8).to_f32() / 8.0)
+    u.lab.put_rgb(day.star_c, core.clampf(u.feel.air.heat * u.feel.set.shimmer, 0.0, 1.5))
+    u.lab.put_rgb(day.moon_c, day.night)
+    u.lab.put_rgb(u.lab.tint.toward(u.lab.dye, core.clampf(u.lab.fog * 1.3, 0.0, 0.8)).toward(omen.dye, omen.thick), core.clampf(u.lab.fog + omen.thick, 0.0, 1.0))
+    u.lab.put_rgb(murk, if clear { 0.030 } else { 0.055 })
+    u.lab.put(cover, u.lab.wet, rain, c.clock * 2.2)
+    u.lab.put(iw.to_f32(), ih.to_f32(), 1.0 / iw.to_f32(), 1.0 / ih.to_f32())
+    u.lab.put3(fwd, far + NEAR)
+    u.lab.put3(sx.mul(half_t * aspect), far - NEAR)
+    u.lab.put3(sy.mul(half_t), 2.0 * far * NEAR)
+    u.lab.put(jx, jy, if blend && !fresh && !resized { 1.0 } else { 0.0 }, q.sharp)
+    let lamps = find_lamps(g, others, eye, c)
+    for i in 0..8u64 { if i < lamps.len() { u.lab.put3(lamps[i].at, lamps[i].reach) } else { u.lab.put(0.0, 0.0, 0.0, 0.0) } }
+    for i in 0..8u64 { if i < lamps.len() { u.lab.put_rgb(lamps[i].c, 0.0) } else { u.lab.put(0.0, 0.0, 0.0, 0.0) } }
+    if den is .Some(d) {
+        u.lab.put_rgb(d.haze, 1.0)
+        u.lab.put_rgb(d.fill, 0.0)
+        u.lab.put_rgb(d.lamp, 0.0)
+        u.lab.put_rgb(d.glow, d.sea)
+    } else { for _i in 0..4u32 { u.lab.put(0.0, 0.0, 0.0, 0.0) } }
+    u.feel.put_wind(mut u.lab.data, g, others, eye)
+    // The sky takes the land's hue by day, and mostly keeps its own at night and in a red hour.
+    u.lab.put_rgb(even(over.low), over.tint * (0.20 + 0.60 * g.daylight()) * (1.0 - red))
+    u.lab.put_rgb(even(over.high), 0.0)
+    u.lab.put_rgb(omen.sky, omen.much)
+    Gl.shared(u.lab.data)
+
+    Gl.mark(0)
+    let _ = Gl.volume(2, VOLUME, core.CH)
+    Gl.tex(4, NOISE, 0)
+    let _ = Gl.surface(SKYLUT, 128, 96, 0, 0)
+    Gl.into(SKYLUT, -1, -1, 0)
+    Gl.mode(0, 0, 0, 0, 0, 0.0)
+    Gl.use_program(u.lab.sky_lut)
+    Gl.fullscreen()
+    Gl.tex(3, SKYLUT, 0)
+    Gl.mark(1)
+
+    let cast = u.gather(g, others, c, eye, fwd)
+    Gl.stream(2, u.geo)
+    u.fauna.send()
+    if Gl.surface(SHADOW, q.shadow_size, q.shadow_size, q.shadows.to_i32(), 5) != 0 { for i in 0..q.shadows.to_u64() { draw[i] = true } }
+    for i in 0..q.shadows.to_u64() {
+        if !draw[i] { continue }
+        let k = u.lab.maps[i]
+        Gl.into(-1, -1, SHADOW, i.to_i32())
+        Gl.wipe(0, 1)
+        Gl.mode(0, 1, 1, 0, 1, 0.0)
+        let m = k.matrix(k.anchor, false)
+        Gl.use_program(u.lab.depth_t)
+        Gl.mat("vp", m)
+        Gl.vec("base", k.anchor.x, k.anchor.y, k.anchor.z, if i >= 2 { 1.0 } else { 0.0 })
+        u.land.cast(k.matrix(core.V3 {}, false), k.half * 1.6 + SPAN)
+        u.yard.sail(g, false)
+        u.falls(g, eye)
+        if i < 3 {
+            Gl.use_program(u.lab.depth_b)
+            Gl.mat("vp", m)
+            Gl.vec("base", k.anchor.x, k.anchor.y, k.anchor.z, 0.0)
+            u.yard.track(g.w, u.vp, eye, k.half + 16.0, true)
+            u.shop.draw_still(g.w, u.vp, eye, k.half + 16.0, true)
+            if cast > 0 { Gl.again(cast.to_u32()) }
+            u.fauna.cast(u.lab, i, m, k.anchor)
+        }
+    }
+    Gl.tex(1, SHADOW, 0)
+    Gl.tex(11, SHADOW, 1)
+    Gl.mark(2)
+
+    // ---- everything solid ----
+    let _ = Gl.surface(SCENE, iw, ih, 0, 0)
+    let _ = Gl.surface(SCENE_Z, iw, ih, 0, 4)
+    Gl.into(SCENE, -1, SCENE_Z, 0)
+    Gl.wipe(1, 1)
+    Gl.mode(0, 1, 1, 0, 0, 0.0)
+    Gl.use_program(u.lab.terrain)
+    Gl.mat("vp", cam)
+    Gl.vec("base", eye.x, eye.y, eye.z, -1.0)
+    u.drawn = u.land.draw(SOLID)
+    Gl.vec("base", eye.x, eye.y, eye.z, 0.0)
+    u.draw_fine(SHAPED)
+    u.yard.sail(g, false)
+    u.falls(g, eye)
+    Gl.mark(3)
+    Gl.use_program(u.lab.body)
+    Gl.mat("vp", cam)
+    Gl.vec("base", eye.x, eye.y, eye.z, 0.0)
+    Gl.again(u.geo.len().to_u32())
+    u.yard.track(g.w, u.vp, eye, reach, false)
+    u.shop.draw_still(g.w, u.vp, eye, reach, false)
+    u.packs.dig(g, cam, eye)
+    u.fauna.show(u.lab, cam, eye)
+    u.draw_shapes(g, eye, fwd, cam)
+    Gl.mark(4)
+
+    let hw = (iw + 1) / 2
+    let hh = (ih + 1) / 2
+    let _ = Gl.surface(CLOUDS, hw, hh, 0, 0)
+    Gl.into(CLOUDS, -1, -1, 0)
+    Gl.mode(0, 0, 0, 0, 0, 0.0)
+    Gl.use_program(u.lab.cloud)
+    Gl.fullscreen()
+    Gl.tex(10, CLOUDS, 0)
+    Gl.into(SCENE, -1, SCENE_Z, 0)
+    Gl.mode(0, 2, 0, 0, 0, 0.0)
+    Gl.use_program(u.lab.sky)
+    u.packs.orbs(g.day)
+    Gl.fullscreen()
+    Gl.mark(5)
+
+    // ---- soft shade and shafts of light, at half size ----
+    Gl.mode(0, 0, 0, 0, 0, 0.0)
+    Gl.tex(5, SCENE, 0)
+    Gl.tex(6, SCENE_Z, 0)
+    if q.occlusion + q.shafts > 0 {
+        let _ = Gl.surface(HALF_Z, hw, hh, 0, 8 + 32)
+        Gl.into(HALF_Z, -1, -1, 0)
+        Gl.use_program(u.lab.half)
+        Gl.fullscreen()
+        Gl.mark(6)
+        Gl.tex(7, HALF_Z, 0)
+        for s in [VEIL, VEIL2] { let _ = Gl.surface(s, hw, hh, 0, 0) }
+        Gl.into(VEIL, -1, -1, 0)
+        Gl.use_program(u.lab.veil)
+        Gl.fullscreen()
+        Gl.mark(7)
+        Gl.use_program(u.lab.smooth)
+        Gl.into(VEIL2, -1, -1, 0)
+        Gl.tex(9, VEIL, 0)
+        Gl.vec("dir", 1.0 / hw.to_f32(), 0.0, 0.0, 0.0)
+        Gl.fullscreen()
+        Gl.into(VEIL, -1, -1, 0)
+        Gl.tex(9, VEIL2, 0)
+        Gl.vec("dir", 0.0, 1.0 / hh.to_f32(), 0.0, 0.0)
+        Gl.fullscreen()
+        Gl.tex(9, VEIL, 0)
+        Gl.mark(8)
+    }
+    let _ = Gl.surface(WHOLE, iw, ih, 0, 0)
+    let _ = Gl.surface(WHOLE_Z, iw, ih, 0, 4)
+    Gl.into(WHOLE, -1, -1, 0)
+    Gl.use_program(u.lab.resolve)
+    Gl.fullscreen()
+    Gl.mark(9)
+
+    let glassy = u.land.seen.any({ s => u.land.patches[s.i.to_u64()].n[LIQUID] + u.land.patches[s.i.to_u64()].n[TINT] > 0 }) || u.yard.ships.len() > 0 || u.beams.len() > 0
+    if glassy {
+        Gl.copy_depth(SCENE_Z, WHOLE_Z)
+        Gl.into(WHOLE, -1, WHOLE_Z, 0)
+        Gl.mode(0, 1, 1, 0, 0, 0.0)
+        Gl.use_program(u.lab.liquid)
+        Gl.vec("drawn", if u.packs.liquids { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0)
+        Gl.mat("vp", cam)
+        Gl.vec("base", eye.x, eye.y, eye.z, 0.0)
+        let _ = u.land.draw(LIQUID)
+        u.yard.sail(g, true)
+        Gl.mode(4, 1, 0, 1, 0, 0.0)
+        Gl.use_program(u.lab.glass)
+        Gl.mat("vp", cam)
+        Gl.vec("base", eye.x, eye.y, eye.z, 0.0)
+        let _ = u.land.draw(LIQUID)
+        u.yard.sail(g, true)
+        // Colored glass goes over all of that, so liquid shows through it.
+        Gl.mode(1, 1, 0, 0, 0, 0.0)
+        Gl.use_program(u.lab.stained)
+        Gl.mat("vp", cam)
+        Gl.vec("base", eye.x, eye.y, eye.z, 0.0)
+        u.draw_fine(TINT)
+        u.yard.sail_shapes(g, true)
+        if u.beams.len() > 0 {
+            if u.beam == 0 { u.beam = Gl.program(BEAM_VS, BEAM_FS) }
+            Gl.mode(1, 1, 0, 0, 0, 0.0)
+            Gl.use_program(u.beam)
+            Gl.mat("vp", u.vp)
+            Gl.vec("clock", c.clock, 0.0, 0.0, 0.0)
+            Gl.stream(0, u.beams)
+        }
+        Gl.mode(0, 0, 0, 0, 0, 0.0)
+        Gl.tex(6, WHOLE_Z, 0)
+    }
+    // Particles last, over the liquid and behind whatever is solid.
+    Gl.into(WHOLE, -1, if glassy { WHOLE_Z } else { SCENE_Z }, 0)
+    Gl.mode(1, 1, 0, 0, 0, 0.0)
+    Gl.use_program(u.lab.motes)
+    u.feel.motes.draw(eye, fwd)
+    Gl.mode(0, 0, 0, 0, 0, 0.0)
+    Gl.mark(10)
+
+    // ---- from light to picture ----
+    let done = WHOLE
+    if blend {
+        let flip = 1 - u.lab.flip
+        for s in [PAST, PAST + 1] { let _ = Gl.surface(s, iw, ih, 0, 0) }
+        Gl.into(PAST + flip, -1, -1, 0)
+        Gl.tex(5, WHOLE, 0)
+        Gl.tex(12, PAST + u.lab.flip, 0)
+        Gl.use_program(u.lab.blend)
+        Gl.fullscreen()
+        u.lab.flip = flip
+        done = PAST + flip
+        Gl.mark(11)
+    }
+    let levels = q.bloom.to_i32()
+    Gl.use_program(u.lab.down)
+    let from = done
+    for i in 0..levels {
+        let bw = if (hw >> i) < 2 { 2 } else { hw >> i }
+        let bh = if (hh >> i) < 2 { 2 } else { hh >> i }
+        let _ = Gl.surface(GLARE + i, bw, bh, 0, 3)
+        Gl.into(GLARE + i, -1, -1, 0)
+        Gl.tex(5, from, 0)
+        Gl.vec("dir", 0.5 / bw.to_f32(), 0.5 / bh.to_f32(), if i == 0 { 1.0 } else { 0.0 }, 0.0)
+        Gl.fullscreen()
+        from = GLARE + i
+    }
+    // The eye judges brightness before the glow spreads.
+    let _ = Gl.surface(EXPO, 1, 1, 0, 0)
+    Gl.into(EXPO, -1, -1, 0)
+    Gl.tex(14, GLARE + 3, 0)
+    if !fresh { Gl.mode(3, 0, 0, 0, 0, 1.0 - (-dt * 1.4).exp()) }
+    Gl.use_program(u.lab.expose)
+    Gl.fullscreen()
+    Gl.mode(3, 0, 0, 0, 0, 0.58)
+    Gl.tex(13, EXPO, 0)
+    Gl.mark(12)
+    Gl.use_program(u.lab.up)
+    for j in 1..levels {
+        let i = levels - 1 - j
+        let bw = if (hw >> (i + 1)) < 2 { 2 } else { hw >> (i + 1) }
+        let bh = if (hh >> (i + 1)) < 2 { 2 } else { hh >> (i + 1) }
+        Gl.into(GLARE + i, -1, -1, 0)
+        Gl.tex(5, GLARE + i + 1, 0)
+        Gl.vec("dir", 1.0 / bw.to_f32(), 1.0 / bh.to_f32(), 1.0, 0.0)
+        Gl.fullscreen()
+    }
+    Gl.mode(0, 0, 0, 0, 0, 0.0)
+    Gl.mark(13)
+
+    let edges = q.smooth == 1
+    if edges { let _ = Gl.surface(PLAIN, iw, ih, 0, 1); Gl.into(PLAIN, -1, -1, 0) } else { Gl.target(4, w, h) }
+    Gl.tex(5, done, 0)
+    Gl.tex(14, GLARE, 0)
+    Gl.use_program(u.lab.last)
+    let survival = g.p.mode is .Survival
+    Gl.vec("fx", if survival { g.p.hurt + core.clampf(0.35 - g.p.health / 100.0, 0.0, 0.35) } else { 0.0 }, if survival { core.clampf(1.0 - g.p.warmth / 35.0, 0.0, 1.0) } else { 0.0 }, if drowned { 0.22 } else { 0.09 }, 0.0)
+    Gl.fullscreen()
+    Gl.mark(14)
+    if edges {
+        Gl.target(4, w, h)
+        Gl.tex(5, PLAIN, 0)
+        Gl.use_program(u.lab.edge)
+        Gl.fullscreen()
+        Gl.mark(15)
+    }
+    u.lab.was = steady
+    u.lab.was_eye = eye
+    u.lab.was_w = iw
+    u.lab.was_h = ih
+    u.lab.was_clock = c.clock
+    u.lab.fresh = false
+}

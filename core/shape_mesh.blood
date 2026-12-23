@@ -1,0 +1,112 @@
+/// Meshes for shaped blocks. They get buffers of their own, in a finer format than cubes use.
+///
+/// Low word: x9 y12 z9 in sixteenths, the top bit of its picture, then a bit that turns the texture.
+/// High word: picture14 normal4 shade4 sky5 lamp5. The texture position follows from where the vertex
+/// is, so neighbours line up. See pictures.blood for what a picture number is.
+namespace core
+
+/// Light and shade at the four corners of a cell's side, to blend between.
+struct Glint { shade: [f32; 4], sky: [f32; 4], lamp: [f32; 4] }
+
+/// Reads light the way a cube's face does: from the layer of cells the face looks into.
+fn glint(s: Scratch, f: u64, bx: i32, by: i32, bz: i32) -> Glint {
+    let g = Glint { shade: [0.0; 4], sky: [0.0; 4], lamp: [0.0; 4] }
+    let n = FACE_N[f]
+    let e = at3(bx, by, bz)
+    for k in 0..4u64 {
+        let p: i32 = if k & 1 == 1 { 1 } else { -1 }
+        let q: i32 = if k & 2 == 2 { 1 } else { -1 }
+        let a = if n[1] != 0 || n[2] != 0 { at3(bx + p, by, bz) } else { at3(bx, by, bz + p) }
+        let b = if n[1] != 0 { at3(bx, by, bz + q) } else { at3(bx, clampi(by + q), bz) }
+        let d = if n[1] != 0 { at3(bx + p, by, bz + q) } else if n[0] != 0 { at3(bx, clampi(by + q), bz + p) } else { at3(bx + p, clampi(by + q), bz) }
+        let oa = s.open[s.b[a].to_u64()]
+        let ob = s.open[s.b[b].to_u64()]
+        let od = s.open[s.b[d].to_u64()] && (oa || ob)
+        let open: f32 = 1.0 + (if oa { 1.0 } else { 0.0 }) + (if ob { 1.0 } else { 0.0 }) + (if od { 1.0 } else { 0.0 })
+        g.shade[k] = if !oa && !ob { 0.0 } else { (open - 1.0) / 3.0 }
+        g.sky[k] = (s.sky[e].to_f32() + (if oa { s.sky[a].to_f32() } else { 0.0 }) + (if ob { s.sky[b].to_f32() } else { 0.0 }) + (if od { s.sky[d].to_f32() } else { 0.0 })) * 4.0 / open
+        g.lamp[k] = (s.lamp[e].to_f32() + (if oa { s.lamp[a].to_f32() } else { 0.0 }) + (if ob { s.lamp[b].to_f32() } else { 0.0 }) + (if od { s.lamp[d].to_f32() } else { 0.0 })) * 4.0 / open
+    }
+    g
+}
+
+@inline fn blend4(v: [f32; 4], a: f32, b: f32) -> f32 { mix(mix(v[0], v[1], a), mix(v[2], v[3], a), b) }
+
+/// Cells that stop light but don't fill their space borrow it from the brightest cell beside them.
+fn lend_light(mut s: Scratch, top: i32) {
+    for y in 1..(top - 1) { for z in (PAD - 1)..(PAD + 17) { for x in (PAD - 1)..(PAD + 17) {
+        let i = at3(x, y, z)
+        if !s.dim[s.b[i].to_u64()] { continue }
+        let layer = (SPAN * SPAN).to_u64()
+        let sky: u8 = 0
+        for j in [i - 1, i + 1, i - SPAN.to_u64(), i + SPAN.to_u64(), i - layer, i + layer] {
+            if s.dim[s.b[j].to_u64()] { continue }
+            if s.sky[j] > sky { sky = s.sky[j] }
+            if s.lamp[j] > s.lamp[i] { s.lamp[i] = s.lamp[j] }
+        }
+        s.sky[i] = sky
+    } } }
+}
+
+fn model_mesh(mut m: Mesh, n9: Nine, r: Registry, s: Scratch, x: i32, y: i32, z: i32) {
+    let cell = n9.cell(x, y, z)
+    let bl = r.blocks[(cell & ID).to_u64()]
+    let k = r.model_of(cell)
+    let j = joins_among(r, cell, [n9.cell(x, y, z - 1), n9.cell(x + 1, y, z), n9.cell(x, y, z + 1), n9.cell(x - 1, y, z), n9.cell(x, y + 1, z), n9.cell(x, y - 1, z)])
+    // Corner light for the seven places a face can look into: six neighbours and the cell itself.
+    let own: [Glint; 3] = [glint(s, 0, x + PAD, y, z + PAD), glint(s, 2, x + PAD, y, z + PAD), glint(s, 4, x + PAD, y, z + PAD)]
+    for c in r.models[k].cuts {
+        if c.parts & SHOWN == 0 || j & c.need != c.need || j & c.deny != 0 { continue }
+        for f in 0..6u64 {
+            let n = FACE_N[f]
+            let flush = if f == 0 { c.y1 == 16 } else if f == 1 { c.y0 == 0 } else if f == 2 { c.x1 == 16 } else if f == 3 { c.x0 == 0 } else if f == 4 { c.z1 == 16 } else { c.z0 == 0 }
+            if flush && hidden(n9, s, cell, c, f, x, y, z) { continue }
+            let g = if flush && y + n[1] >= 0 { glint(s, f, x + PAD + n[0], clampi(y + n[1]), z + PAD + n[2]) } else { own[f / 2] }
+            let layer = if c.skin == 1 { bl.made.trim } else if f == 0 { bl.top } else if f == 1 { bl.bottom } else { bl.side }
+            // Bark and planks run along a thin upright bar, not across it.
+            let turn: u32 = if f >= 2 && c.y1 - c.y0 > 6 && (if f < 4 { c.z1 - c.z0 } else { c.x1 - c.x0 }) <= 6 { 1 } else { 0 }
+            let to = r.texs[layer.to_u64()].paint is .Stain
+            for q in 0..4u64 {
+                let v = FACE_V[f][q]
+                let px = if v[0] == 1 { c.x1 } else { c.x0 }
+                let py = if v[1] == 1 { c.y1 } else { c.y0 }
+                let pz = if v[2] == 1 { c.z1 } else { c.z0 }
+                if to { fine(mut m.tint, g, layer, f.to_u32(), turn, x, y, z, px, py, pz) } else { fine(mut m.shaped, g, layer, f.to_u32(), turn, x, y, z, px, py, pz) }
+            }
+        }
+    }
+    for t in r.models[k].facets {
+        if j & t.need != t.need || j & t.deny != 0 { continue }
+        let f = t.n.to_u64()
+        // A facet with a cube's normal lies on that side of the cell.
+        if f < 6 && !s.open[s.b[at3(x + PAD + FACE_N[f][0], clampi(y + FACE_N[f][1]), z + PAD + FACE_N[f][2])].to_u64()] { continue }
+        let g = if f < 6 && y + FACE_N[f][1] >= 0 { glint(s, f, x + PAD + FACE_N[f][0], clampi(y + FACE_N[f][1]), z + PAD + FACE_N[f][2]) } else { own[0] }
+        let layer = if f == 1 { bl.bottom } else if f == 0 || f >= 8 { bl.top } else { bl.side }
+        for q in 0..4u64 { fine(mut m.shaped, g, layer, t.n.to_u32(), 0, x, y, z, t.p[q * 3], t.p[q * 3 + 1], t.p[q * 3 + 2]) }
+    }
+}
+
+/// Whether what stands on side `f` covers this part's face there.
+fn hidden(n9: Nine, s: Scratch, cell: u32, c: Cut, f: u64, x: i32, y: i32, z: i32) -> bool {
+    let n = FACE_N[f]
+    if y + n[1] < 0 { return true }
+    if y + n[1] >= CH { return false }
+    let o = s.b[at3(x + PAD + n[0], y + n[1], z + PAD + n[2])]
+    if !s.open[o.to_u64()] { return true }
+    // The same model next door meets it with the same outline, if the part runs right across.
+    if o != cell & ID || c.need != 0 || n9.cell(x + n[0], y + n[1], z + n[2]) != cell { return false }
+    if f < 2 { c.y0 == 0 && c.y1 == 16 } else if f < 4 { c.x0 == 0 && c.x1 == 16 } else { c.z0 == 0 && c.z1 == 16 }
+}
+
+@inline
+fn fine(mut out: Vec<u32>, g: Glint, layer: u32, normal: u32, turn: u32, x: i32, y: i32, z: i32, px: u8, py: u8, pz: u8) {
+    let fx = px.to_f32() * 0.0625
+    let fy = py.to_f32() * 0.0625
+    let fz = pz.to_f32() * 0.0625
+    let a = if normal == 2 || normal == 3 { fz } else { fx }
+    let b = if normal >= 2 && normal < 6 { fy } else { fz }
+    out.push((x.to_u32() * 16 + px.to_u32()) | ((y.to_u32() * 16 + py.to_u32()) << 9) | ((z.to_u32() * 16 + pz.to_u32()) << 21) | ((layer >> 14) << 30) | (turn << 31))
+    out.push((layer & 0x3fff) | (normal << 14) | ((blend4(g.shade, a, b) * 15.0 + 0.5).to_u32() << 18) | ((blend4(g.sky, a, b) * 0.5 + 0.5).to_u32() << 22) | ((blend4(g.lamp, a, b) * 0.5 + 0.5).to_u32() << 27))
+}
+
+@inline pub fn fine_pic(lo: u32, hi: u32) -> u32 { (hi & 0x3fff) | (((lo >> 30) & 1) << 14) }

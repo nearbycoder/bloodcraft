@@ -1,0 +1,282 @@
+/// A scripted player, for tests: it fills in the same keys, mouse and text that SDL would, so
+/// everything a person's hands reach is exercised, not only commands. See docs/PLAYTEST.md.
+///
+/// One step a line. `#` starts a comment.
+///
+///     wait SECS                     hold KEY | free KEY | tap KEY [SECS]
+///     press left|right|middle       release BUTTON | click BUTTON [SECS]
+///     move DX DY                    push the mouse          wheel N
+///     point X Y                     put the pointer there, as fractions of the screen
+///     on TEXT                       put the pointer on words the screen is showing
+///                                   (`on #slot 9` finds a satchel cell; see Ui.mark)
+///     type TEXT                     text into the console or a text box
+///     aim X Y Z                     turn until looking at a spot
+///     walk X Z [SECS]               go there on foot, jumping and sidestepping
+///     dig X Y Z [SECS]              aim, hold the left button until the block is gone
+///     run COMMAND                   a game command (setup only: a real player types it)
+///     shot NAME                     a picture in shots/
+///     expect COMMAND = TEXT         the answer must contain TEXT
+///     expect see TEXT               the screen must show it; `expect hidden TEXT` the opposite
+///     expect fly = yes              the player is in the air on purpose
+///     expect clear                  no two pieces of text may overlap
+///     until SECS COMMAND = TEXT     like expect, but wait for it
+///     words                         print every piece of text on the screen
+namespace game
+
+@derive(Copy) pub struct Box { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+pub struct Word { pub s: str, pub at: Box }
+
+pub struct Robot {
+    pub on: bool = false
+    /// Takes its lines from tools (`drive LINE`) and never runs out.
+    pub open: bool = false
+    pub over: bool = false
+    pub failed: u32 = 0
+    lines: Vec<str> = []
+    at: u64 = 0
+    /// Seconds spent on the current line.
+    t: f32 = 0.0
+    stuck: f32 = 0.0
+    dodge: f32 = 0.0
+    side: f32 = 1.0
+    keys: Vec<u8> = []
+    held: u32 = 0
+    px: f32 = -1.0
+    py: f32 = -1.0
+    /// What the last frame wrote on the screen.
+    words: Vec<Word> = []
+    last: core.V3 = core.V3 {}
+    said: str = ""
+}
+
+pub fn Robot.new(path: str) -> Robot needs { std.sys.Fs, std.sys.Stdio } {
+    if path.len() == 0 { return Robot {} }
+    let r = Robot { on: true, open: path == "-", keys: Vec.zeroed_u8(512) }
+    if r.open { return r }
+    let raw: Vec<u8> = (try std.sys.Fs.read(path)).ok() ?? []
+    if raw.len() == 0 { std.sys.Stdio.eprintln("bloodcraft: no script at $path"); r.failed = 1; r.over = true }
+    let text = std.text.from_utf8_lossy(raw)
+    for l in text.lines() { r.lines.push(l.trim().clone()) }
+    r
+}
+
+const NAMED: [(str, u64); 34] = [
+    ("0", 39), ("enter", 40), ("escape", 41), ("backspace", 42), ("tab", 43), ("space", 44), ("minus", 45), ("equals", 46), ("[", 47), ("]", 48), (";", 51), ("'", 52), ("`", 53), (",", 54), (".", 55), ("/", 56),
+    ("insert", 73), ("home", 74), ("pageup", 75), ("delete", 76), ("end", 77), ("pagedown", 78), ("right", 79), ("left", 80), ("down", 81), ("up", 82), ("ctrl", 224), ("shift", 225), ("alt", 226), ("f10", 67), ("f11", 68), ("f12", 69), ("capslock", 57), ("super", 227),
+]
+
+/// The scancode SDL uses for a key's name.
+pub fn key_named(s: str) -> Option<u64> {
+    let b: [u8] = s
+    if b.len() == 1 && b[0] >= 'a' && b[0] <= 'z' { return .Some((b[0] - 'a').to_u64() + 4) }
+    if b.len() == 1 && b[0] >= '1' && b[0] <= '9' { return .Some((b[0] - '1').to_u64() + 30) }
+    if b.len() == 2 && b[0] == 'f' && b[1] >= '1' && b[1] <= '9' { return .Some((b[1] - '1').to_u64() + 58) }
+    for (n, k) in NAMED { if n == s { return .Some(k) } }
+    .None
+}
+
+priv fn button_named(s: str) -> u32 { if s == "left" { 2 } else if s == "middle" { 4 } else if s == "right" { 8 } else { 0 } }
+
+priv fn real(s: str) -> f32 { let v = std.num.parse_f64(s) ?? 0.0; if v.is_finite() { v.to_f32() } else { 0.0 } }
+
+priv fn arg(a: Vec<str>, k: u64) -> f32 { if a.len() > k { real(a[k]) } else { 0.0 } }
+
+priv fn small(s: str) -> str { let v: Vec<u8> = []; let b: [u8] = s; for c in b { v.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }; std.text.from_utf8_lossy(v) }
+
+priv fn around(a: f32) -> f32 {
+    let x = a % 6.2831855
+    if x > 3.1415927 { x - 6.2831855 } else if x < -3.1415927 { x + 6.2831855 } else { x }
+}
+
+/// A line sent by a tool. `.None` when it isn't ours.
+pub fn Robot.hear(mut r: Robot, line: str) -> Option<str> {
+    let l = line.trim()
+    if l != "drive" && !l.starts_with("drive ") { return .None }
+    if !r.open { return .Some("error: only a game started with --script - can be driven") }
+    if l == "drive" { return .Some(if r.at < r.lines.len() { "ok busy ${r.lines[r.at]}" } else { "ok idle ${r.failed} failed ${r.said}" }) }
+    let rest = l[6..l.len()].trim().clone()
+    if rest == "stop" { r.lines = []; r.at = 0; r.t = 0.0; r.held = 0; r.keys = Vec.zeroed_u8(512); return .Some("ok") }
+    if rest == "quit" { r.over = true; return .Some("ok") }
+    if r.at >= r.lines.len() { r.lines = []; r.at = 0; r.said = "" }
+    r.lines.push(rest)
+    .Some("ok")
+}
+
+/// Notes what a frame showed.
+pub fn Robot.saw(mut r: Robot, mut u: Ui) { if r.on { r.words = std.mem.take(mut u.words) } }
+
+fn Robot.find(r: Robot, s: str) -> Option<Box> {
+    for w in r.words { if w.s == s { return .Some(w.at) } }
+    for w in r.words { if small(w.s).contains(small(s)) { return .Some(w.at) } }
+    .None
+}
+
+/// Two different texts drawn over each other, if any are.
+fn Robot.clash(r: Robot) -> Option<str> {
+    for i in 0..r.words.len() { for j in i + 1..r.words.len() {
+        let a = r.words[i].at
+        let b = r.words[j].at
+        if r.words[i].s == r.words[j].s || r.words[i].s.starts_with("#") || r.words[j].s.starts_with("#") { continue }
+        let ox = std.f32.min(a.x + a.w, b.x + b.w) - std.f32.max(a.x, b.x)
+        let oy = std.f32.min(a.y + a.h, b.y + b.h) - std.f32.max(a.y, b.y)
+        if ox > 2.0 && oy > 2.0 { return .Some("`${r.words[i].s}` and `${r.words[j].s}`") }
+    } }
+    .None
+}
+
+/// The mouse push that turns the view toward a point. True once it is there.
+fn Robot.turn(mut r: Robot, c: core.Client, to: core.V3, flat: bool, mut m: [f32]) -> bool {
+    let d = to.sub(c.g.eye())
+    let dy = around(d.x.atan2(-d.z) - c.g.p.yaw)
+    let far = (d.x * d.x + d.z * d.z).sqrt()
+    let dp = (if flat { -0.1 } else { d.y.atan2(far) }) - c.g.p.pitch
+    m[0] += core.clampf(dy / 0.0024, -400.0, 400.0) * 0.6
+    m[1] -= core.clampf(dp / 0.0024, -400.0, 400.0) * 0.6
+    dy.abs() < 0.012 && dp.abs() < 0.012
+}
+
+fn Robot.next(mut r: Robot) { r.at += 1; r.t = 0.0; r.stuck = 0.0; r.dodge = 0.0 }
+
+fn Robot.fail(mut r: Robot, why: str) needs { std.sys.Stdio } {
+    r.failed += 1
+    r.said = "FAIL ${r.lines[r.at]}: $why"
+    std.sys.Stdio.eprintln("script line ${r.at + 1}: ${r.said}")
+    r.next()
+}
+
+/// `COMMAND = TEXT`, `see TEXT`, `hidden TEXT` or `clear`. Empty when it holds, else what was found.
+fn Robot.judge(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh: Shell, what: str) -> str needs { Net, Gl, Plug, std.sys.Fs, std.sys.Random } {
+    if what == "clear" { return if r.clash() is .Some(s) { "text overlaps: $s" } else { "" } }
+    if what.starts_with("see ") { return if r.find(what[4..what.len()].trim()).is_some() { "" } else { "not on the screen" } }
+    if what.starts_with("hidden ") { return if r.find(what[7..what.len()].trim()).is_some() { "it is on the screen" } else { "" } }
+    // What only this end knows.
+    if what == "fly = yes" { return if c.g.p.flying { "" } else { "not flying" } }
+    if what == "fly = no" { return if c.g.p.flying { "flying" } else { "" } }
+    let p = what.split(" = ")
+    if p.len() != 2 { return "write COMMAND = TEXT" }
+    // A guest can only ask its own copy of the world.
+    let got = if h.live { h.s.command(line.peer, p[0]) } else { c.g.exec(p[0]) }
+    // About the window, not the world.
+    if got == "host" { got = settle(mut h, mut sh, mut c) }
+    if got.contains(p[1].trim()) { "" } else { got }
+}
+
+/// Adds the script's hands to this frame's input. Returns how many bytes were typed.
+pub fn Robot.play(mut r: Robot, mut h: Hall, line: Line, mut c: core.Client, mut sh: Shell, mut keys: [u8], mut hits: [u8], mut m: [f32], mut text: [u8], typed: i32, dt: f32) -> i32 needs { Net, Plug, Gl, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if !r.on || r.over { return typed }
+    let n = typed
+    r.t += dt
+    let steps: u32 = 0
+    while r.at < r.lines.len() && steps < 200 {
+        steps += 1
+        let l = r.lines[r.at].clone()
+        let a = core.words(l)
+        if a.len() == 0 || l.starts_with("#") { r.next(); continue }
+        let v = a[0].clone()
+        let one = if a.len() > 1 { a[1].clone() } else { "" }
+        let rest = if l.len() > v.len() { l[v.len()..l.len()].trim().clone() } else { "" }
+        if v == "wait" { if r.t < arg(a, 1) { break }; r.next(); continue }
+        if v == "hold" || v == "free" || v == "tap" {
+            let .Some(k) = key_named(one) else { r.fail("no such key"); continue }
+            if v == "hold" { r.keys[k] = 1; hits[k] = 1; r.next(); continue }
+            if v == "free" { r.keys[k] = 0; r.next(); break }
+            if r.keys[k] == 0 { r.keys[k] = 1; hits[k] = 1; r.t = 0.0; break }
+            if r.t < (if a.len() > 2 { arg(a, 2) } else { 0.06 }) { break }
+            r.keys[k] = 0
+            r.next()
+            // One frame with the key up, so two taps are two taps.
+            break
+        }
+        if v == "press" || v == "release" || v == "click" {
+            let b = button_named(if one.len() > 0 { one } else { "left" })
+            if b == 0 { r.fail("no such button"); continue }
+            if v == "press" { r.held = r.held | b; m[6] = (m[6].to_u32() | b).to_f32(); r.next(); break }
+            if v == "release" { r.held = r.held & (0xffffffff ^ b); r.next(); break }
+            if r.held & b == 0 { r.held = r.held | b; m[6] = (m[6].to_u32() | b).to_f32(); r.t = 0.0; break }
+            if r.t < (if a.len() > 2 { arg(a, 2) } else { 0.06 }) { break }
+            r.held = r.held & (0xffffffff ^ b)
+            r.next()
+            break
+        }
+        if v == "move" { m[0] += arg(a, 1); m[1] += arg(a, 2); r.next(); break }
+        if v == "wheel" { m[2] += arg(a, 1); r.next(); break }
+        if v == "point" { r.px = arg(a, 1); r.py = arg(a, 2); r.next(); break }
+        if v == "on" {
+            if r.find(rest) is .Some(b) { r.px = (b.x + b.w * 0.5) / sh.w.to_f32(); r.py = (b.y + b.h * 0.5) / sh.h.to_f32(); r.next(); break }
+            if r.t > 2.0 { r.fail("not on the screen"); continue }
+            break
+        }
+        if v == "type" {
+            let b: [u8] = rest
+            for ch in b { if n.to_u64() < text.len() { text[n.to_u64()] = ch; n += 1 } }
+            r.next()
+            break
+        }
+        if v == "aim" {
+            if a.len() < 4 { r.fail("aim X Y Z"); continue }
+            if r.turn(c, core.v3(arg(a, 1), arg(a, 2), arg(a, 3)), false, mut m) { r.next(); continue }
+            if r.t > 3.0 { r.fail("the view would not turn there"); continue }
+            break
+        }
+        if v == "walk" {
+            if a.len() < 3 { r.fail("walk X Z"); continue }
+            let p = c.g.p.body.p
+            let to = core.v3(arg(a, 1), p.y, arg(a, 2))
+            if to.sub(p).len() < 0.9 { r.next(); continue }
+            if r.t > (if a.len() > 3 { arg(a, 3) } else { 20.0 }) { r.fail("stopped at ${p.x.floor().to_i32()} ${p.y.floor().to_i32()} ${p.z.floor().to_i32()}"); continue }
+            let _ = r.turn(c, to, true, mut m)
+            keys[26] = 1
+            let went = core.v3(p.x - r.last.x, 0.0, p.z - r.last.z).len()
+            r.last = p
+            if went < dt * 1.2 { r.stuck += dt } else { r.stuck = std.f32.max(r.stuck - dt * 2.0, 0.0) }
+            if r.stuck > 0.12 || c.g.p.body.wet { keys[44] = 1 }
+            if r.stuck > 1.4 { r.stuck = 0.3; r.dodge = 0.9; r.side = -r.side }
+            if r.dodge > 0.0 { r.dodge -= dt; keys[26] = 0; if r.side > 0.0 { keys[7] = 1 } else { keys[4] = 1 } }
+            break
+        }
+        if v == "dig" {
+            if a.len() < 4 { r.fail("dig X Y Z"); continue }
+            let (x, y, z) = (arg(a, 1).floor(), arg(a, 2).floor(), arg(a, 3).floor())
+            if c.g.w.get(x.to_i32(), y.to_i32(), z.to_i32()) == 0 { r.next(); break }
+            if r.t > (if a.len() > 4 { arg(a, 4) } else { 12.0 }) { 
+                let seen = if c.g.look() is .Some(t) { "${c.g.r.blocks[c.g.w.get(t.x, t.y, t.z).to_u64()].name} at ${t.x} ${t.y} ${t.z}" } else { "nothing" }
+                r.fail("${c.g.r.blocks[c.g.w.get(x.to_i32(), y.to_i32(), z.to_i32()).to_u64()].name} is still there; in view: $seen")
+                continue
+            }
+            if r.turn(c, core.v3(x + 0.5, y + 0.5, z + 0.5), false, mut m) || r.t > 1.0 {
+                m[5] = (m[5].to_u32() | 2).to_f32()
+                // Pressing the button is a click as well, which is what digs in a creative world.
+                if r.stuck == 0.0 { m[6] = (m[6].to_u32() | 2).to_f32(); r.stuck = 1.0 }
+            }
+            break
+        }
+        if v == "run" {
+            let got = if h.live { h.s.command(line.peer, rest) } else { let _ = c.ask(rest); "sent" }
+            r.said = got.clone()
+            if got.starts_with("error") { r.fail(got); continue }
+            r.next()
+            break
+        }
+        if v == "shot" { let got = sh.perform(mut c.g, l) ?? ""; std.sys.Stdio.eprintln("script: $got"); r.said = got; r.next(); continue }
+        if v == "words" { for w in r.words { std.sys.Stdio.eprintln("  ${w.at.x.to_i32()},${w.at.y.to_i32()} ${w.s}") }; r.next(); continue }
+        if v == "expect" {
+            let bad = r.judge(mut h, line, mut c, mut sh, rest)
+            if bad.len() > 0 { r.fail("got $bad") } else { std.sys.Stdio.eprintln("script: ok $l"); r.next() }
+            continue
+        }
+        if v == "until" {
+            if a.len() < 3 { r.fail("until SECS COMMAND = TEXT"); continue }
+            let what = rest[one.len()..rest.len()].trim().clone()
+            let bad = r.judge(mut h, line, mut c, mut sh, what)
+            if bad.len() == 0 { std.sys.Stdio.eprintln("script: ok $l"); r.next(); continue }
+            if r.t > arg(a, 1) { r.fail("got $bad"); continue }
+            break
+        }
+        r.fail("not a script step")
+    }
+    if r.at >= r.lines.len() && !r.open { r.over = true }
+    for k in 0..512u64 { if r.keys[k] != 0 { keys[k] = 1 } }
+    m[5] = (m[5].to_u32() | r.held).to_f32()
+    if r.px >= 0.0 { m[3] = r.px * sh.w.to_f32(); m[4] = r.py * sh.h.to_f32() }
+    n
+}

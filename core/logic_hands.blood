@@ -1,0 +1,181 @@
+/// How people, plugins and save files reach signals.
+namespace core
+
+/// The node at a place, made now if a block has only just been put there or came with the terrain.
+fn Game.node_here(mut g: Game, x: i32, y: i32, z: i32) -> Option<u64> {
+    if !g.loaded(x, z) { return g.node_at(x, y, z) }
+    let cell = g.w.cell(x, y, z)
+    g.signal_edit(Edit { x, y, z, b: cell })
+    g.node_at(x, y, z)
+}
+
+/// The strongest pulse reaching a place, 0 to 15, from nerves, levers, eyes and gates that point at it.
+/// Works for any block, signal block or not, and costs next to nothing where there are no signals.
+pub fn Game.heard(g: Game, x: i32, y: i32, z: i32) -> u8 { g.strongest(Node { x, y, z, base: 0, kind: .None }, 6) }
+
+/// The pulse reaching one face of a place: 0 to 5 for up, down, +x, -x, +z, -z.
+pub fn Game.heard_on(g: Game, x: i32, y: i32, z: i32, face: u8) -> u8 {
+    if face > 5 { return 0 }
+    let (_, v) = g.feel(Node { x, y, z, base: 0, kind: .None }, face.to_u64())
+    v
+}
+
+/// Makes the block at a place give a pulse to all six neighbours until told otherwise. Its type needs
+/// `signs: Signs.own(ID)`; false when it has none. Giving the same level again costs little.
+pub fn Game.give_signal(mut g: Game, x: i32, y: i32, z: i32, level: u8) -> bool {
+    let .Some(i) = g.node_here(x, y, z) else { return false }
+    if !(g.s.nodes[i].kind is .Own | .Source) { return false }
+    g.pulse(i, if level > 15 { 15 } else { level })
+    true
+}
+
+/// Whether a click does something to this kind of block. Clients ask too, before guessing a placement.
+fn clickable(k: Sig) -> bool { k is .Lever | .Button | .Spitter | .Setter || choices(k) > 0 }
+
+/// A click on a signal block. False when it has no use for one, so a block can be placed instead.
+pub fn Game.signal_click(mut g: Game, x: i32, y: i32, z: i32) -> bool {
+    let .Some(i) = g.node_here(x, y, z) else { return false }
+    let n = g.s.nodes[i]
+    match n.kind {
+        .Lever => g.pulse(i, 15 - n.level)
+        .Button => { g.s.nodes[i].until = g.s.beat + 10; g.pulse(i, 15); g.wake(i) }
+        .Spitter | .Setter => {
+            let s = n.s
+            let h = g.held()
+            // Trade what it holds for what the hand holds; the same item tops it up.
+            if h.n > 0 && s.n > 0 && h.item == s.item { g.r.pour(mut s, mut h, 99); g.p.bag[g.p.held] = h } else { g.p.bag[g.p.held] = s; s = h }
+            g.s.nodes[i].s = s
+            g.tell(if s.n > 0 { "Loaded with ${s.n} ${g.r.item_name(s.item)}" } else { "Empty" })
+        }
+        _ => {
+            let k = choices(n.kind)
+            if k == 0 { return false }
+            let v = (n.set + 1) % k
+            // Counting to nothing is no use to anyone.
+            if n.kind is .Tally && v == 0 { v = 1 }
+            g.s.nodes[i].set = v
+            if n.kind is .Tally && n.level > v { g.pulse(i, 0) }
+            g.wake(i)
+            let gate = gate_like(n.kind)
+            g.tell(describe(n.kind, v))
+            if n.kind is .Throat { g.s.acts.push(n.key()) }
+            if gate { g.burst(n.mid().add(v3(0.0, 0.6, 0.0)), 0xc79bff, 4, 0.6, 1.0) }
+        }
+    }
+    g.act_out(DEED_USE)
+    let say = if n.kind is .Lever { if n.level > 0 { "lever_off" } else { "lever_on" } } else if n.kind is .Spitter | .Setter { "ui_slot" } else { "button" }
+    g.sound_at(say, n.mid(), 1.0, 1.0)
+    true
+}
+
+/// `signal X Y Z` reads a block's pulse; with a level it sets one that gives.
+fn Game.exec_signal(mut g: Game, a: Vec<str>) -> str {
+    let .Some(p) = g.point(a, 1) else { return "error: signal X Y Z [LEVEL]" }
+    let (x, y, z) = (fi(p.x), fi(p.y), fi(p.z))
+    let .Some(i) = g.node_here(x, y, z) else {
+        let name = g.r.blocks[g.w.get(x, y, z).to_u64()].name
+        if a.len() < 5 { return "ok $name level=${g.f.signals.lookup(spot(x, y, z)) ?? 0} heard=${g.heard(x, y, z)}" }
+        let v = num(a[4]) ?? -1.0
+        if v < 0.0 || v > 15.0 { return "error: a level is 0 to 15, and $name has nothing to choose" }
+        g.set_signal(x, y, z, v.to_u8())
+        return "ok"
+    }
+    let n = g.s.nodes[i]
+    if a.len() < 5 {
+        let m = "ok ${g.r.blocks[n.base.to_u64()].name} level=${n.level}"
+        if choices(n.kind) > 0 { m.push(" set=${n.set}") }
+        if n.kind is .Own { m.push(" heard=${n.was}") }
+        if n.s.n > 0 { m.push(" ${g.r.item_name(n.s.item)}:${n.s.n}") }
+        return m
+    }
+    if a[4].starts_with("set=") {
+        let k = choices(n.kind)
+        let v = num(a[4][4..a[4].len()]) ?? -1.0
+        if v < 0.0 || v >= k.to_f32() { return "error: ${g.r.blocks[n.base.to_u64()].name} takes set=0 to ${if k > 0 { k - 1 } else { 0 }}" }
+        g.s.nodes[i].set = v.to_u8()
+        g.wake(i)
+        return "ok ${describe(n.kind, v.to_u8())}"
+    }
+    let v = num(a[4]) ?? -1.0
+    if v < 0.0 || v > 15.0 { return "error: a level is 0 to 15" }
+    if n.kind is .Button { g.s.nodes[i].until = g.s.beat + 10; g.wake(i) }
+    else if !(n.kind is .Lever | .Source | .Own) { return "error: ${g.r.blocks[n.base.to_u64()].name} takes its level from what touches it; set a lever, a button or a block defined with role=signal and flow=out or flow=both" }
+    g.pulse(i, v.to_u8())
+    "ok"
+}
+
+/// The `role=signal` part of `defblock`: `flow=in` hears pulses, `flow=out` gives them, `flow=both` does both, and
+/// `lit_of=NAME` is how another block of the plugin's looks while a pulse is on it.
+fn Game.def_signal(mut g: Game, id: u32, a: Vec<str>) -> str {
+    let i = id.to_u64()
+    if g.r.blocks[i].role is .Machine | .Wire | .Pipe { return "error: ${a[1]} already has another role" }
+    g.r.blocks[i].role = .Signal
+    if opt(a, "lit_of") is .Some(name) {
+        let .Some(b) = g.r.find_block(name) else { return "error: no block named $name; defblock it first" }
+        let q = g.r.blocks[b.to_u64()].signs
+        if !(q.kind is .Sense | .Source | .Own) || b == id { return "error: $name is not a block of role=signal" }
+        g.r.blocks[b.to_u64()].signs.lit = id
+        g.r.blocks[i].signs = Signs { kind: q.kind, base: q.base, lit: id }
+        g.r.blocks[i].drop = b
+        g.r.blocks[i].spare = true
+    } else {
+        let lit = if g.r.blocks[i].signs.base == id && !(g.r.blocks[i].signs.kind is .None) { g.r.blocks[i].signs.lit } else { id }
+        let flow = opt(a, "flow") ?? "in"
+        if flow != "in" && flow != "out" && flow != "both" { return "error: flow is in, out or both" }
+        g.r.blocks[i].signs = Signs { kind: if flow == "out" { .Source } else if flow == "both" { .Own } else { .Sense }, base: id, lit }
+        for k in 0..g.s.nodes.len() { if g.s.nodes[k].base == id { g.s.nodes[k].kind = g.r.blocks[i].signs.kind; g.wake(k) } }
+    }
+    if !g.replica { g.adopt_nodes() }
+    "ok $id"
+}
+
+fn put_signals(mut b: Vec<u8>, g: Game) {
+    b.push_u64_le(g.s.beat)
+    b.push_u32_le(g.s.nodes.len().to_u32())
+    for n in g.s.nodes {
+        put_i(mut b, n.x)
+        put_i(mut b, n.y)
+        put_i(mut b, n.z)
+        put_s(mut b, g.r.blocks[n.base.to_u64()].name)
+        for v in [n.face, n.level, n.set, n.was] { b.push(v) }
+        b.push_u32_le(n.n)
+        b.push_u64_le(n.until)
+        b.push_u64_le(n.past)
+        save_stack(mut b, g.r, n.s)
+    }
+}
+
+/// Restores every node in its old order, then gives a body to any block the file has no word on.
+fn Game.get_signals(mut g: Game, mut r: std.bytes.Reader) -> Option<()> {
+    g.s = Nerves.new()
+    // A file can claim anything. Keep room to add to the beat without running over.
+    g.s.beat = r.u64_le()? & 0xffffffffffff
+    for _i in 0..r.u32_le()? {
+        let n = Node { x: get_i(mut r)?, y: get_i(mut r)?, z: get_i(mut r)?, base: 0, kind: .None }
+        let name = get_s(mut r)?
+        n.face = r.u8()?
+        n.level = r.u8()?
+        n.set = r.u8()?
+        n.was = r.u8()?
+        n.n = r.u32_le()?
+        n.until = r.u64_le()?
+        n.past = r.u64_le()?
+        n.s = load_stack(mut r, g.r, false)?
+        if n.y < 0 || n.y >= CH || n.face > 5 || n.level > 15 || n.was > 15 || n.n > 13 { return .None }
+        let .Some(b) = g.r.find_block(name) else { continue }
+        n.base = b
+        n.kind = g.r.blocks[b.to_u64()].signs.kind
+        if n.kind is .None || g.s.at.contains(n.key()) || g.s.nodes.len() >= MAX_NODES { continue }
+        let k = choices(n.kind)
+        if k > 0 && n.set >= k { return .None }
+        if n.kind is .Bridle { g.s.bridles += 1 }
+        g.s.at.insert(n.key(), g.s.nodes.len())
+        g.s.nodes.push(n)
+        let i = g.s.nodes.len() - 1
+        g.wake(i)
+        g.redraw(i)
+    }
+    // Machines read before their nerves were have yet to hear them.
+    for i in 0..g.f.units.len() { let k = spot(g.f.units[i].x, g.f.units[i].y, g.f.units[i].z); g.obey(k) }
+    .Some(())
+}

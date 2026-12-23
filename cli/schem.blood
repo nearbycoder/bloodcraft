@@ -1,0 +1,126 @@
+/// Sponge schematic files (`.schem`), versions 1 to 3: a gzipped tree of named values holding a
+/// palette and one number per block. Files come from strangers, so every length is checked.
+namespace cli
+
+const LARGEST: u64 = 4000000
+
+/// What a file held, with the names it used itself.
+pub struct Schem { pub version: i64 = 0, pub w: u64 = 0, pub h: u64 = 0, pub l: u64 = 0, pub palette: Vec<(str, u32)>, pub data: Vec<u8> }
+
+fn tag_name(mut r: std.bytes.Reader) -> Option<str> { let n = r.u16_be()?; .Some(std.text.from_utf8_lossy(r.take(n.to_u64())?)) }
+
+/// Steps over one value of a kind.
+fn pass(mut r: std.bytes.Reader, kind: u8, deep: u32) -> Option<()> {
+    if deep > 64 { return .None }
+    match kind {
+        1 => r.skip(1)?
+        2 => r.skip(2)?
+        3 | 5 => r.skip(4)?
+        4 | 6 => r.skip(8)?
+        7 => { let n = r.i32_be()?; if n < 0 { return .None }; r.skip(n.to_u64())? }
+        8 => { let n = r.u16_be()?; r.skip(n.to_u64())? }
+        9 => { let k = r.u8()?; let n = r.i32_be()?; if n > 0 && k == 0 { return .None }; for _i in 0..n { pass(mut r, k, deep + 1)? } }
+        10 => { loop { let k = r.u8()?; if k == 0 { break }; let _ = tag_name(mut r)?; pass(mut r, k, deep + 1)? } }
+        11 => { let n = r.i32_be()?; if n < 0 { return .None }; r.skip(n.to_u64() * 4)? }
+        12 => { let n = r.i32_be()?; if n < 0 { return .None }; r.skip(n.to_u64() * 8)? }
+        _ => return .None
+    }
+    .Some(())
+}
+
+/// Collects the parts we want from a compound and the ones inside it.
+fn gather(mut r: std.bytes.Reader, mut s: Schem, deep: u32) -> Option<()> {
+    if deep > 8 { return .None }
+    loop {
+        let k = r.u8()?
+        if k == 0 { return .Some(()) }
+        let n = tag_name(mut r)?
+        if k == 10 && (n == "Schematic" || n == "Blocks") { gather(mut r, mut s, deep + 1)? }
+        else if k == 10 && n == "Palette" {
+            loop {
+                let t = r.u8()?
+                if t == 0 { break }
+                let name = tag_name(mut r)?
+                if t != 3 || s.palette.len() > 65535 { return .None }
+                let v = r.i32_be()?
+                if v < 0 { return .None }
+                s.palette.push((name, v.to_u32()))
+            }
+        } else if k == 7 && (n == "BlockData" || n == "Data") { let c = r.i32_be()?; if c < 0 { return .None }; s.data = [b for b in r.take(c.to_u64())?] }
+        else if k == 2 && n == "Width" { s.w = r.u16_be()?.to_u64() }
+        else if k == 2 && n == "Height" { s.h = r.u16_be()?.to_u64() }
+        else if k == 2 && n == "Length" { s.l = r.u16_be()?.to_u64() }
+        else if k == 3 && n == "Version" { s.version = r.i32_be()?.to_i64() }
+        else { pass(mut r, k, deep + 1)? }
+    }
+}
+
+/// Reads a file into a grid whose names are still the file's own, or says what is wrong.
+pub fn read_schem(raw: Vec<u8>, mut why: str) -> Option<Grid> {
+    let zipped = raw.len() > 2 && raw[0] == 0x1f && raw[1] == 0x8b
+    let b: Vec<u8> = if zipped { (try std.compress.gzip.decompress(raw, 256000000)).ok() ?? [] } else { raw.clone() }
+    if b.len() == 0 { why = "it is not a gzip file, or unpacks to too much"; return .None }
+    let r = std.bytes.Reader.new(b)
+    let s = Schem { palette: [], data: [] }
+    let ok = (r.u8() ?? 0) == 10 && tag_name(mut r).is_some() && gather(mut r, mut s, 0).is_some()
+    if !ok { why = "it is cut short or is not a schematic"; return .None }
+    if s.w * s.h * s.l == 0 || s.palette.len() == 0 || s.data.len() == 0 { why = "it has no Sponge palette. Older .schematic files are a different format; save it as .schem first"; return .None }
+    let all = s.w * s.h * s.l
+    if all > LARGEST { why = "it holds $all blocks; the limit is $LARGEST"; return .None }
+    let top: u32 = 0
+    for (_n, v) in s.palette { if v > top { top = v } }
+    if top > 1000000 { why = "its palette is damaged"; return .None }
+    let names: Vec<str> = Vec.filled<str>(top.to_u64() + 1, "")
+    for (n, v) in s.palette { names[v.to_u64()] = n.clone() }
+    let cells: Vec<u32> = []
+    let i: u64 = 0
+    // Numbers are seven bits to a byte, low bits first.
+    while cells.len() < all {
+        let v: u32 = 0
+        let k: u32 = 0
+        loop {
+            if i >= s.data.len() || k > 28 { why = "its block data is cut short"; return .None }
+            let x = s.data[i].to_u32()
+            i += 1
+            v = v | ((x & 127) << k)
+            k += 7
+            if x < 128 { break }
+        }
+        if v > top { why = "it uses a block its palette lacks"; return .None }
+        cells.push(v)
+    }
+    .Some(Grid { w: s.w, h: s.h, l: s.l, names, cells })
+}
+
+fn put_tag(mut b: Vec<u8>, kind: u8, name: str) { b.push(kind); b.push_u16_be(name.len().to_u16()); b.push_str(name) }
+
+/// A version 2 file, which every tool that knows the format can read.
+pub fn write_schem(given: Grid) -> Vec<u8> {
+    let g = given.clone()
+    // The format has no holes, so nothing is written as air.
+    if g.cells.contains(NOTHING) { let k = g.names.len().to_u32(); g.names.push("minecraft:air"); for i in 0..g.cells.len() { if g.cells[i] == NOTHING { g.cells[i] = k } } }
+    let b: Vec<u8> = []
+    put_tag(mut b, 10, "Schematic")
+    put_tag(mut b, 3, "Version")
+    b.push_u32_be(2)
+    put_tag(mut b, 3, "DataVersion")
+    b.push_u32_be(3465)
+    put_tag(mut b, 2, "Width")
+    b.push_u16_be(g.w.to_u16())
+    put_tag(mut b, 2, "Height")
+    b.push_u16_be(g.h.to_u16())
+    put_tag(mut b, 2, "Length")
+    b.push_u16_be(g.l.to_u16())
+    put_tag(mut b, 3, "PaletteMax")
+    b.push_u32_be(g.names.len().to_u32())
+    put_tag(mut b, 10, "Palette")
+    for i in 0..g.names.len() { put_tag(mut b, 3, g.names[i]); b.push_u32_be(i.to_u32()) }
+    b.push(0)
+    let d: Vec<u8> = []
+    for c in g.cells { let v = c; while v >= 128 { d.push(((v & 127) | 128).to_u8()); v = v >> 7 }; d.push(v.to_u8()) }
+    put_tag(mut b, 7, "BlockData")
+    b.push_u32_be(d.len().to_u32())
+    b.append_copy(d)
+    b.push(0)
+    std.compress.gzip.compress(b)
+}

@@ -1,0 +1,246 @@
+/// The worlds on this computer: where each was left, and what can be done with it. One world gets the
+/// whole page; more stand in a list beside the one that is chosen.
+namespace game
+
+/// What the open question is about.
+@derive(Copy, Eq) enum Matter { Password, Rename, Copying, FromBackup }
+
+/// From this many worlds on, they can be ordered, and searched.
+const SORT_FROM: u64 = 4
+const SEARCH_FROM: u64 = 8
+
+/// The page's own memory.
+pub struct Atlas {
+    /// The chosen world, by its file.
+    pick: str = ""
+    find: str = ""
+    order: u64 = 0
+    /// Backups of the chosen world, and whose they are.
+    kept: Vec<Kept> = []
+    kept_of: str = "#"
+    asides: Vec<Kept> = []
+    /// 1 shows the backups, 2 what was deleted.
+    shelf: u32 = 0
+    /// One about to go for good.
+    last: Option<Kept> = .None
+    from: Option<Kept> = .None
+    word: str = ""
+    mood: Mood = .Good
+}
+
+/// Which worlds the list shows, in its order, as places in `f.worlds`.
+fn Front.shown_worlds(f: Front) -> Vec<u64> {
+    let want = f.atlas.find.trim().lower()
+    let out: Vec<u64> = [i for i in 0..f.worlds.len() if want.len() == 0 || f.worlds[i].title.lower().contains(want)]
+    // They come from the disk last played first.
+    if f.atlas.order == 1 { out.sort_by { a, b => std.text.cmp(f.worlds[a].title.lower(), f.worlds[b].title.lower()) } }
+    if f.atlas.order == 2 { out.sort_by { a, b => if f.worlds[a].size > f.worlds[b].size { .Less } else if f.worlds[a].size < f.worlds[b].size { .Greater } else { .Equal } } }
+    out
+}
+
+fn Front.say_word(mut f: Front, m: Mood, t: str) { f.atlas.mood = m; f.atlas.word = t.clone() }
+
+fn Front.list(mut f: Front, mut u: Ui, mut d: Desk, root: str) needs { Wall, Win, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let s = u.s
+    let n = f.worlds.len()
+    let about = if n == 0 { "Made on this computer, and kept here." } else if n == 1 { "One world on this computer." } else { "$n worlds on this computer." }
+    let slim = u.wide() < 1000.0
+    let lw: f32 = if n < 2 { 0.0 } else if slim { 250.0 } else { 336.0 }
+    let gap: f32 = if n < 2 { 0.0 } else { 24.0 }
+    let body = 92.0 + 28.0
+    let foot: f32 = if f.atlas.asides.len() > 0 { 42.0 } else { 0.0 }
+    let b = fitted(mut u, mut d, "Worlds", about, if n == 0 { 620.0 } else { 64.0 + lw + gap + 600.0 }, if n == 0 { 290.0 + foot } else { body + 502.0 + foot })
+    if b.back { f.page = .Home; f.atlas.word = "" }
+    let nw = 118.0 * s
+    if n > 0 { if u.button(mut d, "worlds/new", b.x + b.w - 80.0 * s - 12.0 * s - nw + 4.0 * s, b.y - 66.0 * s, nw, 34.0 * s, "New world", .Plain) { f.begin_new(); return } }
+    if foot > 0.0 {
+        let t = "Recently deleted (${f.atlas.asides.len()})"
+        if u.button(mut d, "worlds/deleted", b.x - 10.0 * s, b.y + b.h - 32.0 * s, u.text_width(t, 9.5) + 28.0 * s, 32.0 * s, t, .Quiet) { f.atlas.shelf = 2 }
+    }
+    if n == 0 {
+        let y = u.nothing_here(b.x, b.y, b.w, "world", "No worlds yet", "Make one and it will wait for you here, just as you left it.")
+        if u.button(mut d, "worlds/new", b.x, y + 4.0 * s, 160.0 * s, 42.0 * s, "New world", .Ember) { f.begin_new() }
+        return
+    }
+    let room = b.h - foot * s
+    let all = f.shown_worlds()
+    if all.len() > 0 && !all.any({ i => f.worlds[i].slug == f.atlas.pick }) { f.atlas.pick = f.worlds[all[0]].slug.clone() }
+    if n > 1 { f.world_rows(mut u, mut d, root, b.x, b.y, lw * s, room, all); if f.plan.is_some() { return } }
+    let at = f.worlds.find_index { c => c.slug == f.atlas.pick }
+    let x = b.x + (lw + gap) * s
+    if at is .Some(i) && all.len() > 0 { let c = f.worlds[i].clone(); f.world_whole(mut u, mut d, root, c, x, b.y, b.w - (lw + gap) * s, room) }
+}
+
+/// The list on the left, with a way to search and order it once it is long.
+fn Front.world_rows(mut f: Front, mut u: Ui, mut d: Desk, root: str, x: f32, y0: f32, w: f32, h0: f32, all: Vec<u64>) needs { Wall, std.sys.Fs, std.sys.Clock } {
+    let s = u.s
+    let y = y0
+    if f.worlds.len() >= SEARCH_FROM { let _ = u.field(mut d, "worlds/find", x, y, w, 34.0 * s, "Search by name", 40, mut f.atlas.find); y += 42.0 * s }
+    if f.worlds.len() >= SORT_FROM { if u.choice(mut d, "worlds/order", x, y, w, 30.0 * s, ["Last played", "Name", "Size"], mut f.atlas.order) { d.rewind("worlds") }; y += 40.0 * s }
+    let h = h0 - (y - y0)
+    if all.len() == 0 { let _ = u.nothing_here(x, y, w, "search", "Nothing by that name", "Try fewer letters."); return }
+    let now = now_secs()
+    let rh = 66.0 * s
+    let full = rh * all.len().to_f32() - 8.0 * s
+    let off = u.scroll(mut d, "worlds", x, y, w + 14.0 * s, h, full)
+    for k in 0..all.len() {
+        let ry = y + rh * k.to_f32() - off
+        if ry > y + h || ry + rh < y { continue }
+        let c = f.worlds[all[k]].clone()
+        let on = c.slug == f.atlas.pick
+        // A second press on the chosen one goes in.
+        if u.row(mut d, "worlds/${c.slug}", x, ry, w, rh - 8.0 * s, on) { if on { f.play(c) } else { f.atlas.pick = c.slug.clone(); f.atlas.word = "" } }
+        let th = rh - 16.0 * s
+        let tw = (th * 1.5).round()
+        u.world_view(mut f.gable, root, c, x + 11.0 * s, ry + 4.0 * s, tw, th, 8.0 * s, 8.0 * s, if on { 1.0 } else { 0.86 })
+        let tx = x + tw + 23.0 * s
+        let tr = w - tw - 33.0 * s
+        u.text(tx, ry + 13.0 * s, u.fit(c.title, 11.0, tr), 11.0, u.look.words, 1.0)
+        u.text(tx, ry + 34.0 * s, u.fit("${mode_name(c.creative)}, ${ago_words(c.played, now)}", 8.5, tr), 8.5, u.look.faint, 1.0)
+    }
+    u.scroll_end(mut d)
+}
+
+/// One world, whole: its picture and name, how things stand there, and everything to do with it.
+fn Front.world_whole(mut f: Front, mut u: Ui, mut d: Desk, root: str, c: Card, x: f32, y0: f32, w: f32, h: f32) needs { Wall, Win, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let s = u.s
+    if f.atlas.kept_of != c.slug { f.atlas.kept_of = c.slug.clone(); f.atlas.kept = backups_kept(root, c.slug) }
+    let now = now_secs()
+    let ph = std.f32.min(w * 0.52, h - 202.0 * s).round()
+    u.world_view(mut f.gable, root, c, x, y0, w, ph, 14.0 * s, 14.0 * s, 1.0)
+    // Dark enough under the name to read it over any picture.
+    u.shade_foot(x, y0, w, ph, 14.0 * s, 14.0 * s)
+    u.edge(x, y0, w, ph, 14.0 * s, 14.0 * s, 1.1 * s, u.look.line, 0.45)
+    let size = u.title_size(c.title, 26.0, w - 44.0 * s)
+    u.text_in(.Display, x + 22.0 * s, y0 + ph - (20.0 + size) * s, u.fit_title(c.title, size, w - 44.0 * s), size, -0.25, u.look.on, 1.0)
+    let y = y0 + ph + 16.0 * s
+    let bw = 170.0 * s
+    if u.press(mut d, "worlds/play", x + w - bw, y, bw, 46.0 * s, Press { text: "Play", sign: "play", tone: .Ember, big: true }) { f.play(c); return }
+    let tr = w - bw - 20.0 * s
+    let spent = time_words(c.time)
+    u.text(x, y + 6.0 * s, u.fit("${mode_name(c.creative)}, day ${if c.day > 0 { c.day } else { 1 }}", 12.0, tr), 12.0, u.look.words, 1.0)
+    u.text(x, y + 29.0 * s, u.fit("${if c.played == 0 { "Never played" } else { "Played ${ago_words(c.played, now)}" }}${if spent.len() > 0 { "  \u{2022}  $spent in all" } else { "" }}", 8.5, tr), 8.5, u.look.faint, 1.0)
+    y += 60.0 * s
+    u.rule(x, y, w, false)
+    y += 9.0 * s
+    let bx = x - 10.0 * s
+    let act = ""
+    for (id, name) in [("name", "Rename"), ("open", "Who can play"), ("copy", "Copy"), ("backup", "Back up"), ("delete", "Delete")] {
+        let q = u.text_width(name, 9.5) + 22.0 * s
+        if u.button(mut d, "worlds/$id", bx, y, q, 34.0 * s, name, .Quiet) { act = id.clone() }
+        bx += q + 4.0 * s
+    }
+    y += 47.0 * s
+    if f.atlas.word.len() > 0 { let _ = u.word_of(x, y, w, f.atlas.mood, f.atlas.word) }
+    else {
+        let k = f.atlas.kept.len()
+        let t = if k == 0 { "${open_words(c)} ${capital(size_words(c.size))}, no backups yet." } else { "${open_words(c)} ${capital(size_words(c.size))}. ${if k == 1 { "One backup, from" } else { "$k backups, the newest from" }} ${ago_words(f.atlas.kept[0].at, now)}." }
+        let more = u.text_width("See them", 9.0) + 24.0 * s
+        u.text(x, y, u.fit(t, 9.0, w - (if k > 0 { more } else { 0.0 })), 9.0, u.look.faint, 1.0)
+        if k > 0 { if u.button(mut d, "worlds/backups", x + w - more, y - 11.0 * s, more, 30.0 * s, if k == 1 { "See it" } else { "See them" }, .Quiet) { f.atlas.shelf = 1 } }
+    }
+    // The land it grows on, to tell a friend or to start over on.
+    y += 24.0 * s
+    let sw = u.seed_tag(mut d, "worlds/seed", x, y, c.seed)
+    let again = "New world with this seed"
+    if u.button(mut d, "worlds/again", x + sw + 8.0 * s, y - 10.0 * s, u.text_width(again, 9.0) + 24.0 * s, 30.0 * s, again, .Quiet) { act = "again" }
+    match act {
+        "again" => f.begin_new(.Some(c.seed))
+        "name" => { f.matter = .Rename; f.ask = .Some(Prompt { title: "Rename", body: "Only the name changes. Everything in it stays as it is.", text_label: "Name", text: c.title.clone(), yes: "Rename" }) }
+        "copy" => { f.matter = .Copying; f.ask = .Some(Prompt { title: "Copy ${c.title}", body: "A second world, the same as this one is now. What you do in one won't touch the other.", text_label: "Name of the copy", text: tidy("${c.title} copy", 40), yes: "Copy" }) }
+        "open" => { f.draft = c.clone(); f.draft.unlock = false; f.port = "${c.port}"; f.advanced = c.port != core.PORT; f.shown = false; f.page = .World; f.note = "" }
+        "backup" => {
+            if back_up(root, c.slug, now) { f.say_word(.Good, "Backed up as it is now.") } else { f.say_word(.Bad, "The backup couldn't be written. The disk may be full.") }
+            f.atlas.kept_of = "#"
+        }
+        "delete" => { f.draft = c.clone(); f.doom = true }
+        _ => {}
+    }
+}
+
+fn open_words(c: Card) -> str { if !c.shared() { "Only you can play here." } else if c.guarded() { "Open to friends who know the password." } else { "Open to anyone on your network." } }
+
+/// Darkens the foot of a picture, following its corners.
+fn Ui.shade_foot(mut u: Ui, x: f32, y: f32, w: f32, h: f32, r: f32, q: f32) {
+    let k = std.f32.min(h * 0.7, 150.0 * u.s)
+    // The two halves must meet on a whole pixel, or a line shows between them.
+    let e = (y + h - r).round()
+    u.fade(x, y + h - k, w, e - (y + h - k), UNDER, 0.0, 0.88)
+    u.clip(x, e, w, y + h - e)
+    u.leaf(x, y, w, h, r, q, UNDER, 0.88)
+    u.unclip()
+}
+
+/// The largest size, up to `most`, at which a name fits; never under half of it.
+fn Ui.title_size(u: Ui, t: str, most: f32, w: f32) -> f32 { let q = u.width_in(.Display, t, most); if q <= w { most } else { std.f32.max(most * w / q, most * 0.5) } }
+
+fn Ui.fit_title(u: Ui, t: str, size: f32, w: f32) -> str {
+    if u.width_in(.Display, t, size) <= w { return t.clone() }
+    let n = t.len()
+    while n > 0 { n = t.floor_char_boundary(n - 1); let q = "${t[0..n].trim()}\u{2026}"; if u.width_in(.Display, q, size) <= w { return q } }
+    ""
+}
+
+/// Asks before a world is put aside.
+fn Front.bury(mut f: Front, mut u: Ui, mut d: Desk, root: str) needs { std.sys.Fs, std.sys.Clock } {
+    let c = f.draft.clone()
+    let spent = time_words(c.time)
+    let had = if spent.len() > 0 { "Day ${c.day}, $spent played. " } else { "" }
+    if u.confirm(mut d, "Delete ${c.title}?", "${had}It stays under Recently deleted for $REGRET_DAYS days, in case you change your mind. After that it is gone for good.", "Delete it", true) is .Some(yes) {
+        f.doom = false
+        if !yes { return }
+        if put_aside(root, c.slug, now_secs()) { f.gable.drop(c.slug); f.page = .Worlds; f.refresh(root); f.say_word(.Good, "${c.title} is under Recently deleted.") }
+        else { f.say_word(.Bad, "It couldn't be moved, so nothing was deleted.") }
+    }
+}
+
+/// The backups, or what was deleted, in a box over the page.
+fn Front.kept_box(mut f: Front, mut u: Ui, mut d: Desk, root: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_secs()
+    let last = f.atlas.last.clone()
+    if last is .Some(k) {
+        if u.confirm(mut d, "Delete ${k.title} for good?", "This can't be undone: nothing of it will be left on this computer.", "Delete for good", true) is .Some(yes) {
+            f.atlas.last = .None
+            if yes { if !forget(root, k) { f.say_word(.Bad, "It couldn't be deleted.") }; f.atlas.asides = put_asides(root) }
+            if f.atlas.asides.len() == 0 { f.atlas.shelf = 0 }
+        }
+        return
+    }
+    if f.atlas.shelf == 2 {
+        let rows = f.atlas.asides.clone()
+        let .Some((i, what)) = u.shelf(mut d, "Recently deleted", "Kept for $REGRET_DAYS days after they were deleted, then gone for good.", rows, now, "Bring back", "Delete now") else { return }
+        if i >= rows.len() { f.atlas.shelf = 0; return }
+        if what == 1 { f.atlas.last = .Some(rows[i].clone()); return }
+        let ok = bring_back(root, rows[i])
+        f.refresh(root)
+        f.gable.places.clear()
+        if f.atlas.asides.len() == 0 { f.atlas.shelf = 0 }
+        if ok { f.say_word(.Good, "${rows[i].title} is back."); if f.worlds.find_index({ c => c.title == rows[i].title }) is .Some(k) { f.atlas.pick = f.worlds[k].slug.clone() } } else { f.say_word(.Bad, "It couldn't be brought back.") }
+        return
+    }
+    let .Some(k) = f.worlds.find_index({ c => c.slug == f.atlas.pick }) else { f.atlas.shelf = 0; return }
+    let c = f.worlds[k].clone()
+    let rows = [Kept { file: q.file.clone(), title: "Day and place as they were", at: q.at, size: q.size } for q in f.atlas.kept]
+    for i in 0..rows.len() { rows[i].title = if i == 0 { "Newest" } else { "Backup ${rows.len() - i}" } }
+    let .Some((i, _w)) = u.shelf(mut d, "Backups of ${c.title}", "Opening one makes a new world beside this one, so nothing is lost either way.", rows, now, "Open as a new world", "") else { return }
+    f.atlas.shelf = 0
+    if i >= rows.len() { return }
+    f.atlas.from = .Some(rows[i].clone())
+    f.matter = .FromBackup
+    f.ask = .Some(Prompt { title: "Open a backup", body: "${c.title} as it was ${ago_words(rows[i].at, now)}, as a world of its own.", text_label: "Name", text: tidy("${c.title} before", 40), yes: "Make it" })
+}
+
+/// A name was given for something on this page.
+fn Front.named(mut f: Front, root: str, mut p: Prompt) -> bool needs { Win, std.sys.Fs, std.sys.Clock } {
+    let t = tidy(p.text, 40)
+    if t.len() == 0 { p.trouble = "It needs a name."; return false }
+    let .Some(i) = f.worlds.find_index({ c => c.slug == f.atlas.pick }) else { return true }
+    let c = f.worlds[i].clone()
+    if f.matter is .Rename { c.title = t; if c.save(root) { f.refresh(root); f.atlas.word = "" } else { f.say_word(.Bad, "The new name couldn't be written.") }; return true }
+    let made = if f.matter is .Copying { copy_world(root, c, t) } else if f.atlas.from is .Some(b) { from_backup(root, c, b, t) } else { return true }
+    match made {
+        .Err(why) => { p.trouble = why; return false }
+        .Ok(k) => { f.refresh(root); f.atlas.pick = k.slug.clone(); f.say_word(.Good, if f.matter is .Copying { "Copied. This is the new one." } else { "This is the backup, as a world of its own." }) }
+    }
+    true
+}

@@ -1,0 +1,160 @@
+/// Networks: which wires, ducts and machines are joined. A change rebuilds only the networks it
+/// touches, however big the rest of the factory is.
+namespace core
+
+/// A machine on a network, and the sides of it that the network touches (one bit each).
+/// `gives` and `takes` are those its side settings let items and fluids through.
+@derive(Copy) pub struct Tap { pub u: u32, pub faces: u8 = 0, pub gives: u8 = 0, pub takes: u8 = 0, pub kind: u8 = 0, pub gear: f32 = 1.0 }
+
+const MAKER: u8 = 1
+const BANK: u8 = 2
+const USER: u8 = 3
+
+/// Machines of one kind on a duct network. What one of them can use, all of them can.
+struct Crowd { m: u32, taps: Vec<u32>, turn: u32 = 0 }
+
+pub struct Net {
+    pub role: Role = .Wire
+    pub taps: Vec<Tap> = []
+    pub cells: Vec<u64> = []
+    pub rate: f32 = 1000000.0
+    /// What passed through in the last beat, per second.
+    pub flow: f32 = 0.0
+    taps_at: Map<u64, u32>
+    /// Ducts only: each cell's six neighbours, who wants things, and the way to each machine.
+    links: Vec<[u32; 6]> = []
+    crowds: Vec<Crowd> = []
+    /// The fluid last carried.
+    pub fluid: u32 = 0
+    turn: u32 = 0
+    /// Shafts only: speed of the first cell, each cell's speed next to that, and the balance of force.
+    pub speed: f32 = 0.0
+    gears: Vec<f32> = []
+    pub force: f32 = 0.0
+    pub strain: f32 = 0.0
+    /// Gears that fight each other can't turn at all.
+    pub jammed: bool = false
+    /// Whole turns the first cell has made, kept small.
+    phase: f32 = 0.0
+    told: f32 = 99999.0
+    ways: Map<u32, Vec<u8>>
+}
+
+fn Net.new(role: Role) -> Net { Net { role, taps_at: Map.new(), ways: Map.new() } }
+
+/// Breaks a network up. Its cells wait in `bare` to be joined again.
+fn Game.dissolve(mut g: Game, n: u32) {
+    let net = std.mem.replace(mut g.f.nets[n.to_u64()], Net.new(.Plain))
+    // Whatever hung on a shaft is loose until it is joined again.
+    if net.role is .Shaft { for i in 0..net.taps_at.len() { if g.f.at.lookup(net.taps_at.keys_view()[i]) is .Some(u) { let k = u.to_u64(); if g.f.machines[g.f.units[k].m.to_u64()].mover is .Still { g.f.units[k].spin = 0.0 }; g.f.units[k].by = NO_NET } } }
+    for k in net.cells { if g.f.cells.lookup(k) is .Some(c) { c.net = NO_NET; g.f.cells.insert(k, c); g.f.bare.push(k) } }
+    g.f.spare.push(n)
+}
+
+/// Joins up everything that changed since last time.
+fn Game.mend_nets(mut g: Game) {
+    if g.f.torn.len() == 0 && g.f.bare.len() == 0 { return }
+    let torn = std.mem.take(mut g.f.torn)
+    for k in torn {
+        for d in 0..6u64 { if g.f.cells.lookup(beside(k, d)) is .Some(c) { if c.net != NO_NET { g.dissolve(c.net) } } }
+    }
+    let bare = std.mem.take(mut g.f.bare)
+    for k in bare { if g.f.cells.lookup(k) is .Some(c) { if c.net == NO_NET { if c.role is .Shaft { g.trace_shaft(k) } else { g.trace(k, c.role) } } } }
+}
+
+/// Walks outward from one cell and makes a network of everything joined to it.
+fn Game.trace(mut g: Game, from: u64, role: Role) {
+    let net = Net.new(role)
+    let n = (g.f.spare.pop() ?? g.f.nets.len().to_u32())
+    g.f.serial += 1
+    let mark = g.f.serial
+    let duct = role is .Pipe
+    let c0 = g.f.cells.lookup(from) ?? Cell { b: 0, role }
+    c0.net = n
+    c0.slot = 0
+    g.f.cells.insert(from, c0)
+    net.cells.push(from)
+    let i: u64 = 0
+    while i < net.cells.len() {
+        let k = net.cells[i]
+        i += 1
+        let here = g.f.cells.lookup(k) ?? c0
+        let rate = g.r.blocks[here.b.to_u64()].rate
+        if rate < net.rate { net.rate = rate }
+        let link: [u32; 6] = [NO_NET; 6]
+        for d in 0..6u64 {
+            let q = beside(k, d)
+            if g.f.cells.lookup(q) is .Some(c) {
+                if c.role != role { continue }
+                if c.net == NO_NET {
+                    c.net = n
+                    c.slot = net.cells.len().to_u32()
+                    g.f.cells.insert(q, c)
+                    net.cells.push(q)
+                }
+                link[d] = c.slot
+            } else if g.f.at.lookup(q) is .Some(ui) {
+                let u = ui.to_u64()
+                if g.f.units[u].mark != mark {
+                    g.f.units[u].mark = mark
+                    g.f.units[u].tap = net.taps.len().to_u32()
+                    net.taps_at.insert(q, net.taps.len().to_u32())
+                    net.taps.push(Tap { u: ui, kind: g.tap_kind(u) })
+                }
+                let t = g.f.units[u].tap.to_u64()
+                net.taps[t].faces |= bit(d ^ 1)
+                let way = g.f.units[u].side(d ^ 1)
+                if way == 0 || way == 1 { net.taps[t].takes |= bit(d ^ 1) }
+                if way == 0 || way == 2 { net.taps[t].gives |= bit(d ^ 1) }
+            }
+        }
+        if duct { net.links.push(link) }
+    }
+    if duct { g.crowd(mut net) }
+    if n.to_u64() == g.f.nets.len() { g.f.nets.push(move net) } else { g.f.nets[n.to_u64()] = move net }
+}
+
+/// A side's setting: 0 takes and gives, 1 only takes, 2 only gives, 3 shut.
+@inline pub fn Unit.side(u: Unit, d: u64) -> u32 { (u.sides >> (d * 2).to_u32()) & 3 }
+
+fn Game.tap_kind(g: Game, u: u64) -> u8 {
+    let m = g.f.units[u].m.to_u64()
+    if g.f.machines[m].store <= 0.0 { 0 } else if g.f.machines[m].makes > 0.0 { MAKER } else if g.f.machines[m].battery { BANK } else { USER }
+}
+
+/// Generators feed machines, then batteries; batteries cover whatever is still short.
+fn Game.share_power(mut g: Game, n: u64, h: f32) {
+    let give: f32 = 0.0
+    let bank: f32 = 0.0
+    let need: f32 = 0.0
+    let room: f32 = 0.0
+    let taps = std.mem.take(mut g.f.nets[n].taps)
+    for t in taps {
+        let u = t.u.to_u64()
+        let p = g.f.units[u].power
+        if t.kind == MAKER { give += p; continue }
+        let left = g.f.machines[g.f.units[u].m.to_u64()].store - p
+        if t.kind == BANK { bank += p; room += left } else if t.kind == USER { need += left }
+    }
+    let most = g.f.nets[n].rate * h
+    let a = min3(give, need, most)
+    let b = min3(bank, need - a, most - a)
+    let c = min3(give - a, room, most - a - b)
+    g.f.nets[n].flow = (a + b + c) / h
+    if a + b + c > 0.0 {
+        let give_k = if give > 0.0 { (a + c) / give } else { 0.0 }
+        let bank_k = if bank > 0.0 { b / bank } else { 0.0 }
+        let room_k = if room > 0.0 { c / room } else { 0.0 }
+        let need_k = if need > 0.0 { (a + b) / need } else { 0.0 }
+        for t in taps {
+            let u = t.u.to_u64()
+            let p = g.f.units[u].power
+            if t.kind == MAKER { g.f.units[u].power = p - p * give_k; continue }
+            let left = g.f.machines[g.f.units[u].m.to_u64()].store - p
+            if t.kind == BANK { g.f.units[u].power = p - p * bank_k + left * room_k } else if t.kind == USER { g.f.units[u].power = p + left * need_k }
+        }
+    }
+    g.f.nets[n].taps = move taps
+}
+
+fn min3(a: f32, b: f32, c: f32) -> f32 { let m = if a < b { a } else { b }; let k = if m < c { m } else { c }; if k < 0.0 { 0.0 } else { k } }

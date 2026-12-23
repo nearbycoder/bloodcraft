@@ -1,0 +1,310 @@
+/// Draws people: a body from its bones, wrapped in its skin, with what they wear and hold.
+///
+/// Limbs are not boxes that turn against each other. Where two parts meet, both end on the same four
+/// corners, in the plane halfway between them, so an elbow or a knee is closed at any angle.
+namespace game
+
+/// Which faces of the second layer have anything on them, so empty ones are never drawn.
+struct Dressed { skin: core.Skin, layer: f32, over: [u8; 16] }
+
+/// Everyone who can be seen, and how each is moving.
+pub struct Troupe {
+    movers: Map<u32, core.Poser>
+    cues: Map<u32, core.Cue>
+    looks: Vec<Dressed>
+    ready: bool = false
+    /// The player's own number, as everyone else knows them, so their own arm is the one others see.
+    me: u32 = 0
+    /// Skins people were seen in, which picture each has, and who shows which. See tailor.blood.
+    pub rack: SkinRack = SkinRack {}
+    /// This frame's held things near enough to be drawn as they are, from the eye, and shapes made so far.
+    pub gear: Vec<f32> = []
+    forms: Map<u64, Vec<f32>>
+    /// First person: see firsthand.blood.
+    pub hands: core.Hands = core.Hands {}
+}
+
+pub fn Troupe.new() -> Troupe { Troupe { movers: Map.new(), cues: Map.new(), looks: [], forms: Map.new() } }
+
+fn worn_of(move s: core.Skin, layer: u64) -> Dressed {
+    let over: [u8; 16] = [0; 16]
+    for p in 0..16u64 { for side in 0..6u64 {
+        let r = core.face(p, 1, side)
+        let any = false
+        for y in r.y..r.y + r.h { for x in r.x..r.x + r.w { if s.px[(y * 128 + x).to_u64() * 4 + 3] >= 128 { any = true } } }
+        if any { over[p] = over[p] | (1u8 << side.to_u8()) }
+    } }
+    Dressed { skin: move s, layer: layer.to_f32(), over }
+}
+
+fn Troupe.dress(mut t: Troupe) needs { Gl } {
+    if t.ready { return }
+    t.ready = true
+    let all = first_looks()
+    for i in 0..all.len() { Gl.skin(i.to_u32(), all[i].px) }
+    let k: u64 = 0
+    for s in all { t.looks.push(worn_of(s.clone(), k)); k += 1 }
+}
+
+/// Follows everyone for one frame. The player themselves is number 0.
+pub fn Troupe.follow(mut t: Troupe, g: core.Game, others: Vec<core.Other>, dt: f32) {
+    t.pace(g, 0, g.cue(), dt)
+    t.hands.follow(g, dt)
+    for q in others { t.pace(g, q.id, q.cue(g), dt) }
+    if t.movers.len() > others.len() + 8 {
+        let gone = [t.movers.keys_view()[k] for k in 0..t.movers.len()]
+        for id in gone { if id != 0 && others.find_index({ q => q.id == id }) is .None { let _ = t.movers.remove(id); let _ = t.cues.remove(id) } }
+    }
+}
+
+fn Troupe.pace(mut t: Troupe, g: core.Game, id: u32, c: core.Cue, dt: f32) {
+    let m = t.movers.lookup(id) ?? core.Poser { clock: (id % 97).to_f32() * 1.7 }
+    let hull: Option<u64> = if c.base.len() > 0.0 { g.fleet.list.find_index({ v => v.hull.len() > 0 && v.m.body.p.sub(c.base).len() < 0.01 }) } else { .None }
+    // The far away move by the same rules but needn't feel for the ground every frame.
+    if hull is .Some(i) {
+        let d = core.v3(8.0, 64.0, 8.0)
+        let q = c
+        q.p = c.p.add(d)
+        m.step(q, g.fleet.list[i].hull[0], g.r, g.moves, dt)
+    } else { m.step(c, g.w, g.r, g.moves, dt) }
+    t.movers.insert(id, m)
+    t.cues.insert(id, c)
+}
+
+/// The body of someone being followed, in the world.
+pub fn Troupe.bones(t: Troupe, g: core.Game, id: u32, b: core.Figure) -> Option<core.Bones> {
+    let .Some(m) = t.movers.lookup(id) else { return .None }
+    let .Some(c) = t.cues.lookup(id) else { return .None }
+    let o = m.bones(c, b, g.moves)
+    let d = c.base
+    if d.len() > 0.0 { for i in 0..16u64 { o.part[i].o = o.part[i].o.add(d) }; o.grip.o = o.grip.o.add(d); o.grip_l.o = o.grip_l.o.add(d) }
+    .Some(o)
+}
+
+/// Tells everyone near where the top of their head is, seen from their feet, for a name to float over.
+pub fn Troupe.crown(t: Troupe, g: core.Game, mut others: Vec<core.Other>) {
+    if !t.ready { return }
+    for i in 0..others.len() {
+        let q = others[i]
+        if q.p.sub(g.p.body.p).len() > 60.0 { continue }
+        let b = t.looks[t.look_of(q)].skin.build
+        let .Some(o) = t.bones(g, q.id, b) else { continue }
+        lean_bones(mut o, q)
+        let f = o.part[core.PART_HEAD]
+        let h = b.half(core.PART_HEAD)
+        others[i].crown = f.o.add(core.v3(0.0, f.x.y.abs() * h.x + f.y.y.abs() * h.y + f.z.y.abs() * h.z, 0.0)).sub(q.p)
+    }
+}
+
+fn Troupe.look_of(t: Troupe, q: core.Other) -> u64 {
+    let id = if q.id == 0 { t.me } else { q.id }
+    if t.rack.on.lookup(id) is .Some(k) { return k }
+    let n = OWN_LOOKS - 1
+    if q.agent { n } else { id.to_u64() % n }
+}
+
+/// Everyone in view, then the player if the camera is outside them.
+pub fn Troupe.draw(mut t: Troupe, mut geo: Vec<f32>, g: core.Game, others: Vec<core.Other>, c: Cam, eye: core.V3, fwd: core.V3) needs { Gl } {
+    t.dress()
+    let gear: Vec<f32> = std.mem.take(mut t.gear)
+    gear.clear()
+    for q in others {
+        if q.p.sub(g.p.body.p).len() < 0.7 && c.sight == 0 { continue }
+        let d = q.p.add(core.v3(0.0, 0.9, 0.0)).sub(eye)
+        let far = d.len()
+        // Those behind the camera may still throw a shadow into view.
+        if far > 160.0 || (far > 24.0 && dot(d, fwd) < far * 0.3) { continue }
+        if t.person(mut geo, g, q, far, c.clock) is .Some(o) { t.hold_up(mut geo, mut gear, g, q, far, eye, o) }
+    }
+    if c.sight != 0 && t.person(mut geo, g, c.me(g), 3.0, c.clock) is .Some(o) { t.hold_up(mut geo, mut gear, g, c.me(g), 3.0, eye, o) }
+    t.gear = move gear
+}
+
+fn Troupe.person(t: Troupe, mut geo: Vec<f32>, g: core.Game, q: core.Other, far: f32, clock: f32) -> Option<core.Bones> {
+    let i = t.look_of(q)
+    let b = t.looks[i].skin.build
+    let .Some(o) = t.bones(g, q.id, b) else { return .None }
+    lean_bones(mut o, q)
+    draw_body(mut geo, t.looks[i], o, far, 0.0, q.worn[1] != 0)
+    if far < 48.0 { draw_extras(mut geo, t.looks[i], o, clock + q.id.to_f32()) }
+    draw_gear(mut geo, g.r, q.worn, b, o)
+    if q.agent && q.held.n == 0 { let f = frame_of(o.grip); boxy(mut geo, f, core.V3 {}, core.v3(0.055, 0.055, 0.055), 0.0, 0x5ff0dc, 1.0) }
+    if q.stance >= core.FOLDED || q.stance % core.FOLDED == core.SAILING { let c = o.part[core.PART_CHEST]; draw_sail(mut geo, Frame { o: c.p(core.v3(0.0, -1.13, 0.02)), x: c.x, y: c.y, z: c.z }, q.stance % core.FOLDED == core.SAILING, clock) }
+    .Some(o)
+}
+
+/// Within this many blocks a held thing has its true shape. Beyond, a few bars do.
+const TRUE_SHAPE: f32 = 18.0
+
+fn Troupe.hold_up(mut t: Troupe, mut geo: Vec<f32>, mut gear: Vec<f32>, g: core.Game, q: core.Other, far: f32, eye: core.V3, o: core.Bones) {
+    if q.held.n == 0 || q.stance == core.LYING { return }
+    let bow = g.r.hold_of(q.held) is .Bow
+    let f = frame_of(if bow { o.grip_l } else { o.grip })
+    let string: Option<core.V3> = if bow { .Some(o.grip.o) } else { .None }
+    if far < TRUE_SHAPE { draw_near(mut gear, mut t.forms, g.r, q.held, f, eye, q.draw, string) } else { draw_held(mut geo, g.r, q.held, f, q.draw, string) }
+}
+
+@inline fn frame_of(p: core.Pose3) -> Frame { Frame { o: p.o, x: p.x, y: p.y, z: p.z } }
+
+// ---- putting quads together ----
+
+/// Four corners in the body format. `u0..v1` are a rectangle of the skin; corners go top left, top
+/// right, bottom right, bottom left.
+fn patch(mut g: Vec<f32>, c: [core.V3; 4], n: core.V3, uv: [f32; 4], layer: f32, kind: f32) {
+    let us = [uv[0], uv[2], uv[2], uv[0]]
+    let vs = [uv[1], uv[1], uv[3], uv[3]]
+    for k in 0..4u64 {
+        g.push(c[k].x)
+        g.push(c[k].y)
+        g.push(c[k].z)
+        g.push(n.x)
+        g.push(n.y)
+        g.push(n.z)
+        g.push(us[k])
+        g.push(vs[k])
+        g.push(layer)
+        g.push(kind)
+    }
+}
+
+/// A rectangle of the skin as texture coordinates, a hair inside so neighbors never show.
+fn uv_of(r: core.Rect) -> [f32; 4] {
+    let e: f32 = 0.04
+    [(r.x.to_f32() + e) / 128.0, (r.y.to_f32() + e) / 128.0, ((r.x + r.w).to_f32() - e) / 128.0, ((r.y + r.h).to_f32() - e) / 128.0]
+}
+
+/// The four corners where a limb is cut across: index 1 is to the right, 2 to the front.
+fn cut(f: core.Pose3, o: core.V3, hx: f32, hz: f32) -> [core.V3; 4] {
+    let x = f.x.mul(hx)
+    let z = f.z.mul(hz)
+    [o.sub(x).sub(z), o.add(x).sub(z), o.sub(x).add(z), o.add(x).add(z)]
+}
+
+/// The cut two parts share where they hinge at `o`: halfway between them.
+fn mitre(a: core.Pose3, b: core.Pose3, o: core.V3, hx: f32, hz: f32) -> [core.V3; 4] {
+    let n = a.y.add(b.y)
+    let out: [core.V3; 4] = [core.V3 {}; 4]
+    for k in 0..4u64 {
+        let sx: f32 = if k & 1 == 1 { hx } else { -hx }
+        let sz: f32 = if k & 2 == 2 { hz } else { -hz }
+        let p = core.V3 {}
+        for f in [a, b] {
+            let e = f.z.mul(sz)
+            let t = core.clampf(-(e.dot(n)) / (f.y.dot(n) + 0.0001), -hz * 1.25, hz * 1.25)
+            p = p.add(f.x.mul(sx).add(e).add(f.y.mul(t)))
+        }
+        out[k] = o.add(p.mul(0.5))
+    }
+    out
+}
+
+/// The skin of one part stretched from the corners of its top to those of its bottom.
+fn sleeve(mut g: Vec<f32>, w: Dressed, part: u64, layer: u64, f: core.Pose3, top: [core.V3; 4], low: [core.V3; 4], ends: u32, kind: f32) {
+    for side in 0..6u64 {
+        if layer == 1 && w.over[part] & (1u8 << side.to_u8()) == 0 { continue }
+        if side == core.SIDE_TOP && ends & 1 == 0 || side == core.SIDE_BOTTOM && ends & 2 == 0 { continue }
+        let c: [core.V3; 4] = [core.V3 {}; 4]
+        for k in 0..4u64 {
+            let q = CORNERS[side][k]
+            c[k] = if q & 4 == 4 { top[(q & 3).to_u64()] } else { low[(q & 3).to_u64()] }
+        }
+        let n = core.NORMALS[side]
+        patch(mut g, c, f.dir(n), uv_of(core.face(part, layer, side)), w.layer, kind)
+    }
+}
+
+/// Which corner of a box each corner of a face is: 1 right, 2 front, 4 top. The same as
+/// `core.corner`, worked out once.
+const CORNERS: [[u32; 4]; 6] = [[7, 6, 2, 3], [4, 5, 1, 0], [6, 4, 0, 2], [5, 7, 3, 1], [5, 4, 6, 7], [1, 0, 2, 3]]
+
+/// A whole body. `glow` is added to all of it, `mail` says there is armor on its arms.
+fn draw_body(mut g: Vec<f32>, w: Dressed, o: core.Bones, far: f32, glow: f32, mail: bool) {
+    let b = w.skin.build
+    let layers: u64 = if far > 90.0 { 1 } else { 2 }
+    for layer in 0..layers {
+        // Far off, the second layer would flicker against the first.
+        let grow = if layer == 0 { 0.0 } else { core.OUTER * core.PX * (1.0 + core.clampf((far - 20.0) / 40.0, 0.0, 1.0)) }
+        let kind = -1.0 - glow
+        for p in [core.PART_HEAD, core.PART_CHEST, core.PART_FOOT_L, core.PART_FOOT_R] {
+            let h = b.half(p)
+            let f = o.part[p]
+            let y = f.y.mul(h.y + grow)
+            sleeve(mut g, w, p, layer, f, cut(f, f.o.add(y), h.x + grow, h.z + grow), cut(f, f.o.sub(y), h.x + grow, h.z + grow), 3, kind)
+        }
+        // The hips end inside the chest and the neck inside the head, so bending never opens a gap.
+        let chest = o.part[core.PART_CHEST]
+        let hips = o.part[core.PART_HIPS]
+        let ch = b.half(core.PART_CHEST)
+        let hh = b.half(core.PART_HIPS)
+        let waist = chest.p(core.v3(0.0, -ch.y + 0.045, 0.0))
+        let mid = hips.at(waist).toward(chest.at(waist), 0.5)
+        let hx = std.f32.min(hh.x, ch.x - 0.004)
+        sleeve(mut g, w, core.PART_HIPS, layer, hips, cut(mid, waist, hx + grow, hh.z * 0.985 + grow), cut(hips, hips.p(core.v3(0.0, -hh.y - grow, 0.0)), hh.x + grow, hh.z + grow), 2, kind)
+        let head = o.part[core.PART_HEAD]
+        let nh = b.half(core.PART_NECK)
+        let hd = b.half(core.PART_HEAD)
+        if layer == 0 { sleeve(mut g, w, core.PART_NECK, layer, o.part[core.PART_NECK], cut(head, head.p(core.v3(0.0, -hd.y + 0.03, 0.0)), nh.x, nh.z), cut(chest, chest.p(core.v3(0.0, ch.y - 0.03, 0.0)), nh.x, nh.z), 0, kind) }
+        for side in 0..2u64 {
+            let s = side * 3
+            draw_arm_of(mut g, w, layer, o.part[core.PART_ARM_L + s], o.part[core.PART_FOREARM_L + s], o.part[core.PART_HAND_L + s], side == 1, grow, kind, mail)
+            let thigh = o.part[core.PART_THIGH_L + s]
+            let shin = o.part[core.PART_SHIN_L + s]
+            let sole = o.part[core.PART_FOOT_L + s]
+            let th = b.half(core.PART_THIGH_L + s)
+            let sh = b.half(core.PART_SHIN_L + s)
+            let fh = b.half(core.PART_FOOT_L + s)
+            let knee = mitre(thigh, shin, shin.p(core.v3(0.0, sh.y, 0.0)), th.x + grow, th.z + grow)
+            sleeve(mut g, w, core.PART_THIGH_L + s, layer, thigh, cut(thigh, thigh.p(core.v3(0.0, th.y + 0.10, 0.0)), th.x + grow, th.z + grow), knee, 1, kind)
+            // The shin runs into the top of the foot and turns with it there.
+            let ankle = sole.p(core.v3(0.0, fh.y - 0.018, -1.5 * core.PX))
+            sleeve(mut g, w, core.PART_SHIN_L + s, layer, shin, knee, cut(sole, ankle, sh.x * 0.985 + grow, sh.z * 0.985 + grow), 0, kind)
+        }
+    }
+}
+
+/// An arm from the shoulder to the fingers: the one everyone sees, and the one you see yourself.
+fn draw_arm_of(mut g: Vec<f32>, w: Dressed, layer: u64, arm: core.Pose3, fore: core.Pose3, hand: core.Pose3, right: bool, grow: f32, kind: f32, mail: bool) {
+    let b = w.skin.build
+    let k = if right { core.PART_ARM_R } else { core.PART_ARM_L }
+    let ah = b.half(k)
+    let fh = b.half(k + 1)
+    let hh = b.half(k + 2)
+    let elbow = mitre(arm, fore, fore.p(core.v3(0.0, fh.y, 0.0)), ah.x + grow, ah.z + grow)
+    let wrist = mitre(fore, hand, hand.p(core.v3(0.0, hh.y, 0.0)), fh.x + grow, fh.z + grow)
+    sleeve(mut g, w, k, layer, arm, cut(arm, arm.p(core.v3(0.0, ah.y + grow, 0.0)), ah.x + grow, ah.z + grow), elbow, 1, kind)
+    // A thick cuff would stick out through a bracer.
+    if layer == 0 || !mail { sleeve(mut g, w, k + 1, layer, fore, elbow, wrist, 2, kind) }
+    sleeve(mut g, w, k + 2, layer, hand, cut(hand, hand.p(core.v3(0.0, hh.y + 0.02, 0.0)), hh.x + grow, hh.z + grow), cut(hand, hand.p(core.v3(0.0, -hh.y - grow, 0.0)), hh.x + grow, hh.z + grow), 2, kind)
+}
+
+/// Horns, hats, tails and packs, each following its part.
+fn draw_extras(mut g: Vec<f32>, w: Dressed, o: core.Bones, clock: f32) {
+    if w.skin.extras.len() == 0 { return }
+    let at = w.skin.place(o.part, o.go, clock)
+    for i in 0..at.len() {
+        let e = w.skin.extras[i]
+        let h = e.size.mul(core.PX * 0.5)
+        let f = at[i]
+        let l = e.lean()
+        if e.rect.w == 0 {
+            // `boxy` narrows toward the top, so stand the frame up on the way it grows.
+            if l.y > 0.5 || l.y == 0.0 && l.x == 0.0 && l.z == 0.0 { boxy(mut g, frame_of(f), core.V3 {}, h, e.taper, e.color, e.glow) }
+            else if l.y < -0.5 { boxy(mut g, Frame { o: f.o, x: f.x, y: f.y.mul(-1.0), z: f.z }, core.V3 {}, h, e.taper, e.color, e.glow) }
+            else if l.x != 0.0 { boxy(mut g, Frame { o: f.o, x: f.y, y: f.x.mul(l.x), z: f.z }, core.V3 {}, core.v3(h.y, h.x, h.z), e.taper, e.color, e.glow) }
+            else { boxy(mut g, Frame { o: f.o, x: f.x, y: f.z.mul(l.z), z: f.y }, core.V3 {}, core.v3(h.x, h.z, h.y), e.taper, e.color, e.glow) }
+            continue
+        }
+        let k = 1.0 - e.taper
+        for side in 0..6u64 {
+            let c: [core.V3; 4] = [core.V3 {}; 4]
+            for q in 0..4u64 {
+                let bits = CORNERS[side][q]
+                let p = core.v3(if bits & 1 != 0 { 1.0 } else { -1.0 }, if bits & 4 != 0 { 1.0 } else { -1.0 }, if bits & 2 != 0 { 1.0 } else { -1.0 })
+                // The free end is the one the box grows toward.
+                let slim = if p.dot(l) > 0.0 { k } else { 1.0 }
+                c[q] = f.p(core.v3(p.x * h.x * (if l.x != 0.0 { 1.0 } else { slim }), p.y * h.y * (if l.y != 0.0 { 1.0 } else { slim }), p.z * h.z * (if l.z != 0.0 { 1.0 } else { slim })))
+            }
+            patch(mut g, c, f.dir(core.NORMALS[side]), uv_of(e.rect), w.layer, -1.0 - e.glow)
+        }
+    }
+}

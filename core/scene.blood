@@ -1,0 +1,388 @@
+/// What moves, on its way to one client. The connection is reliable and ordered, so each thing is sent
+/// as its difference from what that client was last told: nothing for something standing still, about
+/// seven bytes for a step. Far things are told less often and glide between the tellings.
+///
+/// To show one more fact about a creature or player, pack it into `look` or `more` below, both when
+/// writing and when reading: it costs nothing until it changes. Whatever changes all the time (a
+/// timer, an angle) should be rounded to a few steps first.
+namespace core
+
+/// Positions travel in steps of a 32nd of a block.
+const GRAIN: f32 = 32.0
+/// Clients hear about the world this often.
+pub const BEATS: f32 = 30.0
+pub const SIGHT_RANGE: f32 = 115.0
+const DROP_RANGE: f32 = 48.0
+
+/// One thing as a client knows it, in the units that cross the wire. For people `tick` counts their own
+/// steps, so they can be shown at the pace they moved and not at the pace word of it came; `go` stays
+/// here and says they had moved when last told of.
+@derive(Copy, Eq) struct Likeness { x: i32 = 0, y: i32 = 0, z: i32 = 0, yaw: u8 = 0, pitch: u8 = 0, look: u64 = 0, more: u64 = 0, item: Stack = Stack {}, tick: u8 = 0, go: bool = false, on: u32 = 0, seat: i32 = -1, rx: i32 = 0, ry: i32 = 0, rz: i32 = 0 }
+
+/// Everything one client has been told about creatures, drops and people.
+struct Glance { mobs: Map<u32, Likeness>, drops: Map<u32, Likeness>, people: Map<u32, Likeness> }
+fn Glance.new() -> Glance { Glance { mobs: Map.new(), drops: Map.new(), people: Map.new() } }
+
+/// Where a client draws a thing between tellings: it reaches `to` in `left` seconds.
+@derive(Copy) struct Course { to: V3, yaw: f32 = 0.0, left: f32 = 0.0 }
+
+struct Spotted { id: u32, p: V3, s: Likeness }
+
+// ---- numbers ----
+
+fn put_u(mut b: Vec<u8>, x: u64) { let v = x; while v > 127 { b.push(((v & 127) | 128).to_u8()); v = v >> 7 }; b.push(v.to_u8()) }
+fn put_z(mut b: Vec<u8>, x: i64) { put_u(mut b, if x >= 0 { x.to_u64() << 1 } else { ((-(x + 1)).to_u64() << 1) | 1 }) }
+fn get_u(mut r: std.bytes.Reader) -> Option<u64> {
+    let v: u64 = 0
+    for i in 0..10u32 { let c = r.u8()?.to_u64(); v = v | ((c & 127) << (i * 7)); if c < 128 { return .Some(v) } }
+    .None
+}
+fn get_z(mut r: std.bytes.Reader) -> Option<i64> { let v = get_u(mut r)?; .Some(if v & 1 == 0 { (v >> 1).to_i64() } else { -((v >> 1).to_i64()) - 1 }) }
+
+fn grain(x: f32) -> i32 { (x * GRAIN).round().to_i32() }
+/// People are looked at more closely than creatures: a 128th of a block.
+fn finely(x: f32) -> i32 { (x * 128.0).round().to_i32() }
+fn unfine(s: Likeness) -> V3 { v3(s.x.to_f32() / 128.0, s.y.to_f32() / 128.0, s.z.to_f32() / 128.0) }
+fn ungrain(s: Likeness) -> V3 { v3(s.x.to_f32() / GRAIN, s.y.to_f32() / GRAIN, s.z.to_f32() / GRAIN) }
+/// An angle as a 256th of a turn.
+fn turn_code(a: f32) -> u8 { ((a / 6.2831853 * 256.0).round().to_i64() & 255).to_u8() }
+fn turn_from(c: u8) -> f32 { let a = c.to_f32() / 256.0 * 6.2831853; if a > 3.1415927 { a - 6.2831853 } else { a } }
+fn tilt_code(a: f32) -> u8 { (clampf(a, -1.6, 1.6) * 79.0 + 128.0).to_u8() }
+fn tilt_of(c: u8) -> f32 { (c.to_f32() - 128.0) / 79.0 }
+
+// ---- what a glance shows ----
+
+/// Bits 0-7 kind, 8-12 pose, 13 just hurt, 14-25 size, 26-29 how near its blow is, 30-35 what ails it,
+/// 36-51 its sign.
+fn Game.mob_look(g: Game, m: Mob) -> u64 {
+    m.kind.to_u64() & 255 | (pose_code(m.pose).to_u64() & 31) << 8 | (if m.hurt > 0.6 { 1u64 } else { 0 }) << 13 | clampf(m.size * 64.0, 1.0, 4095.0).to_u64() << 14 | (clampf(g.tell_of(m) * 15.0 + 0.9, 0.0, 15.0)).to_u64() << 26 | (m.ails.bits().to_u64() & 63) << 30 | m.sign.to_u64() << 36
+}
+
+/// Applies a creature's look. False if it names something that doesn't exist.
+fn Game.set_mob_look(g: Game, mut m: Mob, look: u64) -> bool {
+    let kind = look & 255
+    let pose = (look >> 8) & 31
+    if kind >= g.kinds.len() || pose >= POSES.len() { return false }
+    m.kind = kind.to_u32()
+    m.size = clampf(((look >> 14) & 4095).to_f32() / 64.0, 0.05, 40.0)
+    let (wide, high) = g.kinds[kind].girth()
+    m.body.half = m.size * wide
+    m.body.tall = m.size * high
+    if (look >> 13) & 1 == 1 { m.hurt = 1.0 }
+    // On a client `wind` runs from 0 to 1 as the blow comes closer.
+    m.wind = ((look >> 26) & 15).to_f32() / 15.0
+    for e in 0..6u32 { m.ails.t[e.to_u64()] = if (look >> (30 + e)) & 1 == 1 { 1.0 } else { 0.0 } }
+    m.sign = ((look >> 36) & 65535).to_u32()
+    if m.pose != POSES[pose] { m.was = m.pose; m.pose = POSES[pose]; m.pose_t = 0.0 }
+    true
+}
+
+/// Bit 0 companion, 1 swinging, 2 guarding, 3-8 stance, 9-12 how far a strike or bow is drawn, 13-18
+/// what ails them. Then their poise, of which only the beginnings are sent, since a client plays the
+/// rest by itself: 19-21 which blow, 22-23 which of a run, 24 dodging, 25 a guard just struck, 26-29
+/// how far a blow is held back, 30-32 how staggered, 33-44 where the last dodge went.
+/// `more` is the four things worn.
+fn person_look(p: Player, agent: bool) -> u64 {
+    let draw = if p.fight.charge > 0.12 { p.fight.charge / (HEAVY * 2.0) } else { p.fight.draw }
+    (if agent { 1u64 } else { 0 }) | (if p.swing > 0.6 { 2u64 } else { 0 }) | (if p.fight.guard > 0.0 { 4u64 } else { 0 }) | ((if agent { STANDING } else { stance_of(p) }).to_u64() & 63) << 3 | (clampf(draw, 0.0, 1.0) * 15.0).to_u64() << 9 | (p.ails.bits().to_u64() & 63) << 13 | poise_code(p.poise())
+}
+
+fn poise_code(q: Poise) -> u64 {
+    let way = (q.dash / 6.2831853 * 4096.0).round().to_i64() & 4095
+    strike_code(q.strike).to_u64() << 19 | (q.step.to_u64() & 3) << 22 | (if q.dodge > 0.0 { 1u64 } else { 0 }) << 24 | (if q.jolt > 0.7 { 1u64 } else { 0 }) << 25 | (clampf(q.charge, 0.0, 1.0) * 15.0 + 0.5).to_u64() << 26 | (clampf(q.stagger, 0.0, 1.0) * 7.0 + 0.5).to_u64() << 30 | way.to_u64() << 33
+}
+
+/// Brings a poise up to date with a new look, starting whatever just began. False for nonsense.
+fn Other.set_poise(mut o: Other, look: u64) -> bool {
+    let was = o.look
+    let q = o.poise
+    let strike = (look >> 19) & 7
+    if strike >= STRIKES.len() || (look >> 22) & 3 == 3 { return false }
+    if (look >> 19) & 31 != (was >> 19) & 31 && strike != 0 { q.strike = STRIKES[strike]; q.step = ((look >> 22) & 3).to_u8(); q.through = 0.0 }
+    if (look >> 24) & 1 == 1 && (was >> 24) & 1 == 0 { q.dodge = 0.001 }
+    if (look >> 25) & 1 == 1 && (was >> 25) & 1 == 0 { q.jolt = 1.0 }
+    q.charge = ((look >> 26) & 15).to_f32() / 15.0
+    q.draw = if q.charge > 0.0 { 0.0 } else { o.draw }
+    let reel = ((look >> 30) & 7).to_f32() / 7.0
+    if reel > q.stagger + 0.15 { q.stagger = reel }
+    if !o.guard { q.guard = 0.0 } else if q.guard <= 0.0 { q.guard = 0.01 }
+    let way = ((look >> 33) & 4095).to_f32() / 4096.0 * 6.2831853
+    q.dash = if way > 3.1415927 { way - 6.2831853 } else { way }
+    o.poise = q
+    o.look = look
+    true
+}
+/// Only items are worn, so each fits in sixteen bits counted from the first item; 0 is nothing.
+fn worn_code(p: Player) -> u64 { let v: u64 = 0; for k in 0..4u32 { if p.worn[k.to_u64()].n > 0 && p.worn[k.to_u64()].item >= ITEM_BASE { v = v | ((p.worn[k.to_u64()].item - ITEM_BASE + 1).to_u64() & 0xffff) << (k * 16) } }; v }
+
+fn Other.set_look(mut o: Other, g: Registry, s: Likeness) -> bool {
+    o.agent = s.look & 1 == 1
+    if s.look & 2 == 2 { o.swing = 1.0 }
+    o.guard = s.look & 4 == 4
+    o.told = ((s.look >> 3) & 63).to_u8()
+    o.draw = ((s.look >> 9) & 15).to_f32() / 15.0
+    o.ails = ((s.look >> 13) & 63).to_u8()
+    for k in 0..4u32 {
+        let item = ((s.more >> (k * 16)) & 0xffff).to_u32()
+        if item != 0 && g.item(ITEM_BASE + item - 1).is_none() { return false }
+        o.worn[k.to_u64()] = if item == 0 { 0 } else { ITEM_BASE + item - 1 }
+    }
+    if s.seat > 4 || s.seat < -1 || !o.set_poise(s.look) { return false }
+    o.perch = Perch { on: s.on, seat: s.seat, rel: if s.on != 0 && s.seat < 0 { v3(s.rx.to_f32() / GRAIN, s.ry.to_f32() / GRAIN, s.rz.to_f32() / GRAIN) } else { V3 {} } }
+    o.told % FOLDED < STANCES && o.told <= FOLDED + STANCES
+}
+
+// ---- how often ----
+
+/// Beats between tellings of something this far away. The client works out the same number to know how
+/// long a glide should take.
+fn every(far: f32) -> u32 { if far < 20.0 { 1 } else if far < 40.0 { 3 } else if far < 70.0 { 6 } else if far < 130.0 { 10 } else { 30 } }
+
+// ---- server ----
+
+fn put_changes(mut b: Vec<u8>, was: Likeness, now: Likeness, timed: bool) {
+    let at = b.len()
+    b.push(0)
+    if timed { b.push(now.tick) }
+    let mask: u8 = 0
+    let dx = now.x.to_i64() - was.x.to_i64()
+    let dy = now.y.to_i64() - was.y.to_i64()
+    let dz = now.z.to_i64() - was.z.to_i64()
+    if dx != 0 || dy != 0 || dz != 0 {
+        if dx.abs() < 128 && dy.abs() < 128 && dz.abs() < 128 { mask = mask | 1; b.push((dx + 128).to_u8()); b.push((dy + 128).to_u8()); b.push((dz + 128).to_u8()) }
+        else { mask = mask | 2; put_z(mut b, dx); put_z(mut b, dy); put_z(mut b, dz) }
+    }
+    if now.yaw != was.yaw { mask = mask | 4; b.push(now.yaw) }
+    if now.pitch != was.pitch { mask = mask | 8; b.push(now.pitch) }
+    if now.look != was.look { mask = mask | 16; put_u(mut b, now.look) }
+    if now.item != was.item { mask = mask | 32; put_stack(mut b, now.item) }
+    if now.more != was.more { mask = mask | 64; put_u(mut b, now.more) }
+    if now.on != was.on || now.seat != was.seat || now.rx != was.rx || now.ry != was.ry || now.rz != was.rz { mask = mask | 128; put_u(mut b, now.on.to_u64()); put_z(mut b, now.seat.to_i64()); put_z(mut b, now.rx.to_i64()); put_z(mut b, now.ry.to_i64()); put_z(mut b, now.rz.to_i64()) }
+    b[at] = mask
+}
+
+/// One group of things: the ids that are gone, then the ones that changed. False if neither.
+fn put_group(mut b: Vec<u8>, mut known: Map<u32, Likeness>, all: Vec<Spotted>, me: V3, range: f32, skip: u32, beat: u32, timed: bool) -> bool {
+    let here: Vec<u64> = []
+    let close: u32 = 0
+    for i in 0..all.len() {
+        if all[i].id == skip { continue }
+        let far = all[i].p.sub(me).len()
+        if far < range { here.push(i); if far < 20.0 { close += 1 } }
+    }
+    // A herd at arm's length is told of in turns rather than all at once.
+    let crowd = 1 + close / 40
+    let gone: Vec<u32> = []
+    if known.len() > 0 {
+        let live: Map<u32, u8> = Map.with_capacity<u32, u8>(here.len())
+        for i in here { live.insert(all[i].id, 1) }
+        for id in known.keys_view() { if !live.contains(id) { gone.push(id) } }
+    }
+    put_u(mut b, gone.len())
+    let last: i64 = 0
+    for id in gone { put_z(mut b, id.to_i64() - last); last = id.to_i64(); let _ = known.remove(id) }
+    let changed: u32 = 0
+    let body: Vec<u8> = []
+    last = 0
+    for i in here {
+        let q = all[i].id
+        let at = known.index_of_opt(q)
+        let was = Likeness {}
+        let now = all[i].s
+        if at is .Some(k) {
+            was = known.values_view()[k]
+            // Whoever goes through a gate is told of at once, or those they leave would see them stop at it.
+            let gone_through = timed && all[i].p.sub(unfine(was)).len() > 4.0 && every(all[i].p.sub(me).len()) > 3
+            if (beat + q) % (every(all[i].p.sub(me).len()) * crowd) != 0 && !gone_through { continue }
+            if timed {
+                // Someone who has just stopped is told of once more, so that silence means standing still.
+                let same = was
+                same.tick = now.tick
+                same.go = false
+                if same == now && !(was.go && was.tick != now.tick) { continue }
+                now.go = was.x != now.x || was.y != now.y || was.z != now.z
+            } else if was == now { continue }
+        }
+        put_z(mut body, q.to_i64() - last)
+        last = q.to_i64()
+        put_changes(mut body, was, now, timed)
+        known.insert(q, now)
+        changed += 1
+    }
+    put_u(mut b, changed.to_u64())
+    b.append_copy(body)
+    changed > 0 || gone.len() > 0
+}
+
+/// Everything that moves, once a beat, so each client's share only compares numbers.
+struct Stage { mobs: Vec<Spotted>, drops: Vec<Spotted>, people: Vec<Spotted> }
+
+fn Game.spot(g: Game, m: Mob) -> Spotted { Spotted { id: m.id, p: m.body.p, s: Likeness { x: grain(m.body.p.x), y: grain(m.body.p.y), z: grain(m.body.p.z), yaw: turn_code(m.yaw), look: g.mob_look(m) } } }
+
+fn Server.stage(mut s: Server) -> Stage {
+    let t = Stage { mobs: [], drops: [], people: [] }
+    for m in s.g.mobs { t.mobs.push(s.g.spot(m)) }
+    for m in s.g.fallen { t.mobs.push(s.g.spot(m)) }
+    for i in 0..s.g.drops.len() {
+        if s.g.drops[i].id == 0 { s.g.drops[i].id = s.g.next_id; s.g.next_id += 1 }
+        let d = s.g.drops[i]
+        t.drops.push(Spotted { id: d.id, p: d.body.p, s: Likeness { x: grain(d.body.p.x), y: grain(d.body.p.y), z: grain(d.body.p.z), item: d.s } })
+    }
+    for i in 0..s.g.seats.len() {
+        let p = s.g.seats[i].p.body.p
+        let look = person_look(s.g.seats[i].p, s.seat_is_agent(i))
+        let q = s.g.seats[i].p.perch
+        t.people.push(Spotted { id: s.g.seats[i].id, p, s: Likeness { x: finely(p.x), y: finely(p.y), z: finely(p.z), yaw: turn_code(s.g.seats[i].p.yaw), pitch: tilt_code(s.g.seats[i].p.pitch), look, more: worn_code(s.g.seats[i].p), tick: s.tick_of(i), item: s.g.seats[i].p.bag[s.g.seats[i].p.held], on: q.on, seat: q.seat, rx: grain(q.rel.x), ry: grain(q.rel.y), rz: grain(q.rel.z) } })
+    }
+    t
+}
+
+/// The part of the stage one client can see. Costs six bytes a beat when nothing changes nearby.
+fn Server.put_scene(mut s: Server, mut b: Vec<u8>, i: u64, k: u64, t: Stage, beat: u32) {
+    let me = s.g.seats[k].p.body.p
+    let v = std.mem.replace(mut s.peers[i].view, Glance.new())
+    let at = begin(mut b, SCENE)
+    b.push_u16_le((clampf(s.g.time, 0.0, 1.0) * 65535.0).to_u16())
+    put_u(mut b, s.g.day.to_u64())
+    let any = put_group(mut b, mut v.mobs, t.mobs, me, SIGHT_RANGE, 0, beat, false)
+    if put_group(mut b, mut v.drops, t.drops, me, DROP_RANGE, 0, beat, false) { any = true }
+    // People are listed however far away, for maps and the player list.
+    if put_group(mut b, mut v.people, t.people, me, 1000000000.0, s.g.seats[k].id, beat, true) { any = true }
+    if any || beat % 6 == 0 { end(mut b, at) } else { b.truncate(at) }
+    s.peers[i].view = move v
+}
+
+// ---- client ----
+
+fn get_changes(mut r: std.bytes.Reader, g: Registry, mut s: Likeness, timed: bool) -> Option<()> {
+    let mask = r.u8()?
+    if timed { s.tick = r.u8()? }
+    if mask & 1 != 0 { s.x = s.x.wrapping_add(r.u8()?.to_i32() - 128); s.y = s.y.wrapping_add(r.u8()?.to_i32() - 128); s.z = s.z.wrapping_add(r.u8()?.to_i32() - 128) }
+    if mask & 2 != 0 { s.x = near_i32(s.x.to_i64(), get_z(mut r)?)?; s.y = near_i32(s.y.to_i64(), get_z(mut r)?)?; s.z = near_i32(s.z.to_i64(), get_z(mut r)?)? }
+    if mask & 4 != 0 { s.yaw = r.u8()? }
+    if mask & 8 != 0 { s.pitch = r.u8()? }
+    if mask & 16 != 0 { s.look = get_u(mut r)? }
+    if mask & 32 != 0 { s.item = get_stack(mut r, g)? }
+    if mask & 64 != 0 { s.more = get_u(mut r)? }
+    if mask & 128 != 0 { s.on = (get_u(mut r)? & 0xffffffff).to_u32(); s.seat = near_i32(0, get_z(mut r)?)?; s.rx = near_i32(0, get_z(mut r)?)?; s.ry = near_i32(0, get_z(mut r)?)?; s.rz = near_i32(0, get_z(mut r)?)? }
+    .Some(())
+}
+
+fn near_i32(a: i64, d: i64) -> Option<i32> { if d.abs() > 1000000000 || (a + d).abs() > 1000000000 { .None } else { .Some((a + d).to_i32()) } }
+
+/// Reads one group into `known`: the ids that left, then the ids that changed.
+fn get_group(mut r: std.bytes.Reader, g: Registry, mut known: Map<u32, Likeness>, timed: bool) -> Option<(Vec<u32>, Vec<u32>)> {
+    let gone: Vec<u32> = []
+    let last: i64 = 0
+    for _i in 0..get_u(mut r)? { last = near_i32(last, get_z(mut r)?)?.to_i64(); let id = last.to_u32(); let _ = known.remove(id); gone.push(id) }
+    let news: Vec<u32> = []
+    last = 0
+    for _i in 0..get_u(mut r)? {
+        last = near_i32(last, get_z(mut r)?)?.to_i64()
+        let id = last.to_u32()
+        let s = known.lookup(id) ?? Likeness {}
+        get_changes(mut r, g, mut s, timed)?
+        if known.len() > 20000 { return .None }
+        known.insert(id, s)
+        news.push(id)
+    }
+    .Some((move gone, move news))
+}
+
+/// How long until the next telling of something at `p`.
+fn Client.span(c: Client, p: V3) -> f32 { every(p.sub(c.g.p.body.p).len()).to_f32() / BEATS + 0.01 }
+
+fn Client.take_scene(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let time = r.u16_le()?.to_f32() / 65535.0
+    // The clock runs here too; the server only nudges it.
+    if (time - c.g.time).abs() > 0.0006 { c.g.time = clampf(time, 0.0, 1.0) }
+    c.g.day = (get_u(mut r)? & 0xffffffff).to_u32()
+    let v = std.mem.replace(mut c.view, Glance.new())
+    let ok = c.take_view(mut r, mut v)
+    c.view = move v
+    ok
+}
+
+fn Client.take_view(mut c: Client, mut r: std.bytes.Reader, mut v: Glance) -> Option<()> {
+    let (gone, news) = get_group(mut r, c.g.r, mut v.mobs, false)?
+    if gone.len() > 0 { c.g.mobs.retain { m => !gone.contains(m.id) }; for id in gone { let _ = c.goals.remove(id) } }
+    for id in news {
+        let q = v.mobs.lookup(id) ?? Likeness {}
+        let p = ungrain(q)
+        let yaw = turn_from(q.yaw)
+        let at = c.g.mobs.find_index { m => m.id == id }
+        let m = if at is .Some(i) { c.g.mobs[i] } else { Mob { id, kind: 0, body: Body { p }, yaw } }
+        if !c.g.set_mob_look(mut m, q.look) { return .None }
+        if at is .None { m.trail = if c.g.kinds[m.kind.to_u64()].legs.n > 0 { stand(m, c.g.kinds[m.kind.to_u64()].legs) } else { spine(p, yaw, m.size) } }
+        c.goals.insert(id, Course { to: p, yaw, left: c.span(p) })
+        if at is .Some(i) { c.g.mobs[i] = m } else { c.g.mobs.push(m) }
+    }
+    let (lost, found) = get_group(mut r, c.g.r, mut v.drops, false)?
+    if lost.len() > 0 { c.g.drops.retain { d => !lost.contains(d.id) } }
+    for id in found {
+        let q = v.drops.lookup(id) ?? Likeness {}
+        let p = ungrain(q)
+        if c.g.drops.find_index({ d => d.id == id }) is .Some(i) { c.g.drops[i].goal = p; c.g.drops[i].s = q.item } else { c.g.drops.push(Drop { id, body: Body { p }, goal: p, s: q.item }) }
+    }
+    let (left, came) = get_group(mut r, c.g.r, mut v.people, true)?
+    if left.len() > 0 { c.others.retain { o => !left.contains(o.id) } }
+    for id in came {
+        let q = v.people.lookup(id) ?? Likeness {}
+        let p = unfine(q)
+        let at = c.others.find_index { o => o.id == id }
+        let o = if at is .Some(i) { c.others[i] } else { Other { id, p, goal: p, yaw: turn_from(q.yaw) } }
+        o.goal = p
+        o.face = turn_from(q.yaw)
+        o.heard = true
+        o.tick = q.tick
+        o.nod = tilt_of(q.pitch)
+        o.held = q.item
+        if !o.set_look(c.g.r, q) { return .None }
+        if at is .Some(i) { c.others[i] = o } else { c.others.push(o) }
+    }
+    .Some(())
+}
+
+/// Moves everything on screen toward where the server last put it, arriving as the next word is due.
+pub fn Client.animate(mut c: Client, dt: f32) {
+    c.clock += dt
+    if c.g.p.abed > 0.0 { c.g.p.abed += dt }
+    c.stop = clampf(c.stop - dt, 0.0, 1.0)
+    if c.stop > 0.0 { c.g.shake = clampf(c.g.shake - dt, 0.0, 1.5); return }
+    c.animate_fight(dt)
+    let k = 1.0 - (-dt * 16.0).exp()
+    for i in 0..c.g.mobs.len() {
+        let m = c.g.mobs[i]
+        let by = V3 {}
+        let turn: f32 = 0.0
+        if c.goals.index_of_opt(m.id) is .Some(at) {
+            let q = c.goals.values_view()[at]
+            let to = q.to.sub(m.body.p)
+            by = if to.len() > 12.0 || q.left <= dt { to } else { to.mul(dt / q.left) }
+            turn = wrap(q.yaw - m.yaw) * (1.0 - (-dt * 12.0).exp())
+            c.goals.insert(m.id, Course { to: q.to, yaw: q.yaw, left: q.left - dt })
+        }
+        m.body.p = m.body.p.add(by)
+        if dt > 0.0001 { m.body.v = m.body.v.add(by.mul(1.0 / dt).sub(m.body.v).mul(k)) }
+        m.gait += v3(by.x, 0.0, by.z).len()
+        m.hurt = clampf(m.hurt - dt * 3.0, 0.0, 1.0)
+        m.pose_t += dt
+        m.yaw += turn
+        if dt > 0.0001 { m.bend += (turn / dt - m.bend) * (1.0 - (-dt * 6.0).exp()) }
+        let legs = c.g.kinds[m.kind.to_u64()].legs
+        if legs.n > 0 { step_feet(mut m, legs, dt); c.g.level_feet(mut m, legs, dt) } else { drag_spine(mut m) }
+        c.g.mobs[i] = m
+    }
+    c.see_others(dt)
+    c.slip = c.slip.mul((-dt * 12.0).exp())
+    c.glide(dt)
+    for i in 0..c.g.drops.len() { let d = c.g.drops[i]; d.age += dt; d.body.p = d.body.p.add(d.goal.sub(d.body.p).mul(k)); c.g.drops[i] = d }
+    // The clock runs here too; the server nudges it.
+    c.g.time += dt / c.g.day_len
+    if c.g.time >= 1.0 { c.g.time -= 1.0 }
+    c.g.drift_sky(dt)
+    c.g.drift_doom(dt)
+    c.g.show_falls(dt)
+    c.run_works(dt)
+    c.g.tick_view(dt)
+}

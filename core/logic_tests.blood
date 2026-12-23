@@ -1,0 +1,497 @@
+namespace core
+
+/// A flat, creatureless world that puts blocks down with commands and moves time by beats.
+fn bench() -> Game { let g = arena(); g.p.body.p = v3(14.5, 41.0, 14.5); g }
+
+fn lay(mut g: Game, x: i32, y: i32, z: i32, b: u32, face: u32) { let _ = g.w.set(x, y, z, b | (face << STATE)) }
+
+/// Lets the world notice edits, then runs whole beats.
+fn beats(mut g: Game, n: u32) {
+    let log = std.mem.take(mut g.w.log)
+    for e in log { g.signal_edit(e) }
+    for _i in 0..n { g.signal_beat(); let more = std.mem.take(mut g.w.log); for e in more { g.signal_edit(e) } }
+}
+
+fn felt(g: Game, x: i32, y: i32, z: i32) -> u8 { if g.node_at(x, y, z) is .Some(i) { g.s.nodes[i].level } else { 99 } }
+fn throw(mut g: Game, x: i32, y: i32, z: i32, v: u32) { assert g.exec("signal $x $y $z $v") == "ok" }
+fn choose(mut g: Game, x: i32, y: i32, z: i32, v: u32) { assert g.exec("signal $x $y $z set=$v").starts_with("ok") }
+
+/// A gate at 5 41 5 pointing to +x, with levers behind it and on both sides.
+fn gate(b: u32) -> Game {
+    let g = bench()
+    lay(mut g, 5, 41, 5, b, 2)
+    lay(mut g, 4, 41, 5, BONE_LEVER, 0)
+    lay(mut g, 5, 41, 4, BONE_LEVER, 0)
+    lay(mut g, 5, 41, 6, BONE_LEVER, 0)
+    lay(mut g, 6, 41, 5, NERVE, 0)
+    beats(mut g, 3)
+    g
+}
+
+/// What reaches the nerve in front once back, left and right are set.
+fn answer(mut g: Game, back: u32, left: u32, right: u32) -> u8 {
+    throw(mut g, 4, 41, 5, back)
+    throw(mut g, 5, 41, 4, left)
+    throw(mut g, 5, 41, 6, right)
+    beats(mut g, 3)
+    felt(g, 6, 41, 5)
+}
+
+test "and, or and not follow their truth tables" {
+    let both = gate(AND_GATE)
+    let either = gate(OR_GATE)
+    let none = gate(NOT_GATE)
+    for k in 0..8u32 {
+        let (a, b, c) = ((k & 1) * 15, ((k >> 1) & 1) * 9, ((k >> 2) & 1) * 3)
+        assert answer(mut both, a, b, c) == (if k == 7 { 15 } else { 0 })
+        assert answer(mut either, a, b, c) == (if k > 0 { 15 } else { 0 })
+        assert answer(mut none, a, b, c) == (if k > 0 { 0 } else { 15 })
+    }
+}
+
+test "an and gate with two inputs ignores the bare side" {
+    let g = gate(AND_GATE)
+    lay(mut g, 5, 41, 6, AIR, 0)
+    throw(mut g, 4, 41, 5, 15)
+    beats(mut g, 3)
+    assert felt(g, 6, 41, 5) == 0
+    throw(mut g, 5, 41, 4, 15)
+    beats(mut g, 3)
+    assert felt(g, 6, 41, 5) == 15
+}
+
+test "a weigh gate compares, matches and subtracts" {
+    let g = gate(WEIGH_GATE)
+    for (a, b) in [(0u32, 0u32), (7, 7), (9, 4), (4, 9), (15, 0), (0, 15)] {
+        choose(mut g, 5, 41, 5, 0)
+        assert answer(mut g, a, b, 0) == (if a >= b && a > 0 { 15 } else { 0 })
+        choose(mut g, 5, 41, 5, 1)
+        assert answer(mut g, a, 0, b) == (if a == b { 15 } else { 0 })
+        choose(mut g, 5, 41, 5, 2)
+        assert answer(mut g, a, b, 1).to_u32() == (if a > b && a > 1 { a - (if b > 1 { b } else { 1 }) } else { 0 })
+    }
+}
+
+test "a latch holds, clears from the side, and flips" {
+    let g = gate(LATCH_GATE)
+    assert answer(mut g, 0, 0, 0) == 0
+    assert answer(mut g, 15, 0, 0) == 15
+    assert answer(mut g, 0, 0, 0) == 15
+    assert answer(mut g, 0, 15, 0) == 0
+    assert answer(mut g, 15, 0, 15) == 0
+    assert answer(mut g, 0, 0, 0) == 0
+    choose(mut g, 5, 41, 5, 1)
+    for want in [15u8, 0, 15] { assert answer(mut g, 15, 0, 0) == want; assert answer(mut g, 0, 0, 0) == want }
+}
+
+test "a tally counts pulses, wraps and clears" {
+    let g = gate(TALLY_GATE)
+    choose(mut g, 5, 41, 5, 3)
+    for want in [1u8, 2, 3, 0, 1] { assert answer(mut g, 15, 0, 0) == want; let _ = answer(mut g, 0, 0, 0) }
+    assert answer(mut g, 0, 0, 15) == 0
+}
+
+test "a delay hands on the same pulse later, however short" {
+    let g = gate(SLOW_GATE)
+    choose(mut g, 5, 41, 5, 2)
+    throw(mut g, 4, 41, 5, 11)
+    beats(mut g, 1)
+    throw(mut g, 4, 41, 5, 0)
+    let seen: Vec<u8> = []
+    for _i in 0..14u32 { seen.push(felt(g, 6, 41, 5)); beats(mut g, 1) }
+    assert [v for v in seen if v == 11].len() == 1 && seen[7] == 11
+}
+
+test "a nerve fades one step a block, forgets a dead source and crosses a sheath untouched" {
+    let g = bench()
+    lay(mut g, -10, 41, 0, BONE_LEVER, 0)
+    for x in 0..20i32 { lay(mut g, x - 9, 41, 0, NERVE, 0) }
+    for z in 1..5i32 { lay(mut g, -5, 41, z, SHEATHED_NERVE, 0) }
+    throw_after(mut g, -10, 41, 0)
+    for x in 0..20i32 { assert felt(g, x - 9, 41, 0) == (if x < 15 { (15 - x).to_u8() } else { 0 }) }
+    assert felt(g, -5, 41, 1) == 0
+    assert g.w.get(-9, 41, 0) == NERVE + 3 && g.w.get(3, 41, 0) == NERVE + 1 && g.w.get(8, 41, 0) == NERVE
+    lay(mut g, -6, 41, 0, AIR, 0)
+    beats(mut g, 2)
+    assert felt(g, -7, 41, 0) == 13 && felt(g, -5, 41, 0) == 0 && felt(g, 3, 41, 0) == 0
+}
+
+fn throw_after(mut g: Game, x: i32, y: i32, z: i32) { beats(mut g, 1); throw(mut g, x, y, z, 15); beats(mut g, 2) }
+
+/// Four flips in a row, each turned over when the one before it falls.
+fn counter() -> Game {
+    let g = bench()
+    lay(mut g, -14, 41, 0, BONE_LEVER, 0)
+    for k in 0..4i32 {
+        let x = -13 + k * 4
+        lay(mut g, x, 41, 0, LATCH_GATE, 2)
+        lay(mut g, x + 1, 41, 0, NERVE, 0)
+        lay(mut g, x + 1, 42, 0, PULSE_LAMP, 0)
+        lay(mut g, x + 2, 41, 0, NOT_GATE, 2)
+        lay(mut g, x + 3, 41, 0, NERVE, 0)
+    }
+    beats(mut g, 4)
+    // The nots woke lit, which reads as a first pulse; start from a clean row.
+    for k in 0..4i32 { choose(mut g, -13 + k * 4, 41, 0, 1) }
+    for k in 0..4i32 { if g.node_at(-13 + k * 4, 41, 0) is .Some(i) { g.pulse(i, 0) } }
+    beats(mut g, 20)
+    for k in 0..4i32 { if g.node_at(-13 + k * 4, 41, 0) is .Some(i) { g.pulse(i, 0) } }
+    beats(mut g, 20)
+    g
+}
+
+fn reading(g: Game) -> u32 {
+    let n: u32 = 0
+    for k in 0..4u32 { if felt(g, -12 + k.to_i32() * 4, 42, 0) > 0 { n += 1u32 << k } }
+    n
+}
+
+test "a four-bit counter counts to fifteen and rolls over" {
+    let g = counter()
+    let from = reading(g)
+    for i in 1..=18u32 {
+        throw(mut g, -14, 41, 0, 15)
+        beats(mut g, 6)
+        throw(mut g, -14, 41, 0, 0)
+        beats(mut g, 6)
+        assert reading(g) == (from + i) % 16
+    }
+}
+
+test "a muscle pushes a row, lets go, and a gripping one brings it back" {
+    for (kind, back) in [(MUSCLE, false), (GRIP_MUSCLE, true)] {
+        let g = bench()
+        lay(mut g, 0, 41, 0, kind, 2)
+        lay(mut g, -1, 41, 0, BONE_LEVER, 0)
+        for x in 1..4i32 { lay(mut g, x, 41, 0, BONEBRICK, 0) }
+        throw_after(mut g, -1, 41, 0)
+        beats(mut g, 4)
+        assert g.w.get(1, 41, 0) == TENDON && g.w.get(2, 41, 0) == BONEBRICK && g.w.get(4, 41, 0) == BONEBRICK
+        assert g.w.get(0, 41, 0) == kind + 1
+        throw(mut g, -1, 41, 0, 0)
+        beats(mut g, 5)
+        assert g.w.get(0, 41, 0) == kind && g.w.get(5, 41, 0) == AIR
+        for x in 1..5i32 { assert g.w.get(x, 41, 0) == (if (x < 4) == back || (!back && x > 1) { BONEBRICK } else { AIR }) }
+    }
+}
+
+test "a muscle refuses rootbed, machines and more than its limit, then moves once it can" {
+    for (what, long) in [(ROOTBED, 1i32), (BONEBRICK, 13), (CASE_MACHINE, 1), (BONEBRICK, 12)] {
+        let g = bench()
+        assert g.exec("defblock hold").starts_with("ok") && g.exec("defmachine hold in=1") == "ok"
+        let b = if what == CASE_MACHINE { g.r.find_block("hold") ?? 0 } else { what }
+        lay(mut g, -10, 41, 0, MUSCLE, 2)
+        lay(mut g, -11, 41, 0, BONE_LEVER, 0)
+        for x in 0..long { lay(mut g, x - 9, 41, 0, b, 0) }
+        throw_after(mut g, -11, 41, 0)
+        beats(mut g, 5)
+        let ok = what == BONEBRICK && long == 12
+        assert (g.w.get(-9, 41, 0) == TENDON) == ok
+        if ok { continue }
+        for x in 0..long { assert g.w.get(x - 9, 41, 0) == b }
+        lay(mut g, long - 10, 41, 0, AIR, 0)
+        beats(mut g, 6)
+        assert g.w.get(-9, 41, 0) == TENDON
+    }
+}
+const CASE_MACHINE: u32 = 1000
+
+test "a muscle moves a person, but waits rather than crush one" {
+    let g = bench()
+    lay(mut g, 0, 41, 0, MUSCLE, 2)
+    lay(mut g, -1, 41, 0, BONE_LEVER, 0)
+    g.p.body.p = v3(1.5, 41.0, 0.5)
+    lay(mut g, 2, 41, 0, BONEBRICK, 0)
+    lay(mut g, 2, 42, 0, BONEBRICK, 0)
+    throw_after(mut g, -1, 41, 0)
+    beats(mut g, 5)
+    assert g.w.get(1, 41, 0) == AIR && g.p.body.p.x == 1.5
+    lay(mut g, 2, 41, 0, AIR, 0)
+    lay(mut g, 2, 42, 0, AIR, 0)
+    beats(mut g, 5)
+    assert g.w.get(1, 41, 0) == TENDON && g.p.body.p.x > 2.3
+}
+
+test "a gate carried by a muscle keeps its memory" {
+    let g = bench()
+    lay(mut g, 0, 41, 0, MUSCLE, 2)
+    lay(mut g, -1, 41, 0, BONE_LEVER, 0)
+    lay(mut g, 1, 41, 0, TALLY_GATE, 4)
+    beats(mut g, 2)
+    if g.node_at(1, 41, 0) is .Some(i) { g.pulse(i, 6) }
+    throw_after(mut g, -1, 41, 0)
+    beats(mut g, 5)
+    assert felt(g, 2, 41, 0) == 6 && g.node_at(1, 41, 0).is_none()
+    assert g.w.cell(2, 41, 0) == (TALLY_GATE + 1) | (4u32 << STATE)
+}
+
+test "runaway clocks and loops take a capped share of every beat, and everyone else still gets a turn" {
+    let g = bench()
+    // Six thousand organs that never rest: loops of nots, clocks, and nerve between them.
+    for y in 42..47i32 { for z in 0..30i32 { for x in 0..30i32 {
+        let k = (x + y + z) % 5
+        lay(mut g, x - 15, y, z - 15, if k == 0 { HEART_CLOCK } else if k < 3 { NOT_GATE } else if k == 3 { NERVE } else { PULSE_LAMP }, 2 + ((x * 7 + z * 3 + y) % 4).to_u32())
+    } } }
+    lay(mut g, 20, 41, 20, BONE_LEVER, 0)
+    lay(mut g, 21, 41, 20, NERVE, 0)
+    lay(mut g, 22, 41, 20, PULSE_LAMP, 0)
+    beats(mut g, 60)
+    throw(mut g, 20, 41, 20, 15)
+    let waited: u32 = 0
+    while felt(g, 22, 41, 20) != 15 && waited < 100 { beats(mut g, 1); waited += 1 }
+    assert waited < 12
+    for _i in 0..100u32 {
+        beats(mut g, 1)
+        // One gathering may run past the settling cap, by no more than every nerve there is.
+        assert g.s.work <= JUDGED + SETTLED + ACTS + REDRAWN + 1000
+        assert g.s.due.len() <= g.s.nodes.len() && g.s.wet.len() <= g.s.nodes.len() && g.s.looks.len() <= g.s.nodes.len()
+    }
+}
+
+test "the same build plays out the same, whatever order it was laid in" {
+    let a = bench()
+    let b = bench()
+    let parts: Vec<(i32, i32, u32, u32)> = []
+    for i in 0..60i32 { parts.push((i % 8, i / 8, [NERVE, NOT_GATE, OR_GATE, HEART_CLOCK, LATCH_GATE, PULSE_LAMP, SLOW_GATE][((i * 11) % 7).to_u64()], 2 + ((i * 5) % 4).to_u32())) }
+    for (x, z, id, f) in parts { lay(mut a, x, 41, z, id, f) }
+    for k in 0..parts.len() { let (x, z, id, f) = parts[parts.len() - 1 - k]; lay(mut b, x, 41, z, id, f) }
+    for _i in 0..80u32 {
+        beats(mut a, 1)
+        beats(mut b, 1)
+        for (x, z, _, _) in parts { assert felt(a, x, 41, z) == felt(b, x, 41, z); assert a.w.cell(x, 41, z) == b.w.cell(x, 41, z) }
+    }
+}
+
+test "plates feel feet, buttons let go, eyes see light and life" {
+    let g = bench()
+    lay(mut g, 2, 40, 2, TREAD_PLATE, 0)
+    lay(mut g, 5, 41, 2, KNUCKLE_BUTTON, 0)
+    lay(mut g, 8, 41, 2, SUN_EYE, 0)
+    lay(mut g, 11, 41, 2, PROWL_EYE, 0)
+    g.p.body.p = v3(2.5, 41.0, 2.5)
+    beats(mut g, 12)
+    assert felt(g, 2, 40, 2) == 15 && felt(g, 8, 41, 2) == 15 && felt(g, 11, 41, 2) == 3
+    assert g.w.get(2, 40, 2) == TREAD_PLATE + 1
+    g.p.body.p = v3(-20.5, 41.0, 2.5)
+    g.time = 0.75
+    lay(mut g, 11, 45, 2, BONESTONE, 0)
+    assert g.signal_click(5, 41, 2)
+    beats(mut g, 2)
+    assert felt(g, 5, 41, 2) == 15
+    beats(mut g, 12)
+    assert felt(g, 2, 40, 2) == 0 && felt(g, 5, 41, 2) == 0 && felt(g, 8, 41, 2) == 0 && felt(g, 11, 41, 2) == 0
+}
+
+test "a bridle stops a machine and a gut eye reads it" {
+    let g = bench()
+    assert g.exec("defblock mill").starts_with("ok") && g.exec("defmachine mill in=1 out=1") == "ok" && g.exec("defprocess mill coal 1 = loam 1 secs=0.5") == "ok"
+    lay(mut g, 0, 41, 0, g.r.find_block("mill") ?? 0, 0)
+    lay(mut g, 1, 41, 0, BRIDLE, 0)
+    lay(mut g, 2, 41, 0, BONE_LEVER, 0)
+    lay(mut g, 0, 42, 0, GUT_EYE, 0)
+    run(mut g, Input {}, 0.1)
+    assert g.exec("put 0 41 0 loam 50") == "ok"
+    run(mut g, Input {}, 2.0)
+    assert g.exec("unit 0 41 0").contains("loam:50") && felt(g, 0, 42, 0) == 0
+    throw(mut g, 2, 41, 0, 1)
+    run(mut g, Input {}, 2.0)
+    assert g.exec("unit 0 41 0").contains("coal:") && felt(g, 0, 42, 0) == 15
+    choose(mut g, 0, 42, 0, 1)
+    run(mut g, Input {}, 1.0)
+    assert felt(g, 0, 42, 0) == 1
+}
+
+test "breaker, placer and dropper work on a rising pulse, once each" {
+    let g = bench()
+    for (z, b) in [(0i32, GNAWER), (3, SETTER), (6, SPITTER)] { lay(mut g, 0, 41, z, b, 2); lay(mut g, -1, 41, z, BONE_LEVER, 0) }
+    lay(mut g, 1, 41, 0, BONEBRICK, 0)
+    beats(mut g, 2)
+    g.p.bag[0] = Stack { item: LOAM, n: 5 }
+    g.p.held = 0
+    assert g.signal_click(0, 41, 3) && g.held().n == 0
+    g.p.bag[0] = Stack { item: COAL, n: 5 }
+    assert g.signal_click(0, 41, 6)
+    for z in [0i32, 3, 6] { throw(mut g, -1, 41, z, 15) }
+    beats(mut g, 6)
+    assert g.w.get(1, 41, 0) == AIR && g.w.get(1, 41, 3) == LOAM
+    assert g.drops.len() == 2 && g.drops.any({ d => d.s.item == COAL && d.s.n == 1 }) && g.drops.any({ d => d.s.item == BONEBRICK })
+    assert g.exec("signal 0 41 3").contains("loam:4") && g.exec("signal 0 41 6").contains("coal:4")
+}
+
+test "a sinew opens the whole door and never shuts it on someone" {
+    let g = bench()
+    lay(mut g, 0, 41, 0, DOOR_SINEW, 0)
+    lay(mut g, -1, 41, 0, BONE_LEVER, 0)
+    for y in 41..44i32 { for x in 1..4i32 { lay(mut g, x, y, 0, MEMBRANE, 0) } }
+    throw_after(mut g, -1, 41, 0)
+    beats(mut g, 5)
+    for y in 41..44i32 { for x in 1..4i32 { assert g.w.get(x, y, 0) == MEMBRANE_OPEN } }
+    g.p.body.p = v3(2.5, 41.0, 0.5)
+    throw(mut g, -1, 41, 0, 0)
+    beats(mut g, 9)
+    assert g.w.get(3, 43, 0) == MEMBRANE_OPEN
+    g.p.body.p = v3(9.5, 41.0, 9.5)
+    beats(mut g, 5)
+    assert g.w.get(2, 41, 0) == MEMBRANE
+}
+
+test "a save brings back every pulse, count and half-finished delay" {
+    let s = Server.new(7)
+    s.g = counter()
+    s.g.serving = true
+    for _i in 0..5u32 { throw(mut s.g, -14, 41, 0, 15); beats(mut s.g, 6); throw(mut s.g, -14, 41, 0, 0); beats(mut s.g, 6) }
+    lay(mut s.g, 5, 41, 5, SLOW_GATE, 2)
+    lay(mut s.g, 4, 41, 5, BONE_LEVER, 0)
+    beats(mut s.g, 1)
+    choose(mut s.g, 5, 41, 5, 4)
+    throw(mut s.g, 4, 41, 5, 7)
+    beats(mut s.g, 6)
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    assert t.g.s.nodes.len() == s.g.s.nodes.len() && t.g.s.beat == s.g.s.beat && reading(t.g) == reading(s.g)
+    let late: u32 = 0
+    for _i in 0..20u32 {
+        assert felt(t.g, 5, 41, 5) == felt(s.g, 5, 41, 5)
+        if felt(t.g, 5, 41, 5) == 0 { late += 1 }
+        beats(mut t.g, 1)
+        beats(mut s.g, 1)
+    }
+    assert late > 5 && felt(t.g, 5, 41, 5) == 7
+}
+
+test "a plugin's signal blocks hear, give and show their lit look" {
+    let g = bench()
+    for l in ["defblock chime role=signal", "defblock chime_lit glow=9 role=signal lit_of=chime", "defblock beacon role=signal flow=out"] { assert g.exec(l).starts_with("ok") }
+    assert g.exec("defblock odd role=signal lit_of=loam").starts_with("error")
+    lay(mut g, 0, 41, 0, g.r.find_block("beacon") ?? 0, 0)
+    lay(mut g, 1, 41, 0, NERVE, 0)
+    lay(mut g, 2, 41, 0, g.r.find_block("chime") ?? 0, 0)
+    beats(mut g, 2)
+    throw(mut g, 0, 41, 0, 9)
+    beats(mut g, 3)
+    assert g.events.contains("signal chime 2 41 0 9") && g.exec("get 2 41 0") == "ok chime_lit"
+    assert g.exec("signal 2 41 0") == "ok chime level=9" && g.exec("signal 2 41 0 4").starts_with("error") && g.exec("signal 9 41 9") == "ok air level=0 heard=0"
+    throw(mut g, 0, 41, 0, 0)
+    beats(mut g, 3)
+    assert g.events.contains("signal chime 2 41 0 0") && g.exec("get 2 41 0") == "ok chime"
+}
+
+test "commands can say which way a gate faces" {
+    let g = bench()
+    for (name, f) in [("not_gate:north", 5u32), ("not_gate", 2), ("muscle:up", 0)] {
+        assert g.exec("set 1 45 1 $name") == "ok 1"
+        assert g.w.cell(1, 45, 1) >> STATE == f
+    }
+    // A block answers in the same breath it was placed in.
+    assert g.exec("set 3 45 3 tally_gate:north") == "ok 1" && g.exec("signal 3 45 3 set=4") == "ok Counts to 4, then starts again; a side clears it"
+    for bad in ["not_gate:sideways", "loam:up", "not_gate:up:up", ":up"] { assert g.exec("set 1 45 1 $bad").starts_with("error") }
+}
+
+test "a block with a job of its own hears pulses at its place and gives its own" {
+    let g = bench()
+    // Two looks of one block, as a rail has when it is free and when a cart stands on it.
+    let free = g.r.blocks.len().to_u32()
+    g.r.blocks.push(Block { name: "free_rail", signs: Signs.own(free) })
+    g.r.blocks.push(Block { name: "taken_rail", signs: Signs.own(free) })
+    lay(mut g, 5, 41, 5, free, 0)
+    lay(mut g, 6, 41, 5, NERVE, 0)
+    lay(mut g, 7, 41, 5, NERVE, 0)
+    beats(mut g, 2)
+    assert g.give_signal(5, 41, 5, 12)
+    beats(mut g, 2)
+    assert felt(g, 6, 41, 5) == 12 && felt(g, 7, 41, 5) == 11
+    // Another look and other state bits keep the pulse, and signals leave them alone.
+    lay(mut g, 5, 41, 5, free + 1, 5)
+    beats(mut g, 3)
+    assert felt(g, 7, 41, 5) == 11 && g.w.cell(5, 41, 5) == (free + 1) | (5 << STATE)
+    // A save keeps what it gives.
+    let b: Vec<u8> = []
+    put_signals(mut b, g)
+    let r = std.bytes.Reader.new(b)
+    assert g.get_signals(mut r).is_some()
+    beats(mut g, 3)
+    assert felt(g, 5, 41, 5) == 12 && felt(g, 7, 41, 5) == 11
+    assert g.give_signal(5, 41, 5, 0)
+    beats(mut g, 2)
+    assert felt(g, 6, 41, 5) == 0
+    // It hears from any side, and can tell the sides apart.
+    lay(mut g, 5, 41, 6, BONE_LEVER, 0)
+    beats(mut g, 1)
+    throw(mut g, 5, 41, 6, 9)
+    beats(mut g, 2)
+    assert g.heard(5, 41, 5) == 9 && g.heard_on(5, 41, 5, 4) == 9 && g.heard_on(5, 41, 5, 5) == 0
+    assert g.exec("signal 5 41 5") == "ok free_rail level=0 heard=9"
+    // Any place can be asked, but only a block that says so can give.
+    lay(mut g, 5, 41, 7, BONEBRICK, 0)
+    beats(mut g, 1)
+    assert g.heard(5, 41, 7) == 9 && !g.give_signal(5, 41, 7, 15)
+    // Taken away, it gives nothing.
+    assert g.give_signal(5, 41, 5, 15)
+    lay(mut g, 5, 41, 5, AIR, 0)
+    beats(mut g, 3)
+    assert felt(g, 6, 41, 5) == 0
+}
+
+test "a plugin block that flows both ways hears and gives" {
+    let g = bench()
+    assert g.exec("defblock relay role=signal flow=both").starts_with("ok")
+    assert g.exec("defblock wrong role=signal flow=up").starts_with("error")
+    let .Some(b) = g.r.find_block("relay") else { assert false; return }
+    lay(mut g, 5, 41, 5, b, 0)
+    lay(mut g, 4, 41, 5, BONE_LEVER, 0)
+    lay(mut g, 6, 41, 5, PULSE_LAMP, 0)
+    beats(mut g, 2)
+    let _ = std.mem.take(mut g.events)
+    throw(mut g, 4, 41, 5, 15)
+    beats(mut g, 2)
+    assert g.events.contains("signal relay 5 41 5 15") && felt(g, 6, 41, 5) == 0
+    throw(mut g, 5, 41, 5, 7)
+    beats(mut g, 2)
+    assert felt(g, 6, 41, 5) == 7
+}
+
+test "a signal put in a plain place runs along nerve, and goes when it is taken away" {
+    let g = bench()
+    lay(mut g, 6, 41, 5, NERVE, 0)
+    beats(mut g, 2)
+    assert g.exec("signal 5 41 5 8") == "ok"
+    beats(mut g, 2)
+    assert g.exec("signal 5 41 5") == "ok air level=8 heard=8"
+    assert felt(g, 6, 41, 5) == 8
+    assert g.exec("signal 5 41 5 0") == "ok"
+    beats(mut g, 2)
+    assert felt(g, 6, 41, 5) == 0
+}
+
+test "a machine set to run with a signal obeys nerve, lever and gate, also after a load" {
+    let g = bench()
+    for c in ["defblock oven", "defmachine oven in=1 out=1"] { assert g.exec(c).starts_with("ok") }
+    let .Some(oven) = g.r.find_block("oven") else { assert false; return }
+    let _ = g.w.set(8, 41, 5, oven)
+    g.hear_edits()
+    lay(mut g, 7, 41, 5, NERVE, 0)
+    lay(mut g, 6, 41, 5, NERVE, 0)
+    lay(mut g, 5, 41, 5, BONE_LEVER, 0)
+    beats(mut g, 2)
+    let .Some(u) = g.unit_at(8, 41, 5) else { assert false; return }
+    assert !g.f.units[u].lit
+    throw(mut g, 5, 41, 5, 15)
+    beats(mut g, 2)
+    assert g.f.units[u].lit
+    let b: Vec<u8> = []
+    put_signals(mut b, g)
+    g.f.units[u].lit = false
+    let r = std.bytes.Reader.new(b)
+    assert g.get_signals(mut r).is_some() && g.f.units[u].lit
+    // Cut the nerve and the machine loses it.
+    lay(mut g, 7, 41, 5, AIR, 0)
+    beats(mut g, 2)
+    assert !g.f.units[u].lit
+    throw(mut g, 5, 41, 5, 0)
+    // A gate's front counts, its back does not.
+    lay(mut g, 7, 41, 5, NOT_GATE, 2)
+    beats(mut g, 3)
+    assert g.f.units[u].lit
+    lay(mut g, 7, 41, 5, NOT_GATE, 3)
+    beats(mut g, 3)
+    assert !g.f.units[u].lit
+}

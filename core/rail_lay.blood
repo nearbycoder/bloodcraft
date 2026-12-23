@@ -1,0 +1,338 @@
+/// Laying track from here to there. `plan_line` works out every rail, support and block to dig, and
+/// changes nothing: a client draws it as a ghost while its player drags, and the server lays it.
+///
+/// A line is one corner at most: along the longer way first, then across. By itself it follows the
+/// ground, with ramps where the ground steps and a deck where it falls away. `bridge` holds an even
+/// slope over whatever is below, `tunnel` holds it through whatever is in the way, and `climb` goes
+/// straight up and down walls on gripping rails.
+namespace core
+
+pub const LAY_BRIDGE: u8 = 1
+pub const LAY_TUNNEL: u8 = 2
+pub const LAY_POWER: u8 = 4
+pub const LAY_CLIMB: u8 = 8
+/// Longest line laid at once.
+pub const LAY_MOST: i32 = 512
+/// How often a powered line has a pulse rail: on the level, and going up.
+const POWER_EVERY: i32 = 10
+const LEG_MOST: i32 = 20
+const DECK: u32 = RIBPLANK
+
+@derive(Copy) pub struct Sleeper { pub x: i32, pub y: i32, pub z: i32, pub cell: u32 }
+
+pub struct TrackPlan {
+    /// Rails in order, then what holds them up, then what is dug away (as air), which goes first.
+    pub rails: Vec<Sleeper> = []
+    pub under: Vec<Sleeper> = []
+    pub dig: Vec<(i32, i32, i32)> = []
+    /// What stands in the way of laying it, or empty.
+    pub fault: str = ""
+}
+
+/// How many of each block a plan takes. What is there already is not needed again.
+pub fn TrackPlan.needs(p: TrackPlan, w: World) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for k in 0..2u32 { for q in if k == 0 { p.rails.clone() } else { p.under.clone() } { let b = q.cell & ID; if w.get(q.x, q.y, q.z) == b { continue }; if out.find_index({ e => e.0 == b }) is .Some(i) { out[i] = (b, out[i].1 + 1) } else { out.push((b, 1)) } } }
+    out
+}
+
+/// The height a rail lies at in a column, looking from height `near`: on the first ground up or down
+/// from there. Liquids count as ground; a deck goes over them.
+fn rail_bed(w: World, r: Registry, x: i32, z: i32, near: i32) -> i32 {
+    let y = near
+    if firm(w, r, x, y, z) { while y < CH - 4 && firm(w, r, x, y, z) { y += 1 }; return y }
+    if any_liquid(w, r, x, y, z) { while y < CH - 4 && any_liquid(w, r, x, y, z) { y += 1 }; return y }
+    while y > 1 && !firm(w, r, x, y - 1, z) && !any_liquid(w, r, x, y - 1, z) { y -= 1 }
+    y
+}
+/// Something to stand on or run into: a whole block, or a shaped one such as a slab, a stair or a fence.
+fn firm(w: World, r: Registry, x: i32, y: i32, z: i32) -> bool { r.blocks[w.get(x, y, z).to_u64()].shape is .Cube | .Rig | .Model }
+fn any_liquid(w: World, r: Registry, x: i32, y: i32, z: i32) -> bool { r.blocks[w.get(x, y, z).to_u64()].shape is .Liquid }
+fn sign_of(a: i32) -> i32 { if a > 0 { 1 } else if a < 0 { -1 } else { 0 } }
+fn side_of(dx: i32, dz: i32) -> u8 { if dx > 0 { 2 } else if dx < 0 { 3 } else if dz > 0 { 4 } else { 5 } }
+
+pub fn plan_line(w: World, r: Registry, a: (i32, i32, i32), b: (i32, i32, i32), how: u8) -> TrackPlan {
+    let p = TrackPlan {}
+    let dx = b.0 - a.0
+    let dz = b.2 - a.2
+    let n = dx.abs() + dz.abs()
+    if n > LAY_MOST { p.fault = "That is ${n} long; one line goes ${LAY_MOST} at most."; return p }
+    if a.1 < 1 || a.1 > CH - 5 || b.1 < 1 || b.1 > CH - 5 { p.fault = "That is outside the world."; return p }
+    // The columns it goes through. A line that leaves an old one goes straight on from it first.
+    let long_x = dx.abs() >= dz.abs()
+    let start = rung_at(w, a.0, a.1, a.2)
+    if start is .Some(q) { if q.f == 1 && dx != 0 && dz != 0 {
+        let along_x = rail_step(w, q, 2).is_some() || rail_step(w, q, 3).is_some()
+        let along_z = rail_step(w, q, 4).is_some() || rail_step(w, q, 5).is_some()
+        if along_x != along_z { long_x = along_x }
+    } }
+    let xs: Vec<(i32, i32)> = [(a.0, a.2)]
+    let x = a.0
+    let z = a.2
+    for leg in 0..2u32 {
+        if (leg == 0) == long_x { while x != b.0 { x += sign_of(dx); xs.push((x, z)) } } else { while z != b.2 { z += sign_of(dz); xs.push((x, z)) } }
+    }
+    for q in xs { if !w.has(q.0 >> 4, q.1 >> 4) { p.fault = "That goes further than anyone can see from here."; return p } }
+    let ys = heights(w, r, xs, a.1, b.1, how)
+    let climb = how & LAY_CLIMB != 0
+    let m = xs.len()
+    for i in 0..m {
+        if i > 0 && climb { climb_between(mut p, xs[i - 1], xs[i], ys[i - 1], ys[i]) }
+        let up = i > 0 && ys[i] > ys[i - 1] || i + 1 < m && ys[i + 1] > ys[i]
+        let power = how & LAY_POWER != 0 && i > 0 && i + 1 < m && (if up { i % 3 == 1 } else { i.to_i32() % POWER_EVERY == 2 })
+        let turn = i > 0 && i + 1 < m && (xs[i + 1].0 - xs[i - 1].0) != 0 && (xs[i + 1].1 - xs[i - 1].1) != 0
+        let cell = if power && !turn { PULSERAIL } else { SPINERAIL }
+        p.rails.push(Sleeper { x: xs[i].0, y: ys[i], z: xs[i].1, cell })
+    }
+    fit_old(w, mut p, xs, ys)
+    for q in p.rails { hold_up(w, r, mut p, q, how) }
+    for q in p.rails { dig_way(w, r, mut p, q, how) }
+    p
+}
+
+/// Every column's height: never more than one step from the next, unless it climbs.
+fn heights(w: World, r: Registry, xs: Vec<(i32, i32)>, y0: i32, y1: i32, how: u8) -> Vec<i32> {
+    let n = xs.len()
+    let ys: Vec<i32> = []
+    let near = y0
+    let even = how & (LAY_BRIDGE | LAY_TUNNEL) != 0
+    for i in 0..n {
+        let g = rail_bed(w, r, xs[i].0, xs[i].1, near)
+        if i == 0 { g = y0 } else if i + 1 == n && !(how & LAY_CLIMB != 0) { g = y1 }
+        // Past a deep gap the ground is the one near a straight line between the ends, not a cave below.
+        if i > 0 && i + 1 < n && !even { let q = rail_bed(w, r, xs[i].0, xs[i].1, y0 + i.to_i32() * (y1 - y0) / (n.to_i32() - 1)); if q > g { g = q } }
+        near = g
+        if even && n > 1 {
+            // An even slope from end to end. Without a tunnel, hills still push it up.
+            let k = (i.to_i32() * (y1 - y0) * 2 + (n.to_i32() - 1) * sign_of(y1 - y0)) / ((n.to_i32() - 1) * 2)
+            near = y0 + k
+            g = if how & LAY_TUNNEL != 0 { y0 + k } else if g > y0 + k { g } else { y0 + k }
+        }
+        ys.push(g)
+    }
+    if how & LAY_CLIMB != 0 { return ys }
+    // Ramps: wherever it must be high, it starts rising early enough. That never puts it in the ground.
+    for i in 1..n { if ys[i] < ys[i - 1] - 1 { ys[i] = ys[i - 1] - 1 } }
+    for k in 1..n { let i = n - 1 - k; if ys[i] < ys[i + 1] - 1 { ys[i] = ys[i + 1] - 1 } }
+    ys
+}
+
+/// Gripping rails up or down the wall between two columns, where they differ by more than a step.
+fn climb_between(mut p: TrackPlan, a: (i32, i32), b: (i32, i32), ya: i32, yb: i32) {
+    let d = side_of(b.0 - a.0, b.1 - a.1)
+    if yb > ya + 1 { for y in ya + 1..yb { p.rails.push(Sleeper { x: a.0, y, z: a.1, cell: GRIPRAIL | grip_state(d) }) } }
+    if ya > yb + 1 { let y = ya - 1; while y > yb { p.rails.push(Sleeper { x: b.0, y, z: b.1, cell: GRIPRAIL | grip_state(d ^ 1) }); y -= 1 } }
+}
+
+/// Makes the new line get on with old ones: a crossing where it goes over one, a fork where it leaves
+/// one or ends in one, and rails that keep to themselves where it runs beside one.
+fn fit_old(w: World, mut p: TrackPlan, xs: Vec<(i32, i32)>, ys: Vec<i32>) {
+    let ours: Map<u64, u8> = Map.new()
+    for q in p.rails { ours.insert(spot(q.x, q.y, q.z), 1) }
+    let n = p.rails.len()
+    for i in 0..n {
+        let q = p.rails[i]
+        if q.cell & ID == GRIPRAIL { continue }
+        let on: Option<u8> = if i + 1 < n { .Some(side_of(p.rails[i + 1].x - q.x, p.rails[i + 1].z - q.z)) } else { .None }
+        let back: Option<u8> = if i > 0 { .Some(side_of(p.rails[i - 1].x - q.x, p.rails[i - 1].z - q.z)) } else { .None }
+        let old = w.rail_cell(q.x, q.y, q.z)
+        if is_rail(old & ID) {
+            let at = Rung { x: q.x, y: q.y, z: q.z }
+            let sides: u32 = 0
+            let across: u32 = 0
+            for d in 2..6u8 { if rail_step(w, at, d) is .Some(j) { if !ours.contains(spot(j.at.x, j.at.y, j.at.z)) { sides += 1; if on != .Some(d) && back != .Some(d) { across += 1 } } } }
+            let keep = old
+            if old & ID != FORKRAIL && old & ID != CROSSRAIL {
+                if on.is_some() && back.is_some() && across == 2 { keep = CROSSRAIL }
+                else if sides >= 2 && (on.is_none() || back.is_none()) { keep = FORKRAIL }
+                else if old & ID == SPINERAIL { keep = q.cell }
+            }
+            p.rails[i].cell = keep
+            continue
+        }
+        // Another line within a step of it, that isn't part of this one and isn't where it ends?
+        let near = false
+        for d in 2..6u8 {
+            if on == .Some(d) || back == .Some(d) { continue }
+            if rail_step(w, Rung { x: q.x, y: q.y, z: q.z }, d) is .Some(j) { if !ours.contains(spot(j.at.x, j.at.y, j.at.z)) { near = true } }
+        }
+        let e = on ?? ((back ?? 2) ^ 1)
+        let f = back ?? (e ^ 1)
+        // An end that points at an old line runs into it, and is left free to.
+        let runs_in = on.is_none() || back.is_none()
+        if near && !(runs_in && rail_step(w, Rung { x: q.x, y: q.y, z: q.z }, if on.is_none() { e } else { f }).is_some()) { p.rails[i].cell = q.cell | set_sides(e, f) }
+    }
+}
+
+/// A deck under a rail with nothing below it, and a leg down to the ground now and then.
+fn hold_up(w: World, r: Registry, mut p: TrackPlan, q: Sleeper, how: u8) {
+    if q.cell & ID == GRIPRAIL { return }
+    if firm(w, r, q.x, q.y - 1, q.z) { return }
+    let deck = if q.cell & ID == PULSERAIL && how & LAY_POWER != 0 { THRUMSTONE } else { DECK }
+    p.under.push(Sleeper { x: q.x, y: q.y - 1, z: q.z, cell: deck })
+    if (q.x + q.z) % 5 != 0 { return }
+    // A leg reaches for ground that is near enough; over anything deeper the deck carries itself.
+    let foot = q.y - 2
+    while foot > q.y - LEG_MOST && !firm(w, r, q.x, foot, q.z) { foot -= 1 }
+    if foot <= q.y - LEG_MOST { return }
+    let y = q.y - 2
+    while y > foot && !firm(w, r, q.x, y, q.z) && !is_rail(w.get(q.x, y, q.z)) { p.under.push(Sleeper { x: q.x, y, z: q.z, cell: DECK }); y -= 1 }
+}
+
+/// What has to go so a cart and its riders fit: with a tunnel three high, without one nothing solid.
+fn dig_way(w: World, r: Registry, mut p: TrackPlan, q: Sleeper, how: u8) {
+    if q.cell & ID == PULSERAIL && how & LAY_POWER != 0 && firm(w, r, q.x, q.y - 1, q.z) { p.dig.push((q.x, q.y - 1, q.z)); p.under.push(Sleeper { x: q.x, y: q.y - 1, z: q.z, cell: THRUMSTONE }) }
+    if q.cell & ID == GRIPRAIL { return }
+    for k in 0..3i32 {
+        let b = w.get(q.x, q.y + k, q.z)
+        if b == AIR || is_rail(b) { continue }
+        if firm(w, r, q.x, q.y + k, q.z) {
+            if r.blocks[b.to_u64()].role is .Machine || r.blocks[b.to_u64()].made.kit is .Door | .Sign { p.fault = "There is a ${label_of(r.blocks[b.to_u64()].name)} in the way."; return }
+            if how & LAY_TUNNEL == 0 { p.fault = "Something is in the way at ${q.x} ${q.y + k} ${q.z}. A tunnel would go through."; return }
+            p.dig.push((q.x, q.y + k, q.z))
+        } else if k > 0 && !(r.blocks[b.to_u64()].shape is .Liquid) { p.dig.push((q.x, q.y + k, q.z)) }
+    }
+}
+
+// ---- laying it ----
+
+/// What a stretch of laying changed, for taking it back.
+/// `paid` if it came out of a bag, and what was dug went into it.
+pub struct Laid { who: str, was: Vec<(i32, i32, i32, u32, u32)>, paid: bool }
+const LAID_KEPT: u64 = 24
+
+/// Lays a planned line. `pay` takes the blocks from the acting player's bag, all or nothing.
+fn Game.lay_line(mut g: Game, a: (i32, i32, i32), b: (i32, i32, i32), how: u8, pay: bool) -> str {
+    let p = plan_line(g.w, g.r, a, b, how)
+    if p.fault.len() > 0 { return "error: ${p.fault}" }
+    // All of a line or none of it: never half of one up to somebody's fence.
+    for q in p.rails { if g.w.fence.bars(q.x, q.z) { return "error: ${g.w.fence.why(q.x, q.z)}" } }
+    let needs = p.needs(g.w)
+    if pay {
+        let short: Vec<str> = []
+        for (b, n) in needs { let have = g.count(b); if have < n { short.push("${n - have} more ${label_of(g.r.blocks[b.to_u64()].name)}") } }
+        if short.len() > 0 { return "error: That needs ${std.text.join(short, " and ")}." }
+        let best: u8 = 0
+        for s in g.p.bag { if s.n > 0 && g.r.item(s.item) is .Some(it) { if it.kind is .Tool && it.tier > best { best = it.tier } } }
+        for (x, y, z) in p.dig { if g.r.blocks[g.w.get(x, y, z).to_u64()].tier > best { return "error: You have nothing that digs ${label_of(g.r.blocks[g.w.get(x, y, z).to_u64()].name)}." } }
+        for (b, n) in needs {
+            g.take(b, n)
+            // Laying a line is placing its rails, as far as the journal cares.
+            for i in 0..g.goals.len() { let (verb, want) = split_at(g.goals[i].on, ":"); if verb == "place" && covers(want, g.r.blocks[b.to_u64()].name) { g.advance(i, n) } }
+        }
+    }
+    let was: Vec<(i32, i32, i32, u32, u32)> = []
+    let who = g.actor()
+    for (x, y, z) in p.dig {
+        let old = g.w.cell(x, y, z)
+        if g.w.set(x, y, z, AIR) { was.push((x, y, z, old, AIR)); if pay { g.stash_or_toss(g.dug_from(old, AIR)) } }
+    }
+    for k in 0..2u32 { for q in if k == 0 { p.under.clone() } else { p.rails.clone() } { let old = g.w.cell(q.x, q.y, q.z); if g.w.set(q.x, q.y, q.z, q.cell) { was.push((q.x, q.y, q.z, old, q.cell)); if pay { g.stash_or_toss(g.dug_from(old, q.cell)) } } } }
+    let n = p.rails.len()
+    if was.len() == 0 { return "ok nothing to lay" }
+    let last = p.rails[n - 1]
+    g.note_at(NOTE_COUPLE, 0.6, v3(last.x.to_f32() + 0.5, last.y.to_f32(), last.z.to_f32() + 0.5))
+    g.events.push("rail laid $n $who")
+    g.fleet.laid.push(Laid { who, was: move was, paid: pay })
+    if g.fleet.laid.len() > LAID_KEPT { let _ = (try g.fleet.laid.remove(0)).ok() }
+    let list = [ "$k ${g.r.blocks[b.to_u64()].name}" for (b, k) in needs ]
+    "ok $n rails: ${std.text.join(list, ", ")}${if p.dig.len() > 0 { ", ${p.dig.len()} dug" } else { "" }}"
+}
+
+/// What laying puts in the bag for a block that makes way for another.
+fn Game.dug_from(g: Game, old: u32, new: u32) -> Stack {
+    let b = old & ID
+    if b == new & ID || !(is_rail(b) || g.r.blocks[b.to_u64()].shape is .Cube | .Model) { return Stack {} }
+    let two = g.r.blocks[b.to_u64()].made.kit is .Slab && old >> STATE == 2
+    Stack { item: if g.r.blocks[b.to_u64()].drop != 0 { g.r.blocks[b.to_u64()].drop } else { b }, n: if two { 2 } else { 1 } }
+}
+
+fn Game.stash_or_toss(mut g: Game, s: Stack) { if s.n == 0 { return }; let q = s; g.stash(mut q); if q.n > 0 { let at = g.eye(); g.toss(at, q) } }
+
+/// Takes back the last line this player laid, leaving alone whatever was changed there since and what
+/// lies on land that is somebody's now. Only what is taken up goes back in the bag, and a block that
+/// was dug out goes back in the ground only out of the bag.
+fn Game.unlay(mut g: Game) -> str {
+    let who = g.actor()
+    let at: Option<u64> = .None
+    for i in 0..g.fleet.laid.len() { if g.fleet.laid[i].who == who { at = .Some(i) } }
+    let .Some(i) = at else { return "error: You have laid nothing to take back." }
+    let l = g.fleet.laid.remove(i) ?? Laid { who: "", was: [], paid: false }
+    let n: u64 = 0
+    let barred = ""
+    let back: Vec<(u32, u32)> = []
+    for k in 0..l.was.len() {
+        let (x, y, z, old, new) = l.was[l.was.len() - 1 - k]
+        if g.w.cell(x, y, z) & ID != new & ID { continue }
+        if g.w.fence.bars(x, z) { barred = g.w.fence.why(x, z); continue }
+        let put = old
+        if l.paid {
+            let s = g.dug_from(old, new)
+            if s.n > 0 { if g.count(s.item) >= s.n { g.take(s.item, s.n) } else { put = AIR } }
+        }
+        if !g.w.set(x, y, z, put) { continue }
+        n += 1
+        let b = new & ID
+        if l.paid && b != AIR && b != old & ID { if back.find_index({ e => e.0 == b }) is .Some(e) { back[e] = (b, back[e].1 + 1) } else { back.push((b, 1)) } }
+    }
+    if n == 0 && barred.len() > 0 { return "error: $barred" }
+    for (b, k) in back { g.stash_or_toss(Stack { item: b, n: k }) }
+    "ok $n blocks"
+}
+
+/// rail X Y Z to X Y Z [bridge] [tunnel] [powered] [climb] | rail undo
+fn Game.exec_lay(mut g: Game, a: Vec<str>) -> str {
+    let usage = "error: rail X Y Z to X Y Z [bridge] [tunnel] [powered] [climb], or rail undo"
+    if a.len() == 2 && a[1] == "undo" { return g.unlay() }
+    let mid = a.find_index({ s => s == "to" }) ?? 0
+    if mid == 0 || a.len() < mid + 4 { return usage }
+    let .Some(p) = g.point(a, 1) else { return usage }
+    let .Some(q) = g.point(a, mid + 1) else { return usage }
+    let how: u8 = 0
+    for i in mid + 4..a.len() {
+        match a[i] { "bridge" => how |= LAY_BRIDGE, "tunnel" => how |= LAY_TUNNEL, "powered" => how |= LAY_POWER, "climb" => how |= LAY_CLIMB, _ => return usage }
+    }
+    let from = (fi(p.x), fi(p.y), fi(p.z))
+    let to = (fi(q.x), fi(q.y), fi(q.z))
+    if (to.0 - from.0).abs() + (to.2 - from.2).abs() <= LAY_MOST {
+        // The ground may not be loaded where nobody is. Its shape has to be known to follow it.
+        let x = from.0
+        let z = from.2
+        loop {
+            let _ = g.w.fetch(g.r, x, z)
+            if x == to.0 && z == to.2 { break }
+            x += clampf((to.0 - x).to_f32(), -16.0, 16.0).to_i32()
+            z += clampf((to.2 - z).to_f32(), -16.0, 16.0).to_i32()
+        }
+        for (cx, cz) in [(from.0, to.2), (to.0, from.2)] {
+            let x = from.0
+            let z = from.2
+            loop { let _ = g.w.fetch(g.r, x, z); if x == cx && z == cz { break }; x += clampf((cx - x).to_f32(), -16.0, 16.0).to_i32(); z += clampf((cz - z).to_f32(), -16.0, 16.0).to_i32() }
+            loop { let _ = g.w.fetch(g.r, x, z); if x == to.0 && z == to.2 { break }; x += clampf((to.0 - x).to_f32(), -16.0, 16.0).to_i32(); z += clampf((to.2 - z).to_f32(), -16.0, 16.0).to_i32() }
+        }
+    }
+    g.lay_line(from, to, how, false)
+}
+
+/// The last line back up, asked for with a key.
+fn Game.unlay_by_hand(mut g: Game) {
+    if g.p.swing > 0.6 { return }
+    g.act_out(DEED_USE)
+    let said = g.unlay()
+    if said.starts_with("error: ") { g.tell(said[7..said.len()].clone()) }
+}
+
+/// What someone dragged out with rails in hand. Only their own bag pays for it, unless they may
+/// have anything.
+fn Game.lay_by_hand(mut g: Game, a: (i32, i32, i32), b: (i32, i32, i32), how: u8) {
+    // Planning a line is work: a few a second at most, whoever asks.
+    if g.p.swing > 0.6 { return }
+    g.act_out(DEED_USE)
+    let h = g.held()
+    if h.n == 0 || h.item >= ITEM_BASE || !is_rail(h.item) { return }
+    let me = g.p.body.p
+    for q in [a, b] { if v3(q.0.to_f32(), q.1.to_f32(), q.2.to_f32()).sub(me).len() > 110.0 { g.tell("That is too far away."); return } }
+    let free = g.p.mode is .Creative
+    let said = g.lay_line(a, b, how, !free)
+    if said.starts_with("error: ") { g.tell(said[7..said.len()].clone()) }
+}

@@ -1,0 +1,226 @@
+/// Pictures for the farm: furrows, and every stage of every crop. Each is a small drawing made of
+/// tapering strokes and rounded lumps, so a crop keeps its shape as it grows.
+namespace game
+
+/// A tile being drawn on. `x` runs left to right and `y` up from the ground, both 0 to 1.
+/// `up` slides everything down by whole blocks, for the upper tiles of tall plants.
+struct Sketch { px: Vec<u8>, n: u64, up: f32 = 0.0 }
+
+fn Sketch.dot(mut s: Sketch, x: u64, y: u64, c: u32, k: f32, glow: u8) {
+    let at = (y * s.n + x) * 4
+    for i in 0..3u32 { s.px[at + i.to_u64()] = core.clampf(channel(c, i) * k, 0.0, 255.0).to_u8() }
+    s.px[at + 3] = glow
+}
+
+/// A line that goes from one thickness to another, lit from the left.
+fn Sketch.line(mut s: Sketch, x0: f32, from: f32, x1: f32, to: f32, w0: f32, w1: f32, c: u32, glow: u8) {
+    let y0 = from - s.up
+    let y1 = to - s.up
+    if (y0 > 1.1 && y1 > 1.1) || (y0 < -0.1 && y1 < -0.1) { return }
+    let n = s.n.to_f32()
+    let wide = if w0 > w1 { w0 } else { w1 }
+    let (lx, hx) = if x0 < x1 { (x0, x1) } else { (x1, x0) }
+    let (ly, hy) = if y0 < y1 { (y0, y1) } else { (y1, y0) }
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = dx * dx + dy * dy + 0.0000001
+    for py in (core.clampf(1.0 - hy - wide, 0.0, 0.999) * n).to_u64()..=(core.clampf(1.0 - ly + wide, 0.0, 0.999) * n).to_u64() {
+        for px in (core.clampf(lx - wide, 0.0, 0.999) * n).to_u64()..=(core.clampf(hx + wide, 0.0, 0.999) * n).to_u64() {
+            let x = (px.to_f32() + 0.5) / n
+            let y = 1.0 - (py.to_f32() + 0.5) / n
+            let t = core.clampf(((x - x0) * dx + (y - y0) * dy) / len, 0.0, 1.0)
+            let ox = x - x0 - dx * t
+            let oy = y - y0 - dy * t
+            let w = core.mix(w0, w1, t)
+            if ox * ox + oy * oy > w * w { continue }
+            s.dot(px, py, c, 0.88 + t * 0.2 - ox / (w + 0.0001) * 0.18, glow)
+        }
+    }
+}
+
+/// A rounded lump with a lit shoulder.
+fn Sketch.lump(mut s: Sketch, cx: f32, at: f32, rx: f32, ry: f32, c: u32, glow: u8) {
+    let cy = at - s.up
+    if cy - ry > 1.0 || cy + ry < 0.0 { return }
+    let n = s.n.to_f32()
+    for py in (core.clampf(1.0 - cy - ry, 0.0, 0.999) * n).to_u64()..=(core.clampf(1.0 - cy + ry, 0.0, 0.999) * n).to_u64() {
+        for px in (core.clampf(cx - rx, 0.0, 0.999) * n).to_u64()..=(core.clampf(cx + rx, 0.0, 0.999) * n).to_u64() {
+            let x = ((px.to_f32() + 0.5) / n - cx) / rx
+            let y = (1.0 - (py.to_f32() + 0.5) / n - cy) / ry
+            let d = x * x + y * y
+            if d > 1.0 { continue }
+            let shine = core.clampf(1.0 - ((x + 0.35) * (x + 0.35) + (y - 0.4) * (y - 0.4)) * 3.0, 0.0, 1.0)
+            s.dot(px, py, c, 0.72 + y * 0.18 + (1.0 - d) * 0.22 + shine * 0.35, glow)
+        }
+    }
+}
+
+/// A leaf: a lens from its foot to its tip, with a paler rib.
+fn Sketch.leaf(mut s: Sketch, x: f32, y: f32, tx: f32, ty: f32, w: f32, c: u32) {
+    let mx = (x + tx) * 0.5 + (ty - y) * 0.10
+    let my = (y + ty) * 0.5 + 0.03
+    s.line(x, y, mx, my, w * 0.25, w, c, 128)
+    s.line(mx, my, tx, ty, w, w * 0.12, c, 128)
+    s.line(x, y, mx, my, 0.007, 0.007, blend(c, 0xffffff, 0.35), 128)
+    s.line(mx, my, tx, ty, 0.007, 0.004, blend(c, 0xffffff, 0.35), 128)
+}
+
+/// The same dice for every stage, so a plant keeps its shape.
+fn roll(kind: u32, k: i32, j: i32) -> f32 { core.unit(core.hash3(kind * 977 + 5, k, j, 0)) }
+
+fn paint_farm(mut out: Vec<u8>, base_at: u64, n: u64, t: core.Tex) {
+    if t.form >= core.CROP_FORM { paint_crop(mut out, base_at, n, t); return }
+    if t.form >= 60 { paint_home(mut out, base_at, n, t); return }
+    let s = Sketch { px: Vec.zeroed_u8(n * n * 4), n }
+    let wild = t.form >= 48
+    let kind = if wild { t.form - 48 } else { (t.form - 16) / 4 }
+    let stage: u32 = if wild { 3 } else { (t.form - 16) % 4 }
+    let grown = [0.26f32, 0.52, 0.80, 1.0][stage.to_u64()] * (if wild { 0.86 } else { 1.0 })
+    let leaf = t.base
+    let stem = blend(leaf, 0x4a2a30, 0.35)
+    match kind {
+        // Leaning stalks strung with beads.
+        0 => {
+            for k in 0..(if wild { 4i32 } else { 7 }) {
+                let x = 0.10 + k.to_f32() * (if wild { 0.24 } else { 0.13 }) + roll(kind, k, 1) * 0.04
+                let h = (0.72 + roll(kind, k, 2) * 0.22) * grown
+                let lean = (roll(kind, k, 3) - 0.5) * 0.22 * grown
+                s.line(x, 0.0, x + lean * 0.4, h * 0.6, 0.016, 0.013, stem, 128)
+                s.line(x + lean * 0.4, h * 0.6, x + lean, h, 0.013, 0.010, leaf, 128)
+                if stage < 3 { s.leaf(x + lean * 0.3, h * 0.35, x + lean + (if k % 2 == 0 { 0.09 } else { -0.09 }) * grown, h * 0.75, 0.018, leaf) }
+                if stage >= 2 {
+                    let c = if stage == 3 { t.accent } else { blend(leaf, t.accent, 0.4) }
+                    let side: f32 = if lean < 0.0 { -1.0 } else { 1.0 }
+                    for b in 0..6i32 {
+                        let q = b.to_f32()
+                        // The head arches over under its own weight once it is ripe.
+                        let bx = x + lean + side * (if stage == 3 { q * 0.022 } else { q * 0.006 })
+                        let by = h - (if stage == 3 { 0.022 * q * q * 0.32 } else { q * 0.035 }) + (if stage == 3 { 0.03 } else { 0.0 })
+                        s.lump(bx, by, 0.026 - q * 0.0018, 0.030 - q * 0.002, c, if stage == 3 { 142 } else { 128 })
+                    }
+                }
+            }
+        }
+        // Broad leaves around a root that shoulders out of the ground.
+        1 => {
+            let big = 0.42 * grown
+            if stage >= 2 { let r: f32 = if stage == 3 { 0.19 } else { 0.12 }; s.lump(0.5, r * 0.45, r, r, t.accent, 128); s.line(0.5 - r * 0.7, r * 0.6, 0.5 + r * 0.7, r * 0.6, 0.008, 0.008, blend(t.accent, 0x401828, 0.5), 128) }
+            let foot: f32 = if stage == 3 { 0.24 } else if stage == 2 { 0.15 } else { 0.0 }
+            for k in 0..7i32 {
+                let a = (k.to_f32() - 3.0) * 0.36 + (roll(kind, k, 1) - 0.5) * 0.1
+                let r = big * (1.0 + roll(kind, k, 2) * 0.5)
+                s.leaf(0.5 + a * 0.06, foot, 0.5 + a.sin() * r * 1.0, foot + a.cos() * r * 1.35, 0.05 * grown + 0.012, blend(leaf, t.accent, 0.08 * (k % 3).to_f32()))
+            }
+        }
+        // A crooked shrub hung with embers.
+        2 => {
+            for k in 0..5i32 {
+                let side = (k.to_f32() - 2.0) * 0.5
+                let h = (0.60 + roll(kind, k, 2) * 0.28) * grown
+                let x = 0.5 + side * 0.07
+                let kx = x + side * 0.16 * grown
+                let ex = x + side * 0.40 * grown + (roll(kind, k, 1) - 0.5) * 0.06
+                s.line(x, 0.0, kx, h * 0.55, 0.022, 0.016, stem, 128)
+                s.line(kx, h * 0.55, ex, h, 0.016, 0.008, stem, 128)
+                s.leaf(kx, h * 0.55, kx + 0.10 * grown, h * 0.8, 0.028 * grown + 0.008, leaf)
+                s.leaf(ex, h, ex - 0.08 * grown, h + 0.07 * grown, 0.024 * grown + 0.008, leaf)
+                if stage >= 2 {
+                    let l: f32 = if stage == 3 { 0.13 } else { 0.07 }
+                    let c = if stage == 3 { t.accent } else { blend(leaf, t.accent, 0.45) }
+                    s.line(ex, h - 0.01, ex + 0.01, h - l, 0.030, 0.012, c, if stage == 3 { 215 } else { 128 })
+                    s.line(kx, h * 0.5, kx - 0.012, h * 0.5 - l * 0.9, 0.026, 0.010, c, if stage == 3 { 215 } else { 128 })
+                }
+            }
+        }
+        // Two pale vines twined into a ladder, with frosted pods.
+        3 => {
+            let h = 0.94 * grown
+            let steps: i32 = 14
+            for side in [1.0f32, -1.0] {
+                let ox: f32 = 0.5
+                for k in 0..steps {
+                    let a = k.to_f32() / steps.to_f32()
+                    let b = (k + 1).to_f32() / steps.to_f32()
+                    let x = 0.5 + side * (a * 8.0).sin() * 0.15
+                    ox = 0.5 + side * (b * 8.0).sin() * 0.15
+                    s.line(x, a * h, ox, b * h, 0.015, 0.014, if side > 0.0 { leaf } else { stem }, 128)
+                }
+            }
+            for k in 0..6i32 {
+                let a = (k.to_f32() + 0.7) / 6.4
+                let side: f32 = if k % 2 == 0 { 1.0 } else { -1.0 }
+                let x = 0.5 + side * 0.13
+                s.leaf(x, a * h, x + side * 0.24 * grown, a * h + 0.07, 0.036 * grown + 0.008, leaf)
+                if stage >= 2 { let l: f32 = if stage == 3 { 0.15 } else { 0.08 }; s.line(x + side * 0.08, a * h, x + side * 0.15, a * h - l, 0.022, 0.014, if stage == 3 { t.accent } else { blend(leaf, t.accent, 0.5) }, if stage == 3 { 150 } else { 128 }) }
+            }
+        }
+        // Jointed canes beaded with ichor.
+        4 => {
+            for k in 0..4i32 {
+                let x = 0.17 + k.to_f32() * 0.22 + (roll(kind, k, 1) - 0.5) * 0.05
+                let h = (0.82 + roll(kind, k, 2) * 0.16) * grown
+                let joints = 1 + (h * 6.0).to_i32()
+                for j in 0..joints {
+                    let a = j.to_f32() / joints.to_f32() * h
+                    let b = (j + 1).to_f32() / joints.to_f32() * h
+                    s.line(x, a, x, b - 0.012, 0.023, 0.020, if j % 2 == 0 { leaf } else { blend(leaf, 0xffffff, 0.14) }, 128)
+                    s.line(x - 0.024, b - 0.008, x + 0.024, b - 0.008, 0.008, 0.008, stem, 128)
+                    if stage == 3 && (j + k) % 2 == 0 { s.lump(x + 0.028, (a + b) * 0.5, 0.020, 0.028, t.accent, 200) }
+                }
+                let side: f32 = if k % 2 == 0 { 1.0 } else { -1.0 }
+                s.leaf(x, h * 0.98, x + side * 0.15 * grown, h * 0.80, 0.022, blend(leaf, 0x70a050, 0.5))
+                s.leaf(x, h * 0.70, x - side * 0.14 * grown, h * 0.62, 0.020, blend(leaf, 0x70a050, 0.5))
+            }
+        }
+        // Arching runners that hang small lanterns.
+        5 => {
+            for k in 0..3i32 {
+                let x0 = 0.12 + k.to_f32() * 0.16
+                let w = 0.42 * grown + 0.08
+                let h = (0.62 + k.to_f32() * 0.12) * grown
+                for j in 0..10i32 {
+                    let a = j.to_f32() / 10.0
+                    let b = (j + 1).to_f32() / 10.0
+                    s.line(x0 + w * a, h * (a * 2.4).sin(), x0 + w * b, h * (b * 2.4).sin(), 0.017, 0.015, stem, 128)
+                    if j % 3 == 1 { s.leaf(x0 + w * a, h * (a * 2.4).sin(), x0 + w * a - 0.05, h * (a * 2.4).sin() + 0.10 * grown + 0.02, 0.030 * grown + 0.008, leaf) }
+                    if stage >= 2 && (j == 4 || j == 8) {
+                        let y = h * (a * 2.4).sin()
+                        let r: f32 = if stage == 3 { 0.045 } else { 0.026 }
+                        s.line(x0 + w * a, y, x0 + w * a, y - r, 0.006, 0.006, stem, 128)
+                        s.lump(x0 + w * a, y - r * 2.0, r, r * 1.35, if stage == 3 { t.accent } else { blend(leaf, t.accent, 0.4) }, if stage == 3 { 245 } else { 128 })
+                    }
+                }
+            }
+        }
+        // A huddle of tall caps with lit gills.
+        6 => {
+            for k in 0..5i32 {
+                let x = [0.22f32, 0.76, 0.50, 0.36, 0.64][k.to_u64()]
+                let h = ([0.42f32, 0.52, 0.80, 0.24, 0.30][k.to_u64()]) * grown
+                let r = (0.09 + roll(kind, k, 1) * 0.05) * (0.35 + grown * 0.75) * (if k > 2 { 0.7 } else { 1.0 })
+                s.line(x, 0.0, x + (roll(kind, k, 2) - 0.5) * 0.04, h, r * 0.30, r * 0.22, leaf, 128)
+                if stage == 0 { s.lump(x, h, r * 0.55, r * 0.7, blend(leaf, t.accent, 0.5), 128); continue }
+                s.line(x - r * 0.8, h - 0.012, x + r * 0.8, h - 0.012, 0.012, 0.012, blend(t.accent, 0xffffff, 0.55), if stage == 3 { 200 } else { 140 })
+                s.lump(x, h + r * 0.34, r, r * 0.62, t.accent, 128)
+                if stage == 3 { for j in 0..3i32 { s.lump(x + (j.to_f32() - 1.0) * r * 0.5, h + r * (0.45 + roll(kind, k, j + 5) * 0.2), r * 0.10, r * 0.09, 0xf4e8ff, 170) } }
+            }
+        }
+        // Vines low on the ground around one great striped fruit.
+        _ => {
+            for k in 0..5i32 {
+                let side = (k.to_f32() - 2.0) * 0.5
+                let h = (0.20 + roll(kind, k, 2) * 0.22) * grown + 0.05
+                let ex = 0.5 + side * 0.42 * grown
+                s.line(0.5 + side * 0.05, 0.0, ex, h, 0.014, 0.010, stem, 128)
+                s.leaf(ex, h, ex + (roll(kind, k, 3) - 0.4) * 0.14, h + 0.15 * grown + 0.03, 0.055 * grown + 0.01, leaf)
+            }
+            if stage >= 1 {
+                let r = [0.0f32, 0.07, 0.17, 0.29][stage.to_u64()] * (if wild { 0.8 } else { 1.0 })
+                s.lump(0.5, r * 0.9, r, r * 0.95, if stage == 3 { t.accent } else { blend(leaf, t.accent, 0.35) }, 128)
+                if stage >= 2 { for k in -2..=2i32 { let q = k.to_f32() * 0.38; for j in 0..8i32 { let a = -0.9 + j.to_f32() * 0.225; let b = a + 0.225; s.line(0.5 + r * q * (1.0 - a * a).sqrt(), r * 0.9 + r * a * 0.9, 0.5 + r * q * core.clampf(1.0 - b * b, 0.0, 1.0).sqrt(), r * 0.9 + r * b * 0.9, 0.008, 0.008, blend(t.accent, 0xffd8b0, if stage == 3 { 0.65 } else { 0.3 }), 128) } } }
+                s.line(0.5, r * 1.8, 0.54, r * 1.8 + 0.06, 0.014, 0.010, stem, 128)
+            }
+        }
+    }
+    for i in 0..n * n * 4 { out[base_at + i] = s.px[i] }
+}

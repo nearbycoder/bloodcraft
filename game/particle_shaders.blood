@@ -1,0 +1,105 @@
+/// Shaders for particles. The vertex shader works out where each one is from its age alone; the
+/// fragment shader draws its picture from a formula, so there is no sprite sheet to load.
+namespace game
+
+/// Where a particle has got to. With drag k and a drift w (wind, and the speed at which falling
+/// stops gaining): p = start + w t + (v - w)(1 - e^-kt) / k.
+const MOTE_VS: str = """
+    layout(location=0) in vec4 a; layout(location=1) in vec4 b; layout(location=2) in vec4 c; layout(location=3) in vec4 w; layout(location=4) in uvec4 e;
+    uniform vec4 now; uniform vec4 cam_r; uniform vec4 cam_u;
+    uniform usampler2D book; out vec3 world; out vec2 q; out vec3 nn; out vec4 col; flat out uint kind; flat out uint tex; flat out vec4 more; out vec2 lit;
+    float h1(float x) { return fract(sin(x * 12.9898) * 43758.5453); }
+    vec3 turn(vec3 v, vec3 k, float g) { return v * cos(g) + cross(k, v) * sin(g) + k * dot(k, v) * (1.0 - cos(g)); }
+    void main() {
+        float t = now.x - a.w, life = b.w;
+        world = a.xyz; q = vec2(0.0); nn = vec3(0.0, 1.0, 0.0); col = vec4(0.0); kind = e.x >> 24; tex = e.y & 65535u; if (tex != 65535u) tex = texelFetch(book, ivec2(int(tex & 255u), int(tex >> 8)), 0).r & 65535u; more = vec4(0.0); lit = vec2(0.0);
+        if (t < 0.0 || t >= life) { gl_Position = vec4(2.0, 2.0, 2.0, 1.0); return; }
+        float f = t / life, seed = float(e.z & 65535u) / 65536.0; vec2 k2 = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1)) * 2.0 - 1.0;
+        vec3 p = a.xyz, v = b.xyz, x, y; float k = max(c.z, 0.02), rest = 0.0;
+        float size = c.x * mix(1.0, c.y, f) * 0.5;
+        bool line = kind == 8u || kind == 9u;
+        if (!line) {
+            float d = exp(-k * t); p += w.xyz * t + (b.xyz - w.xyz) * (1.0 - d) / k; v = w.xyz + (b.xyz - w.xyz) * d;
+            if (c.w > 0.0) { float s = seed * 40.0; vec3 o = vec3(sin(t * 1.7 + s) + sin(t * 0.9 + s * 3.0) * 0.7, sin(t * 1.3 + s * 2.0) * 0.5, cos(t * 1.5 + s * 1.7) + sin(t * 0.7 + s) * 0.7); p += o * c.w * min(t * 1.5, 1.0) * 0.6; v += o * c.w; }
+            if (p.y < w.w) { p.y = w.w; rest = 1.0; }
+        }
+        vec3 to = normalize(eye.xyz - p);
+        float fade = 1.0 - smoothstep(0.7, 1.0, f);
+        if (line) {
+            // From one end to the other, always facing the eye.
+            y = b.xyz - a.xyz; x = normalize(cross(y, eye.xyz - (a.xyz + y * 0.5))) * (kind == 9u ? length(y) * 0.16 : size); p = a.xyz + y * (k2.y * 0.5 + 0.5); y = vec3(0.0);
+            fade = kind == 9u ? (1.0 - f) * (0.55 + 0.45 * step(0.4, h1(floor(t * 22.0) + seed))) : 1.0 - f; more.y = length(b.xyz - a.xyz); to = normalize(eye.xyz - p);
+        } else if (kind == 7u) { x = vec3(size, 0.0, 0.0); y = vec3(0.0, 0.0, size); float g = 1.0 - pow(1.0 - f, 2.5); x *= g; y *= g; fade = 1.0 - f; p.y += 0.03; }
+        else if (kind == 1u || kind == 3u || kind == 12u) {
+            // Stretched along the way it flies.
+            float s = length(v); vec3 d = s > 0.05 && rest < 0.5 ? v / s : cam_u.xyz; x = normalize(cross(d, to)) * size; y = d * size * (1.0 + s * (kind == 3u ? 1.7 : kind == 12u ? 0.35 : 0.28));
+        } else if (kind == 2u || kind == 5u || kind == 6u) {
+            // Tumbling pieces that lie flat once they land.
+            float g = (rest > 0.5 ? 0.0 : t) * mix(2.0, 7.0, seed) * (kind == 2u ? 1.6 : 0.6) + seed * 31.0; vec3 ax = normalize(vec3(h1(seed * 9.0), h1(seed * 7.0 + 1.0), h1(seed * 5.0 + 2.0)) - 0.5);
+            if (rest > 0.5) { x = vec3(cos(seed * 50.0), 0.0, sin(seed * 50.0)); y = vec3(-x.z, 0.0, x.x); p.y += 0.012; } else { x = turn(vec3(1.0, 0.0, 0.0), ax, g); y = turn(vec3(0.0, 0.0, 1.0), ax, g); }
+            x *= size; y *= size * (kind == 2u ? mix(0.6, 1.0, h1(seed * 3.0)) : 1.0); nn = normalize(cross(y, x)); if (dot(nn, to) < 0.0) nn = -nn;
+        } else {
+            float g = kind == 11u || kind == 13u ? 0.0 : seed * 6.28 + t * (seed - 0.5) * 1.4; x = (cam_r.xyz * cos(g) + cam_u.xyz * sin(g)) * size; y = (cam_u.xyz * cos(g) - cam_r.xyz * sin(g)) * size;
+            if (kind == 13u) { y *= 1.7; p += cam_u.xyz * size * 0.5; }
+            if (kind == 11u) fade *= 0.35 + 0.65 * smoothstep(-0.2, 0.6, sin(t * mix(2.0, 5.0, seed) + seed * 40.0));
+            if (kind == 0u || kind == 10u) fade *= smoothstep(0.0, 0.12, f);
+        }
+        world = p + x * k2.x + y * k2.y; q = k2;
+        // Nothing should fill the screen because it drifted into your eye.
+        fade *= line || kind == 7u ? 1.0 : smoothstep(size * 0.8 + 0.12, size * 3.0 + 0.45, length(eye.xyz - p));
+        col = vec4(vec3(float((e.x >> 16) & 255u), float((e.x >> 8) & 255u), float(e.x & 255u)) / 255.0, fade); col.rgb *= col.rgb;
+        lit = vec2(float((e.y >> 16) & 15u), float((e.y >> 20) & 15u)) / 15.0; more.x = float(e.y >> 24) / 255.0; more.z = seed; more.w = t;
+        vec3 at = world - eye.xyz;
+    #ifdef HAS_SHAPE
+        at += shape(world) - world;
+    #endif
+        gl_Position = cam * vec4(at, 1.0);
+    }
+    """
+
+const MOTE_FS: str = """
+    in vec3 world; in vec2 q; in vec3 nn; in vec4 col; flat in uint kind; flat in uint tex; flat in vec4 more; in vec2 lit; out vec4 o; uniform sampler2DArray atlas;
+    float r2(vec2 p) { return fract(sin(dot(p, vec2(12.9898, 78.233))) * 43758.5453); }
+    float puff(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(r2(i), r2(i + vec2(1, 0)), f.x), mix(r2(i + vec2(0, 1)), r2(i + vec2(1, 1)), f.x), f.y); }
+    // The crooked line of a bolt: how far it strays at a height, always home at both ends.
+    float stray(float y, float s) { float n = (puff(vec2(y * 7.0, s)) - 0.5) * 0.75 + (puff(vec2(y * 19.0, s + 4.0)) - 0.5) * 0.36 + (puff(vec2(y * 53.0, s + 9.0)) - 0.5) * 0.14; return n * smoothstep(0.0, 0.10, y); }
+    void main() {
+        float r = dot(q, q), a = 0.0, glow = more.x, s = more.z; vec3 c = col.rgb; vec3 n = nn;
+        if (col.a <= 0.003) discard;
+        if (kind == 0u) a = exp(-r * 3.2) * (1.0 - smoothstep(0.7, 1.0, r));
+        else if (kind == 1u) { float k = max(1.0 - r, 0.0); a = k * k * (0.6 + 0.4 * smoothstep(-1.0, 1.0, q.y)); c = mix(c, vec3(1.0, 0.95, 0.8), k * k * k * 0.6 * glow); }
+        else if (kind == 2u) {
+            // A real scrap of the block: a small square of its texture, its corners knocked off.
+            vec2 cut = abs(q); if (cut.x + cut.y > 1.25 + 0.5 * fract(s * 7.0)) discard; a = 1.0;
+            if (tex != 65535u) { vec4 t = texture(atlas, vec3(fract(vec2(fract(s * 91.0), fract(s * 57.0)) * 0.8 + (q * 0.5 + 0.5) * 0.18), float(tex))); if (t.a < 0.3) t = textureLod(atlas, vec3(0.5, 0.5, float(tex)), 5.0); c = t.rgb; glow = max(glow * 0.4, clamp((t.a - 0.52) * 2.1, 0.0, 1.0)); }
+        }
+        else if (kind == 3u) a = (1.0 - q.x * q.x) * (1.0 - smoothstep(0.2, 1.0, abs(q.y))) * 0.42;
+        else if (kind == 4u) { float g = atan(q.y, q.x), k = sqrt(r); a = (1.0 - smoothstep(0.25, 0.95, k * (1.15 - 0.30 * cos(g * 6.0)))) * 0.92; }
+        else if (kind == 5u) { vec2 p = vec2(q.x, q.y + 0.1); float k = length(vec2(p.x * 1.35 / (0.75 + 0.35 * p.y), p.y)), notch = abs(q.x) * 1.8 + (0.86 - q.y); if (k > 0.92 || notch < 0.12) discard; a = 1.0; c *= 0.78 + 0.35 * (q.y * 0.5 + 0.5) - 0.18 * exp(-q.x * q.x * 60.0); }
+        else if (kind == 6u) { float wide = (1.0 - q.y * q.y) * (0.62 - 0.16 * q.y); if (abs(q.x) > wide) discard; a = 1.0; c *= 0.82 + 0.3 * abs(q.x) - 0.3 * exp(-q.x * q.x * 180.0) - 0.12 * smoothstep(0.3, 0.0, abs(fract(q.y * 3.0 + abs(q.x) * 2.0) - 0.5)); }
+        else if (kind == 7u) { float k = sqrt(r); a = smoothstep(0.62, 0.92, k) * (1.0 - smoothstep(0.92, 1.0, k)); a = a * a * 0.9 + smoothstep(0.05, 0.0, abs(k - 0.93)) * 0.5; }
+        else if (kind == 8u) { float k = exp(-q.x * q.x * 5.0), run = 0.75 + 0.25 * sin(q.y * more.y * 3.0 - more.w * 30.0); a = k * run; c = mix(c, vec3(1.0), exp(-q.x * q.x * 60.0) * 0.8); }
+        else if (kind == 9u) {
+            float y = q.y * 0.5 + 0.5, s1 = s * 97.0, d = abs(q.x - stray(y, s1)), k = exp(-d * more.y * 0.9) * 0.16 + smoothstep(0.012, 0.002, d) * 1.6;
+            for (int i = 0; i < 4; i++) { float at = 0.18 + 0.19 * float(i) + 0.1 * r2(vec2(s1, float(i))), len = 0.10 + 0.12 * r2(vec2(float(i), s1)), u = (at - y) / len; if (u > 0.0 && u < 1.0) { float g = stray(at, s1) + (r2(vec2(float(i) + 3.0, s1)) - 0.5) * 1.3 * u + stray(y * 1.7, s1 + float(i) + 20.0) * u * 0.5; k += smoothstep(0.008 * (1.0 - u) + 0.002, 0.0, abs(q.x - g)) * (1.0 - u) * 0.8; } }
+            a = min(k, 1.0); c = mix(c, vec3(1.0), smoothstep(0.012, 0.0, d)) * (1.0 + k * 1.5);
+        }
+        else if (kind == 10u) { float d = puff(q * 1.9 + s * 40.0) * 0.6 + puff(q * 4.3 + s * 17.0 + more.w * 0.3) * 0.4; a = smoothstep(1.0, 0.1, sqrt(r)) * smoothstep(0.22, 0.75, d + (1.0 - r) * 0.35) * 0.55; c *= 0.75 + 0.5 * d; n = normalize(vec3(q.x, 0.6 + q.y, 0.4)); }
+        else if (kind == 11u) { vec2 p = abs(q); a = exp(-r * 9.0) + 0.5 * (exp(-p.x * 16.0) * (1.0 - p.y) + exp(-p.y * 16.0) * (1.0 - p.x)) * (1.0 - smoothstep(0.3, 1.0, r)); a = min(a, 1.0); c = mix(c, vec3(1.0), exp(-r * 40.0) * 0.8); }
+        else if (kind == 12u) a = max(1.0 - r, 0.0) * 0.6;
+        else { vec2 p = vec2(q.x + (puff(vec2(q.y * 2.0 - more.w * 3.0, s * 30.0)) - 0.5) * 0.7 * (q.y * 0.5 + 0.5), q.y); float wide = 0.62 * (1.0 - smoothstep(-0.6, 1.0, p.y)) * smoothstep(-1.0, -0.55, p.y); a = 1.0 - smoothstep(wide * 0.3, wide + 0.02, abs(p.x)); c = mix(c, vec3(1.0, 0.92, 0.7), a * a * (0.5 - q.y * 0.5) * 0.8); }
+        a *= col.a; if (a < 0.004) discard;
+        bool solid = kind == 2u || kind == 5u || kind == 6u;
+    #ifdef HAS_PAINT
+        if (solid) c = paint(c, n, world, q * 0.5 + 0.5);
+    #endif
+        vec3 body = vec3(0.0); if (glow < 0.99) { if (!solid) n = normalize(n * 0.6 + sun.xyz * 0.7 + vec3(0.0, 0.3, 0.0)); body = c * light(n, lit, 1.0, vec4(world, 1.0)) * (kind == 5u || kind == 6u ? 1.25 : kind == 4u ? 1.9 : 1.0); }
+        vec3 h = mix(body, c * 2.4, glow);
+    #ifdef HAS_LIGHT
+        if (solid) h = shade(h, c, n, world);
+    #endif
+        h = haze(h, world);
+        // What glows adds its light; what does not covers what is behind it.
+        o = vec4(h * a, a * (1.0 - glow * 0.85));
+    }
+    """

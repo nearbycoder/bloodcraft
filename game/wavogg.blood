@@ -1,0 +1,87 @@
+/// `--ogg IN.ogg --wav OUT.wav`: decodes a recording to a file, to compare with other decoders and to time it.
+namespace game
+
+pub fn unpack_ogg(path: str, wav: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let b: Vec<u8> = (try std.sys.Fs.read(path)).ok() ?? []
+    let v = core.Ogg.new()
+    let out: Vec<f32> = []
+    let t0 = std.perf.now_ns()
+    v.feed(b)
+    v.done()
+    while v.step(mut out) is .Sound {}
+    let ms = (std.perf.now_ns() - t0).to_f32() / 1000000.0
+    if v.fault.len() > 0 { std.sys.Stdio.eprintln("$path: ${v.fault}") }
+    let secs = if v.rate > 0 { v.made.to_f32() / v.rate.to_f32() } else { 0.0 }
+    std.sys.Stdio.eprintln("${v.rate} Hz, ${v.channels} channels, ${snd_milli(secs)} s in ${snd_milli(ms)} ms")
+    if wav.len() > 0 && v.channels > 0 { let two: Vec<f32> = []; let t = Resample {}; t.pour(out, v.channels, v.rate, mut two); if !put_wav(wav, two) { return 1 } }
+    if v.fault.len() > 0 { 1 } else { 0 }
+}
+
+/// `--play heard:day:40,danger:15,day:60` writes what a player would hear as one moment follows another, with the
+/// recordings that are here and the silences cut short. Files are read as in the game, only without waiting for a thread.
+fn hear_moments(g: core.Game, wav: str, list: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let s = Sound.new()
+    s.load_recordings(".")
+    s.set_music(FROM_RECORDED, 4)
+    s.rng = core.Rng { s: g.w.seed }
+    s.m.levels = MixLevels { all: 1.0, effects: 1.0, music: 1.0, ambience: 1.0 }
+    let open: Vec<Spool> = []
+    let was = ""
+    let most: u64 = 0
+    let paid: u64 = 0
+    let times: u64 = 0
+    let read: u64 = 0
+    for part in list.split(",") {
+        let p = part.split(":")
+        let m: Option<u8> = .None
+        for i in 0..MUSIC_NAMES.len() { if MUSIC_NAMES[i] == p[0] { m = .Some(i.to_u8()) } }
+        let .Some(want) = m else { std.sys.Stdio.eprintln("bloodcraft: ${p[0]} is not one of ${std.text.join([n.clone() for n in MUSIC_NAMES], " ")}"); return 1 }
+        let secs = core.clampf((if p.len() > 1 { std.num.parse_f64(p[1]) ?? 30.0 } else { 30.0 }).to_f32(), 1.0, 900.0)
+        s.e.hunter = 10.0
+        for _i in 0..(secs * SND_RATE / 512.0).to_u64() {
+            // `held` is what the frame itself pays for recordings; the rest is the reader's, on a thread of its own.
+            let t0 = std.perf.now_ns()
+            let asks = s.reel_orders(g)
+            let held = std.perf.now_ns() - t0
+            for o in asks {
+                if reel_work(o.clone(), mut open) is .Some(x) {
+                    if x.ns > read { read = x.ns }
+                    let t1 = std.perf.now_ns()
+                    s.receive(move x)
+                    held += std.perf.now_ns() - t1
+                }
+            }
+            if held > most { most = held }
+            if asks.len() > 0 { paid += held; times += 1 }
+            s.conduct(g, want, 512)
+            s.m.render_some(1000000)
+            s.m.pull(s.e.ear, 512, mut s.out)
+            let now = s.now_playing()
+            if now != was { std.sys.Stdio.eprintln("${snd_milli(s.out.len().to_f32() / 88200.0)} s, ${p[0]}: ${if now.len() > 0 { now.clone() } else { "silence" }}"); was = now }
+        }
+    }
+    std.sys.Stdio.eprintln("recordings took ${snd_milli(paid.to_f32() / 1000000.0 / (times + 1).to_f32())} ms of a frame with a delivery, ${snd_milli(most.to_f32() / 1000000.0)} ms at most, and ${snd_milli(read.to_f32() / 1000000.0)} ms at a time on the reader's thread")
+    if put_wav(wav, s.out) { 0 } else { std.sys.Stdio.eprintln("bloodcraft: could not write $wav"); 1 }
+}
+
+/// `--play recorded:NAME` writes the recorded takes of a sound just as `--play NAME` writes the synthesized ones, and
+/// says how loud each is next to what the bank asks for.
+fn hear_recorded(g: core.Game, wav: str, name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(id) = g.sounds.find(name) else { std.sys.Stdio.eprintln("bloodcraft: no sound named $name"); return 1 }
+    let q = g.sounds.list[id.to_u64()].clone()
+    let loops = q.cycle > 0.0
+    let out: Vec<f32> = []
+    for k in 1..17u32 {
+        let fault = ""
+        let x = decode_clip(reel_file("audio/effects/$name-$k.ogg", core.ASSET_MOST), mut fault)
+        if x.len() < 8 || fault.len() > 0 { break }
+        let y = fit_recording(move x, loops)
+        for i in 0..y.len() { y[i] = y[i] * q.vol }
+        let f = clip_measure(y, loops)
+        std.sys.Stdio.eprintln("$name-$k secs=${snd_milli(f.secs)} peak=${snd_milli(f.peak)} loud=${snd_milli(f.loud)} want=${snd_milli(SND_REFERENCE * q.vol)} jump=${snd_milli(f.jump)}")
+        for _t in 0..(if loops { 3u32 } else { 1 }) { for v in y { out.push(v); out.push(v) } }
+        if !loops { for _i in 0..30000u32 { out.push(0.0) } }
+    }
+    if out.len() == 0 { std.sys.Stdio.eprintln("bloodcraft: no recording of $name in audio/effects"); return 1 }
+    if put_wav(wav, out) { 0 } else { std.sys.Stdio.eprintln("bloodcraft: could not write $wav"); 1 }
+}

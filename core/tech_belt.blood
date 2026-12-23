@@ -1,0 +1,280 @@
+/// Belts, the arms beside them, and borers. A belt cell carries up to four items in the open, and
+/// passes them to whatever it runs into: another belt, or a machine that wants them. A belt that
+/// leads away from a machine takes what it makes.
+namespace core
+
+pub const BELT: u8 = 0
+pub const SPLITTER: u8 = 1
+pub const SORTER: u8 = 2
+
+/// An item on a belt. `p` runs from 0 where it came on to 1000 where it leaves; `from` is the side it
+/// came in by.
+@derive(Copy) pub struct Rider { pub s: Stack = Stack {}, pub id: u32 = 0, pub p: i32 = 0, pub from: u8 = 0 }
+
+pub struct Belt {
+    pub k: u64
+    pub dir: u8 = 0
+    pub form: u8 = BELT
+    /// Cells per second.
+    pub speed: f32 = 2.0
+    pub n: u64 = 0
+    pub on: [Rider; 4] = [Rider {}; 4]
+    /// What a sorter lets straight on.
+    pub want: u32 = 0
+    turn: u8 = 0
+}
+
+const GAP: i32 = 250
+
+fn Game.scrap_belt(mut g: Game, i: u64) {
+    let b = g.f.belts.swap_remove(i) ?? Belt { k: 0 }
+    for r in 0..b.n { g.spill(middle(b.k), b.on[r].s) }
+    if i >= g.f.belts.len() { return }
+    let k = g.f.belts[i].k
+    if g.f.cells.lookup(k) is .Some(c) { c.slot = i.to_u32(); g.f.cells.insert(k, c) }
+}
+
+fn Game.move_belts(mut g: Game, h: f32, beat: u32) {
+    for i in 0..g.f.belts.len() {
+        let (x, _y, z) = unspot(g.f.belts[i].k)
+        if !g.w.has(x >> 4, z >> 4) { continue }
+        let step = (g.f.belts[i].speed * h * 1000.0).to_i32()
+        let n = g.f.belts[i].n
+        for r in 0..n {
+            let limit = if r == 0 { 1000 } else { g.f.belts[i].on[r - 1].p - GAP }
+            let p = g.f.belts[i].on[r].p + step
+            if p > limit { p = limit }
+            if p > g.f.belts[i].on[r].p { g.f.belts[i].on[r].p = p }
+        }
+        if n > 0 && g.f.belts[i].on[0].p >= 1000 && ((beat >> 1) + i.to_u32()) % 2 == 0 && g.pass_on(i) {
+            for r in 1..n { g.f.belts[i].on[r - 1] = g.f.belts[i].on[r] }
+            g.f.belts[i].n = n - 1
+        }
+        if ((beat >> 1) + i.to_u32()) % 4 == 0 && g.f.belts[i].form == BELT { g.draw_from_behind(i) }
+    }
+    if beat % 16 == 1 && g.f.belts.len() > 0 { g.gather_drops() }
+}
+
+/// Hands the first item on to where it is going. False when nobody will have it yet.
+fn Game.pass_on(mut g: Game, i: u64) -> bool {
+    let b = g.f.belts[i].on[0]
+    let ahead = g.f.belts[i].dir
+    let k = g.f.belts[i].k
+    if g.f.belts[i].form == BELT { return g.hand_over(k, ahead, b) }
+    let turn = g.f.belts[i].turn
+    let want = g.f.belts[i].want
+    if g.f.belts[i].form == SORTER && want == b.s.item { return g.hand_over(k, ahead, b) }
+    // A sorter turns everything else aside; a splitter deals to each way in turn.
+    let sorting = g.f.belts[i].form == SORTER
+    let ways: [u8; 3] = [left_of(ahead), left_of(ahead) ^ 1, ahead]
+    for q in 0..3u8 {
+        let w = (turn + q) % 3
+        if sorting && w == 2 { continue }
+        let d = ways[w.to_u64()]
+        if d == b.from { continue }
+        if g.hand_over(k, d, b) { g.f.belts[i].turn = (w + 1) % 3; return true }
+    }
+    false
+}
+
+/// The side to the left of someone facing side `d`; its opposite is the right.
+pub fn left_of(d: u8) -> u8 { if d == 0 { 5 } else if d == 1 { 4 } else if d == 4 { 0 } else if d == 5 { 1 } else { 0 } }
+
+/// Offers an item to whatever lies on side `d` of `k`.
+fn Game.hand_over(mut g: Game, k: u64, d: u8, r: Rider) -> bool {
+    let q = beside(k, d.to_u64())
+    if g.f.cells.lookup(q) is .Some(c) { return c.role is .Belt && g.board(c.slot.to_u64(), r, d ^ 1) }
+    let .Some(ui) = g.f.at.lookup(q) else {
+        let .Some(i) = g.cart_at(q, true) else { return false }
+        let s = r.s
+        g.into_cart(i, mut s)
+        return s.n == 0
+    }
+    let u = ui.to_u64()
+    let way = g.f.units[u].side((d ^ 1).to_u64())
+    if way > 1 || !g.accepts(u, r.s.item) || g.f.machines[g.f.units[u].m.to_u64()].arm > 0.0 || g.room_for(u, r.s.item) <= g.due_at(u, r.s.item) { return false }
+    let s = r.s
+    g.unit_stash(u, mut s, if g.f.machines[g.f.units[u].m.to_u64()].box { 99 } else { 16 })
+    s.n == 0
+}
+
+/// Puts an item on a belt from side `from`. False when it is full there or runs the other way.
+fn Game.board(mut g: Game, i: u64, r: Rider, from: u8) -> bool {
+    let n = g.f.belts[i].n
+    if n >= 4 || g.f.belts[i].dir == from { return false }
+    // From behind it starts at the edge; from the side or above it joins in the middle.
+    let p = if from == g.f.belts[i].dir ^ 1 || g.f.belts[i].form != BELT { 0 } else { 500 }
+    let at: u64 = 0
+    while at < n && g.f.belts[i].on[at].p > p { at += 1 }
+    if at > 0 && g.f.belts[i].on[at - 1].p - p < GAP { return false }
+    if at < n && p - g.f.belts[i].on[at].p < GAP { return false }
+    let j = n
+    while j > at { g.f.belts[i].on[j] = g.f.belts[i].on[j - 1]; j -= 1 }
+    g.f.belts[i].on[at] = Rider { s: r.s, id: if r.id == 0 { g.parcel_id() } else { r.id }, p, from }
+    g.f.belts[i].n = n + 1
+    true
+}
+
+fn Game.parcel_id(mut g: Game) -> u32 { let id = g.f.next_parcel; g.f.next_parcel = if id >= 0x7fffffff { 1 } else { id + 1 }; id }
+
+/// A belt that starts at a machine or box takes what it has to give.
+fn Game.draw_from_behind(mut g: Game, i: u64) {
+    let n = g.f.belts[i].n
+    if n >= 4 || (n > 0 && g.f.belts[i].on[n - 1].p < GAP) { return }
+    let dir = g.f.belts[i].dir
+    let from = beside(g.f.belts[i].k, (dir ^ 1).to_u64())
+    let .Some(ui) = g.f.at.lookup(from) else {
+        let .Some(c) = g.cart_at(from, false) else { return }
+        let all: Vec<u32> = []
+        let here = g.f.belts[i].k
+        if g.from_cart(c, all, 1, here, dir ^ 1) is .Some(s) { if !g.board(i, Rider { s }, dir ^ 1) { g.spill(middle(here), s) } }
+        return
+    }
+    let u = ui.to_u64()
+    let way = g.f.units[u].side(dir.to_u64())
+    if way == 1 || way == 3 || g.f.machines[g.f.units[u].m.to_u64()].arm > 0.0 { return }
+    let none: Vec<u32> = []
+    if g.lift_from(u, none, 1) is .Some(s) { if !g.board(i, Rider { s }, dir ^ 1) { g.spill(middle(g.f.belts[i].k), s) } }
+}
+
+/// Takes up to `n` of something out of a machine's products, or anything out of a box.
+fn Game.lift_from(mut g: Game, u: u64, only: Vec<u32>, n: u32) -> Option<Stack> {
+    let m = g.f.units[u].m.to_u64()
+    let first = if g.f.machines[m].box { 0 } else { g.f.machines[m].ins.to_u64() }
+    for s in first..g.f.units[u].slots.len() {
+        let st = g.f.units[u].slots[s]
+        if st.n == 0 || (only.len() > 0 && !only.contains(st.item)) { continue }
+        let out = split(mut st, n)
+        g.f.units[u].slots[s] = st
+        g.rouse(u)
+        return .Some(out)
+    }
+    .None
+}
+
+/// Things dropped on a belt ride it.
+fn Game.gather_drops(mut g: Game) {
+    let i: u64 = 0
+    while i < g.drops.len() {
+        let d = g.drops[i]
+        let k = spot(d.body.p.x.floor().to_i32(), (d.body.p.y + 0.05).floor().to_i32(), d.body.p.z.floor().to_i32())
+        if d.age > 0.4 && g.f.cells.lookup(k) is .Some(c) {
+            if c.role is .Belt {
+                let one = split(mut d.s, 1)
+                if g.board(c.slot.to_u64(), Rider { s: one }, 2) { if d.s.n == 0 { let _ = g.drops.swap_remove(i) ?? d; continue }; g.drops[i] = d }
+            }
+        }
+        i += 1
+    }
+}
+
+// ---- arms ----
+
+/// An arm takes from behind and puts in front, one load at a time. Stage 0 waits to take, 1 swings
+/// over, 2 waits to put, 3 swings back.
+fn Game.run_arm(mut g: Game, i: u64, m: u64, h: f32) -> bool {
+    if g.f.units[i].slots.len() == 0 { return false }
+    let k = spot(g.f.units[i].x, g.f.units[i].y, g.f.units[i].z)
+    let d = g.f.units[i].dir
+    let stage = g.f.units[i].stage
+    if stage == 0 {
+        if g.f.units[i].slots[0].n > 0 { g.f.units[i].stage = 1; return true }
+        let .Some(s) = g.grab(i, m, beside(k, (d ^ 1).to_u64()), d, beside(k, d.to_u64())) else { return false }
+        g.f.units[i].slots[0] = s
+        g.f.units[i].stage = 1
+        return true
+    }
+    if stage == 2 {
+        let s = g.f.units[i].slots[0]
+        while s.n > 0 {
+            let one = split(mut s, 1)
+            if !g.hand_over(k, d, Rider { s: one }) { one.n = s.n + 1; s = one; break }
+            g.f.units[i].tally += 1.0
+        }
+        g.f.units[i].slots[0] = s
+        if s.n == 0 { g.f.units[i].stage = 3 }
+        return s.n == 0
+    }
+    if !g.use_power(i, m, h) { return false }
+    g.f.units[i].done += h * 2.0 * g.pace_of(i, m) / g.f.machines[m].arm
+    if g.f.units[i].done >= 1.0 { g.f.units[i].done = 0.0; g.f.units[i].stage = (stage + 1) % 4 }
+    true
+}
+
+/// What an arm can lift from `from` that whatever stands at `to` would take.
+fn Game.grab(mut g: Game, i: u64, m: u64, from: u64, d: u8, to: u64) -> Option<Stack> {
+    let sieve = g.f.units[i].sieve.clone()
+    let grip = g.f.machines[m].grip
+    if g.f.cells.lookup(from) is .Some(c) {
+        if !(c.role is .Belt) { return .None }
+        let b = c.slot.to_u64()
+        for r in 0..g.f.belts[b].n {
+            let s = g.f.belts[b].on[r].s
+            if (sieve.len() > 0 && !sieve.contains(s.item)) || !g.welcome(to, d ^ 1, s.item) { continue }
+            for q in (r + 1)..g.f.belts[b].n { g.f.belts[b].on[q - 1] = g.f.belts[b].on[q] }
+            g.f.belts[b].n -= 1
+            return .Some(s)
+        }
+        return .None
+    }
+    let .Some(ui) = g.f.at.lookup(from) else {
+        let .Some(i) = g.cart_at(from, false) else { return .None }
+        return g.from_cart(i, sieve, grip, to, d ^ 1)
+    }
+    let u = ui.to_u64()
+    let way = g.f.units[u].side(d.to_u64())
+    if way == 1 || way == 3 { return .None }
+    let um = g.f.units[u].m.to_u64()
+    let first = if g.f.machines[um].box { 0 } else { g.f.machines[um].ins.to_u64() }
+    for s in first..g.f.units[u].slots.len() {
+        let st = g.f.units[u].slots[s]
+        if st.n == 0 || (sieve.len() > 0 && !sieve.contains(st.item)) || !g.welcome(to, d ^ 1, st.item) { continue }
+        let only: Vec<u32> = [st.item]
+        return g.lift_from(u, only, grip)
+    }
+    .None
+}
+
+/// Whether whatever stands at `k` would take an item from its side `side` just now.
+fn Game.welcome(g: Game, k: u64, side: u8, item: u32) -> bool {
+    if g.f.cells.lookup(k) is .Some(c) { return c.role is .Belt && g.f.belts[c.slot.to_u64()].dir != side }
+    let .Some(ui) = g.f.at.lookup(k) else { return if g.cart_at(k, true) is .Some(i) { g.cart_room(i, item) > 0 } else { false } }
+    let u = ui.to_u64()
+    g.f.units[u].side(side.to_u64()) < 2 && g.accepts(u, item) && g.room_for(u, item) > g.due_at(u, item)
+}
+
+// ---- borers ----
+
+/// Digs a square shaft downward, block by block, keeping what it finds. `stage` counts cells.
+fn Game.run_borer(mut g: Game, i: u64, m: u64, h: f32) -> bool {
+    let pace = g.pace_of(i, m)
+    if pace <= 0.0 { return false }
+    let r = g.f.machines[m].bore
+    let wide = r * 2 + 1
+    let ins = g.f.machines[m].ins.to_u64()
+    // Skip air quickly, but not so far that one deep shaft holds up everyone else.
+    for _k in 0..60u32 {
+        let n = g.f.units[i].stage.to_i32()
+        let y = g.f.units[i].y - 1 - n / (wide * wide)
+        if y < 1 { return false }
+        let x = g.f.units[i].x + n % wide - r
+        let z = g.f.units[i].z + n / wide % wide - r
+        if !g.w.has(x >> 4, z >> 4) { return false }
+        let b = g.w.get(x, y, z).to_u64()
+        let hard = g.r.blocks[b].hard
+        // Leaves machines, bedrock and liquid be.
+        if g.r.blocks[b].shape is .Air | .Liquid || hard > 500.0 || !(g.r.blocks[b].role is .Plain) || !g.ward_lets(g.f.units[i].x, g.f.units[i].z, x, z) { g.f.units[i].stage += 1; g.f.units[i].done = 0.0; continue }
+        let item = if g.r.blocks[b].drop != 0 { g.r.blocks[b].drop } else { b.to_u32() }
+        if g.landing(i, Part { item, n: 1 }, ins).is_none() || !g.use_power(i, m, h) { return false }
+        g.f.units[i].done += h * pace / (g.f.machines[m].bite * (0.5 + hard * 0.3))
+        if g.f.units[i].done < 1.0 { return true }
+        g.f.units[i].done = 0.0
+        g.f.units[i].stage += 1
+        let _ = g.w.set(x, y, z, AIR)
+        g.leave(i, ins, Part { item, n: if g.rng.f() < g.f.units[i].luck { 2 } else { 1 } })
+        g.f.units[i].tally += 1.0
+        g.burst(v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5), g.r.texs[g.r.blocks[b].side.to_u64()].base, 6, 1.5, 0.0)
+        return true
+    }
+    false
+}

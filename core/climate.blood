@@ -1,0 +1,145 @@
+/// Where biomes lie. The land is cut into jittered cells about 220 blocks wide. Each cell takes the biome
+/// whose place in the climate is nearest to the noise at its centre, so neighbours suit each other and
+/// every biome is a proper stretch of country. Near a border the biomes on both sides are mixed by
+/// weight, and so are their heights, which is why the land runs smoothly from one into the next.
+namespace core
+
+pub const CELL: f32 = 224.0
+/// Biomes mix wherever the next one's heart is less than this much further off than the nearest.
+const BLEND: f32 = 60.0
+/// How far noise bends the borders.
+const WARP: f32 = 34.0
+
+/// Spreads noise that bunches around zero evenly over 0 to 1.
+@inline priv fn even(n: f32) -> f32 {
+    let x = n * 3.9
+    0.5 + 0.5 * x / (1.0 + x * x).sqrt()
+}
+
+/// The jittered centre of a cell, before borders are bent.
+priv fn heart(seed: u32, gx: i32, gz: i32) -> (f32, f32) {
+    let h = hash3(seed ^ 0xb10, gx, 3, gz)
+    ((gx.to_f32() + 0.25 + (h & 1023).to_f32() / 2046.0) * CELL, (gz.to_f32() + 0.25 + ((h >> 10) & 1023).to_f32() / 2046.0) * CELL)
+}
+
+/// Heat, wetness, strangeness and height at a point.
+pub fn climate(seed: u32, x: f32, z: f32) -> [f32; 4] {
+    [even(swell2(seed ^ 0x51, x / 610.0, z / 610.0)), even(swell2(seed ^ 0x93, x / 540.0, z / 540.0)), even(swell2(seed ^ 0xd7, x / 420.0, z / 420.0)), even(swell2(seed ^ 0x2b9, x / 480.0, z / 480.0))]
+}
+
+/// The biome of a cell. The cell at the origin is always moor: worlds begin at home.
+pub fn cell_biome(seed: u32, gx: i32, gz: i32) -> u64 {
+    if gx == 0 && gz == 0 { return MOOR }
+    let (x, z) = heart(seed, gx, gz)
+    let c = climate(seed, x, z)
+    let best: u64 = 0
+    let far: f32 = 1000.0
+    for i in 0..BIOME_COUNT {
+        let d = -BIOMES[i].pull
+        for k in 0..4u64 { let q = c[k] - BIOMES[i].at[k]; d += q * q }
+        if d < far { far = d; best = i }
+    }
+    best
+}
+
+@inline pub fn cell_of(x: f32) -> i32 { (x / CELL).floor().to_i32() }
+
+/// How much each biome counts at one column. Weights add up to 1, and the first is the largest.
+@derive(Copy) pub struct Blend { pub n: u64 = 0, pub b: [u64; 9], pub w: [f32; 9] }
+
+/// The cells around an area, worked out once so that asking about many columns is cheap.
+pub struct Chart { seed: u32, gx: i32, gz: i32, wide: i32, x: Vec<f32>, z: Vec<f32>, b: Vec<u64> }
+
+/// Covers every column from (x0, z0) to (x1, z1).
+pub fn Chart.new(seed: u32, x0: i32, z0: i32, x1: i32, z1: i32) -> Chart {
+    let gx = cell_of(x0.to_f32() - WARP) - 1
+    let gz = cell_of(z0.to_f32() - WARP) - 1
+    let wide = cell_of(x1.to_f32() + WARP) + 2 - gx
+    let deep = cell_of(z1.to_f32() + WARP) + 2 - gz
+    let c = Chart { seed, gx, gz, wide, x: Vec.with_capacity<f32>(16), z: Vec.with_capacity<f32>(16), b: Vec.with_capacity<u64>(16) }
+    for j in 0..deep { for i in 0..wide {
+        let (x, z) = heart(seed, gx + i, gz + j)
+        c.x.push(x)
+        c.z.push(z)
+        c.b.push(cell_biome(seed, gx + i, gz + j))
+    } }
+    c
+}
+
+/// The most trees any biome on the chart starts in a chunk, and the furthest any of them spreads.
+pub fn Chart.trees(c: Chart) -> (i32, i32) {
+    let n: i32 = 0
+    let wide: i32 = 0
+    for b in c.b {
+        if BIOMES[b].trees == 0 { continue }
+        if BIOMES[b].trees > n { n = BIOMES[b].trees }
+        for s in BIOMES[b].woods { if s.reach() > wide { wide = s.reach() } }
+    }
+    (n, wide)
+}
+
+pub fn Chart.blend(c: Chart, x: i32, z: i32) -> Blend {
+    let fx = x.to_f32()
+    let fz = z.to_f32()
+    let px = fx + noise2(c.seed ^ 0x3a1, fx / 88.0, fz / 88.0) * WARP
+    let pz = fz + noise2(c.seed ^ 0x3a2, fx / 88.0, fz / 88.0) * WARP
+    let i0 = cell_of(px) - 1 - c.gx
+    let j0 = cell_of(pz) - 1 - c.gz
+    let d: [f32; 9] = [0.0; 9]
+    let near: f32 = 1000000.0
+    for k in 0..9i32 {
+        let at = ((j0 + k / 3) * c.wide + i0 + k % 3).to_u64()
+        let dx = c.x[at] - px
+        let dz = c.z[at] - pz
+        let q = dx * dx + dz * dz
+        d[k.to_u64()] = q
+        if q < near { near = q }
+    }
+    let r = Blend { b: [0; 9], w: [0.0; 9] }
+    let sum: f32 = 0.0
+    near = near.sqrt()
+    let far = (near + BLEND) * (near + BLEND)
+    for k in 0..9i32 {
+        if d[k.to_u64()] >= far { continue }
+        let t = 1.0 - (d[k.to_u64()].sqrt() - near) / BLEND
+        let w = t * t * (3.0 - 2.0 * t)
+        let b = c.b[((j0 + k / 3) * c.wide + i0 + k % 3).to_u64()]
+        sum += w
+        let i: u64 = 0
+        while i < r.n && r.b[i] != b { i += 1 }
+        if i == r.n { r.n += 1; r.b[i] = b }
+        r.w[i] += w
+    }
+    let top: u64 = 0
+    for i in 0..r.n { r.w[i] /= sum; if r.w[i] > r.w[top] { top = i } }
+    if top != 0 {
+        let (b, w) = (r.b[top], r.w[top])
+        r.b[top] = r.b[0]
+        r.w[top] = r.w[0]
+        r.b[0] = b
+        r.w[0] = w
+    }
+    r
+}
+
+/// The biome at a column of the surface, as an index into BIOMES.
+pub fn biome_at(seed: u32, x: i32, z: i32) -> u64 { Chart.new(seed, x, z, x, z).blend(x, z).b[0] }
+
+/// What the air looks like at a column: mixed between biomes, so it changes as you walk.
+@derive(Copy) pub struct Tint { pub low: V3 = V3 {}, pub high: V3 = V3 {}, pub tint: f32 = 0.0, pub clear: f32 = 1.0 }
+
+pub fn tint_at(seed: u32, x: i32, z: i32) -> Tint {
+    if realm_of(x) != 0 { return Tint {} }
+    let m = Chart.new(seed, x, z, x, z).blend(x, z)
+    let a = Tint { clear: 0.0 }
+    for i in 0..m.n {
+        let w = m.w[i]
+        a.low = a.low.add(air_rgb(BIOMES[m.b[i]].low_air).mul(w))
+        a.high = a.high.add(air_rgb(BIOMES[m.b[i]].high_air).mul(w))
+        a.tint += BIOMES[m.b[i]].tint * w
+        a.clear += BIOMES[m.b[i]].clear * w
+    }
+    a
+}
+
+priv fn air_rgb(c: u32) -> V3 { v3(((c >> 16) & 255).to_f32() / 255.0, ((c >> 8) & 255).to_f32() / 255.0, (c & 255).to_f32() / 255.0) }

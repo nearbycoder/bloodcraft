@@ -1,0 +1,537 @@
+/// Bosses: three creatures with phases, marked attacks and one moment of weakness each.
+///
+/// A boss is a creature like any other to swords, bolts and blasts, but this file moves it and
+/// decides what its wounds are worth: little while it is guarded, plenty while its weak point glows.
+/// Every attack is a danger from `hazards.blood` or a charge along a marked lane.
+namespace core
+
+/// `Kind.titan`: who moves this creature instead of the common brain.
+pub const TITHEWALKER: u8 = 1
+pub const QUERN: u8 = 2
+pub const UNBORN_SUN: u8 = 3
+pub const HILLBACK: u8 = 4
+pub const BOSS_COUNT: u8 = 3
+
+// What a boss is doing. Clients pose it from this.
+pub const ACT_ARRIVE: u8 = 0
+pub const ACT_PROWL: u8 = 1
+/// The weak point is bare.
+pub const ACT_BARE: u8 = 2
+pub const ACT_ROAR: u8 = 3
+pub const ACT_DEATH: u8 = 4
+pub const ACT_STAMP: u8 = 10
+pub const ACT_EMBERS: u8 = 11
+pub const ACT_CALL: u8 = 12
+pub const ACT_CHARGE: u8 = 13
+pub const ACT_QUAKE: u8 = 14
+pub const ACT_CAVEIN: u8 = 15
+pub const ACT_SPOKES: u8 = 16
+pub const ACT_BEAMS: u8 = 17
+pub const ACT_STARS: u8 = 18
+pub const ACT_DIVE: u8 = 19
+
+/// Wounds are read off the creature's own health, which is topped up again each step, so nothing
+/// else in the game can finish a boss behind this file's back.
+const BOSS_BRIM: f32 = 60000.0
+/// How far a lair's floor reaches.
+pub const BOSS_RING_ROOM: f32 = 15.0
+/// Seconds a charge is marked before it comes.
+pub const ACT_CHARGE_WARN: f32 = 0.95
+/// How far a charge may take the Tithewalker from where it has been hunting.
+const TITHE_ROOM: f32 = 24.0
+/// Seconds without anyone to fight before a boss gives up.
+const BOSS_PATIENCE: f32 = 30.0
+
+@derive(Copy) pub struct Boss {
+    pub mob: u32
+    pub which: u8
+    pub phase: u8 = 0
+    pub act: u8 = 0
+    pub open: bool = false
+    pub hp: f32 = 1.0
+    pub most: f32 = 1.0
+    /// Seconds left in this act, and how many it had.
+    pub t: f32 = 3.0
+    pub span: f32 = 3.0
+    pub p: V3 = V3 {}
+    /// The middle of its arena.
+    pub home: V3 = V3 {}
+    pub aim: V3 = V3 {}
+    pub crowd: u32 = 1
+    pub beat: u32 = 0
+    /// Belongs to the Red Hour and leaves with it.
+    pub hour: bool = false
+    pub carved: bool = false
+    alone: f32 = 0.0
+    fired: u32 = 0
+    struck: u64 = 0
+}
+
+pub fn boss_phase(k: f32) -> u8 { if k > 0.66 { 0 } else if k > 0.33 { 1 } else { 2 } }
+fn boss_name(which: u8) -> str { if which == TITHEWALKER { "Tithewalker" } else if which == QUERN { "Quern" } else { "Unborn Sun" } }
+
+/// The order of attacks in each phase. Each round ends with the weak point bare.
+fn boss_plan(which: u8, phase: u8) -> Vec<u8> {
+    match which {
+        TITHEWALKER => if phase == 0 { [ACT_STAMP, ACT_EMBERS, ACT_BARE] } else if phase == 1 { [ACT_STAMP, ACT_CALL, ACT_EMBERS, ACT_STAMP, ACT_BARE] } else { [ACT_CHARGE, ACT_STAMP, ACT_CHARGE, ACT_EMBERS, ACT_BARE] },
+        QUERN => if phase == 0 { [ACT_CHARGE, ACT_BARE, ACT_CAVEIN, ACT_QUAKE] } else if phase == 1 { [ACT_CHARGE, ACT_CHARGE, ACT_BARE, ACT_QUAKE, ACT_CAVEIN] } else { [ACT_QUAKE, ACT_CHARGE, ACT_CHARGE, ACT_CHARGE, ACT_BARE, ACT_CAVEIN] },
+        _ => if phase == 0 { [ACT_SPOKES, ACT_BEAMS, ACT_BARE] } else if phase == 1 { [ACT_SPOKES, ACT_STARS, ACT_BEAMS, ACT_BARE] } else { [ACT_BEAMS, ACT_STARS, ACT_SPOKES, ACT_DIVE, ACT_BARE] },
+    }
+}
+
+fn boss_act_length(b: Boss) -> f32 {
+    let ph = b.phase.to_f32()
+    match b.act {
+        ACT_ARRIVE => if b.which == UNBORN_SUN { 5.0 } else { 3.0 },
+        ACT_PROWL => 1.5 - ph * 0.3,
+        ACT_BARE => 4.6 - ph * 0.5,
+        ACT_ROAR => 1.8,
+        ACT_DEATH => 3.4,
+        ACT_STAMP => 1.9,
+        ACT_EMBERS => 2.6,
+        ACT_CALL => 1.7,
+        ACT_CHARGE => if b.which == QUERN { 3.4 } else { 2.0 },
+        ACT_QUAKE => if b.phase == 2 { 3.0 } else { 2.0 },
+        ACT_CAVEIN => 2.8,
+        ACT_SPOKES => 2.7 + ph * 0.5,
+        ACT_BEAMS => 2.2,
+        ACT_STARS => 2.6,
+        _ => 2.6,
+    }
+}
+
+/// Wakes a boss at a place. False if it could not come.
+pub fn Game.wake_boss(mut g: Game, which: u8, at: V3) -> bool {
+    let .Some(k) = g.kinds.find_index({ q => q.titan == which }) else { return false }
+    if g.doom.bosses.len() >= 4 { return false }
+    let n = g.doom.bosses.len()
+    if g.spawn(k.to_u32(), at, 1.0) == 0 { return false }
+    g.adopt_boss(g.mobs.len() - 1)
+    g.doom.bosses.len() > n
+}
+
+/// Finds open ground a little way off for something that comes walking.
+pub fn Game.wake_boss_near(mut g: Game, which: u8, by: V3) -> bool {
+    let a = g.rng.range(0.0, 6.283)
+    let at = v3(by.x + a.cos() * 20.0, by.y + 2.0, by.z + a.sin() * 20.0)
+    if !g.w.has(at.x.floor().to_i32() >> 4, at.z.floor().to_i32() >> 4) { at = by.add(v3(4.0, 0.0, 4.0)) }
+    at.y = g.giant_ground(at, 2.0)
+    g.wake_boss(which, at)
+}
+
+/// Gives a boss creature its mind. Whatever spawned it, this is how the fight starts.
+fn Game.adopt_boss(mut g: Game, i: u64) {
+    let m = g.mobs[i]
+    let kind = m.kind.to_u64()
+    let which = g.kinds[kind].titan
+    let n: u32 = 0
+    for q in g.people() { if q.prey && q.p.sub(m.body.p).len() < 60.0 { n += 1 } }
+    let crowd = if n < 1 { 1 } else { n }
+    let most = g.kinds[kind].hp * boss_crowd(crowd)
+    let b = Boss { mob: m.id, which, hp: most, most, p: m.body.p, home: m.body.p, crowd, hour: which == TITHEWALKER && g.red_hour() }
+    b.span = boss_act_length(b)
+    b.t = b.span
+    g.doom.bosses.push(b)
+    g.mobs[i].hp = BOSS_BRIM
+    g.mobs[i].body.half = m.size * 0.45
+    g.mobs[i].body.tall = if which == TITHEWALKER { 4.8 } else if which == QUERN { 3.8 } else { 4.0 }
+    g.mobs[i].yaw = 0.0
+    let line = if which == TITHEWALKER { "The Tithewalker has come to collect." } else if which == QUERN { "The Quern turns over in its sleep, and wakes." } else { "The Unborn Sun opens one eye." }
+    g.say(line)
+    g.events.push("boss ${g.kinds[kind].name} wakes")
+    for q in g.people() { if q.p.sub(m.body.p).len() < 90.0 { g.note_at(6, 1.4, q.p) } }
+}
+
+fn boss_crowd(n: u32) -> f32 { 1.0 + (n - 1).to_f32() * 0.6 }
+
+fn Game.tick_bosses(mut g: Game, all: Vec<Person>, dt: f32) {
+    // A boss spawned by a command or a plugin has no mind yet.
+    for i in 0..g.mobs.len() {
+        let id = g.mobs[i].id
+        let q = g.kinds[g.mobs[i].kind.to_u64()].titan
+        if q > 0 && q <= BOSS_COUNT && !(g.doom.bosses.any { b => b.mob == id }) { if g.doom.bosses.len() < 4 { g.adopt_boss(i) } else { g.mobs[i].hp = 0.0 } }
+    }
+    let i: u64 = 0
+    while i < g.doom.bosses.len() {
+        let b = g.doom.bosses[i]
+        // Removed by `kill` or anything else: over, with no trophy.
+        let .Some(k) = g.mobs.find_index({ m => m.id == b.mob }) else { let _ = g.doom.bosses.swap_remove(i) ?? b; g.clear_dangers(b); continue }
+        let m = g.mobs[k]
+        let stays = g.run_boss(mut b, mut m, all, dt)
+        g.doom.bosses[i] = b
+        g.mobs[k] = m
+        if stays { i += 1; continue }
+        let _ = g.doom.bosses.swap_remove(i) ?? b
+        let _ = g.mobs.swap_remove(k) ?? m
+        g.clear_dangers(b)
+    }
+}
+
+/// Nothing a boss threw outlives it.
+fn Game.clear_dangers(mut g: Game, b: Boss) {
+    let .Some(k) = g.kinds.find_index({ q => q.titan == b.which }) else { return }
+    g.doom.hazards.retain { h => h.from != k.to_u32() }
+}
+
+fn Boss.begin(mut b: Boss, act: u8) {
+    b.act = act
+    b.span = boss_act_length(b)
+    b.t = b.span
+    b.fired = 0
+    b.struck = 0
+    b.open = act == ACT_BARE
+}
+
+/// One step of a fight. False when the boss is gone.
+fn Game.run_boss(mut g: Game, mut b: Boss, mut m: Mob, all: Vec<Person>, dt: f32) -> bool {
+    b.p = m.body.p
+    let foes = [q for q in all if q.prey && q.p.sub(b.p).len() < 56.0 && realm_of(q.p.x.floor().to_i32()) == realm_of(b.p.x.floor().to_i32())]
+    // More people, more to bring down. Those who leave don't make it easier.
+    if foes.len().to_u32() > b.crowd {
+        let k = boss_crowd(foes.len().to_u32()) / boss_crowd(b.crowd)
+        b.crowd = foes.len().to_u32()
+        b.hp *= k
+        b.most *= k
+    }
+    if foes.len() == 0 { b.alone += dt } else { b.alone = 0.0 }
+    if b.act != ACT_DEATH && (b.alone > BOSS_PATIENCE || (b.hour && !g.red_hour())) { g.boss_leaves(b); return false }
+
+    let wound = clampf(BOSS_BRIM - m.hp, 0.0, BOSS_BRIM)
+    m.hp = BOSS_BRIM
+    m.hurt = clampf(m.hurt - dt * 3.0, 0.0, 1.0)
+    if wound > 0.0 && b.act != ACT_DEATH && b.act != ACT_ARRIVE && b.act != ACT_ROAR {
+        b.hp -= wound * (if b.open { 1.5 } else { 0.35 })
+        if b.open { g.burst(g.weak_point(b, m), g.kinds[m.kind.to_u64()].accent, 16, 4.0, 1.0); g.note_at(5, 0.8, b.p) }
+        let ph = boss_phase(b.hp / b.most)
+        if b.hp <= 0.0 { b.hp = 0.0; b.begin(ACT_DEATH); g.clear_dangers(b); g.note_at(6, 1.4, b.p) }
+        else if ph > b.phase {
+            b.phase = ph
+            b.beat = 0
+            b.begin(ACT_ROAR)
+            g.events.push("boss ${g.kinds[m.kind.to_u64()].name} phase ${ph + 1}")
+            g.note_at(8, 1.0, b.p)
+            g.burst(g.weak_point(b, m), g.kinds[m.kind.to_u64()].accent, 80, 9.0, 1.0)
+            for q in foes { let d = q.p.sub(b.p); let n = d.len(); if n < 12.0 { g.scathe(q.seat, 0.0, v3(d.x / (n + 0.5) * 13.0, 7.0, d.z / (n + 0.5) * 13.0), m.kind) } }
+        }
+    }
+
+    b.t -= dt
+    let near = nearest(foes, b.p)
+    if near is .Some(q) { if b.act == ACT_PROWL || b.act == ACT_BARE || b.act == ACT_ARRIVE || (b.act >= ACT_STAMP && b.act != ACT_CHARGE) { let to = q.p.sub(b.p); if b.act != ACT_BARE { m.yaw = boss_turn_to(m.yaw, to.x.atan2(-to.z), dt * 2.6) } } }
+    g.move_boss(mut b, mut m, near, dt)
+    m.body.v = V3 {}
+    b.p = m.body.p
+    if b.act == ACT_DEATH {
+        if g.rng.f() < dt * 9.0 { g.burst(b.p.add(v3(g.rng.range(-2.5, 2.5), g.rng.range(0.5, 5.0), g.rng.range(-2.5, 2.5))), g.kinds[m.kind.to_u64()].accent, 24, 4.0, 1.0); g.note_at(2, 0.8, b.p) }
+        if b.t > 0.0 { return true }
+        g.boss_falls(b, m, all)
+        return false
+    }
+    g.act_step(mut b, mut m, foes, dt)
+    if b.t > 0.0 { return true }
+    if b.act == ACT_ARRIVE || b.act == ACT_ROAR || b.act == ACT_BARE { b.begin(ACT_PROWL); return true }
+    let plan = boss_plan(b.which, b.phase)
+    // A Quern that has just hit the wall lies there at once.
+    if b.act != ACT_PROWL && plan[b.beat.to_u64() % plan.len()] != ACT_BARE { b.begin(ACT_PROWL); return true }
+    if foes.len() == 0 { b.begin(ACT_PROWL); return true }
+    let next = plan[b.beat.to_u64() % plan.len()]
+    b.beat += 1
+    b.begin(next)
+    g.open_act(mut b, mut m, foes)
+    true
+}
+
+/// Turns one angle toward another by at most `k`, the short way round.
+fn boss_turn_to(a: f32, b: f32, k: f32) -> f32 {
+    let d = (b - a) % 6.2831853
+    if d > 3.14159265 { d -= 6.2831853 } else if d < -3.14159265 { d += 6.2831853 }
+    a + clampf(d, -k, k)
+}
+
+/// Where its weakness is, for sparks and beams.
+fn Game.weak_point(g: Game, b: Boss, m: Mob) -> V3 { m.body.p.add(v3(0.0, if b.which == TITHEWALKER { 2.9 } else if b.which == QUERN { 1.9 } else { 2.0 }, 0.0)) }
+
+fn Game.move_boss(mut g: Game, mut b: Boss, mut m: Mob, near: Option<Person>, dt: f32) {
+    let done = b.span - b.t
+    let step = v3(0.0, 0.0, 0.0)
+    if b.which == UNBORN_SUN {
+        if b.act == ACT_ARRIVE && !b.carved { g.carve_hall(b.home, done / b.span, (done + dt) / b.span) }
+        let a = b.beat.to_f32() * 1.9 + done * 0.35
+        let want = b.home.add(v3(a.cos() * 7.0, 7.5, a.sin() * 7.0))
+        let quick: f32 = 1.6
+        if b.act == ACT_ARRIVE { want = b.home.add(v3(0.0, 1.0 + done * 1.3, -8.0)) }
+        else if b.act == ACT_BARE { want = b.aim; quick = 3.0 }
+        else if b.act == ACT_DIVE { if done > 0.7 { want = b.aim; quick = if done > 1.15 { 9.0 } else { 0.4 } } }
+        else if b.act == ACT_DEATH { want = b.home.add(v3(0.0, 9.0, 0.0)) }
+        else if b.act == ACT_BEAMS || b.act == ACT_ROAR { want = m.body.p }
+        m.body.p = m.body.p.add(want.sub(m.body.p).mul(clampf(dt * quick, 0.0, 1.0)))
+        m.gait += dt
+        return
+    }
+    if b.act == ACT_PROWL { if near is .Some(q) {
+        let to = q.p.sub(m.body.p)
+        let pace: f32 = if b.which == QUERN { 1.8 } else { 3.6 }
+        if doom_flat(q.p, m.body.p) > (if b.which == QUERN { 5.0 } else { 6.5 }) { let n = v3(to.x, 0.0, to.z).len() + 0.001; step = v3(to.x / n * pace, 0.0, to.z / n * pace) }
+    } }
+    if b.act == ACT_CHARGE && done > ACT_CHARGE_WARN { step = b.aim.mul(if b.which == QUERN { 17.0 } else { 20.0 }) }
+    let q = m.body.p.add(step.mul(dt))
+    // Each keeps to its ground: the Quern to its floor, the Tithewalker to a wide ring that follows it
+    // as it hunts. Neither steps off a cliff or into land that isn't there. A charge ends where the ground does.
+    let reach = if b.which == QUERN { BOSS_RING_ROOM } else { TITHE_ROOM }
+    let off = doom_flat(q, b.home) > reach && doom_flat(q, b.home) > doom_flat(m.body.p, b.home)
+    if b.which == TITHEWALKER && step.len() > 0.0 {
+        if !g.w.has(q.x.floor().to_i32() >> 4, q.z.floor().to_i32() >> 4) || m.body.p.y - g.doom_floor(q.add(v3(0.0, 1.2, 0.0))) > 7.0 { off = true }
+        if b.act == ACT_PROWL { let d = m.body.p.sub(b.home); b.home = b.home.add(v3(d.x, d.y, d.z).mul(clampf(dt * 0.25, 0.0, 1.0))) }
+    }
+    if off {
+        if b.act == ACT_CHARGE && done > ACT_CHARGE_WARN { b.t = 0.0; g.note_at(8, 1.0, m.body.p); g.burst(m.body.p.add(b.aim.mul(2.0)).add(v3(0.0, 1.8, 0.0)), 0xff9a2a, 60, 7.0, 0.9) }
+    } else { m.body.p = q; m.gait += step.len() * dt }
+    m.body.p.y += (g.giant_ground(m.body.p, 1.6) - m.body.p.y) * clampf(dt * 5.0, 0.0, 1.0)
+}
+
+/// Deeper than the light of a weak point, so an attack and an opening never look alike.
+fn boss_threat(which: u8) -> u32 { if which == TITHEWALKER { 0xff3020 } else if which == QUERN { 0xff8a1a } else { 0xff7a18 } }
+
+/// Marks the ground and lets fly: everything an attack sets up as it begins.
+fn Game.open_act(mut g: Game, mut b: Boss, mut m: Mob, foes: Vec<Person>) {
+    let glow = boss_threat(b.which)
+    let ph = b.phase.to_u32()
+    let from = m.kind
+    let heart = g.weak_point(b, m)
+    match b.act {
+        ACT_BARE => b.aim = if b.which == UNBORN_SUN { let near = nearest(foes, b.home) ?? foes[0]; let d = near.p.sub(b.home); let n = v3(d.x, 0.0, d.z).len(); let k = if n > 8.0 { 8.0 / n } else { 1.0 }; b.home.add(v3(d.x * k * 0.5, 0.3, d.z * k * 0.5)) } else { b.aim },
+        ACT_STAMP => for q in foes { g.menace(Hazard { kind: HZ_RING, p: g.under_boss(q.p), r: 3.6, span: 1.15, harm: 24.0, color: glow, then: if ph > 0 { HZ_WAVE } else { 255 }, from }) },
+        ACT_EMBERS => for q in foes { for i in 0..(4 + ph * 2) {
+            let at = if i == 0 { q.p } else { q.p.add(v3(g.rng.range(-6.5, 6.5), 0.0, g.rng.range(-6.5, 6.5))) }
+            let at = g.under_boss(at)
+            let secs = 1.25 + i.to_f32() * 0.14
+            g.menace(Hazard { kind: HZ_RING, p: at, r: 2.0, span: secs, harm: 15.0, color: glow, then: if ph > 0 { HZ_POOL } else { 255 }, from })
+            g.boss_lob(heart, at, secs, glow, 0.32, from)
+        } },
+        ACT_CALL => for q in foes { for _i in 0..(2 + ph) { let _ = g.send_omen_mob("clot", q.p, 7.0, 13.0, 1.0) } },
+        ACT_CHARGE => {
+            let q = foes[b.beat.to_u64() % foes.len()]
+            let d = v3(q.p.x - b.p.x, 0.0, q.p.z - b.p.z)
+            let n = d.len()
+            b.aim = if n > 0.5 { d.mul(1.0 / n) } else { v3(m.yaw.sin(), 0.0, -(m.yaw.cos())) }
+            m.yaw = b.aim.x.atan2(-b.aim.z)
+            let long = if b.which == QUERN { boss_room_ahead(b) } else { 20.0 }
+            g.menace(Hazard { kind: HZ_LANE, p: g.under_boss(b.p), v: b.aim.mul(long), r: 2.0, span: ACT_CHARGE_WARN + 0.2, color: glow, from })
+        }
+        ACT_QUAKE => for i in 0..(if ph == 2 { 2u32 } else { 1 }) { g.menace(Hazard { kind: HZ_RING, p: g.under_boss(b.p), r: 3.6, span: 0.95 + i.to_f32() * 1.0, harm: 26.0, color: glow, then: HZ_WAVE, from }) },
+        ACT_CAVEIN => {
+            for i in 0..(7 + ph * 3 + foes.len().to_u32()) {
+                let a = g.rng.range(0.0, 6.283)
+                let d = g.rng.f().sqrt() * BOSS_RING_ROOM
+                let at = g.under_boss(if i.to_u64() < foes.len() { foes[i.to_u64()].p } else { b.home.add(v3(a.cos() * d, 1.0, a.sin() * d)) })
+                let secs = 1.3 + i.to_f32() * 0.1
+                g.menace(Hazard { kind: HZ_RING, p: at, r: 2.1, span: secs, harm: 20.0, color: 0xa8b4d0, from })
+                g.menace(Hazard { kind: HZ_BOLT, p: at.add(v3(0.0, 11.0, 0.0)), v: v3(0.0, -11.0 / secs, 0.0), r: 0.55, span: secs, color: 0x8a94ac, from })
+            }
+        }
+        ACT_BEAMS => for q in foes {
+            let d = q.p.add(v3(0.0, 0.6, 0.0)).sub(heart)
+            for i in 0..(if ph == 0 { 1i32 } else { 3 }) {
+                let a: f32 = if i == 0 { 0.0 } else if i == 1 { 0.42 } else { -0.42 }
+                let v = v3(d.x * a.cos() - d.z * a.sin(), d.y, d.x * a.sin() + d.z * a.cos()).mul(1.5)
+                g.menace(Hazard { kind: HZ_BEAM, p: heart, v, r: 0.8, span: 1.25, harm: 30.0, color: glow, from })
+                if ph == 2 { g.menace(Hazard { kind: HZ_BEAM, p: heart, v: v3(-v.x, v.y, -v.z), r: 0.8, span: 1.25, harm: 30.0, color: glow, from }) }
+            }
+        },
+        ACT_STARS => for q in foes { for i in 0..(4 + ph) {
+            let at = g.under_boss(if i < 2 { q.p.add(v3(g.rng.range(-1.5, 1.5), 0.0, g.rng.range(-1.5, 1.5))) } else { q.p.add(v3(g.rng.range(-9.0, 9.0), 0.0, g.rng.range(-9.0, 9.0))) })
+            let secs = 1.3 + i.to_f32() * 0.28
+            g.menace(Hazard { kind: HZ_RING, p: at, r: 3.0, span: secs, harm: 24.0, color: glow, then: HZ_POOL, from })
+            g.menace(Hazard { kind: HZ_BOLT, p: at.add(v3(0.0, 14.0, 0.0)), v: v3(0.0, -14.0 / secs, 0.0), r: 0.6, span: secs, color: glow, from })
+        } },
+        ACT_DIVE => {
+            let q = foes[b.beat.to_u64() % foes.len()]
+            b.aim = g.under_boss(q.p)
+            g.menace(Hazard { kind: HZ_RING, p: b.aim, r: 4.6, span: 1.45, harm: 36.0, color: 0xff5040, then: HZ_WAVE, from })
+        }
+        _ => {}
+    }
+}
+
+/// How far a charge can run before the edge of the floor.
+fn boss_room_ahead(b: Boss) -> f32 {
+    let k: f32 = 0.0
+    while k < BOSS_RING_ROOM * 2.0 && (k < 2.0 || doom_flat(b.p.add(b.aim.mul(k)), b.home) < BOSS_RING_ROOM) { k += 0.5 }
+    k + 1.5
+}
+
+/// The floor beneath someone, just above it so marks show.
+/// The floor below a point, or the point itself where the ground has not loaded.
+fn Game.under_boss(g: Game, p: V3) -> V3 {
+    if !g.w.has(fi(p.x) >> 4, fi(p.z) >> 4) { return p }
+    v3(p.x, g.doom_floor(p.add(v3(0.0, 0.6, 0.0))), p.z)
+}
+
+/// Throws a harmless ember that lands when its mark strikes.
+fn Game.boss_lob(mut g: Game, a: V3, at: V3, secs: f32, color: u32, r: f32, from: u32) {
+    let d = at.sub(a)
+    g.menace(Hazard { kind: HZ_BOLT, p: a, v: v3(d.x / secs, d.y / secs + 7.0 * secs, d.z / secs), r, span: secs, color, heavy: true, from })
+}
+
+/// What an attack keeps doing while it lasts.
+fn Game.act_step(mut g: Game, mut b: Boss, mut m: Mob, foes: Vec<Person>, dt: f32) {
+    let done = b.span - b.t
+    if b.act == ACT_CHARGE && done > ACT_CHARGE_WARN {
+        for q in foes {
+            if b.struck & doom_seat_bit(q.seat) != 0 || doom_flat(q.p, b.p) > 2.5 || (q.p.y - b.p.y).abs() > 3.5 { continue }
+            b.struck = b.struck | doom_seat_bit(q.seat)
+            g.scathe(q.seat, 32.0, b.aim.mul(12.0).add(v3(0.0, 7.0, 0.0)), m.kind)
+        }
+        if g.rng.f() < dt * 20.0 { g.burst(b.p.add(v3(0.0, 0.3, 0.0)), 0x9a8a7a, 8, 3.0, 0.1) }
+    }
+    if b.act == ACT_SPOKES && done > 0.7 && b.fired < 3 + b.phase.to_u32() && done > 0.7 + b.fired.to_f32() * 0.5 {
+        let heart = g.weak_point(b, m)
+        let n: u32 = 12 + b.phase.to_u32() * 3
+        for i in 0..n {
+            let a = (i.to_f32() + (b.fired % 2).to_f32() * 0.5) / n.to_f32() * 6.2831853
+            let d = v3(b.home.x + a.cos() * 13.0, b.home.y + 0.9, b.home.z + a.sin() * 13.0).sub(heart)
+            g.menace(Hazard { kind: HZ_BOLT, p: heart, v: d.mul(9.5 / (d.len() + 0.01)), r: 0.28, span: 3.2, harm: 13.0, color: boss_threat(b.which), from: m.kind })
+        }
+        for q in foes { let d = q.p.add(v3(0.0, 0.9, 0.0)).sub(heart); g.menace(Hazard { kind: HZ_BOLT, p: heart, v: d.mul(12.0 / (d.len() + 0.01)), r: 0.36, span: 3.0, harm: 16.0, color: 0xff3a2a, from: m.kind }) }
+        g.note_at(4, 0.9, b.p)
+        b.fired += 1
+    }
+    if b.act == ACT_ARRIVE && g.rng.f() < dt * 14.0 { g.burst(b.p.add(v3(g.rng.range(-3.0, 3.0), 0.4, g.rng.range(-3.0, 3.0))), g.kinds[m.kind.to_u64()].accent, 8, 3.0, 0.8) }
+}
+
+/// Opens a round hall around the Unborn Sun, from the middle out, between two moments of its arrival.
+/// Nothing anyone built is touched.
+fn Game.carve_hall(mut g: Game, home: V3, from: f32, to: f32) {
+    let reach: f32 = 19.0
+    let x0 = home.x.floor().to_i32()
+    let y0 = home.y.floor().to_i32()
+    let z0 = home.z.floor().to_i32()
+    let a = clampf(from, 0.0, 1.0) * (reach + 1.0)
+    let e = clampf(to, 0.0, 1.0) * (reach + 1.0)
+    for dz in -20..=20i32 { for dx in -20..=20i32 {
+        let d = (dx * dx + dz * dz).to_f32().sqrt()
+        if d < a || d >= e || d > reach { continue }
+        let high = (15.0 * (1.0 - (d / reach) * (d / reach)).sqrt()).to_i32() + 1
+        for y in y0..=(y0 + high) {
+            if y < 1 || y >= CH || g.w.was_edited(x0 + dx, y, z0 + dz) { continue }
+            if g.w.get(x0 + dx, y, z0 + dz) != AIR { let _ = g.w.set(x0 + dx, y, z0 + dz, AIR) }
+        }
+        if y0 < 2 || g.w.was_edited(x0 + dx, y0 - 1, z0 + dz) { continue }
+        let ring = d.to_i32()
+        let _ = g.w.set(x0 + dx, y0 - 1, z0 + dz, if ring == 6 || ring == 12 || ring == 18 { HEMITE_BLOCK } else { BLACKGLASS })
+    } }
+}
+
+fn Game.boss_leaves(mut g: Game, b: Boss) {
+    g.say(if b.which == TITHEWALKER { "The Tithewalker folds its legs and is gone." } else if b.which == QUERN { "The Quern goes back to sleep." } else { "The Unborn Sun closes its eye." })
+    g.burst(b.p.add(v3(0.0, 2.0, 0.0)), 0x2a1a30, 80, 5.0, 0.1)
+    g.events.push("boss ${boss_name(b.which).lower().replace(" ", "_")} leaves")
+}
+
+/// Everyone who stood near gets their own share.
+fn Game.boss_falls(mut g: Game, b: Boss, m: Mob, all: Vec<Person>) {
+    let first = g.doom.won & (1u32 << (b.which - 1).to_u32()) == 0
+    g.doom.won = g.doom.won | (1u32 << (b.which - 1).to_u32())
+    let at = g.weak_point(b, m)
+    g.burst(at, g.kinds[m.kind.to_u64()].accent, 200, 11.0, 1.0)
+    g.burst(at, g.kinds[m.kind.to_u64()].color, 120, 7.0, 0.2)
+    g.note_at(8, 2.0, at)
+    g.say(if b.which == TITHEWALKER { "The Tithewalker is down. Its eye still looks for something below." } else if b.which == QUERN { "The Quern is broken. A bell rolls out of it, meant for the underworld." } else { "The Unborn Sun is ended. The morning is yours." })
+    let loot: Vec<Stack> = if b.which == TITHEWALKER { [Stack { item: VIGIL_EYE, n: 1 }, Stack { item: TITHE_EMBER, n: 3 }, Stack { item: HEMITE, n: 6 }] }
+        else if b.which == QUERN { [Stack { item: UNDERBELL, n: 1 }, Stack { item: QUERN_TOOTH, n: 4 }, Stack { item: STARMETAL, n: 3 }] }
+        else { [Stack { item: DAWNHEART, n: 1 }, Stack { item: DAWN_SHARD, n: 3 }, Stack { item: SUNSHARD, n: 12 }] }
+    let near = [q for q in all if q.p.sub(b.p).len() < 70.0]
+    for q in near { for s in loot { g.toss(q.p.add(v3(0.0, 1.5, 0.0)), s) } }
+    if near.len() == 0 { for s in loot { g.toss(at, s) } }
+    g.events.push("boss ${g.kinds[m.kind.to_u64()].name} slain ${b.p.x.to_i32()} ${b.p.y.to_i32()} ${b.p.z.to_i32()}${if first { " first" } else { "" }}")
+}
+
+/// Right-click with something from a boss or an event, or on a lair's altar. True if that was all.
+fn Game.use_relic(mut g: Game) -> bool {
+    let h = g.held()
+    let x = g.p.body.p.x.floor().to_i32()
+    let realm = realm_of(x)
+    let on_altar = if g.look() is .Some(t) { g.w.get(t.x, t.y, t.z) == HUSHSTONE } else { false }
+    if on_altar {
+        if g.boss_awake(QUERN) { return true }
+        if g.count(VIGIL_EYE) == 0 { g.tell("The stone waits to be looked at by an eye that never closes."); return true }
+        let .Some(t) = g.look() else { return true }
+        if !g.wake_boss(QUERN, v3(t.x.to_f32() + 0.5, t.y.to_f32(), t.z.to_f32() + 0.5)) { g.tell("Nothing stirs.") }
+        return true
+    }
+    if h.n == 0 { return false }
+    if h.item == BLOOD_LURE {
+        if realm != 0 || !g.red_hour() { g.tell("The lure only smells of anything during a Red Hour."); return true }
+        if g.boss_awake(TITHEWALKER) { return true }
+        let me = g.p.body.p
+        if g.wake_boss_near(TITHEWALKER, me) && !(g.p.mode is .Creative) { g.p.bag[g.p.held].n -= 1 }
+        return true
+    }
+    if h.item == VIGIL_EYE {
+        let me = g.p.body.p
+        let found: Option<V3> = if realm == 0 { lair_near(g.w.seed, x, me.z.floor().to_i32()) } else { .None }
+        let .Some(at) = found else { g.tell("The eye rolls, and finds nothing here."); return true }
+        let d = at.sub(me)
+        let n = d.len() + 0.01
+        for i in 1..9u32 { let q = g.eye().add(d.mul(i.to_f32() * 1.1 / n)); g.burst(q, 0xffb648, 3, 0.3, 1.0) }
+        g.tell("The eye turns ${boss_heading(d)}, ${doom_flat(at, me).to_i32()} steps, and ${if d.y < -2.0 { "${(-d.y).to_i32()} down" } else { "level with you" }}.")
+        g.p.swing = 1.0
+        return true
+    }
+    if h.item == UNDERBELL {
+        if realm != 1 { g.tell("The bell makes no sound here. It was cast for the underworld."); return true }
+        if g.boss_awake(UNBORN_SUN) { return true }
+        let home = g.under_boss(g.p.body.p)
+        g.note(6, 1.5)
+        if !g.wake_boss(UNBORN_SUN, home) { g.tell("The bell hums and falls silent.") }
+        return true
+    }
+    if h.item == DAWNHEART {
+        let dark = g.daylight_at(0.0) < 0.5
+        if !dark { g.tell("It is already day."); return true }
+        if g.doom.dawned == g.day + 1 { g.tell("The dawnheart is spent until tomorrow."); return true }
+        g.stop_events()
+        // The day it brings must not count as already used up.
+        if g.time > 0.4 { g.time = 0.0; g.day += 1; g.events.push("dawn ${g.day}") }
+        g.doom.dawned = g.day + 1
+        g.say("Someone has called the morning.")
+        for q in g.people() { g.note_at(5, 1.0, q.p); g.burst(q.p.add(v3(0.0, 2.0, 0.0)), 0xffe9a8, 60, 5.0, 1.0) }
+        return true
+    }
+    false
+}
+
+fn boss_heading(d: V3) -> str {
+    let names = ["north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west"]
+    let a = d.x.atan2(-d.z) / 6.2831853 * 8.0 + 8.5
+    names[(a.floor().to_i32() % 8).to_u64()].clone()
+}
+
+fn Game.exec_boss(mut g: Game, a: Vec<str>) -> str {
+    let usage = "error: boss tithewalker|quern|unborn_sun [X Y Z], boss lair, or boss stop"
+    if a.len() < 2 {
+        let out = "ok"
+        for b in g.doom.bosses { out.push("\n${boss_name(b.which)} ${b.hp.to_i32()}/${b.most.to_i32()} phase ${b.phase + 1} at ${b.p.x.to_i32()} ${b.p.y.to_i32()} ${b.p.z.to_i32()}") }
+        return out
+    }
+    if a[1] == "lair" {
+        let me = g.p.body.p
+        let .Some(q) = lair_near(g.w.seed, me.x.floor().to_i32(), me.z.floor().to_i32()) else { return "error: no lair near" }
+        return "ok ${q.x.floor().to_i32()} ${q.y.to_i32()} ${q.z.floor().to_i32()}"
+    }
+    if a[1] == "stop" {
+        let gone = [b.mob for b in g.doom.bosses]
+        g.mobs.retain { m => !gone.contains(m.id) }
+        for b in g.doom.bosses.clone() { g.clear_dangers(b) }
+        g.doom.bosses.clear()
+        return "ok ${gone.len()} sent away"
+    }
+    let which: u8 = if a[1] == "tithewalker" { TITHEWALKER } else if a[1] == "quern" { QUERN } else if a[1] == "unborn_sun" { UNBORN_SUN } else { return usage }
+    let at = g.p.body.p
+    if a.len() >= 5 { let .Some(p) = g.point(a, 2) else { return usage }; at = v3(p.x + 0.5, p.y, p.z + 0.5) }
+    if a.len() < 5 && which == TITHEWALKER { return if g.wake_boss_near(which, at) { "ok" } else { "error: it could not come" } }
+    let _ = g.w.fetch(g.r, fi(at.x), fi(at.z))
+    if g.wake_boss(which, g.under_boss(at)) { "ok" } else { "error: it could not come" }
+}
+
+fn Game.boss_awake(g: Game, which: u8) -> bool { for b in g.doom.bosses { if b.which == which { return true } }; false }

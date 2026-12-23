@@ -1,0 +1,367 @@
+/// Blocks that aren't full cubes. A model is a list of small boxes in sixteenths of a block, plus
+/// flat facets for slopes. One block id covers every way it can stand: the way it faces, and whether
+/// it is open, live in the cell's six state bits, and each state has its own model. Parts of a model
+/// can depend on what stands next door, which is how fences, panes and stair corners join.
+///
+/// Directions: 0 north (-z), 1 east (+x), 2 south (+z), 3 west (-x). Models are written facing north.
+namespace core
+
+/// How a block's states are laid out.
+@derive(Copy, Eq) pub enum Kit {
+    Fixed,
+    /// state = direction
+    Facing,
+    /// direction + 4 when it hangs from the top half
+    Half,
+    /// standing, along x, along z
+    Axis,
+    /// lower half, upper half, both
+    Slab,
+    /// direction + 4 when open
+    Gate,
+    /// direction + 4 at the top + 8 when open
+    Trap,
+    /// direction + 4 when open + 8 for the upper block + 16 when hinged on the right
+    Door,
+    /// on the wall in that direction, 4 on the floor, 5 from the ceiling
+    Mount,
+    /// on the wall in that direction, or + 4 standing on the ground
+    Sign,
+}
+
+/// What a model looks at to choose its parts.
+@derive(Copy, Eq) pub enum Join {
+    None,
+    /// Reaches for full blocks and its own kind on each side.
+    Rail, Pane,
+    /// Reaches only for the same block, on every side.
+    Same,
+    /// Bits 1 and 2: an outer corner to the left or right. 4 and 8: an inner one.
+    Corner,
+}
+
+pub const SHOWN: u8 = 1
+pub const SOLID: u8 = 2
+pub const AIM: u8 = 4
+
+/// A box in sixteenths. Drawn, walked into and aimed at, unless `parts` says otherwise.
+@derive(Copy) pub struct Cut {
+    pub x0: u8, pub y0: u8, pub z0: u8, pub x1: u8, pub y1: u8, pub z1: u8
+    /// 1 uses the block's trim texture.
+    pub skin: u8 = 0
+    pub parts: u8 = 7
+    /// Join bits that must be set, and ones that must not be.
+    pub need: u8 = 0
+    pub deny: u8 = 0
+}
+
+/// A flat four-cornered face. Normals 0-5 are the cube's; 8 + d rises toward d, 12 + d overhangs.
+@derive(Copy) pub struct Facet { pub p: [u8; 12], pub n: u8, pub need: u8 = 0, pub deny: u8 = 0 }
+
+pub struct Model {
+    pub cuts: Vec<Cut>
+    pub facets: Vec<Facet> = []
+    pub join: Join = .None
+    /// False for things you walk through, like signs.
+    pub solid: bool = true
+    /// Half again as tall to anything trying to jump it.
+    pub tall: bool = false
+}
+
+/// The models of one named shape, one per state.
+pub struct ShapeSet { pub name: str, pub kit: Kit, pub first: u32, pub count: u32, pub dim: bool, pub act: Act, pub climb: bool }
+
+/// What using the block does.
+@derive(Copy, Eq) pub enum Act { None, Swing, Sit, Write }
+
+/// A block's link to its models. `model` 0 means it has none.
+@derive(Copy) pub struct Mould { pub model: u32 = 0, pub count: u32 = 0, pub kit: Kit = .Fixed, pub act: Act = .None, pub trim: u32 = 0, pub set: u32 = 0, pub borrowed: bool = false }
+
+@inline pub fn cut(x0: u8, y0: u8, z0: u8, x1: u8, y1: u8, z1: u8) -> Cut { Cut { x0, y0, z0, x1, y1, z1 } }
+@inline pub fn Cut.trim(c: Cut) -> Cut { let o = c; o.skin = 1; o }
+@inline pub fn Cut.when(c: Cut, need: u8, deny: u8) -> Cut { let o = c; o.need = need; o.deny = deny; o }
+@inline pub fn Cut.only(c: Cut, parts: u8) -> Cut { let o = c; o.parts = parts; o }
+@inline fn quad_of(a: [u8; 3], b: [u8; 3], c: [u8; 3], d: [u8; 3], n: u8) -> Facet { Facet { p: [a[0], a[1], a[2], b[0], b[1], b[2], c[0], c[1], c[2], d[0], d[1], d[2]], n } }
+
+/// Neighbour bits turn with the model; corner bits are already relative to it.
+fn turn_bits(b: u8) -> u8 { ((b << 1) & 14) | ((b >> 3) & 1) | (b & 240) }
+
+fn turn_normal(n: u8) -> u8 { if n >= 8 { (n & 252) | ((n + 1) & 3) } else if n == 5 { 2 } else if n == 2 { 4 } else if n == 4 { 3 } else if n == 3 { 5 } else { n } }
+
+/// A quarter turn clockwise seen from above: north becomes east.
+pub fn Model.turned(m: Model) -> Model {
+    let o = Model { cuts: [], facets: [], join: m.join, solid: m.solid, tall: m.tall }
+    let spin = !(m.join is .Corner)
+    for c in m.cuts {
+        let q = c
+        q.x0 = 16 - c.z1
+        q.x1 = 16 - c.z0
+        q.z0 = c.x0
+        q.z1 = c.x1
+        if spin { q.need = turn_bits(c.need); q.deny = turn_bits(c.deny) }
+        o.cuts.push(q)
+    }
+    for f in m.facets {
+        let q = f
+        for i in 0..4u64 { q.p[i * 3] = 16 - f.p[i * 3 + 2]; q.p[i * 3 + 2] = f.p[i * 3] }
+        q.n = turn_normal(f.n)
+        if spin { q.need = turn_bits(f.need); q.deny = turn_bits(f.deny) }
+        o.facets.push(q)
+    }
+    o
+}
+
+/// Upside down.
+pub fn Model.flipped(m: Model) -> Model {
+    let o = Model { cuts: [], facets: [], join: m.join, solid: m.solid, tall: m.tall }
+    for c in m.cuts { let q = c; q.y0 = 16 - c.y1; q.y1 = 16 - c.y0; o.cuts.push(q) }
+    for f in m.facets {
+        let q = f
+        for i in 0..4u64 { q.p[i * 3 + 1] = 16 - f.p[i * 3 + 1] }
+        q.n = if f.n >= 8 { f.n ^ 4 } else if f.n < 2 { 1 - f.n } else { f.n }
+        o.facets.push(q)
+    }
+    o
+}
+
+/// Left and right swapped.
+pub fn Model.mirrored(m: Model) -> Model {
+    let o = Model { cuts: [], facets: [], join: m.join, solid: m.solid, tall: m.tall }
+    let swap = m.join is .Corner
+    for c in m.cuts {
+        let q = c
+        q.x0 = 16 - c.x1
+        q.x1 = 16 - c.x0
+        q.need = mirror_bits(c.need, swap)
+        q.deny = mirror_bits(c.deny, swap)
+        o.cuts.push(q)
+    }
+    for f in m.facets {
+        let q = f
+        for i in 0..4u64 { q.p[i * 3] = 16 - f.p[i * 3] }
+        q.n = if f.n == 2 { 3 } else if f.n == 3 { 2 } else if f.n >= 8 && f.n & 1 == 1 { f.n ^ 2 } else { f.n }
+        q.need = mirror_bits(f.need, swap)
+        q.deny = mirror_bits(f.deny, swap)
+        o.facets.push(q)
+    }
+    o
+}
+
+fn mirror_bits(b: u8, corner: bool) -> u8 { if corner { ((b & 5) << 1) | ((b >> 1) & 5) } else { (b & 245) | ((b & 2) << 2) | ((b >> 2) & 2) } }
+
+/// Swings a closed door panel about its left-hand edge. With `right`, about the other one.
+fn Model.swung(m: Model, right: bool) -> Model {
+    let o = Model { cuts: [], join: m.join, solid: m.solid, tall: m.tall }
+    for c in m.cuts {
+        let q = c
+        if right { q.x0 = c.z0; q.x1 = c.z1; q.z0 = c.x0; q.z1 = c.x1 } else { q.x0 = 16 - c.z1; q.x1 = 16 - c.z0; q.z0 = 16 - c.x1; q.z1 = 16 - c.x0 }
+        o.cuts.push(q)
+    }
+    o
+}
+
+pub fn Kit.count(k: Kit) -> u32 {
+    match k { .Fixed => 1, .Facing => 4, .Half => 8, .Axis => 3, .Slab => 3, .Gate => 8, .Trap => 16, .Door => 32, .Mount => 6, .Sign => 8 }
+}
+
+/// Builds every state's model from the ones a shape was written with: `a` alone, or `a` and `b` where
+/// a kit has two looks (on the wall and on the floor, closed and open).
+fn Registry.shape_set(mut r: Registry, name: str, kit: Kit, move a: Model, move b: Model, dim: bool, act: Act) {
+    if r.models.len() == 0 { r.models.push(Model { cuts: [] }) }
+    let first = r.models.len().to_u32()
+    match kit {
+        .Fixed => r.models.push(a.clone())
+        .Facing => r.push_turns(a)
+        .Half => { r.push_turns(a); r.push_turns(a.flipped()) }
+        .Axis => {
+            r.models.push(a.clone())
+            let x = Model { cuts: [], solid: a.solid }
+            for c in a.cuts { let q = c; q.x0 = c.y0; q.x1 = c.y1; q.y0 = c.x0; q.y1 = c.x1; x.cuts.push(q) }
+            r.models.push(x.clone())
+            r.models.push(x.turned())
+        }
+        .Slab => { r.models.push(a.clone()); r.models.push(a.flipped()); r.models.push(b.clone()) }
+        .Gate => { r.push_turns(a); r.push_turns(b) }
+        .Trap => { r.push_turns(a); r.push_turns(a.flipped()); r.push_turns(b); r.push_turns(b) }
+        .Door => {
+            // `a` is the lower half, `b` the upper; both hinge on the left.
+            r.push_turns(a)
+            r.push_turns(a.swung(false))
+            r.push_turns(b)
+            r.push_turns(b.swung(false))
+            r.push_turns(a.mirrored())
+            r.push_turns(a.mirrored().swung(true))
+            r.push_turns(b.mirrored())
+            r.push_turns(b.mirrored().swung(true))
+        }
+        .Mount => { r.push_turns(a); r.models.push(b.clone()); r.models.push(b.flipped()) }
+        .Sign => { r.push_turns(a); r.push_turns(b) }
+    }
+    r.shapes.push(ShapeSet { name: name.clone(), kit, first, count: r.models.len().to_u32() - first, dim, act, climb: false })
+}
+
+fn Registry.push_turns(mut r: Registry, m: Model) {
+    let q = m.clone()
+    for _i in 0..4u32 { r.models.push(q.clone()); q = q.turned() }
+}
+
+pub fn Registry.find_shape(r: Registry, name: str) -> Option<u64> { for i in 0..r.shapes.len() { if r.shapes[i].name == name { return .Some(i) } }; .None }
+
+/// Gives a block a shape. Everything else about it stays.
+pub fn Registry.reshape(mut r: Registry, id: u32, set: u64, trim: u32) {
+    let i = id.to_u64()
+    r.blocks[i].shape = .Model
+    r.blocks[i].opaque = false
+    r.blocks[i].dim = r.shapes[set].dim
+    r.blocks[i].climb = r.shapes[set].climb
+    r.blocks[i].made = Mould { model: r.shapes[set].first, count: r.shapes[set].count, kit: r.shapes[set].kit, act: r.shapes[set].act, trim, set: set.to_u32() }
+}
+
+/// The model for a cell, whatever its state bits claim.
+@inline pub fn Registry.model_of(r: Registry, cell: u32) -> u64 {
+    let f = r.blocks[(cell & ID).to_u64()].made
+    let s = (cell >> STATE)
+    (f.model + (if s < f.count { s } else { 0 })).to_u64()
+}
+
+const AHEAD: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]]
+
+/// Which joins hold for the cell at x, y, z.
+pub fn joins_at(w: World, r: Registry, cell: u32, x: i32, y: i32, z: i32) -> u8 {
+    if r.models[r.model_of(cell)].join is .None { return 0 }
+    joins_among(r, cell, [w.cell(x, y, z - 1), w.cell(x + 1, y, z), w.cell(x, y, z + 1), w.cell(x - 1, y, z), w.cell(x, y + 1, z), w.cell(x, y - 1, z)])
+}
+
+/// The same from the six cells around it: north, east, south, west, above, below.
+fn joins_among(r: Registry, cell: u32, by: [u32; 6]) -> u8 {
+    let kind = r.models[r.model_of(cell)].join
+    if kind is .None { return 0 }
+    if kind is .Corner { return corner_among(r, cell, by) }
+    let out: u8 = 0
+    let id = cell & ID
+    for d in 0..4u64 { if r.reaches(kind, id, by[d]) { out |= 1u8 << d.to_u8() } }
+    if by[4] & ID == id { out |= 16 }
+    if by[5] & ID == id { out |= 32 }
+    out
+}
+
+fn Registry.reaches(r: Registry, kind: Join, id: u32, other: u32) -> bool {
+    let o = other & ID
+    if o == id { return true }
+    if kind is .Same { return false }
+    let b = r.blocks[o.to_u64()]
+    if b.shape is .Cube { return true }
+    if !(b.shape is .Model) { return false }
+    let k = r.models[r.model_of(other)].join
+    if k == kind { return true }
+    kind is .Rail && b.made.kit is .Gate
+}
+
+/// The way a stair or roof beside this one faces, or -1 when `c` is neither or hangs the other way up.
+fn bent_box(r: Registry, s: u32, c: u32) -> i32 {
+    let f = r.blocks[(c & ID).to_u64()].made
+    if f.model == 0 || !(f.kit is .Half) || !(r.models[r.model_of(c)].join is .Corner) || (c >> STATE) & 4 != s & 4 { return -1 }
+    ((c >> STATE) & 3).to_i32()
+}
+
+/// Stairs and roofs bend where one meets another at a right angle.
+fn corner_among(r: Registry, cell: u32, by: [u32; 6]) -> u8 {
+    let s = cell >> STATE
+    let d = (s & 3).to_u64()
+    let front = bent_box(r, s, by[d])
+    let left = (d + 3) & 3
+    let right = (d + 1) & 3
+    let me = d.to_i32()
+    if front >= 0 && front & 1 != me & 1 {
+        // The far side of the bend must not already carry this run on.
+        let e = front.to_u64()
+        let away = (e + 2) & 3
+        if bent_box(r, s, by[away]) != me { return if e == left { 1 } else { 2 } }
+    }
+    let back = (d + 2) & 3
+    let behind = bent_box(r, s, by[back])
+    if behind >= 0 && behind & 1 != me & 1 {
+        let e = behind.to_u64()
+        if bent_box(r, s, by[e]) != me { return if e == left { 4 } else if e == right { 8 } else { 0 } }
+    }
+    0
+}
+
+/// The boxes there are to aim at in a cell, from corner to corner. A plain block is one whole box.
+pub fn parts_at(w: World, r: Registry, x: i32, y: i32, z: i32) -> Vec<(V3, V3)> {
+    let cell = w.cell(x, y, z)
+    if !(r.blocks[(cell & ID).to_u64()].shape is .Model) { return [(V3 {}, v3(1.0, 1.0, 1.0))] }
+    let j = joins_at(w, r, cell, x, y, z)
+    let out: Vec<(V3, V3)> = []
+    for c in r.models[r.model_of(cell)].cuts {
+        if c.parts & AIM == 0 || j & c.need != c.need || j & c.deny != 0 { continue }
+        out.push((v3(c.x0.to_f32() / 16.0, c.y0.to_f32() / 16.0, c.z0.to_f32() / 16.0), v3(c.x1.to_f32() / 16.0, c.y1.to_f32() / 16.0, c.z1.to_f32() / 16.0)))
+    }
+    out
+}
+
+/// The box around all of those, for the outline.
+pub fn bounds_at(w: World, r: Registry, x: i32, y: i32, z: i32) -> (V3, V3) {
+    let lo = v3(1.0, 1.0, 1.0)
+    let hi = V3 {}
+    for (a, b) in parts_at(w, r, x, y, z) {
+        lo = v3(lo.x.min(a.x), lo.y.min(a.y), lo.z.min(a.z))
+        hi = v3(hi.x.max(b.x), hi.y.max(b.y), hi.z.max(b.z))
+    }
+    (lo, hi)
+}
+
+/// The top of the highest solid part inside a box, or a very low number when nothing is in the way.
+pub fn model_top(w: World, r: Registry, cell: u32, x: i32, y: i32, z: i32, lo: V3, hi: V3) -> f32 {
+    let best: f32 = -1000.0
+    let i = r.model_of(cell)
+    if !r.models[i].solid { return best }
+    let j: u8 = 0
+    let asked = false
+    let px = x.to_f32()
+    let py = y.to_f32()
+    let pz = z.to_f32()
+    let tall = r.models[i].tall
+    for k in 0..r.models[i].cuts.len() {
+        let c = r.models[i].cuts[k]
+        if c.parts & SOLID == 0 { continue }
+        let top = py + (if tall && c.y1 > 8 { 1.5 } else { c.y1.to_f32() * 0.0625 })
+        if top <= best || px + c.x0.to_f32() * 0.0625 >= hi.x || px + c.x1.to_f32() * 0.0625 <= lo.x || pz + c.z0.to_f32() * 0.0625 >= hi.z || pz + c.z1.to_f32() * 0.0625 <= lo.z || py + c.y0.to_f32() * 0.0625 >= hi.y || top <= lo.y { continue }
+        if c.need | c.deny != 0 {
+            if !asked { j = joins_at(w, r, cell, x, y, z); asked = true }
+            if j & c.need != c.need || j & c.deny != 0 { continue }
+        }
+        best = top
+    }
+    best
+}
+
+/// Where a ray first meets a model: how far, and which way that side faces.
+fn model_ray(w: World, r: Registry, cell: u32, x: i32, y: i32, z: i32, o: V3, d: V3, reach: f32) -> Option<(f32, u32)> {
+    let i = r.model_of(cell)
+    let j = joins_at(w, r, cell, x, y, z)
+    let best = reach + 0.0001
+    let side: u32 = 9
+    for k in 0..r.models[i].cuts.len() {
+        let c = r.models[i].cuts[k]
+        if c.parts & AIM == 0 || j & c.need != c.need || j & c.deny != 0 { continue }
+        let near: f32 = 0.0
+        let far = best
+        let hit: u32 = 0
+        let ok = true
+        for a in 0..3u32 {
+            let from = if a == 0 { o.x - x.to_f32() } else if a == 1 { o.y - y.to_f32() } else { o.z - z.to_f32() }
+            let by = if a == 0 { d.x } else if a == 1 { d.y } else { d.z }
+            let lo = (if a == 0 { c.x0 } else if a == 1 { c.y0 } else { c.z0 }).to_f32() * 0.0625
+            let hi = (if a == 0 { c.x1 } else if a == 1 { c.y1 } else { c.z1 }).to_f32() * 0.0625
+            if by.abs() < 0.00001 { if from < lo || from > hi { ok = false; break }; continue }
+            let t0 = (lo - from) / by
+            let t1 = (hi - from) / by
+            let enter = t0.min(t1)
+            if enter > near { near = enter; hit = a * 2 + (if by > 0.0 { 1u32 } else { 0 }) + 1 }
+            far = far.min(t0.max(t1))
+        }
+        if ok && near <= far && near < best { best = near; side = hit }
+    }
+    if side == 9 { .None } else { .Some((best, side)) }
+}

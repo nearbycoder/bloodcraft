@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# land "message"   Commits this clone, rebases on the shared main, runs every check, then pushes.
+# One landing at a time, and it carries others who wait and merge cleanly, so all are checked together. If that fails
+# it goes on with fewer. Nothing broken gets in.
+set -eu; cd "$(dirname "$0")/.."; H=${BLOODCRAFT_SLOTS:-$HOME/.cache/bloodcraft-src/slots}; mkdir -p "$H/queue" "$H/carried" "$H/alone" "$H/doubt" "$H/place"
+git add -A; git diff --cached --quiet || git commit -qm "$1"
+git config merge.conflictStyle diff3; export GIT_EDITOR=true
+# Everybody waits for this one, so it gets most of the machine: `nice` counts only within one agent's own group of processes.
+share() {
+  lift=(systemd-run --user --scope -q --slice="$(grep -o '[^/]*\.slice' /proc/self/cgroup | tail -2 | head -1)" -p CPUWeight=900 -p IOWeight=900 --)
+  "${lift[@]}" true 2>/dev/null || lift=()
+}
+# Where both sides only added lines, tools/both keeps both; the checks then have the last word.
+settle() { local i; for i in $(seq 30); do tools/both || return 1; git "$1" --continue >/dev/null 2>&1 && return 0; [ -n "$(git diff --name-only --diff-filter=U)" ] || return 1; done; return 1; }
+fresh() { git fetch -q origin; git rebase origin/main || settle rebase || { [ ! -e "${ticket:-/none}" ] || stat -c %Y "$ticket" > "$place"; echo "CONFLICT: fix the files, git add, git rebase --continue, then run land again"; exit 1; }; }
+landed() { [ "$(git rev-list --count origin/main..HEAD)" = 0 ] && { echo "LANDED with someone else's: main is $(git rev-parse --short origin/main)"; exit 0; } || true; }
+fresh; landed    # before queueing, so a conflict shows now and not after the wait
+# The oldest ticket goes first. Whoever has to settle a conflict within the hour keeps their old place.
+mine=$(git rev-parse HEAD); ticket=$H/queue/$$; place=$H/place/${PWD//\//_}; echo "$mine $PWD" > "$ticket"; trap 'rm -f "$ticket"' EXIT
+[ -z "$(find "$place" -mmin -60 2>/dev/null)" ] || touch -d "@$(cat "$place")" "$ticket"
+first() { local t; for t in $(ls -tr "$H/queue"); do kill -0 "$t" 2>/dev/null || { rm -f "$H/queue/$t"; continue; }; [ "$t" = $$ ]; return; done; }
+# While waiting, follow main: a conflict is better known now than when the turn comes.
+follow() {
+  [ -e "$H/carried/$mine" ] && return; git fetch -q origin; [ "$(git merge-base HEAD origin/main)" != "$(git rev-parse origin/main)" ] && [ -z "$(git status --porcelain)" ] || return 0
+  local when; when=$(stat -c %Y "$ticket")
+  fresh; landed; mine=$(git rev-parse HEAD); echo "$mine $PWD" > "$ticket"; touch -d "@$when" "$ticket"
+}
+exec 8>"$H/land"; echo "waiting for a turn to land"; i=0
+until first && flock -n 8; do [ ! -e "$H/carried/$mine" ] || { flock 8; break; }; [ $((++i % 15)) != 0 ] || follow; [ $i -lt 7200 ] || { echo "NOT LANDED: waited too long"; exit 1; }; sleep 2; done
+rm -f "$place"
+if [ -e "$H/carried/$mine" ]; then    # someone took it along: only what came after it is still ours
+  git fetch -q origin; git rebase --autostash --onto origin/main "$mine" >/dev/null || { echo "CONFLICT: your earlier work has landed; settle what you did since, then run land again"; exit 1; }
+fi
+fresh; landed; share; aboard=(); stops=(); own=$(git rev-parse HEAD); n=0
+for t in $(ls -tr "$H/queue"); do
+  [ $n -lt ${BLOODCRAFT_CARRY:-8} ] || break
+  [ "$t" != $$ ] || continue
+  kill -0 "$t" 2>/dev/null || { rm -f "$H/queue/$t"; continue; }
+  read -r sha dir < "$H/queue/$t" || continue
+  [ "$dir" != "$PWD" ] && [ ! -e "$H/alone/$sha" ] && git fetch -q "$dir" "$sha" 2>/dev/null || continue
+  at=$(git rev-parse HEAD)
+  if { git cherry-pick --empty=drop "$(git merge-base origin/main "$sha")..$sha" >/dev/null 2>&1 || settle cherry-pick; } && BLOODCRAFT_SLOTS=$H/landing BLOODCRAFT_NICE=0 "${lift[@]}" tools/x check >/dev/null 2>&1 8>&-; then n=$((n + 1)); aboard+=("$sha"); stops+=("$(git rev-parse HEAD)"); echo "carrying $dir"
+  else git cherry-pick --abort 2>/dev/null || true; git reset -q --hard "$at"; fi
+done
+while ! "${lift[@]}" tools/x all 8>&-; do
+  if [ $n = 0 ]; then echo "NOT LANDED: a check failed after rebasing on everyone else's work"; exit 1; fi
+  # Someone aboard breaks something: go on with the first half. Who is put off here twice, or as the only one, lands alone;
+  # once can be bad luck, and a landing each would take everybody hours.
+  for sha in "${aboard[@]:$((n / 2))}"; do if [ $n = 1 ] || [ -e "$H/doubt/$sha" ]; then : > "$H/alone/$sha"; else : > "$H/doubt/$sha"; fi; done
+  n=$((n / 2)); aboard=("${aboard[@]:0:$n}"); echo "a check failed; trying with $n others aboard"
+  git reset -q --hard "$([ $n = 0 ] && echo "$own" || echo "${stops[$((n - 1))]}")"
+done
+git push -q origin HEAD:main; for sha in "${aboard[@]}"; do : > "$H/carried/$sha"; done; git fetch -q origin; echo "LANDED $(git rev-parse --short HEAD)"

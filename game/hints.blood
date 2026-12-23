@@ -1,0 +1,136 @@
+/// The first ten minutes, taught by doing. A hint waits until it is of use and the player hasn't found out
+/// alone, says one thing with the key it is on, and leaves for good the moment it is done. What someone
+/// has learned is kept in `learned`, so another world never teaches it again.
+namespace game
+
+/// In the order they matter. (name, the key's name in `BINDS` or a mouse button, what it does)
+const LESSONS: [(str, str, str); 8] = [
+    ("walk", "forward left back right", "moves you"),
+    ("dig", "mouse left", "hold to dig"),
+    ("satchel", "satchel", "opens what you carry"),
+    ("place", "mouse right", "puts down what you hold"),
+    ("eat", "mouse right", "eats what you hold"),
+    ("warm", "", "Something that glows keeps the cold away"),
+    ("run", "sprint", "run"),
+    ("journal", "journal", "opens your journal"),
+]
+/// A hint that was ignored this often was understood, or isn't wanted.
+const TIMES: u32 = 3
+const LONG: f32 = 9.0
+/// Further than this between two frames and they were carried, not walking.
+const STRIDE: f32 = 1.5
+
+pub struct Hints {
+    known: Vec<str> = []
+    /// Something new was learned and should be written down.
+    pub fresh: bool = false
+    now: Option<u64> = .None
+    t: f32 = 0.0
+    quiet: f32 = 3.0
+    /// How long each has been of use without being done, and how often it was shown.
+    due: [f32; 8] = [0.0; 8]
+    shown: [u32; 8] = [0; 8]
+    from: core.V3 = core.V3 {}
+    /// Blocks gone on foot. Being put somewhere is not walking.
+    walked: f32 = 0.0
+    begun: bool = false
+    fed: f32 = 0.0
+    stack: u32 = 0
+    breath: f32 = 0.0
+    a: f32 = 0.0
+}
+
+pub fn Hints.load(root: str) -> Hints needs { std.sys.Fs } {
+    let t: str = (try std.sys.Fs.read_text("$root/learned")).ok() ?? ""
+    Hints { known: [l.trim().clone() for l in t.lines() if l.trim().len() > 0] }
+}
+pub fn Hints.keep(mut h: Hints, root: str) needs { std.sys.Fs } {
+    if !h.fresh { return }
+    h.fresh = false
+    let _ = try { let raw: [u8] = "${std.text.join([k.clone() for k in h.known], "\n")}\n"; put_loose("$root/learned", raw)?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+}
+
+fn Hints.learn(mut h: Hints, i: u64) {
+    let (name, _k, _w) = LESSONS[i]
+    if h.known.contains(name) { return }
+    h.known.push(name.clone())
+    h.fresh = true
+    // Done while it was up: it goes at once, and the next one waits its turn.
+    if h.now is .Some(k) { if k == i { h.now = .None; h.quiet = 5.0 } }
+}
+
+fn Hints.follow(mut h: Hints, g: core.Game, screen: Screen, dt: f32) {
+    if g.p.mode is .Creative || h.known.len() >= LESSONS.len() { h.now = .None; return }
+    let held = g.held()
+    let kind = if g.r.item(held.item) is .Some(it) { it.kind } else { core.Use.Material }
+    let food = held.n > 0 && held.item >= core.ITEM_BASE && kind is .Food
+    let block = held.n > 0 && held.item < core.ITEM_BASE
+    if !h.begun { h.begun = true; h.from = g.p.body.p; h.fed = g.p.food; h.stack = held.n; h.breath = g.p.stamina }
+    let step = g.p.body.p.sub(h.from)
+    let far = core.v3(step.x, 0.0, step.z).len()
+    if far < STRIDE { h.walked += far }
+    h.from = g.p.body.p
+    if h.walked > 2.5 { h.learn(0) }
+    if g.p.mine_t > 0.45 { h.learn(1) }
+    if screen is .Satchel { h.learn(2) }
+    if block && held.n + 1 == h.stack { h.learn(3) }
+    if g.p.food > h.fed + 1.0 { h.learn(4) }
+    if g.p.warmth > 60.0 && h.due[5] > 0.0 { h.learn(5) }
+    if g.p.stamina < h.breath - 0.01 && h.walked > 4.0 { h.learn(6) }
+    if screen is .Journal { h.learn(7) }
+    h.fed = g.p.food; h.stack = held.n; h.breath = g.p.stamina
+    // Of use now?
+    let use_of: [bool; 8] = [true, g.look().is_some(), g.p.bag.any({ s => s.n > 0 }), block, food && g.p.food < 80.0, g.p.warmth < 45.0 && !below(g), h.walked > 25.0, h.known.len() >= 4]
+    let after: [f32; 8] = [3.0, 3.0, 6.0, 7.0, 1.5, 1.0, 20.0, 45.0]
+    if !(screen is .Play) { h.now = .None; h.a = 0.0; return }
+    h.quiet -= dt
+    for i in 0..8u64 { let (name, _k, _w) = LESSONS[i]; if use_of[i] && !h.known.contains(name) { h.due[i] += dt } }
+    if h.now is .Some(i) {
+        h.t += dt
+        if h.t > LONG || !use_of[i] { h.now = .None; h.quiet = 12.0; if h.shown[i] >= TIMES { h.learn(i) } }
+    } else if h.quiet <= 0.0 {
+        for i in 0..8u64 {
+            let (name, _k, _w) = LESSONS[i]
+            if use_of[i] && h.due[i] >= after[i] && !h.known.contains(name) { h.now = .Some(i); h.t = 0.0; h.shown[i] += 1; break }
+        }
+    }
+    if h.now is .None { h.a = 0.0 } else { h.a = core.clampf(h.t * 5.0, 0.0, 1.0) * core.clampf((LONG - h.t) * 3.0, 0.0, 1.0) }
+}
+
+/// Keys look like keys in both themes: pale, with a dark letter.
+const CAP: u32 = 0xf6e6d2
+
+/// A key, starting at `x` with its middle at `cy`, that can fade. Answers its width.
+fn Ui.capped(mut u: Ui, x: f32, cy: f32, name: str, a: f32) -> f32 {
+    let s = u.s
+    let w = std.f32.max(u.text_width(name, 8.2) + 12.0 * s, 19.0 * s)
+    u.leaf(x, cy - 8.6 * s, w, 19.0 * s, 5.0 * s, 5.0 * s, blend(CAP, SHADE, 0.55), a)
+    u.leaf(x, cy - 9.6 * s, w, 17.4 * s, 5.0 * s, 5.0 * s, CAP, a)
+    u.letters(.Text, x + (w - u.text_width(name, 8.2)) * 0.5, cy - 5.0 * s, name, 8.2, 0.02 * 8.2 * s, 0x2a1015, a)
+    w
+}
+
+/// Keys (or a mouse button) and what they do, on a pane of its own around `cx`, or starting at `cx` with `left`. Its foot is at `foot`.
+fn Ui.hint(mut u: Ui, cx: f32, foot: f32, left: bool, keys: Vec<str>, sign: str, words: str, a: f32) {
+    if a <= 0.01 { return }
+    let s = u.s
+    let kw: f32 = if sign.len() > 0 { 22.0 * s } else { 0.0 }
+    for c in keys { kw += std.f32.max(u.text_width(c, 8.2) + 12.0 * s, 19.0 * s) + 4.0 * s }
+    let w = kw + (if kw > 0.0 { 28.0 } else { 24.0 }) * s + u.text_width(words, 9.5)
+    let h = 32.0 * s
+    let x = (if left { cx } else { cx - w * 0.5 }).round()
+    let y = (foot - h).round()
+    u.faded(x, y, w, h, 11.0 * s, a)
+    let at = x + 12.0 * s
+    if sign.len() > 0 { u.sign(sign, at + 8.0 * s, y + h * 0.5, 18.0, u.look.words, a); at += 22.0 * s }
+    for c in keys { at += u.capped(at, y + h * 0.5, c, a) + 4.0 * s }
+    u.text(at + (if kw > 0.0 { 4.0 } else { 0.0 }) * s, y + h * 0.5 - 4.8 * s, words, 9.5, u.look.words, a)
+}
+
+fn Hints.draw(h: Hints, mut u: Ui, set: view Settings, foot: f32) {
+    let .Some(i) = h.now else { return }
+    let (_n, keys, words) = LESSONS[i]
+    let caps: Vec<str> = []
+    if !keys.starts_with("mouse") && keys.len() > 0 { for k in keys.split(" ") { caps.push(key_label(set.key(k))) } }
+    u.hint(u.w * 0.5, foot, false, caps, if keys == "mouse left" { "mouse_l" } else if keys == "mouse right" { "mouse_r" } else { "" }, words, h.a)
+}

@@ -1,0 +1,255 @@
+/// Skyships: a vehicle made of blocks that players build onto and walk about on while it flies.
+///
+/// A ship never turns. It keeps its face to the wind and drifts whichever way its helm leans, so its
+/// blocks stay square with the world and every collision is exact. Its hull is a tiny `World` with one
+/// chunk, so rays, collisions and meshes work on it with the code that works on terrain. A body near a
+/// ship is simulated in the ship's own frame, where the deck stands still: walking on one is walking.
+namespace core
+
+/// The hull cell that is the keel, and how far a hull may reach from it.
+pub const KEEL: i32 = 8
+pub const KEEL_Y: i32 = 64
+pub const HULL_WIDE: i32 = 5
+pub const HULL_LOW: i32 = 3
+pub const HULL_TALL: i32 = 7
+pub const HULL_MOST: u64 = 240
+
+/// Subtract this from a place in the world to get the same place in the hull's own little world.
+pub fn hull_offset(ship: V3) -> V3 { v3(ship.x - KEEL.to_f32() - 0.5, ship.y - KEEL_Y.to_f32(), ship.z - KEEL.to_f32() - 0.5) }
+
+pub fn empty_hull() -> World {
+    let w = World.new(0)
+    let _ = w.install(0, 0, Vec.filled<u32>(CELLS, AIR))
+    w
+}
+
+/// A small deck with a rail of planks, a helm and two bladders on ribs: enough to fly.
+fn new_hull(r: Registry) -> World {
+    let w = empty_hull()
+    for z in -2..=2i32 { for x in -1..=1i32 { let _ = w.set(KEEL + x, KEEL_Y, KEEL + z, RIBPLANK) } }
+    let _ = w.set(KEEL, KEEL_Y, KEEL, KEELBLOCK)
+    let _ = w.set(KEEL, KEEL_Y + 1, KEEL - 2, HELM)
+    for x in [-1i32, 1] { for z in [-2i32, 2] {
+        for y in 1..=3i32 { let _ = w.set(KEEL + x, KEEL_Y + y, KEEL + z, SINEW_ROPE) }
+        let _ = w.set(KEEL + x, KEEL_Y + 4, KEEL + z, LIFTBLADDER)
+    } }
+    for z in -1..=1i32 { let _ = w.set(KEEL, KEEL_Y + 4, KEEL + z, LIFTBLADDER) }
+    w
+}
+
+/// Every hull cell that isn't air, as (x, y, z, cell).
+pub fn hull_cells(w: World) -> Vec<(i32, i32, i32, u32)> {
+    let out: Vec<(i32, i32, i32, u32)> = []
+    for i in 0..w.edits.len() {
+        for k in 0..w.edits.values_view()[i].len() {
+            let b = w.edits.values_view()[i].values_view()[k]
+            let c = w.edits.values_view()[i].keys_view()[k].to_i32()
+            if b & ID != AIR { out.push((c & 15, c >> 8, (c >> 4) & 15, b)) }
+        }
+    }
+    out
+}
+
+/// What a broken ship leaves behind: its blocks, without the starting kit the item will rebuild.
+fn hull_blocks(hull: Vec<World>, r: Registry) -> Vec<Stack> {
+    let out: Vec<Stack> = []
+    if hull.len() == 0 { return out }
+    let kit = hull_cells(new_hull(r))
+    for (x, y, z, b) in hull_cells(hull[0]) {
+        if kit.contains((x, y, z, b)) { continue }
+        let item = (b & ID)
+        let at = out.find_index { s => s.item == item && s.n < 99 }
+        if at is .Some(i) { out[i].n += 1 } else { out.push(Stack { item, n: 1 }) }
+    }
+    out
+}
+
+/// A bladder lifts seven blocks. Ropes and plants weigh next to nothing.
+fn weigh(mut v: Vehicle, r: Registry) {
+    v.mass = 0.0
+    v.lift = 0.0
+    for (_x, _y, _z, b) in hull_cells(v.hull[0]) {
+        if b & ID == LIFTBLADDER { v.lift += 7.0 } else { v.mass += if r.blocks[(b & ID).to_u64()].shape is .Cube { 1.0 } else { 0.1 } }
+    }
+    v.cut += 1
+}
+
+fn hull_fits(x: i32, y: i32, z: i32) -> bool { (x - KEEL).abs() <= HULL_WIDE && (z - KEEL).abs() <= HULL_WIDE && y >= KEEL_Y - HULL_LOW && y <= KEEL_Y + HULL_TALL }
+
+/// Whether any of the hull's blocks would be inside the world's with the keel at `p`.
+fn hull_hits(w: World, r: Registry, hull: World, p: V3) -> bool {
+    let e: f32 = 0.02
+    let at = hull_offset(p)
+    for y in KEEL_Y - HULL_LOW..=KEEL_Y + HULL_TALL { for z in KEEL - HULL_WIDE..=KEEL + HULL_WIDE { for x in KEEL - HULL_WIDE..=KEEL + HULL_WIDE {
+        if !solid_at(hull, r, x, y, z) { continue }
+        let q = v3(at.x + x.to_f32() + 0.5, at.y + y.to_f32() + e, at.z + z.to_f32() + 0.5)
+        if collides(w, r, q, 0.5 - e, 1.0 - e * 2.0) { return true }
+    } } }
+    false
+}
+
+/// Leans toward where the helm looks, rises and sinks with jump and sink, and hangs still otherwise.
+/// Without enough lift for its weight it comes slowly down.
+fn fly_ship(w: World, r: Registry, c: Craft, hull: World, mass: f32, lift: f32, mut m: Motion, input: Input, look: f32, dt: f32) {
+    let go = ahead(look).mul(input.fwd).add(right_of(look).mul(input.side))
+    let size = go.len()
+    if size > 1.0 { go = go.mul(1.0 / size) }
+    // A light ship is a quick one.
+    let spare = clampf((lift - mass) / (mass + 1.0), -1.0, 1.0)
+    let pace = c.speed * (0.7 + 0.3 * clampf(spare * 2.0, 0.0, 1.0)) * (if input.sprint { 1.3 } else { 1.0 })
+    let k = clampf(dt * c.pull * (if size > 0.0 { 1.0 } else { 0.8 }), 0.0, 1.0)
+    let up: f32 = if spare < 0.0 { -1.6 + spare * 3.0 } else { (if input.jump { 1.8 + spare * 4.5 } else { 0.0 }) - (if input.sink { 3.6 } else { 0.0 }) }
+    if m.body.p.y > (CH + 40).to_f32() && up > 0.0 { up = 0.0 }
+    m.body.v.x += (go.x * pace - m.body.v.x) * k
+    m.body.v.z += (go.z * pace - m.body.v.z) * k
+    m.body.v.y += (up - m.body.v.y) * clampf(dt * 1.6, 0.0, 1.0)
+    if m.body.v.len() < 0.02 { m.body.v = V3 {} }
+    m.body.bumped = false
+    m.body.grounded = false
+    let n = (m.body.v.len() * dt / 0.3).to_u32() + 1
+    let h = dt / n.to_f32()
+    for _i in 0..n { for axis in 0..3u32 {
+        let d = if axis == 0 { m.body.v.x } else if axis == 1 { m.body.v.y } else { m.body.v.z } * h
+        if d == 0.0 { continue }
+        let q = m.body.p
+        if axis == 0 { q.x += d } else if axis == 1 { q.y += d } else { q.z += d }
+        // A ship already inside something, because someone built there, may still leave.
+        if hull_hits(w, r, hull, q) && !hull_hits(w, r, hull, m.body.p) {
+            if axis == 0 { m.body.v.x *= -0.15 } else if axis == 1 { m.body.grounded = d < 0.0; m.body.v.y = 0.0 } else { m.body.v.z *= -0.15 }
+            m.body.bumped = true
+        } else { m.body.p = q }
+    } }
+}
+
+/// The ship whose air a body at `p` is in. Whoever is already aboard stays aboard a little longer.
+fn Game.ship_near(g: Game, p: V3, aboard: u32) -> Option<u64> {
+    for i in 0..g.fleet.list.len() {
+        if g.fleet.list[i].hull.len() == 0 { continue }
+        let d = p.sub(g.fleet.list[i].m.body.p)
+        let wide = HULL_WIDE.to_f32() + (if g.fleet.list[i].id == aboard { 1.6 } else { 1.1 })
+        if d.x.abs() < wide && d.z.abs() < wide && d.y > -(HULL_LOW.to_f32()) - 2.4 && d.y < HULL_TALL.to_f32() + 2.5 { return .Some(i) }
+    }
+    .None
+}
+
+/// A step on foot, in the frame of the ship underfoot if there is one.
+fn Game.on_foot(mut g: Game, input: Input, dt: f32) {
+    if g.fleet.list.len() == 0 { g.p.perch = Perch {}; g.stride(input, dt, .None); return }
+    let was = g.p.perch
+    if g.fleet.find(was.on) is .Some(i) {
+        let there = g.fleet.list[i].m.body.p.add(was.rel)
+        // Moved by something else, such as a command: believe the body.
+        if there.sub(g.p.body.p).len() < 4.0 { g.p.body.p = there } else { was = Perch {} }
+    }
+    let deck = g.ship_near(g.p.body.p, was.on)
+    let id = if deck is .Some(i) { g.fleet.list[i].id } else { 0 }
+    if id != was.on {
+        // Speed is measured against what is underfoot.
+        if g.fleet.find(was.on) is .Some(i) { g.p.body.v = g.p.body.v.add(g.fleet.list[i].m.body.v) }
+        if deck is .Some(i) { g.p.body.v = g.p.body.v.sub(g.fleet.list[i].m.body.v) }
+    }
+    if deck is .Some(i) {
+        let at = g.fleet.list[i].m.body.p
+        if collides(g.fleet.list[i].hull[0], g.r, g.p.body.p.sub(hull_offset(at)), g.p.body.half, g.p.body.tall) { g.p.body.p = squeeze(g.w, g.r, g.fleet.list[i].hull[0], hull_offset(at), g.p.body) }
+        g.stride(input, dt, deck)
+        g.p.perch = Perch { on: id, seat: -1, rel: g.p.body.p.sub(at) }
+    } else { g.p.perch = Perch {}; g.stride(input, dt, .None) }
+}
+
+/// The nearest free place for a body the hull has pushed into.
+fn squeeze(w: World, r: Registry, hull: World, off: V3, b: Body) -> V3 {
+    for k in 1..=16u32 {
+        let d = k.to_f32() * 0.1
+        for s in [v3(0.0, d, 0.0), v3(d, 0.0, 0.0), v3(-d, 0.0, 0.0), v3(0.0, 0.0, d), v3(0.0, 0.0, -d), v3(0.0, -d, 0.0)] {
+            if !blocked(w, r, hull, off, true, b.p.add(s), b.half, b.tall) { return b.p.add(s) }
+        }
+    }
+    b.p
+}
+
+/// `collides`, against terrain and, when `on`, a hull that stands `off` from it.
+fn blocked(w: World, r: Registry, hull: World, off: V3, on: bool, p: V3, half: f32, tall: f32) -> bool {
+    collides(w, r, p, half, tall) || (on && collides(hull, r, p.sub(off), half, tall))
+}
+
+/// The hull block someone is looking at: (vehicle, hit in hull cells).
+pub fn Game.look_ship(g: Game, reach: f32) -> Option<(u64, Hit)> {
+    let eye = g.eye()
+    let d = look_dir(g.p.yaw, g.p.pitch)
+    let best: Option<(u64, Hit)> = .None
+    let near = reach
+    for i in 0..g.fleet.list.len() {
+        if g.fleet.list[i].hull.len() == 0 || g.fleet.list[i].m.body.p.sub(eye).len() > 20.0 { continue }
+        let .Some(h) = raycast(g.fleet.list[i].hull[0], g.r, eye.sub(hull_offset(g.fleet.list[i].m.body.p)), d, near) else { continue }
+        near = h.d
+        best = .Some((i, h))
+    }
+    best
+}
+
+/// Building, breaking and steering, for someone looking at a hull. True when the hands are busy.
+fn Game.hands_on_ship(mut g: Game, input: Input, dt: f32, tier: u8, power: f32) -> bool {
+    let .Some((i, h)) = g.look_ship(REACH) else { return false }
+    if g.look() is .Some(t) { if t.d < h.d { return false } }
+    let b = g.fleet.list[i].hull[0].get(h.x, h.y, h.z)
+    let id = g.fleet.list[i].id
+    let creative = g.p.mode is .Creative
+    if input.mine && (!creative || input.hit) {
+        if g.p.swing <= 0.0 { g.act_out(DEED_DIG); g.hear_block("tap", b, hull_offset(g.fleet.list[i].m.body.p).add(v3(h.x.to_f32() + 0.5, h.y.to_f32() + 0.5, h.z.to_f32() + 0.5)), 1.0) }
+        // Hull cells borrow a corner of the map nobody can reach.
+        let at = v3(h.x.to_f32() + 9000000.0, h.y.to_f32() + id.to_f32() * 128.0, h.z.to_f32())
+        if at.sub(g.p.mine).len() > 0.4 { g.p.mine = at; g.p.mine_t = 0.0 }
+        let hard = g.r.blocks[b.to_u64()].hard
+        g.p.mine_t += dt * power * (if tier >= g.r.blocks[b.to_u64()].tier { 1.0 } else { 0.28 }) / (hard * 0.75)
+        if creative || g.p.mine_t >= 1.0 {
+            g.p.mine_t = 0.0
+            let spot = hull_offset(g.fleet.list[i].m.body.p).add(v3(h.x.to_f32() + 0.5, h.y.to_f32() + 0.5, h.z.to_f32() + 0.5))
+            if b == KEELBLOCK { g.wreck(i, true); return true }
+            let _ = g.fleet.list[i].hull[0].set(h.x, h.y, h.z, AIR)
+            reweigh(mut g, i)
+            g.burst(spot, g.r.texs[g.r.blocks[b.to_u64()].side.to_u64()].base, 14, 2.0, 0.0)
+            g.hear_block("break", b, spot, 1.0)
+            if !creative { let item = if g.r.blocks[b.to_u64()].drop != 0 { g.r.blocks[b.to_u64()].drop } else { b }; g.toss(spot, Stack { item, n: 1 }) }
+        }
+        return true
+    }
+    if !input.mine { g.p.mine_t = 0.0 }
+    if !input.place { return input.hit }
+    if b == HELM && !input.sink { if !g.mount(id, 0) { g.tell("Someone else has the helm.") }; return true }
+    let held = g.held()
+    if held.n == 0 || held.item >= ITEM_BASE { return false }
+    let over = g.r.blocks[b.to_u64()].shape is .Plant && b != SINEW_ROPE
+    let x = if over { h.x } else { h.x + h.nx }
+    let y = if over { h.y } else { h.y + h.ny }
+    let z = if over { h.z } else { h.z + h.nz }
+    let put = held.item
+    if !hull_fits(x, y, z) || hull_cells(g.fleet.list[i].hull[0]).len() >= HULL_MOST { g.tell("A ship can't be built any bigger than that."); return true }
+    // Machines need ground to stand on; so does liquid.
+    if g.r.blocks[put.to_u64()].role is .Machine || !(g.r.blocks[put.to_u64()].shape is .Cube | .Plant) && !g.r.still_shape(put) || put == KEELBLOCK || is_rail(put) { g.tell("That won't hold on to a ship."); return true }
+    let off = hull_offset(g.fleet.list[i].m.body.p)
+    let at = v3(off.x + x.to_f32() + 0.5, off.y + y.to_f32() + 0.01, off.z + z.to_f32() + 0.5)
+    if g.r.blocks[put.to_u64()].shape is .Cube | .Model {
+        if collides(g.w, g.r, at, 0.49, 0.98) { return true }
+        for q in g.people() { let d = q.p.sub(at); if d.x.abs() < 0.8 && d.z.abs() < 0.8 && d.y > -1.75 && d.y < 1.0 { return true } }
+    }
+    let cell = if g.r.blocks[put.to_u64()].made.model != 0 { put | (g.stance(put, h) << STATE) } else { put }
+    let _ = g.fleet.list[i].hull[0].set(x, y, z, cell)
+    reweigh(mut g, i)
+    g.act_out(DEED_PLACE)
+    g.hear_block("place", put, at, 1.0)
+    if !creative { g.p.bag[g.p.held].n -= 1 }
+    true
+}
+
+fn reweigh(mut g: Game, i: u64) {
+    let was = g.fleet.list[i].lift >= g.fleet.list[i].mass
+    let v = g.fleet.list.swap_remove(i) ?? Vehicle { id: 0, craft: 0 }
+    weigh(mut v, g.r)
+    v.calm = 0
+    let now = v.lift >= v.mass
+    // Order in the list means nothing, but callers still hold `i`.
+    g.fleet.list.push(move v)
+    let last = g.fleet.list.len() - 1
+    if i != last { g.fleet.list.swap(i, last) }
+    if was && !now { g.tell("Too heavy to fly. It needs another liftbladder.") }
+}

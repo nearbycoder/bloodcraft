@@ -1,0 +1,141 @@
+/// The texture packs a player wears. The `skin` package reads them; this puts them on screen.
+namespace game
+
+/// A texture that plays, and what of it is showing.
+struct Moving { layer: u64, play: skin.Play, shown: u64 = 9_999_999 }
+
+pub struct Wardrobe {
+    /// Where packs are kept.
+    pub dir: str
+    /// Names worn, strongest first.
+    pub on: Vec<str> = []
+    packs: Vec<skin.Source>
+    pub how: skin.Choices = skin.Choices {}
+    moving: Vec<Moving>
+    /// The size Bloodcraft's art had before a finer pack raised it, or 0.
+    plain: i32 = 0
+    /// Where each item's picture went, or 0 for none.
+    pub icons: Vec<u32>
+    pub extras: Worn = Worn {}
+    /// How the packs join pictures. See joined.blood.
+    tailor: skin.Tailor
+    /// The average color of each texture a pack supplied, 0 for the rest. For the map.
+    pub tones: Vec<u32> = []
+    /// How many textures packs supplied, and how long that took.
+    dressed: Vec<u64> = []
+    pub worn: u64 = 0
+    pub took_ms: u64 = 0
+}
+
+pub fn Wardrobe.new(root: str) -> Wardrobe { Wardrobe { dir: "$root/packs", packs: [], moving: [], icons: [], tailor: skin.Tailor.new() } }
+
+/// Wears these packs in place of the ones on now. Any that can't be opened leaves things as they were.
+pub fn Wardrobe.wear(mut w: Wardrobe, names: Vec<str>) -> str needs { std.sys.Fs, std.sys.Random } {
+    let next: Vec<skin.Source> = []
+    let on: Vec<str> = []
+    for n in names {
+        let name = n.trim().clone()
+        if name.len() == 0 || name == "none" || name == "bloodcraft" || on.contains(name) { continue }
+        // A full path is for the command line. Anything else is a name in the packs folder.
+        if !name.starts_with("/") && (name.contains("/") || name.starts_with(".")) { return "error: a pack is a folder or zip in packs/" }
+        if next.len() == 8 { return "error: eight packs at once is the most" }
+        match skin.Source.open(if name.starts_with("/") { name.clone() } else { "${w.dir}/$name" }, name) {
+            .Ok(s) => { next.push(s); on.push(name) }
+            .Err(why) => return "error: $why",
+        }
+    }
+    w.packs = move next
+    w.on = move on
+    if w.on.len() == 0 { "ok Bloodcraft's own art" } else { "ok wearing ${std.text.join(w.on, ", ")}" }
+}
+
+/// Reads a `pack` line: names split by commas, since file names often hold spaces.
+pub fn Wardrobe.order(mut w: Wardrobe, line: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    let t = line.trim()
+    let rest = if t.len() > 5 { t[5..t.len()].trim().clone() } else { "" }
+    if rest == "colors own" { w.how.own_colors = true; w.remember(); return "ok grass and leaves in Bloodcraft's colors" }
+    if rest == "colors pack" { w.how.own_colors = false; w.remember(); return "ok grass and leaves in the pack's colors" }
+    if rest == "liquids pack" { w.how.drawn_liquids = true; w.remember(); return "ok liquids as the pack draws them" }
+    if rest == "liquids own" { w.how.drawn_liquids = false; w.remember(); return "ok liquids as Bloodcraft draws them, in the pack's color" }
+    let r = w.wear(rest.split(","))
+    if !r.starts_with("error") { w.remember() }
+    r
+}
+
+/// The middle color of a picture's solid part, never 0.
+fn average(px: Vec<u8>) -> u32 {
+    let sum: [u64; 4] = [0; 4]
+    // Every third dot is plenty.
+    let i: u64 = 0
+    while i + 3 < px.len() { if px[i + 3] > 10 { for c in 0..3u64 { sum[c] += px[i + c].to_u64() }; sum[3] += 1 }; i += 12 }
+    if sum[3] == 0 { return 0 }
+    ((sum[0] / sum[3]) << 16 | (sum[1] / sum[3]) << 8 | (sum[2] / sum[3]) | 1).to_u32()
+}
+
+/// What you wear is kept for next time.
+fn Wardrobe.remember(w: Wardrobe) needs { std.sys.Fs } { let _ = (try put_loose("${w.dir}/.worn", "${if w.how.own_colors { "*own\n" } else { "" }}${if w.how.drawn_liquids { "*liquids\n" } else { "" }}${std.text.join(w.on, "\n")}")) }
+pub fn Wardrobe.recall(mut w: Wardrobe) needs { std.sys.Fs, std.sys.Random } {
+    let t: str = (try std.sys.Fs.read_text("${w.dir}/.worn")).ok() ?? ""
+    let names: Vec<str> = []
+    for l in t.lines() { if l == "*own" { w.how.own_colors = true; continue }; if l == "*liquids" { w.how.drawn_liquids = true; continue }; if ((try std.sys.Fs.exists("${w.dir}/$l")).ok() ?? false) && !l.contains("/") { names.push(l.clone()) } }
+    if names.len() > 0 { let _ = w.wear(names) }
+}
+
+/// Dresses every block and item in what the packs have. Bloodcraft paints the rest itself.
+pub fn Wardrobe.put_on(mut w: Wardrobe, r: core.Registry, mut art: Painter) needs { Gl, Art, Pics, std.sys.Fs, std.tasks.Tasks } {
+    let start = std.perf.now_ns()
+    let d = skin.dress(w.packs, r, w.how)
+    let texs = r.texs.len()
+    if w.packs.len() > 0 || w.worn > 0 {
+        let pics = Sheet.new()
+        w.extras = hang(d.extras, mut pics)
+        w.icons = Vec.filled<u32>(r.items.len(), 0)
+        for l in d.looks {
+            if l.layer < texs { continue }
+            // An item's picture is flat, and shown as the pack drew it.
+            let img = image.Image { w: d.size.to_u32(), h: d.size.to_u32(), pixels: l.px.clone() }
+            for i in 0..d.size * d.size { let a = img.pixels[i * 4 + 3]; img.pixels[i * 4 + 3] = if a < 60 { 0 } else { 255 } }
+            w.icons[l.layer - texs] = pics.add(img, true)
+        }
+        pics.send(0)
+    }
+    // Packs finer than Bloodcraft's own art make everything finer.
+    let own = if w.plain == 0 { art.size } else { w.plain }
+    if d.size.to_i32() > own { w.plain = own; art.size = d.size.to_i32() } else if w.plain > 0 { art.size = own; w.plain = 0 }
+    if w.packs.len() > 0 || w.worn > 0 { art.pack_no += 1 }
+    w.tones = Vec.filled<u32>(texs, 0)
+    for l in d.looks { if l.layer < texs { w.tones[l.layer] = average(l.px) } }
+    w.tailor = std.mem.replace(mut d.tailor, skin.Tailor.new())
+    art.own = own_pics(w.tailor)
+    let _ = art.refresh(r, d.looks)
+    w.moving.clear()
+    w.dressed = [l.layer for l in d.looks if l.layer < texs]
+    w.worn = d.looks.len()
+    for l in move d.looks { if l.layer < texs && l.play is .Some(p) { w.moving.push(Moving { layer: l.layer, play: p }) } }
+    w.took_ms = (std.perf.now_ns() - start) / 1_000_000
+}
+
+/// Shows the frame each moving texture has reached.
+pub fn Wardrobe.animate(mut w: Wardrobe, clock: f32, mut art: Painter) needs { Gl, Art } {
+    let fresh: Vec<(u64, Vec<u8>)> = []
+    for i in 0..w.moving.len() {
+        let (a, b, k) = w.moving[i].play.at(clock * 20.0)
+        let step = (k * 6.0).to_u64()
+        let key = (a * 1000 + b) * 8 + step
+        if key == w.moving[i].shown { continue }
+        w.moving[i].shown = key
+        let px = w.moving[i].play.frames[a].clone()
+        if step > 0 { let q = step.to_u32(); for j in 0..px.len() { px[j] = ((px[j].to_u32() * (6 - q) + w.moving[i].play.frames[b][j].to_u32() * q) / 6).to_u8() } }
+        fresh.push((w.moving[i].layer, move px))
+    }
+    art.replay(fresh)
+}
+
+/// Folders and zips in `packs/` that look like texture packs.
+pub fn list_packs(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => [] }
+    for e in all { if !e.name.starts_with(".") && (e.name.lower().ends_with(".zip") || e.kind is .Dir) { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}

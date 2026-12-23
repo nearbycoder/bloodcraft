@@ -1,0 +1,78 @@
+namespace core
+
+fn way(c: Client, key: str) -> Option<u64> { c.marks.find_index { m => m.key == key } }
+
+test "a waypoint is private until it is shared, and outlives a save" {
+    let (s, cs, ids) = party(2)
+    assert s.command(ids[0], "waypoint add Camp 10 64 -20 color=46d6c8 icon=home") == "ok"
+    assert s.command(ids[1], "waypoint add camp") == "ok"
+    turns(mut s, mut cs, ids, 12, Input {})
+    let .Some(i) = way(cs[0], "camp") else { assert false; return }
+    assert cs[0].marks.len() == 1 && cs[0].marks[i].p.z == -20.0 && cs[0].marks[i].color == 0x46d6c8 && cs[0].marks[i].mine
+    assert cs[1].marks.len() == 1 && cs[1].marks[0].p.x != 10.0
+    assert s.command(ids[0], "waypoint share camp") == "ok"
+    turns(mut s, mut cs, ids, 12, Input {})
+    assert cs[1].marks.len() == 2 && cs[1].marks.any { m => m.p.x == 10.0 && !m.mine && m.by == "player" }
+    // Someone else's waypoint is out of reach, shared or not.
+    assert s.command(ids[1], "waypoint rename camp hut") == "ok"
+    assert s.command(ids[1], "waypoint remove camp").starts_with("error")
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    assert t.marks.list.len() == 2 && t.marks.list[0].shared && t.marks.list[0].icon == 1
+}
+
+test "waypoint refuses what makes no sense, and a player can only keep so many" {
+    let (s, cs, ids) = party(1)
+    for bad in ["waypoint add", "waypoint add a/b", "waypoint add x 1 2", "waypoint add x nan 2 3", "waypoint add x icon=moon", "waypoint fly x", "waypoint remove x", "marker", "marker a 1", "marker a 1 2 nope label"] { assert s.command(ids[0], bad).starts_with("error") }
+    for i in 0..64u32 { assert s.command(ids[0], "waypoint add w$i 1 2 3") == "ok" }
+    assert s.command(ids[0], "waypoint add more 1 2 3").starts_with("error")
+    turns(mut s, mut cs, ids, 12, Input {})
+    assert cs[0].marks.len() == 64
+}
+
+test "signs reach everyone, change in place and come down" {
+    let (s, cs, ids) = party(2)
+    assert s.command(0, "marker shop 5 9 ffcc00 icon=gem Old Shop") == "ok"
+    assert s.command(ids[1], "marker mine 5 9 ffcc00 x").starts_with("error")
+    turns(mut s, mut cs, ids, 12, Input {})
+    assert cs[1].marks.len() == 1 && cs[1].marks[0].title() == "Old Shop" && cs[1].marks[0].icon == 9
+    let rev = s.marks.rev
+    assert s.command(0, "marker shop 5 9 ffcc00 icon=gem Old Shop") == "ok" && s.marks.rev == rev
+    assert s.command(0, "marker shop 50 9 ffcc00 New Shop") == "ok" && s.marks.list.len() == 1
+    assert s.command(0, "marker shop") == "ok cleared"
+    turns(mut s, mut cs, ids, 12, Input {})
+    assert cs[1].marks.len() == 0
+}
+
+test "death leaves a mark only its owner sees, and a new one replaces it" {
+    let (s, cs, ids) = party(2)
+    for i in 0..2u32 {
+        s.g.seats[0].p.mode = .Survival
+        s.g.seats[0].p.body.p = v3(20.0 + i.to_f32() * 8.0, 90.0, 4.0)
+        s.g.sit(0)
+        s.g.hurt_player(500.0, "a test")
+        s.g.sit(-1)
+        turns(mut s, mut cs, ids, 12, Input {})
+        assert cs[0].marks.len() == 1 && cs[0].marks[0].kind == MARK_DEATH && cs[1].marks.len() == 0
+        assert (cs[0].marks[0].p.x - 20.0 - i.to_f32() * 8.0).abs() < 1.0
+    }
+}
+
+test "the map shows tame creatures and near players, never hostile ones, and nothing when it is off" {
+    let (s, cs, ids) = party(2)
+    let at = s.g.seats[0].p.body.p
+    let _ = s.g.spawn(1, at.add(v3(6.0, 2.0, 0.0)), 1.0)
+    let pet = s.g.spawn(0, at.add(v3(-6.0, 2.0, 0.0)), 1.0)
+    for i in 0..s.g.mobs.len() { if s.g.mobs[i].id == pet { s.g.mobs[i].tame = true } }
+    turns(mut s, mut cs, ids, 40, Input {})
+    assert cs[0].dots.len() == 2
+    assert cs[0].dots.any { d => d.kind == DOT_TAME && d.id == pet } && cs[0].dots.any { d => d.kind == DOT_PLAYER && d.id == ids[1] }
+    s.g.seats[1].p.body.p = at.add(v3(300.0, 40.0, 0.0))
+    turns(mut s, mut cs, ids, 40, Input {})
+    assert !(cs[0].dots.any { d => d.kind == DOT_PLAYER })
+    assert s.command(0, "rule map_players all") == "ok"
+    turns(mut s, mut cs, ids, 40, Input {})
+    assert cs[0].dots.any { d => d.kind == DOT_PLAYER }
+    assert s.command(0, "rule map off") == "ok"
+    turns(mut s, mut cs, ids, 40, Input {})
+    assert cs[0].dots.len() == 0
+}

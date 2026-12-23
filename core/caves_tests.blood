@@ -1,0 +1,104 @@
+/// Caves: the same on every machine, whole across chunk borders, and never leaking.
+namespace core
+
+/// A square of chunks as one box of cells, x first, then z, then y.
+struct Dug { side: i32, c: Vec<u32> }
+
+fn Dug.new(seed: u32, cx: i32, cz: i32, n: i32) -> Dug {
+    let d = Dug { side: n * 16, c: Vec.filled<u32>((n * n).to_u64() * CELLS, AIR) }
+    for j in 0..n { for i in 0..n {
+        let c = generate(seed, cx + i, cz + j)
+        for y in 0..CH { for z in 0..16i32 { for x in 0..16i32 { d.c[d.spot(i * 16 + x, y, j * 16 + z)] = c[cell_at(x, y, z)] & ID } } }
+    } }
+    d
+}
+
+@inline fn Dug.spot(d: Dug, x: i32, y: i32, z: i32) -> u64 { ((y * d.side + z) * d.side + x).to_u64() }
+@inline fn Dug.at(d: Dug, x: i32, y: i32, z: i32) -> u32 { d.c[d.spot(x, y, z)] }
+
+fn hollow_cell(b: u32) -> bool { b == AIR || b == LYMPH || b == ICHOR || b == GLIMROOT || b == GLOWCAP || (b >= WILD_CROPS && b < WILD_CROPS + CROP_COUNT) }
+
+test "caves are the same twice and differ by seed" {
+    assert generate(5, 2, 9) == generate(5, 2, 9)
+    assert generate(5, 2, 9) != generate(6, 2, 9)
+}
+
+test "no lake or ichor pool leaks, borders included" {
+    for (seed, cx, cz) in [(7u32, -4i32, 3i32), (2026, 10, -20), (91, 0, 0)] {
+        let d = Dug.new(seed, cx, cz, 7)
+        let lake: u32 = 0
+        for y in 2..=LAKE_LEVEL { for z in 1..(d.side - 1) { for x in 1..(d.side - 1) {
+            let b = d.at(x, y, z)
+            if b != LYMPH && b != ICHOR { continue }
+            if b == LYMPH { lake += 1 }
+            for q in [d.at(x + 1, y, z), d.at(x - 1, y, z), d.at(x, y, z + 1), d.at(x, y, z - 1), d.at(x, y - 1, z)] {
+                assert q != AIR && q != GLIMROOT && q != GLOWCAP && (q == b || (q != LYMPH && q != ICHOR))
+            }
+        } } }
+        assert lake > 100
+    }
+}
+
+test "tunnels meet at chunk borders" {
+    let d = Dug.new(12, -3, -3, 8)
+    // How often open turns to rock from one column to the next: no more often across a border.
+    let edge: (u32, u32) = (0, 0)
+    let mid: (u32, u32) = (0, 0)
+    for y in 3..46i32 { for z in 0..d.side { for x in 0..(d.side - 1) {
+        let k = x & 15
+        if k != 15 && k != 7 { continue }
+        let a = hollow_cell(d.at(x, y, z))
+        let b = hollow_cell(d.at(x + 1, y, z))
+        if !a && !b { continue }
+        if k == 15 { edge.0 += 1; if a != b { edge.1 += 1 } } else { mid.0 += 1; if a != b { mid.1 += 1 } }
+    } } }
+    assert edge.0 > 2000
+    let e = edge.1.to_f32() / edge.0.to_f32()
+    let m = mid.1.to_f32() / mid.0.to_f32()
+    assert e < m * 1.25 + 0.02
+}
+
+test "the underground has tunnels, caverns, lakes, deep stone and things that glow" {
+    let n: [u32; 1024] = [0; 1024]
+    let open: u32 = 0
+    let all: u32 = 0
+    let tallest: i32 = 0
+    let mouths: u32 = 0
+    for (cx, cz) in [(0i32, 0i32), (40, 12), (-31, 25), (9, -44)] {
+        let d = Dug.new(2026, cx, cz, 6)
+        for z in 0..d.side { for x in 0..d.side {
+            let run: i32 = 0
+            for y in 2..46i32 {
+                let b = d.at(x, y, z)
+                n[b.to_u64()] += 1
+                all += 1
+                if hollow_cell(b) { open += 1; run += 1; if run > tallest { tallest = run } } else { run = 0 }
+            }
+        } }
+        // Ground that is gone from under the sky.
+        for z in 0..d.side { for x in 0..d.side {
+            let h = height_at(2026, cx * 16 + x, cz * 16 + z)
+            if h > SEA + 5 && d.at(x, h, z) == AIR && d.at(x, h - 1, z) == AIR { mouths += 1 }
+        } }
+    }
+    let share = open * 1000 / all
+    let glow = n[LUMENMOSS.to_u64()] + n[GLIMROOT.to_u64()]
+    assert share > 60 && share < 150 && tallest > 14 && mouths > 20 && n[LYMPH.to_u64()] > 5000 && n[NIGHTSHALE.to_u64()] > 100000 && glow > 1500 && n[RATTLESTONE.to_u64()] > 300
+}
+
+test "no tree stands on ground a cave mouth took away" {
+    let (trees, gone, mouths): (u32, u32, u32) = (0, 0, 0)
+    for (seed, cx, cz) in [(2026u32, 0i32, 0i32), (2026, 40, 12), (5, -31, 25), (11, 9, -44), (3, 20, 20), (4, -60, 8)] {
+        let d = Dug.new(seed, cx, cz, 8)
+        for z in 0..d.side { for x in 0..d.side {
+            let h = height_at(seed, cx * 16 + x, cz * 16 + z)
+            if h <= SEA + 5 { continue }
+            if d.at(x, h, z) == AIR { mouths += 1 }
+            if !is_wood(d.at(x, h + 1, z)) || !is_wood(d.at(x, h + 2, z)) || !is_wood(d.at(x, h + 3, z)) { continue }
+            trees += 1
+            // A tree fills in the cell or two under its trunk, so look a little deeper.
+            for k in 0..4i32 { if d.at(x, h - k, z) == AIR { gone += 1; break } }
+        } }
+    }
+    assert trees > 50 && mouths > 50 && gone == 0
+}

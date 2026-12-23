@@ -1,0 +1,124 @@
+/// Terrain: ground, caves, ores and what stands on top. Which biome is where comes from climate.blood,
+/// and the height of its ground from shape.blood.
+namespace core
+
+fn put(mut c: [u32], x: i32, y: i32, z: i32, b: u32, over: bool) {
+    if x < 0 || z < 0 || x > 15 || z > 15 || y < 1 || y >= CH { return }
+    let i = cell_at(x, y, z)
+    if over || c[i] == AIR || is_sprig(c[i]) { c[i] = b }
+}
+
+/// A rib arch: the bones of something old, breaking the surface.
+fn arch(mut c: [u32], x: i32, y: i32, z: i32, h: u32) {
+    let r = 7 + (h & 3).to_i32()
+    for a in 0..=40i32 {
+        let t = a.to_f32() / 40.0 * 3.14159
+        let ox = (t.cos() * r.to_f32()).round().to_i32()
+        let oy = (t.sin() * r.to_f32() * 1.25).round().to_i32()
+        for k in 0..2i32 {
+            if h & 16 == 0 { put(mut c, x + ox, y + oy - 1, z + k, BONEBRICK, true) } else { put(mut c, x + k, y + oy - 1, z + ox, BONEBRICK, true) }
+        }
+    }
+}
+
+/// The chunk with every plugin's veins in it. Server and client both run this, so terrain itself
+/// never crosses the network.
+pub fn generate_with(seed: u32, cx: i32, cz: i32, r: Registry) -> Vec<u32> {
+    let c = generate(seed, cx, cz)
+    drifts(mut c, seed, cx, cz)
+    r.wild_crops(mut c, seed, cx, cz)
+    lay_veins(mut c, seed, cx, cz, r.veins, 0x7e1, true)
+    r.scatter_into(mut c, seed, cx, cz)
+    add_ruins(move c, seed, cx, cz)
+}
+
+pub fn generate(seed: u32, cx: i32, cz: i32) -> Vec<u32> {
+    if realm_of(cx * 16) == 1 { return generate_under(seed, cx, cz) }
+    let c: Vec<u32> = Vec.filled<u32>(CELLS, AIR)
+    let chart = Chart.new(seed, cx * 16 - 16, cz * 16 - 16, cx * 16 + 31, cz * 16 + 31)
+    // The chunk's columns and a ring around them, so that a column knows how steep it is.
+    let cols: Vec<Column> = Vec.with_capacity<Column>(18 * 18)
+    for z in -1..=16i32 { for x in -1..=16i32 { cols.push(chart.column(cx * 16 + x, cz * 16 + z)) } }
+    let beds = Beds.new(cx, cz)
+    for z in 0..16i32 {
+        for x in 0..16i32 {
+            let wx = cx * 16 + x
+            let wz = cz * 16 + z
+            let tilt = beds.tilt(wx, wz)
+            let at = ((z + 1) * 18 + x + 1).to_u64()
+            let q = cols[at]
+            let h = q.h
+            let low = cols[at - 1].h
+            for k in [at + 1, at - 18, at + 18] { if cols[k].h < low { low = cols[k].h } }
+            let steep = h - low > 2
+            let skin = q.skin
+            let shore = h <= SEA + 1
+            let (top, under): (u32, u32) = if shore { (BIOMES[skin].beach, BIOMES[skin].beach) } else if steep { (beds.rock(skin, h, tilt), beds.rock(skin, h, tilt)) } else if h > 100 && BIOMES[skin].at[0] < 0.7 { (FROSTLOAM, BIOMES[skin].under) } else { (BIOMES[skin].top, BIOMES[skin].under) }
+            let bare = if BIOMES[skin].rock[1] == BONESTONE && BIOMES[skin].rock[2] == BONESTONE { h - 4 } else if h - 16 < 40 { h - 16 } else { 40 }
+            for y in 0..=h {
+                let b = if y == 0 { ROOTBED } else if y == h { top } else if y > h - 4 { under } else if y < 14 { MARROW } else if y >= bare { beds.rock(skin, y, tilt) } else { BONESTONE }
+                c[cell_at(x, y, z)] = b
+            }
+            for y in (h + 1)..=SEA { c[cell_at(x, y, z)] = BIOMES[q.b].sea }
+            if h <= SEA || h + 1 >= CH || c[cell_at(x, h, z)] == AIR { continue }
+            if hollow(q) {
+                // Liquid only where every neighbour is at least as high, so nothing hangs in the air.
+                if low >= h && c[cell_at(x, h - 2, z)] != AIR { c[cell_at(x, h, z)] = BIOMES[q.b].pool; c[cell_at(x, h - 1, z)] = BIOMES[q.b].pool }
+                continue
+            }
+            let g = hash3(seed ^ 0x3, wx, 0, wz) % 1000
+            for k in 0..3u64 {
+                let s = BIOMES[skin].flora[k]
+                if g < s.per { c[cell_at(x, h + 1, z)] = s.block; break }
+                g -= s.per
+            }
+        }
+    }
+    // A hollow counts as low ground, so nothing is dug near its pool, even from the next chunk over.
+    let tops: Vec<i32> = Vec.with_capacity<i32>(18 * 18)
+    for q in cols { tops.push(if hollow(q) { SEA } else { q.h }) }
+    let mouths = mouths_near(seed, cx, cz)
+    carve(mut c, seed, cx, cz, tops, mouths)
+    ores(mut c, seed, cx, cz)
+    let (most, wide) = chart.trees()
+    // Features start in neighbouring chunks too, so nothing is cut at a border.
+    for nz in -1..=1i32 {
+        for nx in -1..=1i32 {
+            for k in 0..9i32 {
+                if k >= most && k < 8 { continue }
+                let r = hash3(seed ^ 0xf00d, cx + nx, k, cz + nz)
+                let x = nx * 16 + (r & 15).to_i32()
+                let z = nz * 16 + ((r >> 4) & 15).to_i32()
+                let reach: i32 = if k == 8 { PROP_REACH } else { wide }
+                if x < -reach || z < -reach || x > 15 + reach || z > 15 + reach { continue }
+                let inside = x >= -1 && z >= -1 && x <= 16 && z <= 16
+                // Whether a tree is wanted at all is cheaper to ask than how high the ground is.
+                if !inside && k < 8 && k >= BIOMES[chart.blend(cx * 16 + x, cz * 16 + z).b[0]].trees { continue }
+                let q = if inside { cols[((z + 1) * 18 + x + 1).to_u64()] } else { chart.column(cx * 16 + x, cz * 16 + z) }
+                if q.h <= SEA || hollow(q) || by_mouth(mouths, cx * 16 + x, cz * 16 + z) { continue }
+                if k < 8 && k < BIOMES[q.b].trees && q.h < 104 && may_grow(seed, cx * 16 + x, cz * 16 + z, 0.95, r) { let w = (r >> 8) & 7; let kind: u64 = if w < 4 { 0 } else if w < 7 { 1 } else { 2 }; grow(mut c, BIOMES[q.b].woods[kind], x, q.h + 1, z, r >> 11) }
+                if k == 8 && (r >> 8) % BIOMES[q.b].prop_in == 0 { landmark(mut c, BIOMES[q.b].prop, BIOMES[q.b].prop_block, x, q.h, z, r >> 14) }
+            }
+        }
+    }
+    wild_plants(mut c, seed, cx, cz)
+    put_lair(mut c, seed, cx, cz)
+    c
+}
+
+/// Whether a column is a hollow that holds its biome's pool.
+@inline fn hollow(q: Column) -> bool { q.fine < -0.20 && BIOMES[q.b].pool != AIR && q.w > 0.85 }
+
+/// Bedded rock: bands of uneven thickness that tilt a little across the land. One chunk's worth is
+/// drawn up at once, since every cell of a cliff asks.
+struct Beds { low: i32, band: Vec<u8> }
+
+fn Beds.new(cx: i32, cz: i32) -> Beds {
+    let low = (cx * 16 + cz * 32) >> 5
+    let b = Beds { low, band: Vec.with_capacity<u8>(132) }
+    for y in 0..132i32 { b.band.push((hash3(0x5a1, (y + low) >> 1, 0, 0) & 3).to_u8()) }
+    b
+}
+
+@inline fn Beds.tilt(b: Beds, x: i32, z: i32) -> i32 { ((x + z * 2) >> 5) - b.low }
+@inline fn Beds.rock(b: Beds, biome: u64, y: i32, tilt: i32) -> u32 { BIOMES[biome].rock[b.band[(y + tilt).to_u64()].to_u64()] }

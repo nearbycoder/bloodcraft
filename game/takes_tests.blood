@@ -1,0 +1,176 @@
+namespace game
+
+fn long_beep(secs: f32, amp: f32) -> Vec<f32> { let n = (secs * 44100.0).to_u64(); [(i.to_f32() * 0.05).sin() * amp for i in 0..n] }
+
+fn bench_sound() -> Sound { let s = Sound.new(); s.m.levels = MixLevels { all: 1.0, effects: 1.0, music: 1.0, ambience: 1.0 }; s }
+
+/// The loudest sample of the next `n` pairs.
+fn next_peak(mut s: Sound, n: u64) -> f32 {
+    s.out.clear()
+    s.m.pull(s.e.ear, n, mut s.out)
+    let p: f32 = 0.0
+    for v in s.out { p = p.max(v.abs()) }
+    p
+}
+
+test "a recording is asked for when it is missed, and wins once it has come" {
+    let g = core.Game.new(3)
+    let s = bench_sound()
+    let .Some(id) = g.sounds.find("eat") else { assert false; return }
+    let q = g.sounds.list[id.to_u64()].clone()
+    s.expect("eat", 2)
+    s.play(g, "eat", .None, 1.0, 1.0)
+    s.m.render_some(1000000)
+    let made = s.m.clips.len()
+    assert made == 1 && s.m.voices.len() == 1
+    let .Some((name, take)) = s.next_wanted() else { assert false; return }
+    assert name == "eat" && take == 0 && s.next_wanted().is_none()
+    assert s.record("eat", take, fit_recording(long_beep(1.0, 0.02), false))
+    assert !s.record("eat", 7, long_beep(1.0, 0.1)) && !s.record("nobody", 0, long_beep(1.0, 0.1))
+    s.lately = []
+    s.play(g, "eat", .None, 1.0, 1.0)
+    // Nothing more was synthesized, and it is as loud as the sound is meant to be.
+    assert s.m.clips.len() == made + 1 && s.m.voices.len() == 2 && (s.m.voices[1].vol - q.vol).abs() < 0.001
+    let .Some((_, second)) = s.next_wanted() else { assert false; return }
+    assert second == 1
+    s.forget_recordings()
+    s.lately = []
+    s.play(g, "eat", .None, 1.0, 1.0)
+    s.m.render_some(1000000)
+    assert (s.m.voices[2].vol - 1.0).abs() < 0.001 && next_peak(mut s, 2000) > 0.0
+}
+
+test "a plugin's own version of a sound outranks the recording" {
+    let g = core.Game.new(3)
+    let s = bench_sound()
+    s.expect("eat", 1)
+    assert s.record("eat", 0, fit_recording(long_beep(0.5, 0.3), false))
+    assert g.sounds.define("eat vol=0.5 | sine f=400 d=0.1").is_none()
+    s.play(g, "eat", .None, 1.0, 1.0)
+    assert (s.m.voices[0].vol - 1.0).abs() < 0.001
+}
+
+test "recordings are fitted: level, silent at the ends, and loops without a seam" {
+    for amp in [0.004f32, 0.9] {
+        let x = fit_recording(long_beep(1.0, amp), false)
+        assert (loudness(x, false) / SND_REFERENCE - 1.0).abs() < 0.12 && x[0].abs() < 0.001 && x[x.len() - 1].abs() < 0.001
+    }
+    let y = fit_recording(long_beep(5.0, 0.3), true)
+    assert (y[0] - y[y.len() - 1]).abs() < 0.05
+    let bad = long_beep(0.5, 0.3)
+    bad[100] = 0.0f32 / 0.0
+    for v in fit_recording(move bad, false) { assert v.is_finite() }
+}
+
+/// Runs the director for some seconds with a decoder beside it, or none.
+fn run_music(mut s: Sound, g: core.Game, mood: u8, secs: f32, decoder: bool, ends: bool) -> f32 {
+    let p: f32 = 0.0
+    for _i in 0..(secs * 44100.0 / 512.0).to_u32() {
+        s.conduct(g, mood, 512)
+        s.m.render_some(100000)
+        if decoder && s.hungry() is .Some(h) { let x: Vec<f32> = [0.3 for _k in 0..h.pairs * 2]; s.feed(h.serial, x, ends) }
+        p = p.max(next_peak(mut s, 512))
+    }
+    p
+}
+
+test "a recorded piece plays for its mood, ends, and is followed by silence" {
+    let g = core.Game.new(3)
+    let s = bench_sound()
+    assert s.add_tune("day_1", "First light", "day dusk", 3.0, -16.0) && !s.add_tune("x", "X", "lunch", 3.0, -16.0)
+    s.u.rest = 0.0
+    assert run_music(mut s, g, MUSE_DAY, 10.0, true, false) > 0.05
+    let .Some(p) = s.piece_now() else { assert false; return }
+    assert p.title == "First light" && !p.live
+    // The memory held is a few seconds, however long the piece.
+    assert s.m.tune.x.len() < 44100 * 2 * 5
+    assert run_music(mut s, g, MUSE_DAY, 6.0, true, true) > 0.0
+    assert s.piece_now().is_none() && s.u.rest > 10.0 && run_music(mut s, g, MUSE_DAY, 1.0, true, true) < 0.02
+}
+
+test "music is written when the recording never comes, when live is chosen, or when a mood has none" {
+    let g = core.Game.new(3)
+    for (from, mood, secs) in [(FROM_RECORDED, MUSE_DAY, 15.0f32), (FROM_LIVE, MUSE_DAY, 11.0), (FROM_RECORDED, MUSE_NIGHT, 11.0)] {
+        let s = bench_sound()
+        let _ = s.add_tune("day_1", "First light", "day", 3.0, -16.0)
+        s.set_music(from, 2)
+        s.u.rest = 0.0
+        let _ = run_music(mut s, g, mood, secs, false, false)
+        let .Some(p) = s.piece_now() else { assert false; return }
+        assert p.live
+    }
+}
+
+test "skipping moves on to another piece, and danger still cuts in" {
+    let g = core.Game.new(3)
+    let s = bench_sound()
+    let _ = s.add_tune("a", "A", "day", 60.0, -16.0)
+    let _ = s.add_tune("b", "B", "day", 60.0, -16.0)
+    s.u.rest = 0.0
+    let _ = run_music(mut s, g, MUSE_DAY, 9.5, true, false)
+    let .Some(p) = s.piece_now() else { assert false; return }
+    s.skip()
+    let _ = run_music(mut s, g, MUSE_DAY, 3.0, true, false)
+    let .Some(q) = s.piece_now() else { assert false; return }
+    assert p.title != q.title
+    let _ = run_music(mut s, g, MUSE_DANGER, 5.0, true, false)
+    let .Some(r) = s.piece_now() else { assert false; return }
+    assert r.live && r.title == "Hunted"
+}
+
+test "the interface has a volume of its own, and four volumes from older callers still work" {
+    let g = core.Game.new(3)
+    let s = bench_sound()
+    s.set_levels([1.0, 1.0, 1.0, 1.0, 0.0])
+    // Volumes glide, so give this one time to get there.
+    let _ = next_peak(mut s, 88200)
+    s.play(g, "ui_open", .None, 1.0, 1.0)
+    assert next_peak(mut s, 4000) < 0.0001
+    s.set_levels([0.5, 0.4, 0.3, 0.2])
+    assert s.levels()[4] == 0.0 && (s.levels()[3] - 0.2).abs() < 0.001
+}
+
+test "music can be turned off, and a window that isn't in front falls silent" {
+    let g = core.Game.new(3)
+    let s = bench_sound()
+    let _ = s.add_tune("a", "A", "day danger", 60.0, -16.0)
+    s.u.rest = 0.0
+    let _ = run_music(mut s, g, MUSE_DAY, 9.5, true, false)
+    assert s.now_playing() == "A"
+    s.set_music(FROM_RECORDED, 0)
+    let _ = run_music(mut s, g, MUSE_DANGER, 4.0, true, false)
+    assert s.now_playing() == "" && s.hungry().is_none()
+    s.play(g, "wind", .None, 1.0, 1.0)
+    s.quiet = true
+    s.pull(g, 88200)
+    s.out.clear()
+    s.pull(g, 4000)
+    for v in s.out { assert v.abs() < 0.0001 }
+}
+
+test "a step through a gate crosses over: nothing jumps, the old place fades and its music with it" {
+    let g = core.Game.new(3)
+    let s = bench_sound()
+    let _ = s.add_tune("a", "A", "day", 60.0, -16.0)
+    let _ = s.add_tune("u", "U", "under", 60.0, -16.0)
+    s.u.rest = 0.0
+    s.e.ear.at = core.v3(10.0, 60.0, 10.0)
+    s.crossing(g, 0.01)
+    let _ = run_music(mut s, g, MUSE_DAY, 9.5, true, false)
+    assert s.now_playing() == "A"
+    let hum = g.sounds.list[(g.sounds.find("fire") ?? 0).to_u64()].clone()
+    let id = g.sounds.find("fire") ?? 0
+    for _i in 0..90u32 { s.m.keep(hum, id, 7, 1.0, 1.0, .Some(core.v3(12.0, 60.0, 10.0))); s.m.render_some(1000000); let _ = next_peak(mut s, 512) }
+    let before = s.m.voices.len()
+    s.e.ear.at = core.v3(40000.0, 60.0, 10.0)
+    s.crossing(g, 0.01)
+    assert before == 1 && (s.m.voices[0].at.x - 40002.0).abs() < 0.1 && s.m.voices[0].vol > 0.9
+    let _ = next_peak(mut s, 11025)
+    assert s.m.voices[0].vol > 0.3 && s.m.voices[0].vol < 0.7
+    let _ = next_peak(mut s, 14000)
+    assert s.m.voices.len() == 0
+    let _ = run_music(mut s, g, MUSE_UNDER, 0.7, true, false)
+    assert s.now_playing() != "A"
+    let _ = run_music(mut s, g, MUSE_UNDER, 1.5, true, false)
+    assert s.now_playing() == "U"
+}

@@ -1,0 +1,373 @@
+/// Turns a sound's layers into samples. Sounds are rendered once, when first needed, and then
+/// played back like recordings, so what this costs is paid once and never while mixing.
+namespace game
+
+pub const SND_RATE: f32 = 44100.0
+/// Controls such as pitch glides and filters move once per this many samples.
+const SND_STRIDE: u64 = 16
+
+/// How far a loop's end is folded over its beginning, in seconds.
+const SND_SEAM: f32 = 1.0
+
+fn wave_sweep(g: core.Sweep, t: f32) -> f32 {
+    if g.n < 2 { return g.p[0] }
+    let x = core.clampf(t, 0.0, 0.9999) * (g.n - 1).to_f32()
+    let i = x.to_u64()
+    let k = x - i.to_f32()
+    // Pitch is heard in ratios, so glides move in ratios too; vowels (which may be 0) do not.
+    if g.p[i] > 7.0 && g.p[i + 1] > 7.0 { g.p[i] * (g.p[i + 1] / g.p[i]).pow(k) } else { core.mix(g.p[i], g.p[i + 1], k) }
+}
+
+/// A two-pole filter that stays stable while its frequency moves.
+@derive(Copy) struct Svf { g: f32 = 0.0, k: f32 = 1.0, a1: f32 = 1.0, a2: f32 = 0.0, a3: f32 = 0.0, s1: f32 = 0.0, s2: f32 = 0.0 }
+
+fn Svf.tune(mut s: Svf, hz: f32, q: f32) {
+    s.g = (3.14159265 * core.clampf(hz, 10.0, SND_RATE * 0.45) / SND_RATE).tan()
+    s.k = 1.0 / q
+    s.a1 = 1.0 / (1.0 + s.g * (s.g + s.k))
+    s.a2 = s.g * s.a1
+    s.a3 = s.g * s.a2
+}
+
+/// Low, band and high outputs. The band peaks at 1 whatever its width.
+@inline fn Svf.run(mut s: Svf, x: f32) -> (f32, f32, f32) {
+    let v3 = x - s.s2
+    let v1 = s.a1 * s.s1 + s.a2 * v3
+    let v2 = s.s2 + s.a2 * s.s1 + s.a3 * v3
+    s.s1 = 2.0 * v1 - s.s1
+    s.s2 = 2.0 * v2 - s.s2
+    (v2, v1 * s.k, x - s.k * v1 - v2)
+}
+
+/// How struck things ring: each overtone's ratio to the first, how quickly the high ones die, and
+/// how loud they start.
+struct WaveBody { ratio: [f32; 8], n: u64, fade: f32, tilt: f32 }
+fn wave_body(s: core.Src) -> WaveBody {
+    match s {
+        .Wood => WaveBody { ratio: [1.0, 2.57, 3.94, 5.32, 7.1, 9.2, 0.0, 0.0], n: 6, fade: 1.05, tilt: 0.75 }
+        .Stone => WaveBody { ratio: [1.0, 1.51, 2.33, 3.12, 4.21, 5.93, 7.4, 9.1], n: 8, fade: 0.75, tilt: 0.45 }
+        .Metal => WaveBody { ratio: [1.0, 1.58, 2.24, 2.92, 4.13, 5.43, 6.79, 8.21], n: 8, fade: 0.55, tilt: 0.5 }
+        .Glass => WaveBody { ratio: [1.0, 2.32, 4.25, 6.63, 9.38, 0.0, 0.0, 0.0], n: 5, fade: 0.6, tilt: 0.6 }
+        .Bone => WaveBody { ratio: [1.0, 2.76, 5.4, 8.93, 13.3, 0.0, 0.0, 0.0], n: 5, fade: 0.8, tilt: 0.8 }
+        _ => WaveBody { ratio: [1.0, 1.59, 2.14, 2.3, 2.65, 2.92, 3.5, 0.0], n: 7, fade: 1.1, tilt: 0.9 }
+    }
+}
+
+/// Smooths the corner of a saw or pulse so it doesn't alias.
+@inline fn blep(p: f32, dt: f32) -> f32 {
+    if p < dt { let x = p / dt; x + x - x * x - 1.0 } else if p > 1.0 - dt { let x = (p - 1.0) / dt; x * x + x + x + 1.0 } else { 0.0 }
+}
+
+/// Formants for a e i o u.
+const VOWELS: [[f32; 3]; 5] = [[800.0, 1200.0, 2600.0], [420.0, 1950.0, 2650.0], [300.0, 2250.0, 3050.0], [480.0, 880.0, 2500.0], [330.0, 720.0, 2350.0]]
+
+/// Everything one layer keeps between samples.
+@derive(Copy) struct Osc { p: f32 = 0.0, m: f32 = 0.0, lp: Svf = Svf {}, hp: Svf = Svf {}, bp: Svf = Svf {}, f1: Svf = Svf {}, f2: Svf = Svf {}, f3: Svf = Svf {}, warm: f32 = 0.0, jit: f32 = 1.0, amp: f32 = 1.0, odd: bool = false }
+
+/// One layer being sung: where it is and all it remembers.
+struct Sung { on: bool = false, from: u64 = 0, end: u64 = 0, i: u64 = 0, level: f32 = 1.0, tune: f32 = 1.0, was: f32 = 0.0, o: Osc = Osc {}, string: Vec<f32> = [], keep: f32 = 0.0, part: f32 = 0.0, ax: f32 = 0.0, ay: f32 = 0.0 }
+
+/// A sound being rendered. It can stop anywhere and go on later, so a long one is made a little per
+/// frame and nobody sees a hitch.
+pub struct ClipJob { pub q: core.Sound, layers: Vec<core.Strand>, tune: f32, out: Vec<f32>, rng: core.Rng, layer: u64 = 0, rep: u32 = 0, level: f32 = 1.0, line: Sung = Sung {}, stage: u32 = 0, loud: f32 = 0.0 }
+
+/// `tune` multiplies every pitch and leaves filters and lengths alone, for playing instruments.
+pub fn ClipJob.new(q: core.Sound, take: u32, tune: f32) -> ClipJob {
+    let layers: Vec<core.Strand> = core.read_layers(q.spec).ok() ?? []
+    let secs: f32 = 0.0
+    for l in layers { secs = secs.max(if q.cycle > 0.0 { q.cycle + SND_SEAM } else { l.secs() }) }
+    for i in 0..layers.len() { if q.cycle > 0.0 && layers[i].n == 1 && layers[i].h <= 0.0 { layers[i].a = 0.0005; layers[i].h = q.cycle + SND_SEAM; layers[i].d = 0.004 } }
+    let n = if layers.len() == 0 { 0 } else { (secs * SND_RATE).to_u64() + 64 }
+    let level = if layers.len() > 0 { layers[0].v } else { 1.0 }
+    ClipJob { q: q.clone(), layers, tune, out: Vec.filled<f32>(n, 0.0), level, rng: core.Rng { s: (clip_hash(q.name) ^ (take * 7919)).wrapping_mul(2654435761).wrapping_add(77) } }
+}
+
+/// Roughly how many samples it will take to make.
+pub fn ClipJob.size(j: ClipJob) -> u64 { j.out.len() * (j.layers.len() + 1) }
+
+/// Makes about `most` samples more. True once there is nothing left to do.
+pub fn ClipJob.work(mut j: ClipJob, most: u64) -> bool {
+    let left = most
+    while left > 0 {
+        if j.layer >= j.layers.len() { return true }
+        let l = j.layers[j.layer]
+        if !j.line.on {
+            let times = if j.q.cycle > 0.0 && l.n > 1 { ((j.q.cycle + SND_SEAM) / l.gap).to_u32() + 1 } else { l.n }
+            if j.rep >= times { j.layer += 1; j.rep = 0; if j.layer < j.layers.len() { j.level = j.layers[j.layer].v }; continue }
+            // Every take differs a little in pitch and strength, as real knocks do.
+            let sway = 1.0 + (j.rng.f() * 2.0 - 1.0) * l.wander
+            let from = ((l.at + j.rep.to_f32() * l.gap) * SND_RATE).to_u64()
+            let level = j.level
+            j.rep += 1
+            j.level *= l.fall
+            if from >= j.out.len() { continue }
+            if l.src is .Wood | .Stone | .Metal | .Glass | .Bone | .Skin {
+                let n = (l.secs_once() * SND_RATE).to_u64()
+                let end = if from + n > j.out.len() { j.out.len() } else { from + n }
+                strike_wave(mut j.out, l, from, end, level, j.tune * sway, mut j.rng)
+                left = if left > (end - from) * 2 { left - (end - from) * 2 } else { 0 }
+                continue
+            }
+            j.line = open_line(l, from, j.out.len(), level, j.tune * sway, mut j.rng)
+        }
+        let to = if j.line.end - j.line.i > left { j.line.i + (left / SND_STRIDE + 1) * SND_STRIDE } else { j.line.end }
+        let did = to - j.line.i
+        sing_wave(mut j.out, l, mut j.line, if to < j.line.end { to } else { j.line.end }, mut j.rng)
+        if j.line.i >= j.line.end { j.line.on = false }
+        left = if left > did { left - did } else { 0 }
+    }
+    j.layer >= j.layers.len()
+}
+
+/// One step of finishing a sound whose layers are done: fold, center, measure, level. True after the
+/// last. Each is a pass over the whole clip, so a caller short of time takes one per frame.
+pub fn ClipJob.polish(mut j: ClipJob) -> bool {
+    let loops = j.q.cycle > 0.0
+    j.stage += 1
+    if j.out.len() == 0 { return true }
+    if j.stage == 1 { if loops { j.out = fold_wave(j.out, j.q.cycle) }; return false }
+    if j.stage == 2 { clip_center(mut j.out, loops); return false }
+    if j.stage == 3 { j.loud = loudness(j.out, loops); return false }
+    if j.stage == 4 { clip_finish_at(mut j.out, j.loud, j.q.vol, loops) }
+    true
+}
+
+/// The finished clip, whatever is left to do.
+pub fn ClipJob.finish(mut j: ClipJob) -> Vec<f32> {
+    while !j.work(1000000) {}
+    while j.stage < 4 { if j.polish() { break } }
+    std.mem.take(mut j.out)
+}
+
+/// Lays the overrun of a loop across its start, so the end runs into the beginning.
+fn fold_wave(x: [f32], cycle: f32) -> Vec<f32> {
+    let n = (cycle * SND_RATE).to_u64()
+    let s = (SND_SEAM * SND_RATE).to_u64()
+    let out: Vec<f32> = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        if i >= s || n + i >= x.len() { out.push(x[i]); continue }
+        let k = i.to_f32() / s.to_f32()
+        out.push(x[i] * k.sqrt() + x[n + i] * (1.0 - k).sqrt())
+    }
+    out
+}
+
+fn open_line(l: core.Strand, from: u64, room: u64, level: f32, tune: f32, mut rng: core.Rng) -> Sung {
+    let n = (l.secs_once() * SND_RATE).to_u64()
+    let q = Sung { on: true, from, i: from, end: if from + n > room { room } else { from + n }, level, tune, o: Osc { p: if l.src is .Noise | .Crackle { 0.0 } else { rng.f() * 0.02 } } }
+    if l.src is .Pluck {
+        // A string is a loop of noise that is averaged a little on every pass. An allpass makes up
+        // the fraction of a sample a whole number of cells can't, so strings are in tune.
+        let f = (l.f.p[0] * tune).max(20.0)
+        // Averaging a cell with the next one takes half a sample off the way round.
+        let period = SND_RATE / f + 0.5
+        let cells = (period - 0.3).to_u64()
+        let rest = period - cells.to_f32()
+        q.part = (1.0 - rest) / (1.0 + rest)
+        q.string = Vec.filled<f32>(cells, 0.0)
+        q.keep = (10.0f32).pow(-3.0 / (f * l.d.max(0.05)))
+        let low: f32 = 0.0
+        for i in 0..cells { low += (rng.f() * 2.0 - 1.0 - low) * 0.55; q.string[i] = low }
+    }
+    q
+}
+
+/// Carries a layer on as far as `end`.
+fn sing_wave(mut out: [f32], l: core.Strand, mut line: Sung, end: u64, mut rng: core.Rng) {
+    let whole = l.secs_once()
+    let from = line.from
+    let level = line.level
+    let tune = line.tune
+    let keep = line.keep
+    let part = line.part
+    let ax = line.ax
+    let ay = line.ay
+    let was = line.was
+    let o = line.o
+    let i = line.i
+    while i < end {
+        let t = (i - from).to_f32() / SND_RATE
+        let life = t / whole
+        let wob = if l.vib.1 > 0.0 { (2.0f32).pow((t * l.vib.0 * TAU).sin() * l.vib.1 / 12.0) } else { 1.0 }
+        let step = core.clampf(wave_sweep(l.f, life) * tune * wob / SND_RATE, 0.00001, 0.45)
+        if l.lp.n > 0 { o.lp.tune(wave_sweep(l.lp, life), if l.bp.n > 0 { 0.8 } else { 0.9 }) }
+        if l.hp.n > 0 { o.hp.tune(wave_sweep(l.hp, life), 0.75) }
+        if l.bp.n > 0 { o.bp.tune(wave_sweep(l.bp, life), l.q) }
+        if l.src is .Voice {
+            let v = wave_sweep(l.vow, life)
+            let a = core.clampf(v, 0.0, 3.999).to_u64()
+            let k = v - a.to_f32()
+            o.f1.tune(core.mix(VOWELS[a][0], VOWELS[a + 1][0], k) * l.form, 7.0)
+            o.f2.tune(core.mix(VOWELS[a][1], VOWELS[a + 1][1], k) * l.form, 9.0)
+            o.f3.tune(core.mix(VOWELS[a][2], VOWELS[a + 1][2], k) * l.form, 9.0)
+        }
+        let shake = if l.trem.1 > 0.0 { 1.0 - l.trem.1 * (0.5 - 0.5 * (t * l.trem.0 * TAU).cos()) } else { 1.0 }
+        let stop = if i + SND_STRIDE < end { i + SND_STRIDE } else { end }
+        let next = swell_wave(l, (stop - from).to_f32() / SND_RATE) * shake * level
+        let slope = (next - was) / SND_STRIDE.to_f32()
+        while i < stop {
+            let x: f32 = match l.src {
+                .Sine => { let y = (o.p * TAU).sin(); o.p += step; y }
+                .Tri => { let y = 1.0 - (o.p - 0.5).abs() * 4.0; o.p += step; y }
+                .Saw => { let y = 2.0 * o.p - 1.0 - blep(o.p, step); o.p += step; y }
+                .Square => { let h = (o.p + 0.5).fract(); let y = (if o.p < 0.5 { 1.0 } else { -1.0 }) + blep(o.p, step) - blep(h, step); o.p += step; y }
+                .Fm => { let y = (o.p * TAU + (o.m * TAU).sin() * l.fm.1 * (0.25 + 0.75 * was / (level + 0.0001))).sin(); o.p += step; o.m += step * l.fm.0; if o.m >= 1.0 { o.m = o.m.fract() }; y }
+                .Noise => rng.f() * 2.0 - 1.0
+                .Crackle => if rng.f() * SND_RATE < l.rate { (rng.f() * 2.0 - 1.0) * (0.3 + rng.f() * 2.2) } else { 0.0 }
+                .Pluck => {
+                    let len = line.string.len()
+                    let at = o.odd_at(len)
+                    let b = line.string[if at + 1 >= len { 0 } else { at + 1 }]
+                    let y = line.string[at]
+                    let mean = (y + b) * 0.5
+                    ay = part * mean + ax - part * ay
+                    ax = mean
+                    line.string[at] = ay * keep
+                    y
+                }
+                _ => {
+                    // A throat: a buzz and some breath through three resonances.
+                    let y = (2.0 * o.p - 1.0 - blep(o.p, step)) * o.amp
+                    o.p += step * o.jit
+                    if o.p >= 1.0 {
+                        o.odd = !o.odd
+                        o.jit = 1.0 + (rng.f() * 2.0 - 1.0) * l.rough * 0.12
+                        o.amp = 1.0 - rng.f() * l.rough * 0.5 - (if o.odd { l.rough * 0.35 } else { 0.0 })
+                    }
+                    o.warm += (y - o.warm) * 0.22
+                    let air = (rng.f() * 2.0 - 1.0) * l.breath * 0.35
+                    let src = o.warm + air
+                    let (_a, b1, _b) = o.f1.run(src)
+                    let (_c, b2, _d) = o.f2.run(src)
+                    let (_e, b3, _f) = o.f3.run(src)
+                    b1 + b2 * 0.6 + b3 * 0.3 + o.warm * 0.12
+                }
+            }
+            if o.p >= 1.0 { o.p -= 1.0 }
+            if l.bp.n > 0 { let (_a, b, _c) = o.bp.run(x); x = b }
+            if l.hp.n > 0 { let (_a, _b, c) = o.hp.run(x); x = c }
+            if l.lp.n > 0 { let (a, _b, _c) = o.lp.run(x); x = a }
+            if l.drive > 0.0 { x = (x * (1.0 + l.drive)).tanh() }
+            was += slope
+            out[i] += x * was
+            i += 1
+        }
+        was = next
+    }
+    line.i = i
+    line.was = was
+    line.o = o
+    line.ax = ax
+    line.ay = ay
+}
+
+/// The place in a string's loop, moved on by one.
+@inline fn Osc.odd_at(mut o: Osc, len: u64) -> u64 { let i = o.m.to_u64(); o.m += 1.0; if i + 1 >= len { o.m = 0.0 }; if i < len { i } else { 0 } }
+
+/// Loudness over a layer's life: up, along, and dying away to nothing.
+fn swell_wave(l: core.Strand, t: f32) -> f32 {
+    if t < l.a { let x = t / l.a; return x * x * (3.0 - 2.0 * x) }
+    let u = (t - l.a - l.h) / l.d
+    if u <= 0.0 { return 1.0 }
+    if u >= 1.0 { return 0.0 }
+    if l.src is .Pluck { return 1.0 - u * u * u }
+    (-u * 5.5).exp() * (1.0 - u * u * u * u)
+}
+
+/// A struck body: overtones that all start at the blow and die at their own speed.
+fn strike_wave(mut out: [f32], l: core.Strand, from: u64, end: u64, level: f32, tune: f32, mut rng: core.Rng) {
+    let b = wave_body(l.src)
+    let n = end - from
+    let sum: f32 = 0.0
+    let amp: [f32; 8] = [0.0; 8]
+    for i in 0..b.n {
+        // A soft blow barely wakes the high overtones; where it lands changes the mix each time.
+        amp[i] = b.ratio[i].pow(-b.tilt) * (-(b.ratio[i] - 1.0) * (1.0 - l.hard) * 0.9).exp() * rng.range(0.65, 1.0)
+        sum += amp[i]
+    }
+    for i in 0..b.n {
+        let hz = l.f.p[0] * tune * b.ratio[i] * (1.0 + (rng.f() - 0.5) * 0.012)
+        if hz > SND_RATE * 0.42 { continue }
+        let life = l.d / b.ratio[i].pow(b.fade)
+        let w = hz * TAU / SND_RATE
+        let r = (-6.9 / (life * SND_RATE)).exp()
+        let c = 2.0 * r * w.cos()
+        let rr = r * r
+        // y[n] = c y[n-1] - r^2 y[n-2] rings at w and decays by r: a sine for two multiplications.
+        let y1: f32 = 0.0
+        let y2 = -(amp[i] / sum) * level * w.sin() / r
+        let last = (life * 1.35 * SND_RATE).to_u64()
+        if last > n { last = n }
+        for k in 0..last {
+            let y = c * y1 - rr * y2
+            y2 = y1
+            y1 = y
+            let tail = last - k
+            out[from + k] += if tail < 220 { y * tail.to_f32() / 220.0 } else { y }
+        }
+    }
+}
+
+/// How loud it seems: the loudest tenth of a second (or the whole of a loop) through a filter that
+/// hears bass weakly and treble keenly, as ears do.
+pub fn loudness(x: [f32], whole: bool) -> f32 {
+    let win: u64 = if whole { x.len() } else { 4410 }
+    let low: f32 = 0.0
+    let mid: f32 = 0.0
+    let sum: f64 = 0.0
+    let best: f64 = 0.0
+    let hop: u64 = 441
+    let bins: Vec<f64> = []
+    for i in 0..x.len() {
+        low += (x[i] - low) * 0.0142
+        let y = x[i] - low
+        mid += (y - mid) * 0.193
+        let z = (y + (y - mid) * 0.58).to_f64()
+        sum += z * z
+        if i % hop == hop - 1 || i + 1 == x.len() { bins.push(sum); sum = 0.0 }
+    }
+    if whole { let all: f64 = 0.0; for b in bins { all += b }; return (all / (win + 1).to_f64()).to_f32().sqrt() }
+    for i in 0..bins.len() { let s: f64 = 0.0; for k in i..(if i + 10 < bins.len() { i + 10 } else { bins.len() }) { s += bins[k] }; if s > best { best = s } }
+    (best / win.to_f64()).to_f32().sqrt()
+}
+
+/// Loudness every sound with `vol=1` is brought to.
+pub const SND_REFERENCE: f32 = 0.12
+
+/// Removes rumble no speaker can use.
+fn clip_center(mut x: Vec<f32>, loops: bool) {
+    let n = x.len()
+    let dc: f32 = 0.0
+    if loops { let s: f64 = 0.0; for v in x { s += v.to_f64() }; dc = (s / (n + 1).to_f64()).to_f32(); for i in 0..n { x[i] -= dc } }
+    else { for i in 0..n { dc += (x[i] - dc) * 0.0026; x[i] -= dc } }
+}
+
+/// Brings a sound to its loudness and makes sure it starts and ends at zero.
+fn clip_finish_at(mut x: Vec<f32>, loud: f32, vol: f32, loops: bool) {
+    let n = x.len()
+    if loud < 0.0000001 { return }
+    let gain = SND_REFERENCE * vol / loud
+    for i in 0..n {
+        let y = x[i] * gain
+        // Peaks round off above 0.6 and can never reach 1.
+        let m = y.abs()
+        if m > 0.6 { y = (0.6 + 0.38 * ((m - 0.6) / 0.38).tanh()).copysign(y) }
+        x[i] = y
+    }
+    if loops { return }
+    // Silence at the end is only memory.
+    let last = n
+    while last > 400 && x[last - 1].abs() < 0.00006 { last -= 1 }
+    if last + 200 < n { x.truncate(last + 200) }
+    let m = x.len()
+    for i in 0..(if m < 24 { m } else { 24 }) { x[i] *= i.to_f32() / 24.0 }
+    for i in 0..(if m < 200 { m } else { 200 }) { x[m - 1 - i] *= i.to_f32() / 200.0 }
+}
+
+/// The words of a sound made audible, or nothing if they make no sense.
+pub fn make_clip(q: core.Sound, take: u32, tune: f32) -> Vec<f32> {
+    let j = ClipJob.new(q, take, tune)
+    j.finish()
+}
+
+@overflow(wrap) pub fn clip_hash(s: str) -> u32 { let h: u32 = 2166136261; let b: [u8] = s; for c in b { h = (h ^ c.to_u32()) * 16777619 }; h }

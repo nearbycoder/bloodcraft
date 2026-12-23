@@ -1,0 +1,321 @@
+/// Joined, repeated and random pictures, as OptiFine, Continuity and MCPatcher packs describe them:
+/// `.properties` files in a `ctm` folder. What they come to is a `core.Seam`, which the mesher asks.
+///
+/// Rules that hang on a biome or a height are passed over, since our world has neither of theirs.
+/// So are overlays, which lay one block's edge over another.
+namespace skin
+
+const MAX_RULES: u64 = 4096
+/// Tiles one rule may name, and all of them together. `core` has room for this many picture numbers.
+const MAX_TILES: u64 = 512
+const MAX_OWN: u64 = 8192
+
+/// What five tiles of a compact rule stand for: alone, inside, joined up and down, joined to the
+/// sides, and joined all around but for the corners.
+const COMPACT: u64 = 5
+
+struct Rule {
+    from: u64
+    path: str
+    way: core.Weave
+    /// Five tiles to be cut up into forty-seven.
+    compact: bool = false
+    tiles: Vec<str>
+    /// Picture names, and block names, it is for.
+    pics: Vec<str> = []
+    blocks: Vec<str> = []
+    faces: u32 = 63
+    wide: i32 = 1
+    tall: i32 = 1
+    odds: Vec<u32> = []
+    alike: bool = false
+    weight: i32 = 0
+}
+
+/// A joint and the picture it is for. Its picture numbers count from 1 into the pack's own list.
+pub struct Fitted { pub layer: u64, pub joint: core.Seam }
+
+/// Blocks that packs from before names were usual call by number.
+const NUMBERS: str = "1 stone,2 grass_block,3 dirt,4 cobblestone,5 oak_planks,7 bedrock,12 sand,13 gravel,17 oak_log,18 oak_leaves,20 glass,22 lapis_block,24 sandstone,41 gold_block,42 iron_block,43 smooth_stone,45 bricks,47 bookshelf,48 mossy_cobblestone,49 obsidian,57 diamond_block,58 crafting_table,79 ice,80 snow_block,82 clay,87 netherrack,88 soul_sand,89 glowstone,95 stained_glass,98 stone_bricks,102 glass_pane,112 nether_bricks,121 end_stone,133 emerald_block,152 redstone_block,155 quartz_block,159 terracotta,168 prismarine,169 sea_lantern,172 terracotta,173 coal_block,174 packed_ice,179 red_sandstone"
+
+/// Whole numbers, or `most` for anything else.
+fn whole(t: str, most: u64) -> u64 {
+    let b: [u8] = t
+    if b.len() == 0 || b.len() > 6 { return most }
+    let n: u64 = 0
+    for c in b { if c < '0' || c > '9' { return most }; n = n * 10 + (c - '0').to_u64() }
+    if n > most { most } else { n }
+}
+
+fn parts(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in t.replace(",", " ").replace("\t", " ").split(" ") { if p.len() > 0 && out.len() < 4096 { out.push(p.clone()) } }
+    out
+}
+
+/// The tiles a rule names. `0-3` is four of them; an empty name keeps the block's own picture.
+fn tiles_of(t: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in parts(t) {
+        if p == "<default>" || p == "<skip>" { out.push(""); continue }
+        let ends = p.split("-")
+        if ends.len() == 2 {
+            let a = whole(ends[0], 99999)
+            let b = whole(ends[1], 99999)
+            if a < 99999 && b < 99999 { if b >= a && b - a < MAX_TILES { for k in a..b + 1 { out.push("$k") } }; continue }
+        }
+        out.push(p.clone())
+        if out.len() > MAX_TILES { return [] }
+    }
+    if out.len() > MAX_TILES { return [] }
+    out
+}
+
+fn stem_of(path: str) -> str {
+    let from: u64 = if (try path.rfind("/")).ok() is .Some(k) { k + 1 } else { 0 }
+    let name = path[from..path.len()].clone()
+    if name.ends_with(".png") { name[0..name.len() - 4].clone() } else if name.ends_with(".properties") { name[0..name.len() - 11].clone() } else { name }
+}
+
+/// A picture as `matchTiles` spells it, down to its bare name. `.None` for another mod's.
+fn tile_name(t: str) -> Option<str> {
+    let p = t.lower()
+    let halves = p.split(":")
+    if halves.len() > 2 || (halves.len() == 2 && halves[0] != "minecraft") { return .None }
+    .Some(stem_of(halves[halves.len() - 1]))
+}
+
+/// A block as `matchBlocks` spells it. States are left aside: an upright log stands for them all.
+fn block_name(t: str) -> Option<str> {
+    let p = t.lower()
+    let bits = p.split(":")
+    let at: u64 = 0
+    if bits.len() > 1 && !bits[1].contains("=") && whole(bits[0], 99999) == 99999 { if bits[0] != "minecraft" { return .None }; at = 1 }
+    for k in at + 1..bits.len() { if bits[k].contains("axis=") && !bits[k].contains("y") { return .None } }
+    let n = whole(bits[at], 99999)
+    if n == 99999 { return .Some(bits[at].clone()) }
+    for e in NUMBERS.split(",") { let q = e.split(" "); if whole(q[0], 99999) == n { return .Some(q[1].clone()) } }
+    .None
+}
+
+/// Faces in mesh order: top, bottom, east, west, south, north.
+fn faces_of(t: str) -> u32 {
+    let out: u32 = 0
+    for p in parts(t.lower()) { out |= if p == "all" { 63u32 } else if p == "sides" { 60 } else if p == "top" || p == "up" { 1 } else if p == "bottom" || p == "down" { 2 } else if p == "east" { 4 } else if p == "west" { 8 } else if p == "south" { 16 } else if p == "north" { 32 } else { 0 } }
+    out
+}
+
+/// Reads one rule, or nothing if it is of a kind left out.
+fn rule(text: str, path: str, from: u64) -> Option<Rule> {
+    let p: Map<str, str> = Map.new()
+    for l in text.lines() {
+        let t = l.trim()
+        if t.len() == 0 || t.starts_with("#") || t.starts_with("!") { continue }
+        let .Some(at) = (try t.find("=")).ok() else { continue }
+        p.insert(t[0..at].trim().clone(), t[at + 1..t.len()].trim().clone())
+    }
+    for no in ["biomes", "biome", "minHeight", "maxHeight", "heights", "name"] { if p.lookup(no).is_some() { return .None } }
+    let kind = (p.lookup("method") ?? "ctm").lower()
+    let tiles = tiles_of(p.lookup("tiles") ?? "")
+    let way: core.Weave = if kind == "ctm" || kind == "glass" || kind == "ctm_compact" { .Full }
+        else if kind == "horizontal" || kind == "bookshelf" { .Across }
+        else if kind == "vertical" { .Upright }
+        else if kind == "top" { .Cap }
+        else if kind == "random" || kind == "fixed" { .Chance }
+        else if kind == "repeat" { .Repeat }
+        else { return .None }
+    let out = Rule { from, path: path.clone(), way, compact: kind == "ctm_compact", tiles }
+    if p.lookup("faces") is .Some(f) { out.faces = faces_of(f); if out.faces == 0 { return .None } }
+    if p.lookup("weight") is .Some(w) { out.weight = whole(w, 100000).to_i32() }
+    out.wide = whole(p.lookup("width") ?? "1", 256).to_i32()
+    out.tall = whole(p.lookup("height") ?? "1", 256).to_i32()
+    let need: u64 = match way { .Full => if out.compact { COMPACT } else { 47 }, .Across | .Upright => 4, .Repeat => (out.wide * out.tall).to_u64(), .Cap | .Chance => 1 }
+    if need == 0 || out.tiles.len() < need { return .None }
+    if way is .Chance {
+        let weights = parts(p.lookup("weights") ?? "")
+        let sum: u32 = 0
+        for i in 0..out.tiles.len() { sum += if i < weights.len() { whole(weights[i], 10000).to_u32() } else { 1 }; out.odds.push(sum) }
+        if sum == 0 { return .None }
+        out.alike = (p.lookup("symmetry") ?? "none").lower() == "all"
+    }
+    if p.lookup("matchTiles") is .Some(t) { for n in parts(t) { if tile_name(n) is .Some(q) { out.pics.push(q) } } }
+    if p.lookup("matchBlocks") is .Some(t) { for n in parts(t) { if block_name(n) is .Some(q) { out.blocks.push(q) } } }
+    if p.lookup("matchTiles").is_none() && p.lookup("matchBlocks").is_none() {
+        // The file's own name says what it is for.
+        let name = stem_of(path)
+        if name.starts_with("block_") { out.blocks.push(name[6..name.len()].clone()) } else { out.pics.push(name) }
+    }
+    if out.pics.len() == 0 && out.blocks.len() == 0 { return .None }
+    .Some(out)
+}
+
+/// Whether a picture belongs to a block: `sandstone_top` to `sandstone`, but `stone_bricks` not to `stone`.
+fn belongs(pic: str, block: str) -> bool {
+    if pic == block { return true }
+    if block == "stained_glass" { return pic.ends_with("_stained_glass") }
+    if !pic.starts_with("${block}_") { return false }
+    let rest = pic[block.len() + 1..pic.len()]
+    for t in ["top", "side", "bottom", "front", "back", "end", "0", "1"] { if rest == t { return true } }
+    false
+}
+
+fn Rule.suits(r: Rule, pic: str) -> bool { r.pics.any({ n => n == pic }) || r.blocks.any({ n => belongs(pic, n) }) }
+
+/// Every rule the packs bring, the one that should win first.
+fn rules(packs: Vec<Source>) -> Vec<Rule> needs { std.sys.Fs } {
+    let out: Vec<Rule> = []
+    for k in 0..packs.len() {
+        let mine: Vec<Rule> = []
+        for i in 0..packs[k].entries.len() {
+            let low = packs[k].entries[i].path.lower()
+            if !low.ends_with(".properties") || !low.contains("/ctm/") || low.len() <= packs[k].cut { continue }
+            if mine.len() + out.len() >= MAX_RULES { break }
+            let p = packs[k].inside(packs[k].entries[i].path)
+            if !p.starts_with("assets/minecraft/") && !p.starts_with("assets/continuity/") { continue }
+            if rule(packs[k].text(i), p, k) is .Some(r) { mine.push(r) }
+        }
+        // Those that name a picture come before those that name a block, then the heavier, then by name.
+        mine.sort_by({ a, b => {
+            let x: (i32, i32) = (if a.pics.len() > 0 { 0 } else { 1 }, 0 - a.weight)
+            let y: (i32, i32) = (if b.pics.len() > 0 { 0 } else { 1 }, 0 - b.weight)
+            if x.0 != y.0 { x.0.cmp(y.0) } else if x.1 != y.1 { x.1.cmp(y.1) } else { a.path.cmp(b.path) }
+        } })
+        for r in move mine { out.push(r) }
+    }
+    out
+}
+
+/// Where the picture of a rule's tile lies, or nothing.
+fn Source.tile(s: Source, rule_path: str, name: str) -> Option<u64> {
+    let n = name.lower().replace("minecraft:", "")
+    if !n.ends_with(".png") { n = "$n.png" }
+    let folder = rule_path[0..((try rule_path.rfind("/")).ok() ?? 0)].clone()
+    let at = if n.starts_with("assets/") { n.clone() }
+        else if n.starts_with("textures/") { "assets/minecraft/$n" }
+        else if n.starts_with("~/") { "assets/minecraft/optifine/${n[2..n.len()]}" }
+        else if n.starts_with("./") { "$folder/${n[2..n.len()]}" }
+        else { "$folder/$n" }
+    if s.find(at) is .Some(i) { return .Some(i) }
+    if s.index.get_view(at) is .Some(i) { return .Some(i.to_owned()) }
+    if n.starts_with("block/") || n.starts_with("blocks/") { return s.find("assets/minecraft/textures/$n") }
+    .None
+}
+
+/// Whether the right or left, and the upper or lower, half of a tile is wanted. One of the forty-seven,
+/// put together from five: each quarter looks only at its own three neighbors.
+fn quarter_of(near: u32, right: bool, low: bool) -> u64 {
+    let h = near & (if right { 2u32 } else { 1 }) != 0
+    let v = near & (if low { 8u32 } else { 4 }) != 0
+    let c = near & (if low { if right { 64u32 } else { 128 } } else if right { 32 } else { 16 }) != 0
+    if h && v { if c { 1 } else { 4 } } else if h { 3 } else if v { 2 } else { 0 }
+}
+
+/// One of the forty-seven, cut from the five.
+fn compose(five: Vec<Vec<u8>>, near: u32, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(size * size * 4)
+    for y in 0..size { for x in 0..size {
+        let k = quarter_of(near, x * 2 >= size, y * 2 >= size)
+        let d = (y * size + x) * 4
+        for c in 0..4u64 { out[d + c] = five[k][d + c] }
+    } }
+    out
+}
+
+/// One of a pack's own pictures, before anybody has seen it: the files it is made of, and what for.
+/// `near` is set for one that is put together from the five of a compact rule.
+struct Tile { jobs: Vec<u64>, want: u64, near: Option<u32> = .None }
+
+/// Knows every tile the packs' rules name, and makes one when it first comes into view. A pack may name
+/// thousands, of which a player sees a few dozen.
+pub struct Tailor {
+    pub joints: Vec<Fitted>
+    tiles: Vec<Tile>
+    jobs: Vec<Job>
+    wants: Vec<Want>
+    size: u64 = 16
+    maps: bool = false
+    own_colors: bool = false
+    grass: ColorMap
+    leaves: ColorMap
+}
+
+pub fn Tailor.new() -> Tailor { Tailor { joints: [], tiles: [], jobs: [], wants: [], grass: ColorMap { w: 0, h: 0, px: [] }, leaves: ColorMap { w: 0, h: 0, px: [] } } }
+
+/// How many tiles there are. Joints count them from 1.
+pub fn Tailor.count(t: Tailor) -> u64 { t.tiles.len() }
+/// The layer a tile stands in for.
+pub fn Tailor.stands_for(t: Tailor, i: u64) -> u64 { t.wants[t.tiles[i].want].layer }
+
+/// Finds which layers the rules are for, and lists the tiles they need.
+fn Tailor.plan(packs: Vec<Source>, p: Plan, list: Vec<Want>) -> Tailor needs { std.sys.Fs } {
+    let out = Tailor.new()
+    let all = rules(packs)
+    if all.len() == 0 { return out }
+    let q = Plan { jobs: [], known: Map.new() }
+    let made: Map<str, u32> = Map.new()
+    for jn in 0..p.jobs.len() {
+        let j = p.jobs[jn]
+        let stem = stem_of(packs[j.from].entries[j.file].path.lower())
+        for w in j.uses {
+            if list[w].item { continue }
+            // Rules use today's names, whatever this pack's own files are called.
+            let called: Vec<str> = [stem.clone()]
+            for n in list[w].names { if called.len() < 4 && n != stem && older(n).contains(stem) { called.push(n.clone()) } }
+            // Blocks that wear one picture in one way share its tiles; one that is recolored has its own.
+            let who = if list[w].hue is .Keep { "$jn ${list[w].holes} ${list[w].pane} ${list[w].glow}" } else { "w$w" }
+            let got: u64 = 0
+            for r in all {
+                if r.from > j.from || got == 4 || !called.any({ c => r.suits(c) }) { continue }
+                let files: Vec<Option<u64>> = []
+                for n in r.tiles { files.push(if n.len() == 0 { .None } else { packs[r.from].tile(r.path, n) }) }
+                if out.tiles.len() + (if r.compact { 47 } else { files.len() }) > MAX_OWN { continue }
+                got += 1
+                let jobs: Vec<Option<u64>> = []
+                for f in files { jobs.push(if f is .Some(i) { .Some(q.wear(packs, r.from, i, w, list[w].hue)) } else { .None }) }
+                let mine: Vec<u32> = []
+                if r.compact {
+                    let five = [k ?? 0 for k in jobs[0..COMPACT] if k.is_some()]
+                    if five.len() < COMPACT { continue }
+                    let key = "$who=${five[0]}/${five[1]}/${five[2]}/${five[3]}/${five[4]}"
+                    let at = made.lookup(key) ?? 0
+                    if at == 0 {
+                        at = out.tiles.len().to_u32() + 1
+                        made.insert(key, at)
+                        for k in 0..47u64 { out.tiles.push(Tile { jobs: five.clone(), want: w, near: .Some(core.full_near(k)) }) }
+                    }
+                    mine = [at + k.to_u32() for k in 0..47u64]
+                } else {
+                    for k in jobs {
+                        let .Some(n) = k else { mine.push(0); continue }
+                        let key = "$who/$n"
+                        let at = made.lookup(key) ?? 0
+                        if at == 0 { out.tiles.push(Tile { jobs: [n], want: w }); at = out.tiles.len().to_u32(); made.insert(key, at) }
+                        mine.push(at)
+                    }
+                }
+                if mine.any({ k => k != 0 }) { out.joints.push(Fitted { layer: list[w].layer, joint: core.Seam { way: r.way, faces: r.faces, pics: mine, wide: r.wide, tall: r.tall, odds: r.odds.clone(), alike: r.alike } }) }
+            }
+        }
+    }
+    out.jobs = q.jobs
+    if out.tiles.len() > 0 { out.wants = list.clone() }
+    out
+}
+
+/// Makes these tiles, several at a time. Nothing for one whose file is broken.
+pub fn Tailor.sew(t: Tailor, packs: Vec<Source>, list: Vec<u64>) -> Vec<Option<Look>> needs { std.sys.Fs, std.tasks.Tasks } {
+    std.tasks.for_n_bounded(list.len(), WORKERS, { k => t.one(packs, t.tiles[list[k]]) })
+}
+
+fn Tailor.one(t: Tailor, packs: Vec<Source>, a: Tile) -> Option<Look> needs { std.sys.Fs } {
+    let looks: Vec<Look> = []
+    for j in a.jobs {
+        let raw = load(packs, t.jobs[j], j, t.size)
+        if raw.w == 0 { return .None }
+        looks.push(fit(raw, t.wants[a.want], t.size, t.maps, true, t.grass, t.leaves, t.own_colors))
+    }
+    let .Some(near) = a.near else { return (try looks.pop()).ok() }
+    let out = Look { layer: 0, px: compose([l.px.clone() for l in looks], near, t.size) }
+    if t.maps { out.relief = compose([l.relief.clone() for l in looks], near, t.size) }
+    .Some(out)
+}

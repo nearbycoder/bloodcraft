@@ -1,0 +1,80 @@
+/// Shaped blocks between a server and people far from it.
+namespace core
+
+test "at 150 ms stairs, a doubled slab and the wand show what the server will say" {
+    let n = far_player(FAR, .Survival)
+    // Stairs against the wall, then one slab on the floor and another on top of it.
+    for (item, pitch) in [("ribplank_stairs", 0.0f32), ("ribplank_slab", -0.9)] {
+        n.all[0].c.g.p.pitch = pitch
+        n.s.g.seats[0].p.bag[0] = Stack { item: n.s.g.r.find_item(item) ?? 0, n: 9 }
+        n.run(30)
+        for twice in 0..2u32 {
+            let .Some(t) = n.all[0].c.g.look() else { assert false; return }
+            let .Some((x, y, z, cell)) = n.all[0].c.g.would_place(t, Input { place: true }) else { assert false; return }
+            n.all[0].input = Input { place: true }
+            n.step()
+            n.all[0].input = Input {}
+            assert n.all[0].c.g.w.cell(x, y, z) == cell && n.s.g.w.cell(x, y, z) != cell
+            for _k in 0..40u32 { n.step(); assert n.all[0].c.g.w.cell(x, y, z) == cell }
+            assert n.s.g.w.cell(x, y, z) == cell && ground_agrees(n, 0) && same_bag(n, 0)
+            if item == "ribplank_slab" && twice == 1 { assert cell >> STATE == 2 }
+        }
+    }
+}
+
+test "the wand breaks nothing, not even for a moment" {
+    let n = far_player(FAR, .Creative)
+    n.s.g.seats[0].p.bag[0] = Stack { item: MASON_WAND, n: 1 }
+    n.run(30)
+    let .Some(t) = n.all[0].c.g.look() else { assert false; return }
+    let was = n.s.g.w.cell(t.x, t.y, t.z)
+    n.all[0].input = Input { mine: true, hit: true }
+    for _k in 0..40u32 { n.step(); n.all[0].input = Input {}; assert n.all[0].c.g.w.cell(t.x, t.y, t.z) == was }
+    assert n.s.g.w.cell(t.x, t.y, t.z) == was && n.s.g.builders.any({ b => b.a == .Some((t.x, t.y, t.z)) })
+}
+
+test "guests write on signs beside them, but not on someone else's ground" {
+    let n = company()
+    // Away from where newcomers arrive, where nobody may mark ground out.
+    n.s.g.p.spawn = v3(8.5, 90.0, 8.5)
+    let _ = n.s.g.w.stream(n.s.g.r, v3(100.0, 100.0, 100.0), 2, 99)
+    for q in 0..3u64 { n.s.g.seats[q].p.body.p = v3(98.5 + q.to_f32() * 2.0, 101.0, 100.5) }
+    for x in [100i32, 120] { assert n.says(0, "set $x 101 101 ribplank_sign@south_standing").starts_with("ok") }
+    n.s.g.seats[2].p.body.p = v3(102.5, 101.0, 100.5)
+    assert n.says(2, "sign 100 101 101 hello") == "ok"
+    assert n.says(2, "sign 120 101 101 hello").contains("out of reach")
+    assert n.says(1, "plot add hearth 6").starts_with("ok")
+    assert n.says(2, "sign 100 101 101 mine now").contains("anna's") && n.says(1, "sign 100 101 101 anna's house") == "ok"
+    assert n.s.g.signs.len() == 1 && n.s.g.signs[0].text == "anna's house" && n.s.g.w.fence.shut.len() == 0
+}
+
+test "a plugin may stop a door or a slab, let it through, or put another shape there" {
+    let s = Server.new(7)
+    let _ = s.open(-1)
+    let p = s.newcomer()
+    s.add_seat(0, "ada", move p)
+    s.g.seats[0].p.mode = .Survival
+    s.g.seats[0].p.body.p = v3(20.5, 90.0, 20.5)
+    let _ = s.g.w.stream(s.g.r, v3(0.0, 0.0, 0.0), 2, 99)
+    let door = s.g.r.find_block("ribplank_door") ?? AIR
+    let slab = s.g.r.find_block("ribplank_slab") ?? AIR
+    let (x, y, z) = (4i32, 90i32, 4i32)
+    s.g.gates.on.push("before_place")
+    let seen: Vec<str> = []
+    for no in ["before_place", ""] {
+        s.g.sit(0); s.g.p.held = 0; s.g.p.bag[0] = Stack { item: door, n: 5 }; s.g.put_down(x, y, z, door, 1 << STATE); s.g.sit(-1)
+        assert s.g.w.get(x, y, z) == AIR && s.g.gates.asks.len() == 1
+        answer_asks(mut s, no, mut seen)
+        let there = if no == "" { door } else { AIR }
+        assert s.g.w.get(x, y, z) == there && s.g.w.get(x, y + 1, z) == there
+    }
+    assert s.g.w.cell(x, y + 1, z) == door | (9 << STATE) && s.g.seats[0].p.bag[0].n == 4
+    // One slab, then another in the same cell.
+    for how in [0u32, 2] { s.g.sit(0); s.g.put_down(x + 2, y, z, slab, how << STATE); s.g.sit(-1); answer_asks(mut s, "", mut seen); assert s.g.w.cell(x + 2, y, z) == slab | (how << STATE) }
+    // A door turned into a slab on the way starts from how a slab stands.
+    s.g.sit(0); s.g.put_down(x + 4, y, z, door, 19 << STATE); s.g.sit(-1)
+    let q = s.g.gates.asks.pop() ?? Deed { name: "", args: [] }
+    q.args[0] = "ribplank_slab"
+    s.allow(q)
+    assert s.g.w.cell(x + 4, y, z) == slab && s.g.w.get(x + 4, y + 1, z) == AIR
+}

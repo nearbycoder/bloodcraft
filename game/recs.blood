@@ -1,0 +1,255 @@
+/// Which recordings there are, and the way from their files to takes.blood. `audio/effects.list` says how many takes
+/// each sound has, as `audio/effects/NAME-1.ogg` and on; `audio/music/music.list` names the game's pieces, one to a line:
+///
+///     FILE | TITLE | day dusk | loop lufs=-19 secs=104
+///
+/// The player's own are in `music/` with a list of its own, and in `music/effects/NAME`. Plugins and servers bring theirs
+/// with `defmusic` and `defsound NAME file=`. Reading happens on the thread in reels.blood; this only asks and hands on.
+namespace game
+
+/// Where the takes of a sound are: a file, or for several, how their names begin.
+struct TakeFile { name: str, path: str, takes: u32, by: str }
+
+pub struct ReelDesk {
+    dir: str = ""
+    /// The player's own effects.
+    mine: str = ""
+    files: Vec<TakeFile> = []
+    /// Clips asked for: which sound and take each number is, and numbers of sounds being tried out.
+    asked: Map<u64, (str, u32)> = Map.new()
+    trials: Vec<u64> = []
+    count: u64 = 0
+    /// Songs the reader has open, by the number of their stream, and the one it is working on.
+    open: Vec<u32> = []
+    busy: u32 = 0
+    orders: Vec<ReelOrder> = []
+    look: f32 = 0.0
+    brought: str = ""
+}
+
+/// Clips are numbered from here up, songs from 1.
+const CLIP_IDS: u64 = 1 << 40
+
+/// Reads one line of a list. `.None` for a comment, or a line that says too little.
+pub fn read_piece(line: str, dir: str, by: str) -> Option<Tune> {
+    if line.trim().len() == 0 || line.trim().starts_with("#") { return .None }
+    let p = line.split("|")
+    if p.len() < 3 { return .None }
+    let file = p[0].trim().clone()
+    if !piece_file_ok(file) { return .None }
+    let more = if p.len() > 3 { core.words(p[3]) } else { [] }
+    let moods = moods_of(core.words(p[2]))
+    if moods.len() == 0 { return .None }
+    .Some(Tune { name: "$by/${file[0..file.len() - 4]}", title: p[1].trim().clone(), moods: move moods, secs: piece_num(more, "secs=", 0.0, 0.0, 3600.0), loud: piece_num(more, "lufs=", -18.0, -40.0, -5.0), path: "$dir/$file", loops: more.contains("loop"), by: by.clone() })
+}
+
+/// Moments by name; `any` is every quiet one.
+fn moods_of(a: Vec<str>) -> Vec<u8> {
+    let at: Vec<u8> = []
+    for w in a { for i in 0..MUSIC_NAMES.len() { let m = i.to_u8(); if (MUSIC_NAMES[i] == w || w == "any" && !urgent_sound(m) && m != MUSE_TITLE) && !at.contains(m) { at.push(m) } } }
+    at
+}
+fn mood_known(w: str) -> bool { for n in MUSIC_NAMES { if n == w { return true } }; w == "any" }
+
+fn piece_num(a: Vec<str>, key: str, usual: f32, lo: f32, hi: f32) -> f32 { for w in a { if w.starts_with(key) { return core.clampf((std.num.parse_f64(w[key.len()..w.len()]) ?? usual.to_f64()).to_f32(), lo, hi) } }; usual }
+
+/// A plain name ending in .ogg, so a list can never point outside its own folder.
+fn piece_file_ok(s: str) -> bool {
+    if s.len() < 5 || s.len() > 80 || !s.ends_with(".ogg") || s.starts_with(".") { return false }
+    let b: [u8] = s
+    for c in b { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.') { return false } }
+    true
+}
+
+fn read_pieces(dir: str, by: str) -> Vec<Tune> needs { std.sys.Fs } {
+    let raw: str = (try std.sys.Fs.read_text("$dir/music.list")).ok() ?? ""
+    let out: Vec<Tune> = []
+    for line in raw.lines() { if out.len() < 400 && read_piece(line, dir, by) is .Some(p) { if (try std.sys.Fs.stat(p.path)).ok().is_some() { out.push(p) } } }
+    out
+}
+
+/// Reads what there is. No lists, no recordings, and nothing else changes.
+pub fn Sound.load_recordings(mut s: Sound, root: str) needs { std.sys.Fs } {
+    s.desk.dir = "$root/audio"
+    s.desk.mine = "$root/music/effects"
+    s.set_tunes("game", read_pieces("$root/audio/music", "game"))
+    s.set_tunes("you", read_pieces("$root/music", "you"))
+    let own: Vec<TakeFile> = [TakeFile { name: e.name.clone(), path: "${s.desk.mine}/${e.name}", takes: 1, by: "you" } for e in list_or(s.desk.mine) if e.kind is .File && core.valid_name(e.name)]
+    let all: Vec<TakeFile> = []
+    let raw: str = (try std.sys.Fs.read_text("$root/audio/effects.list")).ok() ?? ""
+    for line in raw.lines() {
+        let a = core.words(line)
+        if a.len() < 2 || a[0].starts_with("#") || !core.valid_name(a[0]) || own.any({ f => f.name == a[0] }) { continue }
+        let n = std.num.parse_u64(a[1]) ?? 0
+        if n > 0 && n <= 16 { all.push(TakeFile { name: a[0].clone(), path: "${s.desk.dir}/effects/${a[0]}-", takes: n.to_u32(), by: "game" }) }
+    }
+    s.m.shelf.own = Map.new()
+    for f in own { s.m.shelf.own.insert(f.name.clone(), true) }
+    all.append_move(own)
+    s.set_takes("server", false, all)
+    // What is heard all the time is fetched before it is missed.
+    for f in s.desk.files { if f.name.starts_with("step_") || f.name.starts_with("tap_") || f.name.starts_with("break_") { s.want_take(f.name, 0) } }
+}
+
+fn Sound.want_take(mut s: Sound, name: str, k: u32) {
+    let tag = "$name/$k"
+    if s.m.shelf.asked.contains(tag) || s.m.shelf.wants.len() >= 64 { return }
+    s.m.shelf.asked.insert(tag, true)
+    s.m.shelf.wants.push((name.clone(), k))
+}
+
+/// Replaces the recordings that came `by` someone (or with `is_by` false, by anyone else). Those that stay as they were
+/// keep what has been read of them.
+fn Sound.set_takes(mut s: Sound, by: str, is_by: bool, all: Vec<TakeFile>) {
+    let was = [f.clone() for f in s.desk.files if (f.by == by) == is_by]
+    s.desk.files.retain { f => (f.by == by) != is_by }
+    for f in was { if !all.any({ q => q.name == f.name && q.path == f.path && q.takes == f.takes }) { s.forget_take(f.name) } }
+    for f in all {
+        if !was.any({ q => q.name == f.name && q.path == f.path && q.takes == f.takes }) { s.expect(f.name, f.takes) }
+        s.desk.files.push(f.clone())
+    }
+}
+
+/// Lets go of one sound's recordings.
+fn Sound.forget_take(mut s: Sound, name: str) {
+    for v in s.m.shelf.clips.remove(name) ?? [] { if v is .Some(i) { s.m.clips[i] = [] } }
+    for k in 0..16u32 { let _ = s.m.shelf.asked.remove("$name/$k") }
+    s.m.shelf.wants.retain { w => w.0 != name }
+}
+
+/// Reads a sound's file again: it holds something else now.
+fn Sound.again_take(mut s: Sound, name: str) {
+    let k = s.desk.files.find_index { f => f.name == name && f.by == "you" }
+    s.forget_take(name)
+    if k is .Some(i) { let _ = s.desk.files.remove(i) ?? TakeFile { name: "", path: "", takes: 0, by: "" } }
+}
+
+/// Replaces the pieces that came `by` someone, without disturbing what plays unless it is gone.
+fn Sound.set_tunes(mut s: Sound, by: str, move all: Vec<Tune>) {
+    let now = s.tune_name(s.u.tune)
+    let last = s.tune_name(s.u.before)
+    let held = s.tune_name(s.u.held)
+    s.tunes.retain { t => t.by != by }
+    s.tunes.append_move(move all)
+    let a = s.tune_at(now)
+    let b = s.tune_at(last)
+    let c = s.tune_at(held)
+    s.u.before = b
+    s.u.held = c
+    if now.len() > 0 && a.is_none() { s.m.hush_music(); s.close_tune(); s.u.playing = false; s.u.trying = false; s.u.rest = 2.0 } else { s.u.tune = a }
+}
+
+fn Sound.tune_name(s: Sound, i: Option<u64>) -> str { if i is .Some(k) { s.tunes[k].name.clone() } else { "" } }
+fn Sound.tune_at(s: Sound, name: str) -> Option<u64> { if name.len() == 0 { .None } else { s.tunes.find_index({ t => t.name == name }) } }
+
+/// Once a frame: takes in what the reader has sent, and asks for what is missing.
+fn Sound.trade(mut s: Sound, g: core.Game, line: ReelLine) {
+    let come: Vec<ReelSlab> = []
+    let _ = line.slabs.drain(mut come)
+    for x in move come { s.receive(move x) }
+    let all = s.reel_orders(g)
+    for o in move all { let _ = line.orders.send(move o) }
+}
+
+fn Sound.reel_orders(mut s: Sound, g: core.Game) -> Vec<ReelOrder> {
+    let out = std.mem.take(mut s.desk.orders)
+    // A few at a time, so a song never waits behind sixty footsteps.
+    while s.desk.asked.len() < 3 {
+        let .Some((name, take)) = s.next_wanted() else { break }
+        let .Some(k) = s.desk.files.find_index({ f => f.name == name }) else { continue }
+        s.desk.count += 1
+        let id = CLIP_IDS + s.desk.count
+        s.desk.asked.insert(id, (name.clone(), take))
+        let loops = if g.sounds.list.find_index({ q => q.name == name || q.file == name }) is .Some(i) { g.sounds.list[i].cycle > 0.0 } else { false }
+        let f = s.desk.files[k].clone()
+        out.push(ReelOrder { ask: .Clip, id, path: if f.by == "game" { "${f.path}${take + 1}.ogg" } else { f.path }, loops })
+    }
+    if s.desk.busy == 0 && s.hungry() is .Some(h) {
+        s.desk.busy = h.serial
+        if s.desk.open.contains(h.serial) { out.push(ReelOrder { ask: .More, id: h.serial.to_u64() }) }
+        else if s.u.tune is .Some(i) {
+            s.desk.open.push(h.serial)
+            // A danger goes round until it is over; anything calm twice, and then there is a silence.
+            out.push(ReelOrder { ask: .Open, id: h.serial.to_u64(), path: s.tunes[i].path.clone(), rounds: if !s.tunes[i].loops || s.u.trying { 1 } else if urgent_sound(s.u.mood) { 100 } else { 2 } })
+        }
+    }
+    for k in s.desk.open { if !(s.u.tune.is_some() && s.m.tune.serial == k) && !(s.u.held.is_some() && s.m.held.serial == k) { out.push(ReelOrder { ask: .Shut, id: k.to_u64() }) } }
+    let (now, kept) = (if s.u.tune.is_some() { s.m.tune.serial } else { 0 }, if s.u.held.is_some() { s.m.held.serial } else { 0 })
+    s.desk.open.retain { k => k == now || k == kept }
+    out
+}
+
+fn Sound.receive(mut s: Sound, move x: ReelSlab) {
+    if x.clip {
+        if s.desk.trials.contains(x.id) {
+            s.desk.trials.retain { k => k != x.id }
+            if x.x.len() < 8 { return }
+            s.m.clips.push(std.mem.take(mut x.x))
+            s.m.start(s.m.clips.len() - 1, 1.0, 0.0, MixVoice { clip: 0, pos: 0.0, vol: 1.0 })
+            return
+        }
+        let (name, take) = s.desk.asked.remove(x.id) ?? ("", 0)
+        // One that is missing or damaged never comes, and the synthesizer goes on.
+        if x.x.len() >= 8 && name.len() > 0 { let _ = s.record(name, take, std.mem.take(mut x.x)) }
+        return
+    }
+    let serial = x.id.to_u32()
+    if serial == s.desk.busy { s.desk.busy = 0 }
+    if x.end { s.desk.open.retain { k => k != serial } }
+    if x.end && x.x.len() == 0 && s.u.tune.is_some() && s.m.tune.serial == serial && !s.u.playing {
+        // Nothing to hear in it: something is written instead, now rather than in four seconds.
+        s.u.tuning = 0.0001
+        s.u.trying = false
+        s.m.tune.on = false
+        return
+    }
+    if s.u.held.is_some() && s.m.held.serial == serial { s.m.held.x.append_copy(x.x); if x.end { s.m.held.last = true }; return }
+    s.feed(serial, x.x, x.end)
+}
+
+/// Sitting in a cart that is moving along.
+fn on_rails(c: core.Client) -> bool {
+    if c.g.p.perch.on == 0 { return false }
+    let .Some(i) = c.g.fleet.find(c.g.p.perch.on) else { return false }
+    c.g.fleet.craft_of(i).drive is .Cart && c.g.fleet.list[i].m.body.v.len() > 1.5
+}
+
+/// Plays something just made: a song in place of what plays now, a sound on its own.
+fn Sound.preview(mut s: Sound, path: str, music: bool, title: str) {
+    if !music {
+        s.desk.count += 1
+        s.desk.trials.push(CLIP_IDS + s.desk.count)
+        s.desk.orders.push(ReelOrder { ask: .Clip, id: CLIP_IDS + s.desk.count, path: path.clone() })
+        return
+    }
+    s.set_tunes("new", [Tune { name: "new", title: title.clone(), moods: [], secs: 0.0, loud: -19.0, path: path.clone(), by: "new" }])
+    s.u.forced = "new"
+    if s.u.playing { s.u.leaving = 0.7; s.u.hurry = true }
+}
+fn Sound.end_preview(mut s: Sound) { s.u.forced = ""; if s.u.trying && s.u.playing { s.u.leaving = 1.0 } }
+
+/// Once a second or so: takes up whatever sounds and songs a server or a plugin has brought by now. They lie in the
+/// cache under their hashes, where `unpack_assets` put them.
+fn Sound.take_brought(mut s: Sound, mut c: core.Client, root: str, dt: f32) {
+    s.desk.look -= dt
+    if s.desk.look > 0.0 { return }
+    s.desk.look = 1.0
+    let mark = "${c.g.sounds.tune_rev} ${c.g.sounds.tunes.len()} ${c.trunk.list.len()} ${c.trunk.lacks.len()} ${c.g.r.prints.len()} ${if c.trunk.list.len() > 0 { c.trunk.list[c.trunk.list.len() - 1].hash.clone() } else { "" }}"
+    if mark == s.desk.brought { return }
+    s.desk.brought = mark
+    let songs: Map<str, str> = Map.new()
+    let all: Vec<TakeFile> = []
+    for a in c.trunk.list {
+        if a.kind is .Picture || !c.g.r.prints.contains(a.hash) { continue }
+        let path = "$root/.build/assets/${a.hash}"
+        if a.kind is .Song { songs.insert(a.name.clone(), path) } else { all.push(TakeFile { name: a.name.clone(), path, takes: 1, by: "server" }) }
+    }
+    s.set_takes("server", true, all)
+    let tunes: Vec<Tune> = []
+    for t in c.g.sounds.tunes {
+        let .Some(path) = songs.lookup(t.file) else { continue }
+        let moods = moods_of(t.moods)
+        if moods.len() > 0 { tunes.push(Tune { name: t.file.clone(), title: t.title.clone(), moods: move moods, secs: 0.0, loud: -18.0, path, loops: t.loops, by: "server" }) }
+    }
+    s.set_tunes("server", move tunes)
+}

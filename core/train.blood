@@ -1,0 +1,381 @@
+/// Trains. A cart on rails, alone or with others behind it, is one body: it has the stretch of line it
+/// stands on, how far along that its front is, and one speed. Every car sits at its own distance
+/// behind the front, on the very track the front took. So cars can't drift apart or run through each
+/// other, a fork thrown under a train can't tear it in two, and a client that knows the line and the
+/// speed can roll the train on by itself.
+namespace core
+
+/// Space between coupled cars at rest.
+const COUPLING: f32 = 0.14
+/// How hard a train brakes for a stop it knows of, in blocks per second squared.
+pub const BRAKING: f32 = 7.0
+const TRAIN_TOP: f32 = 18.0
+const FREE: f32 = 9999.0
+pub const TRAIN_MOST: u64 = 24
+
+/// One car: what a step of rolling needs to know of it, taken from its craft when it joins.
+@derive(Copy) pub struct Car {
+    pub id: u32
+    /// Where in the fleet's list it was last found.
+    at: u64 = 0
+    craft: u8 = 0
+    /// Faces the back of the train.
+    pub flip: bool = false
+    /// The space between this car and the one before it.
+    gap: f32 = COUPLING
+    half: f32 = 0.55
+    mass: f32 = 1.0
+    haul: f32 = 0.0
+    speed: f32 = 8.0
+    pull: f32 = 1.0
+}
+
+pub struct Train {
+    pub id: u32
+    /// Front to back.
+    pub cars: Vec<Car>
+    /// The line from behind the last car to ahead of the first.
+    pub path: Vec<Seg>
+    /// How far the first car's middle is along `path`.
+    s: f32 = 0.0
+    pub v: f32 = 0.0
+    /// From -1 to 1, forward being the way the front points.
+    pub throttle: f32 = 0.0
+    /// The engine has fire or power.
+    pub hot: bool = false
+    /// The car whose rider has the controls.
+    pub hand: u32 = 0
+    /// How far it may still roll, forward and back, before something it must stop for.
+    ahead: f32 = FREE
+    behind: f32 = FREE
+    calm: u32 = 0
+    /// The way it last went, 1 or -1.
+    way: f32 = 1.0
+    /// Held fast by a live gripping rail.
+    shut: bool = false
+    /// How its driver leaned when the line ahead was laid.
+    lean: i32 = 0
+    /// Raised by everything a client can't work out by itself.
+    rev: u32 = 0
+    /// What the server keeps to run it.
+    pub duty: Duty = Duty {}
+    /// How far the last step moved it.
+    went: f32 = 0.0
+    // A client's own: how far the server's train is ahead of the one on screen.
+    err: f32 = 0.0
+    err_v: f32 = 0.0
+}
+
+/// Which way to go at a rail, coming in from side `back`.
+@derive(Copy) struct Turn { at: Rung, back: u8, to: u8 }
+/// What the server knows about where a train is going.
+pub struct Duty {
+    turns: Vec<Turn> = []
+    /// The holding rail it waits at, and those it was let past and still stands on.
+    held: u64 = 0
+    /// Something is being loaded or unloaded.
+    busy: bool = false
+    passed: Vec<u64> = []
+    /// Runs by itself, and the list it goes by. See rail_auto.blood.
+    pub auto: bool = false
+    pub plan: Vec<Trip> = []
+    pub next: u64 = 0
+    /// The rail of the station it is going to, and of the one it stands at.
+    goal: u64 = 0
+    stand: u64 = 0
+    /// Seconds at a station; less than zero on the way.
+    rest: f32 = -1.0
+    /// Seconds until it looks for a way again, and since it last moved.
+    again: f32 = 0.0
+    stuck: f32 = 0.0
+    /// Stretches it has been let into, and whether a post stops it now.
+    /// Whether each was given along with the one before it.
+    booked: Vec<(u32, bool)> = []
+    blocked: bool = false
+    piped: bool = false
+    /// Stations it has come to in all.
+    pub seen: u32 = 0
+    /// Seconds since it was last taken apart, so it isn't coupled up again at once.
+    free: f32 = 9.0
+}
+fn Duty.turn_at(d: Duty, at: Rung, back: u8) -> Option<u8> { for q in d.turns { if q.at == at && q.back == back { return .Some(q.to) } }; .None }
+
+/// Where a car is and how it lies: the middle of its rails, its heading, and its up.
+@derive(Copy) pub struct CarLie { pub p: V3 = V3 {}, pub fore: V3 = V3 {}, pub over: V3 = V3 {} }
+
+/// What a driver, a timetable or nobody asks of a train in one step.
+@derive(Copy) struct Reins { manned: bool = false, fwd: f32 = 0.0, lean: i32 = 0, brake: bool = false, look: f32 = 0.0 }
+
+fn Train.length(k: Train) -> f32 { let n: f32 = 0.0; for q in k.path { n += q.long }; n }
+
+/// The rail at a distance along the path, and how far along that rail.
+fn Train.find(k: Train, d: f32) -> (u64, f32) {
+    let left = d
+    let last = k.path.len() - 1
+    for i in 0..last { if left < k.path[i].long { return (i, clampf(left / k.path[i].long, 0.0, 1.0)) }; left -= k.path[i].long }
+    (last, clampf(left / k.path[last].long, 0.0, 1.0))
+}
+fn Train.starts(k: Train, i: u64) -> f32 { let n: f32 = 0.0; for q in 0..i { n += k.path[q].long }; n }
+fn Train.point(k: Train, d: f32) -> V3 { let (i, t) = k.find(d); k.path[i].point(t) }
+
+/// How far behind the first car another one is.
+fn Train.back_of(k: Train, i: u64) -> f32 { let n: f32 = 0.0; for q in 1..=i { if q < k.cars.len() { n += k.cars[q - 1].half + k.cars[q].half + k.cars[q].gap } }; n }
+fn Train.reach(k: Train) -> f32 { k.back_of(k.cars.len() - 1) }
+fn Train.mass(k: Train) -> f32 { let n: f32 = 0.0; for c in k.cars { n += c.mass }; n }
+fn Train.engine(k: Train) -> Option<u64> { k.cars.find_index { c => c.haul > 0.0 } }
+
+/// A car stands on two axles, so it takes a bend over its whole length and not at a point.
+fn Train.pose(k: Train, d: f32, flip: bool, axle: f32) -> CarLie {
+    let a = k.point(d + axle)
+    let b = k.point(d - axle)
+    let (i, t) = k.find(d)
+    let h = a.sub(b)
+    let fore = if h.len() < 0.05 { k.path[i].head(t) } else { aim_of(h) }
+    let (ia, ta) = k.find(d + axle)
+    let (ib, tb) = k.find(d - axle)
+    let n = k.path[ia].up(ta).add(k.path[ib].up(tb))
+    let over = aim_of(n.sub(fore.mul(dot(n, fore))))
+    CarLie { p: a.add(b).mul(0.25).add(k.path[i].point(t).mul(0.5)), fore: if flip { fore.mul(-1.0) } else { fore }, over }
+}
+/// Where a car is, `off` further along than the train stands.
+pub fn Train.car_pose(k: Train, i: u64, off: f32) -> CarLie { k.pose(k.s + off - k.back_of(i), k.cars[i].flip, k.cars[i].half * 0.58) }
+/// The rail a car's middle is on, and how far along it.
+fn Train.spot(k: Train, i: u64) -> (u64, f32) { k.find(k.s - k.back_of(i)) }
+
+/// Lays the path on until it runs `more` beyond the first car and `less` behind the last.
+fn Train.grow(mut k: Train, w: World, lean: i32, more: f32, less: f32) {
+    let total = k.length()
+    while total - k.s < more && k.path.len() < 200 {
+        let e = k.path[k.path.len() - 1]
+        let .Some(j) = rail_join(w, e.at, e.to) else { break }
+        if !lets_in(w, j.at, j.back) { break }
+        let to = way_out(w, j.at, j.back, lean)
+        if k.duty.turn_at(j.at, j.back) is .Some(q) { if q != to { to = q; k.rev += 1 } }
+        let q = seg_of(w, j.at, j.back, to)
+        total += q.long
+        k.path.push(q)
+    }
+    let tail = k.reach() + less
+    while k.s < tail && k.path.len() < 200 {
+        let e = k.path[0]
+        let .Some(j) = rail_join(w, e.at, e.from) else { break }
+        if !lets_in(w, j.at, j.back) { break }
+        let q = seg_of(w, j.at, way_out(w, j.at, j.back, lean), j.back)
+        k.s += q.long
+        let _ = (try k.path.insert(0, q)).ok()
+    }
+}
+
+/// Forgets line further than `more` ahead or `less` behind.
+fn Train.trim(mut k: Train, more: f32, less: f32) {
+    let tail = k.s - k.reach()
+    while k.path.len() > 1 && tail - k.path[0].long > less + 0.2 {
+        let q = k.path.remove(0) ?? Seg {}
+        k.s -= q.long
+        tail -= q.long
+    }
+    let total = k.length()
+    while k.path.len() > 1 {
+        let q = k.path[k.path.len() - 1].long
+        if total - k.s - q <= more + 1.0 { break }
+        let _ = k.path.pop() ?? Seg {}
+        total -= q
+    }
+}
+
+/// How far ahead the line is settled: at speed, a fork that close can't be thrown any more. A driver
+/// may still lean until the front is upon it.
+fn Train.sight(k: Train) -> f32 { 1.6 + k.v * k.v / (2.0 * BRAKING) }
+
+/// Lays and forgets line so there is enough each way.
+fn Train.settle(mut k: Train, w: World, lean: i32) {
+    let more = k.sight()
+    let slack = 1.0 + k.err.abs()
+    let less = if k.v < 0.0 { more } else { 1.0 }
+    if k.v < 0.0 { more = 1.0 }
+    if lean != k.lean && k.hand != 0 { k.lean = lean; k.trim(if k.v < 0.0 { more } else { 0.4 }, if k.v < 0.0 { 0.4 } else { less }) }
+    k.grow(w, lean, more + slack - 1.0, less + slack - 1.0)
+    k.trim(more + slack - 1.0, less + slack - 1.0)
+}
+
+/// Rolls `d` along the line. False if the line or a one-way rail ended it early.
+fn Train.roll(mut k: Train, w: World, d: f32, lean: i32) -> bool {
+    k.settle(w, lean)
+    let was = k.s
+    let want = k.s + d
+    let far = k.length() - 0.42
+    let near = k.reach() + 0.42
+    k.s = if want > far && d > 0.0 { if k.s > far { k.s } else { far } } else if want < near && d < 0.0 { if k.s < near { k.s } else { near } } else { want }
+    let fine = (k.s - want).abs() < 0.001
+    k.went = k.s - was
+    if k.ahead < FREE { k.ahead -= k.went }
+    if k.behind < FREE { k.behind += k.went }
+    fine
+}
+
+/// Works out one step's speed. Reads the line under each car; changes only the speed and the throttle.
+fn Train.push(mut k: Train, w: World, h: Reins, dt: f32) {
+    let m = k.mass()
+    let gravity: f32 = 0.0
+    let boost: f32 = 0.0
+    let slow: f32 = 0.0
+    let teeth = false
+    let shut = false
+    for i in 0..k.cars.len() {
+        let (q, t) = k.find(k.s - k.back_of(i))
+        let share = k.cars[i].mass / m
+        let at = k.path[q].at
+        let cell = w.rail_cell(at.x, at.y, at.z)
+        let live = cell & LIVE != 0
+        if cell & ID == GRIPRAIL { if live { shut = true } else { teeth = true }; continue }
+        gravity -= k.path[q].head(t).y * 9.0 * share
+        if cell & ID == PULSERAIL { if live { boost += share } else { slow += share } }
+    }
+    k.v -= k.v * 0.09 * dt
+    // Let go of, it goes on the way it was going.
+    if k.shut && !shut && k.v == 0.0 && k.engine().is_none() { k.v = k.way * 1.5; k.ahead = FREE; k.behind = FREE }
+    k.shut = shut
+    let brake = h.brake || shut
+    if k.engine() is .Some(e) {
+        let c = k.cars[e]
+        let way: f32 = if c.flip { -1.0 } else { 1.0 }
+        if h.manned {
+            // The lever stays where it is left. Pulling it through the middle stops there first.
+            let was = k.throttle
+            k.throttle = clampf(was + h.fwd * way * dt * 0.7, -1.0, 1.0)
+            if was * k.throttle < 0.0 { k.throttle = 0.0 }
+        }
+        if k.hot && k.throttle != 0.0 {
+            let most: f32 = 0.0
+            for q in k.cars { most += q.haul }
+            let need = (k.throttle * c.speed - k.v) * 2.0
+            k.v += clampf(need, -most / m, most / m) * k.throttle.abs() * dt
+        } else if k.v.abs() < 0.6 && boost == 0.0 && !(h.manned && h.fwd != 0.0) {
+            // A standing engine holds its train, on a hill too.
+            k.v = 0.0
+            gravity = 0.0
+        }
+    } else if h.manned && h.fwd != 0.0 {
+        let i = k.cars.find_index({ c => c.id == k.hand }) ?? 0
+        let c = k.cars[i]
+        let p = k.pose(k.s - k.back_of(i), false, 0.3)
+        let f = ahead(h.look)
+        // Forward is the way the driver looks. On a wall, up is forward.
+        let along = if p.fore.y.abs() > 0.8 { p.fore.y } else { f.x * p.fore.x + f.z * p.fore.z }
+        let way: f32 = if along >= 0.0 { h.fwd } else { -h.fwd }
+        if way * k.v < c.speed { k.v += way * c.speed * c.pull * 0.6 / m * dt }
+    }
+    k.v += gravity * dt
+    if boost > 0.0 {
+        let way: f32 = if k.v > 0.05 { 1.0 } else if k.v < -0.05 { -1.0 } else if k.length() - k.s > 0.9 { 1.0 } else { -1.0 }
+        if k.v.abs() < 15.0 { k.v += way * 13.0 * boost * dt }
+    }
+    if slow > 0.0 { k.v = lessen(k.v, (k.v.abs() * 6.0 + 2.0) * slow * dt) }
+    if teeth && !brake && k.v.abs() > 0.03 {
+        // Teeth carry whatever comes onto them, and let nothing race.
+        let way: f32 = if k.v > 0.0 { 1.0 } else { -1.0 }
+        if k.v.abs() < 4.0 { k.v += way * 9.0 * dt } else if k.v.abs() > 9.0 { k.v = lessen(k.v, 20.0 * dt) }
+    }
+    if brake { k.v = lessen(k.v, (k.v.abs() * 3.0 + 12.0) * dt) }
+    k.v = clampf(k.v, -TRAIN_TOP, TRAIN_TOP)
+    // Whatever it must stop for, it slows for in good time.
+    let room = if k.v >= 0.0 { k.ahead } else { k.behind }
+    if room < 60.0 && k.v != 0.0 {
+        let most = if room < 0.004 { 0.0 } else { let q = (2.0 * BRAKING * room).sqrt(); if q < 0.3 { 0.3 } else { q } }
+        k.v = clampf(k.v, -most, most)
+    }
+    if k.v > 0.05 { k.way = 1.0 } else if k.v < -0.05 { k.way = -1.0 }
+}
+
+/// Toward nothing by at most `by`.
+fn lessen(v: f32, by: f32) -> f32 { if v > by { v - by } else if v < -by { v + by } else { 0.0 } }
+
+/// The same train with its other end called the front.
+fn Train.about(mut k: Train) {
+    let n = k.cars.len()
+    let total = k.length()
+    k.s = total - (k.s - k.reach())
+    let cars: Vec<Car> = []
+    for i in 0..n {
+        let c = k.cars[n - 1 - i]
+        cars.push(Car { flip: !c.flip, gap: if i == 0 { COUPLING } else { k.cars[n - i].gap }, ..c })
+    }
+    let path: Vec<Seg> = []
+    for i in 0..k.path.len() { path.push(k.path[k.path.len() - 1 - i].turned()) }
+    k.cars = move cars
+    k.path = move path
+    k.duty.turns = []
+    k.err = -k.err
+    k.err_v = -k.err_v
+    k.went = -k.went
+    k.v = -k.v
+    k.way = -k.way
+    k.lean = 0
+    k.throttle = -k.throttle
+    let a = k.ahead
+    k.ahead = k.behind
+    k.behind = a
+}
+
+/// Puts the path together again after the line changed. False when some car has lost its rail.
+fn Train.relay(mut k: Train, w: World) -> bool {
+    let (a, _ta) = k.find(k.s - k.reach())
+    let (b, t) = k.find(k.s)
+    let path: Vec<Seg> = []
+    for i in a..=b {
+        let q = k.path[i]
+        if !(rung_at(w, q.at.x, q.at.y, q.at.z) is .Some(now) && now == q.at) { return false }
+        if i > a { if !(rail_join(w, k.path[i - 1].at, k.path[i - 1].to) is .Some(j) && j.at == q.at) { return false } }
+        path.push(q)
+    }
+    // Which way the ends lead may have changed.
+    let last = path.len() - 1
+    if path[last].from < NOWAY && rail_join(w, path[last].at, path[last].to).is_none() { path[last].to = way_out(w, path[last].at, path[last].from, 0) }
+    if path[0].to < NOWAY && rail_join(w, path[0].at, path[0].from).is_none() { path[0].from = way_out(w, path[0].at, path[0].to, 0) }
+    for i in 0..path.len() { path[i] = seg_of(w, path[i].at, path[i].from, path[i].to) }
+    k.path = move path
+    k.s = k.starts(last) + t * k.path[last].long
+    // The last car's place moved with the lengths; nothing it stands on is lost, only regrown.
+    k.settle(w, 0)
+    true
+}
+
+/// Joins `b` on in front of `a` if they stand nose to tail in the end each already points. The gap
+/// that is there now closes by itself.
+fn nose_to_tail(w: World, a: Train, b: Train) -> Option<Train> {
+    let k = a.clone()
+    k.grow(w, 0, 3.4, 1.0)
+    let (i0, _t) = k.find(k.s)
+    let (j, _u) = b.find(b.s - b.reach())
+    let want = b.path[j]
+    let i = i0
+    while i < k.path.len() && !(k.path[i].at == want.at && k.path[i].to == want.to) { i += 1 }
+    if i >= k.path.len() { return .None }
+    let from = k.starts(i)
+    let scale = k.path[i].long / want.long
+    let gap = from + (b.s - b.reach() - b.starts(j)) * scale - k.s - k.cars[0].half - b.cars[b.cars.len() - 1].half
+    if gap > 1.1 || gap < -0.6 { return .None }
+    let path: Vec<Seg> = []
+    // Where the two overlap, the rail as the back one came to it.
+    for q in 0..=i { path.push(k.path[q]) }
+    for q in j + 1..b.path.len() { path.push(b.path[q]) }
+    let cars = b.cars.clone()
+    for q in 0..k.cars.len() { cars.push(if q == 0 { Car { gap, ..k.cars[q] } } else { k.cars[q] }) }
+    let m = k.mass() + b.mass()
+    let v = (k.mass() * k.v + b.mass() * b.v) / m
+    let first = b.engine().is_some() || k.engine().is_none()
+    // It goes by the number of the train whose engine it has.
+    .Some(Train { id: if first { b.id } else { k.id }, cars, path, s: from + b.s - b.starts(j) + k.path[i].long - want.long, v, throttle: if first { b.throttle } else { k.throttle }, hot: k.hot || b.hot, duty: if first { b.duty.clone() } else { k.duty.clone() } })
+}
+
+/// Takes the cars from `i` back off as a train of their own, on the same line at the same speed.
+fn Train.cut(mut k: Train, i: u64, id: u32) -> Train {
+    let back = k.back_of(i)
+    let cars: Vec<Car> = []
+    while k.cars.len() > i { let _ = (try cars.insert(0, k.cars.pop() ?? Car { id: 0 })).ok() }
+    cars[0].gap = COUPLING
+    let t = Train { id, cars, path: k.path.clone(), s: k.s - back, v: k.v, throttle: 0.0, duty: Duty { free: 0.0 } }
+    k.duty.free = 0.0
+    k.rev += 1
+    t
+}

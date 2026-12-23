@@ -1,0 +1,141 @@
+/// What combat adds to the protocol: a player's own stance and effects, what others can see of
+/// theirs, and everything in flight.
+namespace core
+
+const SHOTS: u8 = 90
+
+fn unit_byte(x: f32) -> u8 { (clampf(x, 0.0, 1.0) * 255.0).to_u8() }
+
+/// Only for the player it is about.
+fn put_fight(mut b: Vec<u8>, p: Player) {
+    for v in [p.fight.cool, p.fight.charge, p.fight.guard, p.fight.dodge, p.fight.draw, p.fight.hook_t] { put_f(mut b, v) }
+    b.push(p.fight.landed)
+    b.push(if p.fight.hooked { 1 } else { 0 })
+    put_v(mut b, p.fight.hook)
+    put_ails(mut b, p.ails)
+    b.push(strike_code(p.fight.strike) * 4 + p.fight.step)
+    for v in [p.fight.strike_t, p.fight.gap, p.fight.dash, p.fight.reel, p.fight.jolt] { put_f(mut b, v) }
+}
+
+fn Client.take_fight(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    c.g.p.fight.cool = get_f(mut r)?
+    c.g.p.fight.charge = get_f(mut r)?
+    c.g.p.fight.guard = get_f(mut r)?
+    c.g.p.fight.dodge = get_f(mut r)?
+    c.g.p.fight.draw = get_f(mut r)?
+    c.g.p.fight.hook_t = get_f(mut r)?
+    let landed = r.u8()?
+    let blows = landed.wrapping_sub(c.g.p.fight.landed)
+    if blows > 0 && blows < 100 {
+        // The world holds its breath for a moment when a blow lands.
+        c.stop = if blows > 1 { 0.1 } else { 0.045 }
+        c.g.shake = clampf(c.g.shake + (if blows > 1 { 0.32 } else { 0.12 }), 0.0, 0.8)
+        c.told = 1.0
+    }
+    c.g.p.fight.landed = landed
+    c.g.p.fight.hooked = r.u8()? != 0
+    c.g.p.fight.hook = get_v(mut r)?
+    c.g.p.ails = get_ails(mut r)?
+    let k = r.u8()?
+    if k / 4 >= 5 || k % 4 >= 3 { return .None }
+    c.g.p.fight.strike = STRIKES[(k / 4).to_u64()]
+    c.g.p.fight.step = k % 4
+    c.g.p.fight.strike_t = get_f(mut r)?
+    c.g.p.fight.gap = get_f(mut r)?
+    c.g.p.fight.dash = get_f(mut r)?
+    c.g.p.fight.reel = get_f(mut r)?
+    c.g.p.fight.jolt = get_f(mut r)?
+    .Some(())
+}
+
+/// Shots near a player. Ones at rest are only sent again when the set of shots changes.
+fn Server.put_shots(mut s: Server, mut b: Vec<u8>, i: u64, k: u64) {
+    let me = s.g.seats[k].p.body.p
+    let near = [q for q in s.g.shots if q.p.sub(me).len() < 96.0]
+    let sum: u32 = near.len().to_u32()
+    let moving = false
+    for q in near { sum = sum.wrapping_mul(31).wrapping_add(q.id * 2 + (if q.stuck { 1u32 } else { 0 })); if !q.stuck { moving = true } }
+    if !moving && sum == s.peers[i].shots { return }
+    s.peers[i].shots = sum
+    let at = begin(mut b, SHOTS)
+    b.push_u16_le(near.len().to_u16())
+    for q in near {
+        b.push_u32_le(q.id)
+        b.push(q.kind.to_u8())
+        b.push(if q.stuck { 1 } else { 0 })
+        b.push_u32_le(q.owner)
+        put_v(mut b, q.p)
+        put_v(mut b, q.v)
+    }
+    end(mut b, at)
+}
+
+fn Client.take_shots(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let old = std.mem.take(mut c.g.shots)
+    for _i in 0..r.u16_le()? {
+        let id = r.u32_le()?
+        let kind = r.u8()?.to_u32()
+        let stuck = r.u8()? != 0
+        let owner = r.u32_le()?
+        let p = get_v(mut r)?
+        let v = get_v(mut r)?
+        if kind.to_u64() >= c.g.r.shots.len() { return .None }
+        let s = Shot { id, kind, p, v, owner, stuck }
+        for q in old {
+            if q.id != id { continue }
+            // Keep drawing it where it was and close the gap quietly.
+            let off = q.p.add(q.slip).sub(p)
+            s.slip = if off.len() > 5.0 { V3 {} } else { off }
+            s.age = q.age
+        }
+        c.g.shots.push(s)
+    }
+    .Some(())
+}
+
+/// Moves shots between updates, and shows trails and what ails everyone.
+fn Client.animate_fight(mut c: Client, dt: f32) {
+    c.told = clampf(c.told - dt * 5.0, 0.0, 1.0)
+    let fade = (-dt * 14.0).exp()
+    for i in 0..c.g.shots.len() {
+        let s = c.g.shots[i]
+        let k = s.kind.to_u64()
+        s.slip = s.slip.mul(fade)
+        s.age += dt
+        if !s.stuck && k < c.g.r.shots.len() {
+            s.fly(c.g.r.shots[k].gravity, dt)
+            let trail = c.g.r.shots[k].trail
+            if trail != 0 { c.g.mote(Puff { kind: P_TRAIL, at: s.p.add(s.slip), color: trail, n: 1, size: 0.11 * c.g.r.shots[k].size, life: 0.4, glow: c.g.r.shots[k].glow }) }
+        }
+        c.g.shots[i] = s
+    }
+    for i in 0..c.g.mobs.len() { let m = c.g.mobs[i]; if m.ails.bits() != 0 { c.g.ail_sparks(m.body.p, m.size * 0.45, m.size, m.ails.bits(), dt) } }
+    for i in 0..c.others.len() { let o = c.others[i]; o.poise.pass(dt); c.others[i] = o; if o.ails != 0 { c.g.ail_sparks(o.p, 0.35, 1.6, o.ails, dt) } }
+}
+
+/// What each effect leaves in the air: how often, and which particle.
+const AIL_PUFFS: [u32; 6] = [P_CRUMB, P_SPORE, P_FLAME, P_TRAIL, P_STAR, P_TRAIL]
+const AIL_RATES: [f32; 6] = [9.0, 7.0, 16.0, 9.0, 3.0, 6.0]
+
+fn Game.ail_sparks(mut g: Game, at: V3, wide: f32, tall: f32, bits: u8, dt: f32) {
+    for i in 0..6u8 {
+        let k = i.to_u64()
+        if bits & (1u8 << i) == 0 || g.rng.f() > dt * AIL_RATES[k] { continue }
+        let p = at.add(v3(g.rng.range(-wide, wide), g.rng.range(0.1, tall), g.rng.range(-wide, wide)))
+        g.mote(Puff { kind: AIL_PUFFS[k], at: p, to: v3(0.0, if i == 0 { 0.0 } else { 0.6 }, 0.0), color: EFFECT_COLORS[k], n: 1, life: 0.8 })
+    }
+}
+
+/// What a player wears and feels, for the save file.
+fn save_kit(r: Registry, p: Player) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for k in 0..4u64 { save_stack(mut b, r, p.worn[k]) }
+    put_ails(mut b, p.ails)
+    b
+}
+
+fn Player.load_kit(mut p: Player, g: Registry, mut r: std.bytes.Reader) -> Option<()> {
+    for k in 0..4u64 { p.worn[k] = load_stack(mut r, g, false)? }
+    p.ails = get_ails(mut r)?
+    .Some(())
+}

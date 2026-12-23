@@ -1,0 +1,170 @@
+/// The ruler: `bloodcraft --bench` flies a fixed path over a fixed world with no window and prints
+/// one line per measurement, so two builds can be compared. Frames are paced like a 60 Hz screen and
+/// timed by the work they did, GPU included, not by the wait. The indented lines count only time the
+/// main thread really ran, and the GPU by its own clock, so a busy machine blurs them less. With
+/// `--blind` nothing waits for the GPU: only the main thread is measured, and other programs that
+/// fill the GPU can't slow the flight down. `--brief` stops after looking around.
+namespace game
+
+pub extern service Fast {
+    fn age() -> u64 = "hf_age"
+    fn cpu() -> u64 = "hf_cpu"
+    fn finish() -> u64 = "hf_finish"
+    fn renderer(mut o: [u8]) -> i32 = "hf_renderer"
+}
+
+/// What a frame's time goes to. `Bench.lap` charges the time since the last lap to one of these.
+pub const LAPS: [str; 9] = ["steer", "server", "client", "mesh", "draw", "hud", "all of it", "gpu", "map"]
+
+pub struct Bench {
+    pub on: bool = false
+    pub blind: bool = false
+    /// Ends after looking around: enough to compare what a frame costs the GPU.
+    pub brief: bool = false
+    /// 0 loading, 1 looking around, 2 flying, 3 editing, 4 done.
+    pub part: u32 = 0
+    n: u32 = 0
+    t: u64 = 0
+    begun: u64 = 0
+    first: u64 = 0
+    full: u64 = 0
+    laps: Vec<u64>
+    /// Whole frames, then each lap's, for the part being measured.
+    all: Vec<u64>
+    each: Vec<Vec<u64>>
+    edit_at: u64 = 0
+    edit: core.Edit = core.Edit { x: 0, y: 0, z: 0, b: 0 }
+    edits: Vec<u64>
+    sum: Vec<str>
+}
+
+pub fn Bench.new(on: bool) -> Bench { Bench { on, laps: Vec.filled<u64>(LAPS.len(), 0), all: [], each: [[] for _i in 0..LAPS.len()], edits: [], sum: [] } }
+
+fn ms(ns: u64) -> str { let k = ns / 10000; "${k / 100}.${k % 100 / 10}${k % 10}" }
+pub fn part_of(mut v: Vec<u64>, k: u64) -> u64 { if v.len() == 0 { return 0 }; v.sort(); v[(v.len() - 1) * k / 1000] }
+
+fn spread(v: Vec<u64>) -> str {
+    let c = v.clone()
+    "p50 ${ms(part_of(mut c, 500))}  p95 ${ms(part_of(mut c, 950))}  p99 ${ms(part_of(mut c, 990))}  worst ${ms(c[c.len() - 1])}"
+}
+
+pub fn Bench.start(mut b: Bench) needs { Fast } { if b.on { b.begun = std.perf.now_ns(); b.t = Fast.cpu() } }
+pub fn Bench.lap(mut b: Bench, k: u64) needs { Fast } { if b.on { let now = Fast.cpu(); b.laps[k] += now - b.t; b.t = now } }
+
+/// Holds the controls for this frame.
+pub fn Bench.drive(mut b: Bench, mut c: core.Client, mut input: core.Input) {
+    if !b.on || !c.joined { return }
+    input = core.Input {}
+    if b.part <= 1 { c.g.p.pitch = -0.15; if b.part == 1 { c.g.p.yaw += if b.brief { 0.06 } else { 0.02 } }; return }
+    if b.part == 2 {
+        c.g.p.yaw = 0.8
+        c.g.p.pitch = -0.35
+        input.fwd = 1.0
+        input.sprint = true
+        if !c.g.p.flying && b.n % 30 == 0 { input.lift = true }
+        if c.g.p.body.p.y < 122.0 { input.jump = true }
+    }
+}
+
+/// Changes one block under the player now and then, to time how soon it shows.
+pub fn Bench.edit(mut b: Bench, mut s: core.Server) {
+    if !b.on || b.part != 3 || b.edit_at != 0 || b.n % 12 != 6 { return }
+    let p = s.g.seats[0].p.body.p
+    let x = p.x.floor().to_i32() + (b.n / 12 % 5).to_i32()
+    let z = p.z.floor().to_i32() + 3
+    let y = s.g.w.ground(s.g.r, x, z)
+    b.edit = core.Edit { x, y, z, b: if b.n % 24 == 6 { core.AIR } else { core.EMBERLAMP } }
+    let _ = s.command(0, "set $x $y $z ${s.g.r.blocks[b.edit.b.to_u64()].name}")
+    b.edit_at = std.perf.now_ns()
+}
+
+/// Whether the last edit has yet to reach the screen, given that everything nearby is `drawn`.
+pub fn Bench.pending(b: Bench, c: core.Client, drawn: bool) -> bool { b.edit_at != 0 && (!drawn || c.g.w.get(b.edit.x, b.edit.y, b.edit.z) != b.edit.b) }
+
+/// Closes a frame. `ready` says the ground nearby is drawn, `full` that everything in range is, and
+/// `pending` that an edit isn't on screen yet. True when the run is over.
+pub fn Bench.close(mut b: Bench, ready: bool, full: bool, pending: bool, gpu_mb: u64) -> bool needs { Fast, Gl, std.sys.Clock, std.sys.Stdio } {
+    for k in 0..6u64 { b.laps[6] += b.laps[k] }
+    // While loading, and in a blind run, the GPU only catches up now and then, so frames don't pile up without end.
+    b.laps[7] = if b.n % 60 == 59 || (!b.blind && b.part > 0) { Fast.finish() } else { 0 }
+    if b.part > 0 && b.n == 0 && !b.blind { Gl.timing(1) }
+    let now = std.perf.now_ns()
+    if b.first == 0 && ready { b.first = Fast.age(); std.sys.Stdio.eprintln("start    first playable frame ${ms(b.first)} ms after launch") }
+    if b.edit_at != 0 && !pending { b.edits.push(now - b.edit_at); b.edit_at = 0 }
+    b.n += 1
+    b.all.push(now - b.begun)
+    for k in 0..LAPS.len() { b.each[k].push(b.laps[k]); b.laps[k] = 0 }
+    let long: u32 = match b.part { 0 => 7200, 1 => if b.brief { 40 } else { 120 }, 2 => 540, _ => 160 }
+    if b.part == 0 && full && b.first != 0 { b.full = Fast.age(); long = 0 }
+    if b.n >= long {
+        let name = ["loading", "looking", "flying", "editing"][b.part.to_u64()]
+        let late = b.all.filter { t => t > 16666667 }.len()
+        std.sys.Stdio.eprintln("${name.clone()}${"  ".clone()}${spread(b.all)}  over 16.7 ms: $late of ${b.all.len()}")
+        for k in 0..LAPS.len() { std.sys.Stdio.eprintln("  ${LAPS[k].clone()}${"         "[LAPS[k].len()..9]}  ${spread(b.each[k])}") }
+        if b.part > 0 && !b.blind { let t = pass_times(); std.sys.Stdio.eprintln("  gpu by pass, ${t.replace("\n", " | ")}") }
+        if b.part == 0 { std.sys.Stdio.eprintln("  everything in range drawn ${ms(b.full)} ms after launch") }
+        if b.part == 3 { std.sys.Stdio.eprintln("  edit to screen  ${spread(b.edits)}") }
+        std.sys.Stdio.eprintln("  memory ${(std.perf.rss_bytes() ?? 0) / 1048576} MB, meshes $gpu_mb MB")
+        b.part += 1
+        b.n = 0
+        b.all.clear()
+        for k in 0..LAPS.len() { b.each[k].clear() }
+    }
+    let spent = std.perf.now_ns() - b.begun
+    if spent < 16666667 { std.sys.Clock.sleep(std.time.nanos(16666667 - spent)) }
+    b.part >= 4 || (b.brief && b.part > 1)
+}
+
+/// Times the pieces alone, on one thread.
+pub fn bench_pieces(seed: u32) needs { std.sys.Stdio, std.sys.Fs } {
+    let g = core.Game.new(seed)
+    let gen: Vec<u64> = []
+    // Instructions don't care how busy the machine is, so they compare two builds best.
+    let ic = std.perf.InstCounter.open()
+    let i0 = ic.read()
+    for z in -7..7i32 { for x in -7..7i32 {
+        let t = std.perf.now_ns()
+        let c = core.generate_with(seed, x, z, g.r)
+        gen.push(std.perf.now_ns() - t)
+        let _ = g.w.install(x, z, c)
+    } }
+    let i1 = ic.read()
+    let mesh: Vec<u64> = []
+    let words: u64 = 0
+    let s = core.Scratch.new()
+    for z in -5..5i32 { for x in -5..5i32 {
+        let t = std.perf.now_ns()
+        let m = core.build_mesh(g.w, g.r, x, z, mut s)
+        mesh.push(std.perf.now_ns() - t)
+        words += m.solid.len() + m.liquid.len()
+    } }
+    let i2 = ic.read()
+    let tiles = Tiles.new()
+    let tones = tones_of(g.r)
+    let paint: Vec<u64> = []
+    for z in -6..6i32 { for x in -6..6i32 { let t = std.perf.now_ns(); tiles.scan(g.w, tones, x, z); paint.push(std.perf.now_ns() - t) } }
+    let i3 = ic.read()
+    std.perf.InstCounter.close(move ic)
+    let quick = "quickest tenth ${ms(part_of(mut gen, 100))} and ${ms(part_of(mut mesh, 100))} ms; ${(i1 - i0) / 196000}k and ${(i2 - i1) / 100000}k instructions"
+    let a = part_of(mut gen, 500)
+    let b = part_of(mut mesh, 500)
+    std.sys.Stdio.eprintln("generate ${ms(a)} ms a chunk, ${1000000000 / (a + 1)} chunks a second on one thread")
+    std.sys.Stdio.eprintln("mesh     ${ms(b)} ms a chunk, ${1000000000 / (b + 1)} chunks a second on one thread, ${words / 800} faces a chunk; $quick")
+    std.sys.Stdio.eprintln("map      ${part_of(mut paint, 500) / 1000} us a chunk, quickest tenth ${part_of(mut paint, 100) / 1000} us, ${(i3 - i2) / 144000}k instructions")
+    // Choosing what to draw at radius 24, from the last of these meshes over and over.
+    let land = Terrain.new()
+    let ic2 = std.perf.InstCounter.open()
+    land.pretend(core.build_mesh(g.w, g.r, 0, 0, mut s), 24)
+    let vp: [f32; 16] = [0.7, 0.0, 0.7, 0.7, 0.0, 1.4, 0.0, 0.0, -0.7, 0.0, 0.7, 0.7, 0.0, -112.0, 0.0, 0.0]
+    let j0 = ic2.read()
+    land.look(vp, core.v3(8.0, 80.0, 8.0))
+    let j1 = ic2.read()
+    let t0 = std.perf.now_ns()
+    for _i in 0..100u32 { land.look(vp, core.v3(8.0, 80.0, 8.0)) }
+    let t1 = std.perf.now_ns()
+    let j2 = ic2.read()
+    std.perf.InstCounter.close(move ic2)
+    std.sys.Stdio.eprintln("look     ${(t1 - t0) / 100000} us a frame at radius 24, ${(j2 - j1) / 100000}k instructions, ${(j1 - j0) / 1000}k when the camera enters another section")
+    bench_creatures(mut g)
+    bench_growth(mut g)
+}

@@ -1,0 +1,185 @@
+/// The network protocol. Each frame is a four-byte length, one kind byte and a body. Reading never
+/// trusts a length or an id: a bad frame reads as `.None` and the connection is dropped.
+namespace core
+
+pub const MAGIC: u32 = 0x31434c42
+/// Raise this whenever terrain generation or a frame's layout changes.
+pub const PROTOCOL: u32 = 23
+pub const PORT: u32 = 25077
+pub const STEP: f32 = 0.016666667
+
+// Client to server.
+const HELLO: u8 = 1
+const MOVE: u8 = 2
+const WANT: u8 = 3
+const ACT: u8 = 4
+const LINE: u8 = 5
+/// Chunks a client no longer has.
+const FORGET: u8 = 6
+const LEAVE: u8 = 7
+const PONG: u8 = 8
+/// A line of track dragged out: both ends and how.
+const RAILS: u8 = 114
+/// See asking.blood.
+const ASK: u8 = 15
+const DROP_ASK: u8 = 16
+// Server to client.
+const WELCOME: u8 = 20
+const DEFINE: u8 = 21
+const CHUNK: u8 = 22
+const EDITS: u8 = 23
+const ME: u8 = 24
+const BAG: u8 = 25
+const SCENE: u8 = 26
+const EFFECTS: u8 = 27
+const TEXT: u8 = 28
+const REPLY: u8 = 29
+const ROSTER: u8 = 30
+const BYE: u8 = 31
+const PANEL: u8 = 32
+const HUDS: u8 = 33
+const HUM: u8 = 101
+const RULES: u8 = 60
+const SADDLE: u8 = 82
+const TAGS: u8 = 83
+const SHOWS: u8 = 64
+const MARKS: u8 = 61
+const DOTS: u8 = 62
+const SKY: u8 = 70
+const PUFFS: u8 = 71
+const DOOM: u8 = 75
+const FLEET: u8 = 110
+const HULL: u8 = 111
+const TRAINS: u8 = 112
+const STOPS: u8 = 113
+/// A stamp to send back, then everyone's milliseconds.
+const PING: u8 = 65
+const ANSWER: u8 = 150
+const JOURNAL: u8 = 120
+/// Many frames compressed into one, and what changed in a frame since the last of its kind.
+const PACKED: u8 = 151
+const LEAN: u8 = 152
+/// Ground closed to this player (plots.blood), and words someone said (chat.blood).
+const FENCE: u8 = 153
+const CHAT: u8 = 154
+const SKETCH: u8 = 118
+const SIGN: u8 = 119
+
+/// What a player did that isn't movement.
+pub const ACT_CRAFT: u8 = 1
+pub const ACT_BAG: u8 = 2
+pub const ACT_PICK: u8 = 3
+pub const ACT_CLOSE: u8 = 4
+pub const ACT_TOSS: u8 = 5
+pub const ACT_UNIT: u8 = 6
+pub const ACT_BUTTON: u8 = 7
+pub const ACT_WORN: u8 = 20
+/// Get out of, or off, whatever this player rides.
+pub const ACT_ALIGHT: u8 = 40
+pub const ACT_FORGE: u8 = 80
+pub const ACT_STOKE: u8 = 81
+pub const ACT_PIN_RECIPE: u8 = 82
+
+/// One sixtieth of a second of someone's controls.
+@derive(Copy) pub struct Step { pub seq: u32, pub input: Input, pub yaw: f32, pub pitch: f32, pub held: u8, pub seen: u16 = 0 }
+
+fn begin(mut b: Vec<u8>, kind: u8) -> u64 { let at = b.len(); b.push_u32_le(0); b.push(kind); at }
+fn end(mut b: Vec<u8>, at: u64) {
+    let n = (b.len() - at - 4).to_u32()
+    for i in 0..4u64 { b[at + i] = ((n >> (i * 8).to_u32()) & 255).to_u8() }
+}
+
+fn put_f(mut b: Vec<u8>, x: f32) { b.push_u32_le(x.to_bits()) }
+fn put_v(mut b: Vec<u8>, p: V3) { put_f(mut b, p.x); put_f(mut b, p.y); put_f(mut b, p.z) }
+/// A number in as few bytes as it needs, seven bits in each.
+fn put_n(mut b: Vec<u8>, n: u32) { let k = n; while k > 127 { b.push((k & 127).to_u8() | 128); k = k >> 7 }; b.push(k.to_u8()) }
+fn get_n(mut r: std.bytes.Reader) -> Option<u32> {
+    let n: u32 = 0
+    for i in 0..5u32 {
+        let x = r.u8()?.to_u32()
+        if i == 4 && x > 15 { return .None }
+        n |= (x & 127) << (i * 7)
+        if x < 128 { return .Some(n) }
+    }
+    .None
+}
+/// A cell: its block, and its state only when it has one. Two bytes for most.
+fn put_cell(mut b: Vec<u8>, c: u32) { let s = c >> STATE; put_n(mut b, ((c & ID) << 1) | (if s > 0 { 1 } else { 0 })); if s > 0 { put_n(mut b, s) } }
+fn get_cell(mut r: std.bytes.Reader) -> Option<u32> {
+    let k = get_n(mut r)?
+    let s: u32 = if k & 1 == 1 { get_n(mut r)? } else { 0 }
+    if k >> 1 > ID || s > 0xffff { .None } else { .Some((k >> 1) | (s << STATE)) }
+}
+/// Anything that can lie in a bag, by number: a block or an item.
+fn put_item(mut b: Vec<u8>, i: u32) { put_n(mut b, if i < ITEM_BASE { i << 1 } else { ((i - ITEM_BASE) << 1) | 1 }) }
+fn get_item(mut r: std.bytes.Reader) -> Option<u32> { let k = get_n(mut r)?; if k >> 1 >= ITEM_BASE { return .None }; .Some(if k & 1 == 1 { ITEM_BASE + (k >> 1) } else { k >> 1 }) }
+
+fn put_i(mut b: Vec<u8>, x: i32) { b.push_u32_le(x.to_u32()) }
+fn put_s(mut b: Vec<u8>, s: str) {
+    let k = if s.len() > 60000 { s.floor_char_boundary(60000) } else { s.len() }
+    b.push_u16_le(k.to_u16())
+    b.push_str(s[0..k])
+}
+fn put_stack(mut b: Vec<u8>, s: Stack) { put_item(mut b, s.item); b.push(s.n.to_u8()); b.push_u16_le((if s.wear > 65535 { 65535u32 } else { s.wear }).to_u16()); b.push_u32_le(s.brand) }
+
+/// Reads numbers that must be finite, so no client can plant a NaN in the world.
+fn get_f(mut r: std.bytes.Reader) -> Option<f32> { let x = std.f32.from_bits(r.u32_le()?); if x.is_finite() && x.abs() < 100000000.0 { .Some(x) } else { .None } }
+fn get_v(mut r: std.bytes.Reader) -> Option<V3> { .Some(v3(get_f(mut r)?, get_f(mut r)?, get_f(mut r)?)) }
+fn get_i(mut r: std.bytes.Reader) -> Option<i32> { let x = r.i32_le()?; if x > -9000000 && x < 9000000 { .Some(x) } else { .None } }
+fn get_s(mut r: std.bytes.Reader) -> Option<str> { let n = r.u16_le()?; .Some(std.text.from_utf8_lossy(r.take(n.to_u64())?)) }
+fn get_stack(mut r: std.bytes.Reader, g: Registry) -> Option<Stack> {
+    let item = get_item(mut r)?
+    let n = r.u8()?.to_u32()
+    let wear = r.u16_le()?.to_u32()
+    let brand = r.u32_le()?
+    if n == 0 { return .Some(Stack {}) }
+    if item < ITEM_BASE && item.to_u64() >= g.blocks.len() || item >= ITEM_BASE && (item - ITEM_BASE).to_u64() >= g.items.len() || !g.brand_ok(brand) { return .None }
+    .Some(Stack { item, n, wear, brand })
+}
+
+/// `Rest` is a run of empty frames, up to there: the other side is held up, and still here. See native/steady.c.
+pub enum Frame { Wait, Bad, Rest(u64), Got(u64, u64) }
+
+/// Finds the next whole frame at `at`: the range of its kind byte and body.
+pub fn next_frame(b: Vec<u8>, at: u64, most: u32) -> Frame {
+    let to = at
+    while b.len() >= to + 4 && b[to] == 0 && b[to + 1] == 0 && b[to + 2] == 0 && b[to + 3] == 0 { to += 4 }
+    if to > at { return .Rest(to) }
+    if b.len() < at + 5 { return .Wait }
+    let n = b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
+    if n == 0 || n > most { return .Bad }
+    to = at + 4 + n.to_u64()
+    if b.len() < to { .Wait } else { .Got(at + 4, to) }
+}
+
+pub fn put_step(mut b: Vec<u8>, s: Step) {
+    let at = begin(mut b, MOVE)
+    let i = s.input
+    b.push_u32_le(s.seq)
+    b.push((if i.jump { 1u8 } else { 0 }) | (if i.sink { 2u8 } else { 0 }) | (if i.sprint { 4u8 } else { 0 }) | (if i.mine { 8u8 } else { 0 }) | (if i.hit { 16u8 } else { 0 }) | (if i.place { 32u8 } else { 0 }) | (if i.lift { 64u8 } else { 0 }))
+    b.push((if i.hold { 1u8 } else { 0 }) | (if i.dodge { 2u8 } else { 0 }))
+    b.push((i.fwd + 1.5).to_u8())
+    b.push((i.side + 1.5).to_u8())
+    b.push(s.held)
+    put_f(mut b, s.yaw)
+    put_f(mut b, s.pitch)
+    b.push_u16_le(s.seen)
+    end(mut b, at)
+}
+
+fn get_step(mut r: std.bytes.Reader) -> Option<Step> {
+    let seq = r.u32_le()?
+    let k = r.u8()?
+    let k2 = r.u8()?
+    let fwd = r.u8()?
+    let side = r.u8()?
+    let held = r.u8()?
+    let yaw = get_f(mut r)?
+    let pitch = get_f(mut r)?
+    let seen = r.u16_le()?
+    if fwd > 2 || side > 2 || held > 7 || pitch.abs() > 1.571 || yaw.abs() > 100000.0 { return .None }
+    let input = Input { fwd: fwd.to_f32() - 1.0, side: side.to_f32() - 1.0, jump: k & 1 != 0, sink: k & 2 != 0, sprint: k & 4 != 0, mine: k & 8 != 0, hit: k & 16 != 0, place: k & 32 != 0, lift: k & 64 != 0, hold: k2 & 1 != 0, dodge: k2 & 2 != 0 }
+    .Some(Step { seq, input, yaw, pitch, held, seen })
+}
+
+fn text_frame(mut b: Vec<u8>, kind: u8, s: str) { let at = begin(mut b, kind); put_s(mut b, s); end(mut b, at) }

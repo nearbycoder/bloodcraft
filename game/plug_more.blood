@@ -1,0 +1,113 @@
+/// More of what a plugin can ask: commands and keys for players, pages, and looking at many blocks.
+namespace game
+
+fn Host.wish_more(mut h: Host, mut s: core.Server, i: u64, c: str, rest: str) -> str needs { Plug } {
+    let me = h.list[i].name.clone()
+    if c == "!command" {
+        let name = word(rest, 0)
+        let .Some(least) = core.role_named(word(rest, 1)) else { return "error: a command needs a role: guest, operator, admin or owner" }
+        if !plugin_name_ok(name) { return "error: a command is up to 32 lowercase letters, digits and _" }
+        if core.commands().contains(name) || " say who as role roles claim plugin ".contains(" $name ") { return "error: $name is one of the game's own commands" }
+        for p in h.list { if p.name != me && p.verbs.any({ v => v.name == name }) { return "error: ${p.name} already has a command called $name" } }
+        let mine = std.mem.take(mut h.list[i].verbs)
+        mine.retain { v => v.name != name }
+        let room = mine.len() < 100
+        if room { mine.push(core.Verb { name, least, about: tail(rest, 2) }) }
+        h.list[i].verbs = move mine
+        if !room { return "error: that is a lot of commands" }
+        h.news += 1
+        return "ok"
+    }
+    if c == "!key" {
+        let name = word(rest, 0)
+        let key = word(rest, 1)
+        if !plugin_name_ok(name) { return "error: a key's name is lowercase letters, digits and _" }
+        if key_named(key).is_none() { return "error: there is no key called $key" }
+        let id = "$me:$name"
+        let mine = std.mem.take(mut h.list[i].keys)
+        mine.retain { k => k.id != id }
+        let room = mine.len() < 20
+        if room { mine.push(core.PlugKey { id, key, about: tail(rest, 2) }) }
+        h.list[i].keys = move mine
+        if !room { return "error: that is a lot of keys" }
+        h.news += 1
+        return "ok"
+    }
+    if c == "!page" {
+        let p = rest.splitn(GAP, 4)
+        return if p.len() < 4 { "error: a page needs a player, a name, a place and text" } else { s.show_page(p[0], core.Page { owner: me, name: p[1].clone(), at: p[2].clone(), text: p[3].clone() }) }
+    }
+    if c == "!setting" { return h.list[i].setting(rest) ?? "" }
+    if c == "!role" { return if s.named(rest) is .Some(k) { s.role(s.peers[k].id).name() } else { "" } }
+    if c == "!cells" {
+        let n = numbers_in(rest)
+        if n.len() < 6 { return "" }
+        return cells_text(s.g, n)
+    }
+    if c == "!find" {
+        let n = numbers_in(tail(rest, 1))
+        let .Some(b) = s.g.r.find_block(word(rest, 0)) else { return "" }
+        return if n.len() < 5 { "" } else { find_text(s.g, b, n) }
+    }
+    "error: unknown request `$c`"
+}
+
+/// Whole numbers a plugin sent, kept to where the world is so that none can overflow later.
+fn numbers_in(s: str) -> Vec<i32> {
+    let far = 8000000.0
+    [{ let v = std.num.parse_f64(w) ?? 0.0; if v > far { 8000000i32 } else if v > -far { v.to_i32() } else { -8000000i32 } } for w in core.words(s)]
+}
+
+/// Every block of a box, x first, then z, then y, as `id*count` runs.
+fn cells_text(g: core.Game, n: Vec<i32>) -> str {
+    if n[3] < n[0] || n[4] < n[1] || n[5] < n[2] { return "" }
+    if n[3] - n[0] > 200000 || n[4] - n[1] > 200000 || n[5] - n[2] > 200000 { return "" }
+    let out = ""
+    let last: i32 = -1
+    let run: u32 = 0
+    let all: u64 = 0
+    for y in n[1]..=n[4] { for z in n[2]..=n[5] { for x in n[0]..=n[3] {
+        all += 1
+        if all > 200000 { return "" }
+        let b = g.w.get(x, y, z).to_i32()
+        if b == last { run += 1 } else { if run > 0 { out.push("$last*$run ") }; last = b; run = 1 }
+    } } }
+    if run > 0 { out.push("$last*$run") }
+    out
+}
+
+/// Places of one kind of block around a point, nearest first.
+fn find_text(g: core.Game, b: u32, n: Vec<i32>) -> str {
+    let far = if n[3] > 48 { 48 } else { n[3] }
+    let got: Vec<(i32, str)> = []
+    for y in n[1] - far..=n[1] + far { if y < 0 || y >= core.CH { continue }; for z in n[2] - far..=n[2] + far { for x in n[0] - far..=n[0] + far {
+        if g.w.get(x, y, z) != b { continue }
+        let d = (x - n[0]) * (x - n[0]) + (y - n[1]) * (y - n[1]) + (z - n[2]) * (z - n[2])
+        if d <= far * far && got.len() < 20000 { got.push((d, "$x $y $z")) }
+    } } }
+    got.sort_by({ (p: (i32, str), q: (i32, str)) -> Ordering => if p.0 < q.0 { .Less } else if p.0 > q.0 { .Greater } else { .Equal } })
+    let most = if n[4] < 1 { 1u64 } else { n[4].to_u64() }
+    std.text.join([got[k].1.clone() for k in 0..(if got.len() < most { got.len() } else { most })], "\n")
+}
+
+/// Tells the server which commands and keys there are now.
+fn Host.offer(h: Host, mut s: core.Server) {
+    let verbs: Vec<core.Verb> = []
+    let keys: Vec<core.PlugKey> = []
+    for p in h.list {
+        if p.handle == 0 { continue }
+        for v in p.verbs { verbs.push(core.Verb { name: v.name.clone(), least: v.least, about: v.about.clone() }) }
+        for k in p.keys { keys.push(core.PlugKey { id: k.id.clone(), key: k.key.clone(), about: k.about.clone() }) }
+    }
+    s.offer_all(verbs, keys)
+}
+
+/// A player used a plugin's command. What it answers is what they see.
+pub fn Host.hear(mut h: Host, mut s: core.Server, e: core.Errand, a: Vec<str>) -> str needs { Plug } {
+    let .Some(i) = h.list.find_index({ p => p.handle != 0 && p.verbs.any({ v => v.name == a[0] }) }) else { return "error: ${a[0]} is not there any more" }
+    if h.list[i].busy { return "error: ${h.list[i].name} is in the middle of something" }
+    let who = if e.id == 0 { if s.g.seats.len() > 0 { s.g.seats[0].name.clone() } else { "" } } else { s.name_of(e.id) }
+    let v = h.send(mut s, i, "command$GAP${a[0]}$GAP$who${std.text.join(["$GAP${a[k]}" for k in 1..a.len()], "")}")
+    if v.stop { return "error: ${v.why}" }
+    if v.answer.starts_with("error") { v.answer.clone() } else if v.answer.len() == 0 { "ok" } else { "ok ${v.answer}" }
+}

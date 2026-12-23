@@ -1,0 +1,83 @@
+/// Brands: a word on one particular item, such as an enchantment or the spell in a wand. A brand
+/// stays with its item through bags, boxes, the ground and the save file. Plugins define brands and
+/// decide what they do; the engine itself only knows the few numbers here.
+namespace core
+
+pub struct Brand {
+    pub name: str
+    pub label: str
+    pub color: u32 = 0xffffff
+    /// Multiplies what a tool or blade does.
+    pub power: f32 = 1.0
+}
+
+/// 0 is no brand; the low bits of an id say which: k is `brands[k - 1]`. The bits above are a number that
+/// tells one item from all others of its kind, written `rune~17`, so that something can be known about it.
+const BRAND_BITS: u32 = 12
+const BRAND_KIND: u32 = 4095
+const SERIALS: u32 = 1000000
+
+pub fn Registry.find_brand(r: Registry, name: str) -> Option<u32> {
+    let p = name.split("~")
+    let n: u32 = 0
+    if p.len() == 2 { n = (std.num.parse_u64(p[1]) ?? 0).to_u32(); if n == 0 || n > SERIALS { return .None } } else if p.len() > 2 { return .None }
+    for i in 0..r.brands.len() { if r.brands[i].name == p[0] { return .Some((i.to_u32() + 1) | (n << BRAND_BITS)) } }
+    .None
+}
+
+pub fn Registry.brand(r: Registry, id: u32) -> Option<view Brand> { let k = id & BRAND_KIND; if k == 0 { .None } else { r.brands.get_view((k - 1).to_u64()) } }
+/// Whether an id could be one of ours. The network asks.
+fn Registry.brand_ok(r: Registry, id: u32) -> bool { id == 0 || ((id & BRAND_KIND) != 0 && (id & BRAND_KIND).to_u64() <= r.brands.len() && (id >> BRAND_BITS) <= SERIALS) }
+fn brand_said(m: view Brand, id: u32) -> str { if (id >> BRAND_BITS) == 0 { m.name.clone() } else { "${m.name}~${id >> BRAND_BITS}" } }
+pub fn Registry.brand_power(r: Registry, s: Stack) -> f32 { if r.brand(s.brand) is .Some(m) { m.power } else { 1.0 } }
+
+/// `hemite_blade`, or `hemite_blade#frost` when branded.
+pub fn Registry.stack_name(r: Registry, s: Stack) -> str { let n = r.item_name(s.item); if r.brand(s.brand) is .Some(m) { "$n#${brand_said(m, s.brand)}" } else { n } }
+
+/// The other way: an item and its brand. An unknown brand is dropped, an unknown item is `.None`.
+pub fn Registry.find_stack(r: Registry, name: str) -> Option<Stack> {
+    let cut: Option<u64> = (try name.find("#")).ok()
+    let .Some(k) = cut else { return .Some(Stack { item: r.find_item(name)?, n: 1 }) }
+    .Some(Stack { item: r.find_item(name[0..k])?, n: 1, brand: r.find_brand(name[k + 1..name.len()]) ?? 0 })
+}
+
+/// What a player reads: `hemite blade, frostbound`.
+pub fn Registry.stack_label(r: Registry, s: Stack) -> str {
+    let n = r.item_name(s.item).replace("_", " ")
+    if r.brand(s.brand) is .Some(m) { "$n, ${m.label}" } else { n }
+}
+
+fn Game.exec_defbrand(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 || !valid_name(a[1]) { return "error: defbrand NAME label= color=RRGGBB power=1.0" }
+    let label = opt(a, "label") ?? a[1].clone()
+    let m = Brand { name: a[1].clone(), label: label.replace("_", " "), color: optc(a, "color", 0xffe0a0), power: clampf(optf(a, "power", 1.0), 0.0, 100.0) }
+    if g.r.find_brand(a[1]) is .Some(i) { g.r.brands[(i - 1).to_u64()] = move m; return "ok" }
+    if g.r.brands.len() >= 4000 { return "error: the table of brands is full" }
+    g.r.brands.push(move m)
+    "ok"
+}
+
+/// brand NAME|NAME~new|none [ITEM]   Brands what the player holds. Naming the item guards against a swap.
+/// `~new` gives it a number no other item has; the answer says which.
+fn Game.exec_brand(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 { return "error: brand NAME|NAME~new|none [ITEM]" }
+    let s = g.held()
+    if s.n == 0 { return "error: nothing in hand" }
+    if a.len() > 2 && g.r.item_name(s.item) != a[2] { return "error: holding ${g.r.item_name(s.item)}, not ${a[2]}" }
+    let word = a[1].clone()
+    if word.ends_with("~new") {
+        let n = (std.num.parse_u64(g.data.read("", "#serial")) ?? 0) + 1
+        if n > SERIALS.to_u64() { return "error: every number for a single item has been used" }
+        word = "${word[0..word.len() - 3]}$n"
+        if g.r.find_brand(word).is_some() { let _ = g.data.write("", "#serial", "$n") }
+    }
+    let id = if word == "none" { 0 } else if g.r.find_brand(word) is .Some(i) { i } else { return "error: no brand named ${a[1]}" }
+    // Only one of a stack is branded; the rest go back in the bag.
+    let rest = Stack { item: s.item, n: s.n - 1, brand: s.brand }
+    g.p.bag[g.p.held] = Stack { item: s.item, n: 1, wear: s.wear, brand: id }
+    if rest.n > 0 { g.stash(mut rest); if rest.n > 0 { let e = g.eye(); g.toss(e, rest) } }
+    if word == a[1] { "ok" } else { "ok $word" }
+}
+
+/// Eight bits that nearly always tell two brands apart, for a click on a shelf.
+pub fn brand_mark(id: u32) -> u32 { (id ^ (id >> BRAND_BITS) * 37) & 255 }

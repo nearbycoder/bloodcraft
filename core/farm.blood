@@ -1,0 +1,188 @@
+/// Farming: turning soil, planting, what crops need, harvesting, and wild plants to find.
+namespace core
+
+fn crop_of(b: u32) -> Option<(u64, u64)> { if b >= CROPS && b < WILD_CROPS { .Some((((b - CROPS) / 4).to_u64(), ((b - CROPS) % 4).to_u64())) } else { .None } }
+fn is_furrow(b: u32) -> bool { b == FURROW || b == WET_FURROW || b == RICH_FURROW }
+
+/// Ground a tiller can open: anything mossy or earthy.
+pub fn Game.tillable(g: Game, b: u32) -> bool {
+    if is_furrow(b) || b == ASHSAND { return false }
+    let q = g.r.blocks[b.to_u64()]
+    q.shape is .Cube && q.hard < 1.5 && g.r.texs[q.side.to_u64()].paint.loose()
+}
+
+/// Random ticks for furrows and crops. True if the block was one of ours.
+fn Game.farm_tick(mut g: Game, x: i32, y: i32, z: i32, b: u32) -> bool {
+    if is_furrow(b) {
+        let above = g.w.get(x, y + 1, z)
+        let bare = !(g.r.blocks[above.to_u64()].shape is .Plant)
+        if g.r.blocks[above.to_u64()].shape is .Cube && g.r.blocks[above.to_u64()].opaque { let _ = g.w.set(x, y, z, LOAM); return true }
+        if b == RICH_FURROW { return true }
+        let wet = g.liquid_near(x, y, z, 4) || g.rain_on(x, y, z) > 0.2
+        if wet && b == FURROW { let _ = g.w.set(x, y, z, WET_FURROW) }
+        else if !wet && b == WET_FURROW { let _ = g.w.set(x, y, z, FURROW) }
+        else if !wet && bare && g.rounds.rng.f() < 0.1 { let _ = g.w.set(x, y, z, LOAM) }
+        return true
+    }
+    let .Some((c, s)) = crop_of(b) else { return false }
+    if !is_furrow(g.w.get(x, y - 1, z)) { let _ = g.w.set(x, y, z, AIR); return true }
+    if s < 3 && g.rounds.rng.f() < g.crop_pace(c, x, y, z) { let _ = g.w.set(x, y, z, b + 1) }
+    true
+}
+
+/// Chance for a crop to move on a stage when it is seen. Zero while something it needs is missing.
+pub fn Game.crop_pace(g: Game, c: u64, x: i32, y: i32, z: i32) -> f32 {
+    let q = CROP_TABLE[c]
+    let soil = g.w.get(x, y - 1, z)
+    if q.thirsty && soil == FURROW { return 0.0 }
+    let light = g.light_at(x, y, z)
+    if light < q.light || light > q.glare { return 0.0 }
+    q.pace * (if soil == RICH_FURROW { 1.7 } else if soil == WET_FURROW { 1.0 } else { 0.4 }) * g.clime(q, x, z) * g.grow_rate(x, y, z)
+}
+
+/// How well a crop likes the climate here: 1.3 at home, less where it is too cold or too dry.
+fn Game.clime(g: Game, q: Crop, x: i32, z: i32) -> f32 {
+    let here = region_at(g.w.seed, x, z)
+    if here == q.home { 1.3 } else if here is .Rime { 0.5 } else if here is .Ash && q.thirsty { 0.7 } else { 1.0 }
+}
+
+/// A use of the held item on the block in view. True if it did something, so nothing else happens.
+fn Game.use_farm(mut g: Game, t: Hit) -> bool {
+    let b = g.w.get(t.x, t.y, t.z)
+    let h = g.held()
+    if crop_of(b) is .Some((c, s)) {
+        if h.n > 0 && h.item == MARROWMEAL && s < 3 {
+            let _ = g.w.set(t.x, t.y, t.z, b + 1)
+            g.spend(t, 0x9dffb0)
+            return true
+        }
+        // A ripe crop can be picked by hand, which leaves it planted.
+        if s == 3 && !(h.n > 0 && h.item < ITEM_BASE) {
+            let _ = g.w.set(t.x, t.y, t.z, CROPS + (c * 4).to_u32())
+            g.pay_out(c, t.x, t.y, t.z, false)
+            g.act_out(DEED_USE)
+            g.sound_at("break_leaves", cell_mid(t.x, t.y, t.z), 0.8, 1.15)
+            return true
+        }
+        return false
+    }
+    if h.n == 0 { return false }
+    if h.item >= RIB_TILLER && h.item <= HEMITE_TILLER && g.tillable(b) {
+        // Each better tiller opens a wider strip across the way you face: one, three or five blocks.
+        let wide = (h.item - RIB_TILLER).to_i32()
+        let along = g.p.yaw.sin().abs() > g.p.yaw.cos().abs()
+        let did = false
+        for k in -wide..=wide {
+            let x = if along { t.x } else { t.x + k }
+            let z = if along { t.z + k } else { t.z }
+            let above = g.w.get(x, t.y + 1, z)
+            if !g.tillable(g.w.get(x, t.y, z)) || !(g.r.blocks[above.to_u64()].shape is .Air | .Plant) { continue }
+            if above != AIR { g.break_block(x, t.y + 1, z, 0, true) }
+            let _ = g.w.set(x, t.y, z, if g.liquid_near(x, t.y, z, 4) { WET_FURROW } else { FURROW })
+            g.burst(v3(x.to_f32() + 0.5, t.y.to_f32() + 1.0, z.to_f32() + 0.5), 0x5b3a3c, 7, 1.4, 0.0)
+            did = true
+        }
+        if did { g.act_out(DEED_USE); g.sound_at("till", cell_mid(t.x, t.y, t.z), 1.0, 1.0); g.wear_held(1) }
+        return did
+    }
+    if h.item == MARROWMEAL && (b == FURROW || b == WET_FURROW) {
+        let _ = g.w.set(t.x, t.y, t.z, RICH_FURROW)
+        g.spend(t, 0xf2e2c8)
+        return true
+    }
+    if h.item >= SEEDS && h.item < SEEDS + 8 {
+        if !is_furrow(b) || g.w.get(t.x, t.y + 1, t.z) != AIR {
+            if g.tillable(b) && g.p.swing <= 0.0 { g.act_out(DEED_USE); g.tell("Seeds need open ground. Turn it with a tiller first.") }
+            return false
+        }
+        let _ = g.w.set(t.x, t.y + 1, t.z, CROPS + (h.item - SEEDS) * 4)
+        g.spend(t, 0x5b3a3c)
+        let who = g.actor()
+        g.events.push("place ${CROP_NAMES[(h.item - SEEDS).to_u64()]}_1 ${t.x} ${t.y + 1} ${t.z} $who")
+        return true
+    }
+    false
+}
+
+/// Uses up one of the held item, with a puff where it went.
+fn Game.spend(mut g: Game, t: Hit, color: u32) {
+    g.act_out(DEED_USE)
+    g.sound_at("sow", cell_mid(t.x, t.y + 1, t.z), 1.0, 1.0)
+    g.burst(v3(t.x.to_f32() + 0.5, t.y.to_f32() + 1.1, t.z.to_f32() + 0.5), color, 9, 1.2, 0.3)
+    if !(g.p.mode is .Creative) { g.p.bag[g.p.held].n -= 1 }
+}
+
+/// Throws out a ripe crop's yield. Pulled up whole it gives seeds back too; picked, it keeps its root.
+fn Game.pay_out(mut g: Game, c: u64, x: i32, y: i32, z: i32, whole: bool) {
+    let who = g.actor()
+    g.events.push("harvest ${CROP_NAMES[c]} $x $y $z $who")
+    let q = CROP_TABLE[c]
+    let at = v3(x.to_f32() + 0.5, y.to_f32() + 0.4, z.to_f32() + 0.5)
+    let rich = g.w.get(x, y - 1, z) == RICH_FURROW
+    let n = 1 + g.rounds.rng.next() % q.most + (if rich { 1 } else { 0 })
+    g.toss(at, Stack { item: YIELDS + c.to_u32(), n })
+    let seeds = (if whole { 1 } else { 0u32 }) + g.rounds.rng.next() % 2
+    if seeds > 0 { g.toss(at, Stack { item: SEEDS + c.to_u32(), n: seeds }) }
+    // Rich ground is spent by what it feeds.
+    if rich && g.rounds.rng.f() < 0.5 { let _ = g.w.set(x, y - 1, z, FURROW) }
+}
+
+/// What a broken plant leaves. True when it is one of ours and has been paid for.
+fn Game.reap(mut g: Game, b: u32, x: i32, y: i32, z: i32) -> bool {
+    let at = v3(x.to_f32() + 0.5, y.to_f32() + 0.4, z.to_f32() + 0.5)
+    if crop_of(b) is .Some((c, s)) {
+        if s == 3 { g.pay_out(c, x, y, z, true) } else { g.toss(at, Stack { item: SEEDS + c.to_u32(), n: 1 }) }
+        return true
+    }
+    if b >= WILD_CROPS && b < WILD_CROPS + CROP_COUNT {
+        let c = (b - WILD_CROPS)
+        g.toss(at, Stack { item: YIELDS + c, n: 1 })
+        g.toss(at, Stack { item: SEEDS + c, n: 1 + g.rounds.rng.next() % 2 })
+        return true
+    }
+    if b == THREADGRASS { let q = g.rounds.rng.f(); if q < 0.1 { g.toss(at, Stack { item: SEEDS + SINEWHEAT, n: 1 }) } else if q < 0.4 { g.toss(at, Stack { item: b, n: 1 }) }; return true }
+    false
+}
+
+/// Wild plants for a fresh chunk: small patches, each crop on ground and in a region that suits it.
+/// It works from the finished surface, so it follows whatever shaped the terrain.
+fn wild_plants(mut c: [u32], seed: u32, cx: i32, cz: i32) {
+    let r = hash3(seed ^ 0xfa12, cx, 3, cz)
+    if r % 5 != 0 { return }
+    let mx = 3 + ((r >> 8) % 10).to_i32()
+    let mz = 3 + ((r >> 12) % 10).to_i32()
+    let here = region_at(seed, cx * 16 + mx, cz * 16 + mz)
+    let pick = (r >> 16) % 4
+    let kind: u32 = match here {
+        .Moor => if pick < 2 { SINEWHEAT } else if pick == 2 { BULBROOT } else { ICHORCANE }
+        .Goldwood => if pick < 2 { LAMPBEAN } else if pick == 2 { HUSHMELON } else { BULBROOT }
+        .Ash => CINDERPOD
+        .Rime => FROSTBEAN
+    }
+    for k in 0..7i32 {
+        let q = hash3(r, k, 1, 0)
+        let x = mx + (q % 5).to_i32() - 2
+        let z = mz + ((q >> 4) % 5).to_i32() - 2
+        let y = CH - 2
+        while y > SEA && c[cell_at(x, y, z)] == AIR { y -= 1 }
+        // Look past the grass already growing there.
+        if y > SEA && c[cell_at(x, y, z)] == THREADGRASS { y -= 1 }
+        let on = c[cell_at(x, y, z)]
+        if y > SEA && (is_turf(on) || on == ASHSAND || on == LOAM) { c[cell_at(x, y + 1, z)] = WILD_CROPS + kind }
+    }
+    // Gloamcaps live in caves, on the first dark floor below the patch.
+    if r & 32 != 0 {
+        let roof = false
+        for d in 6..40i32 {
+            let y = SEA + 18 - d
+            if y < 12 { break }
+            for k in 0..5i32 {
+                let x = mx + (hash3(r, k, d, 2) % 5).to_i32() - 2
+                let z = mz + (hash3(r, k, d, 3) % 5).to_i32() - 2
+                let on = c[cell_at(x, y, z)]
+                if deep_rock(on) && c[cell_at(x, y + 1, z)] == AIR { c[cell_at(x, y + 1, z)] = WILD_CROPS + GLOAMCAP; roof = true }
+            }
+            if roof { break }
+        }
+    }
+}

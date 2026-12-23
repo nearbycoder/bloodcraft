@@ -1,0 +1,174 @@
+/// What plugins add to the land as it is made: blocks on the ground of chosen regions, and small
+/// structures of their own. Server and client both run this while they generate a chunk, so it may
+/// depend on nothing but the seed, the place and the definitions, and terrain never crosses the network.
+///
+/// A structure is a form: a list of blocks around its foot. It may reach over chunk borders, so each
+/// chunk also looks at what its neighbours start.
+namespace core
+
+@derive(Copy, Eq) pub struct FormCell { x: i32, y: i32, z: i32, b: u32 }
+/// `part` lets a plugin send a form in several lines, and send one of them again.
+pub struct FormPart { name: str, cells: Vec<FormCell> }
+pub struct Form { pub name: str, parts: Vec<FormPart> = [] }
+
+@derive(Eq) pub struct Scatter {
+    pub key: str
+    /// A block, or a form when `form` is set.
+    b: u32 = 0
+    form: str = ""
+    /// The ground it needs; 0 is any.
+    on: u32 = 0
+    lands: str = "any"
+    /// The part of all chunks that have some, how many groups those get, and how many stand in one.
+    chance: f32 = 1.0
+    many: u32 = 1
+    size: u32 = 1
+    tall: u32 = 1
+    low: i32 = 1
+    high: i32 = 126
+    /// It replaces the ground instead of standing on it.
+    sunk: bool = false
+}
+
+/// How far from its foot a form may reach.
+const FORM_REACH: i32 = 12
+const FORM_CELLS: u64 = 4096
+
+/// The region of a column, as `in=` spells it.
+pub fn region_word(seed: u32, x: i32, z: i32) -> str { match region_at(seed, x, z) { .Moor => "moor", .Goldwood => "goldwood", .Ash => "ash", .Rime => "rime" } }
+
+fn Registry.scatter_into(r: Registry, mut c: Vec<u32>, seed: u32, cx: i32, cz: i32) {
+    for s in r.scatters {
+        let salt: u32 = 0
+        let raw: [u8] = s.key
+        for q in raw { salt = salt.wrapping_mul(31).wrapping_add(q.to_u32()) }
+        let far: i32 = if s.form.len() > 0 { 1 } else { 0 }
+        for nz in -far..=far { for nx in -far..=far {
+            let h = hash3(seed ^ 0x5ca7 ^ salt, cx + nx, 3, cz + nz)
+            if unit(h) >= s.chance { continue }
+            for k in 0..s.many.to_i32() {
+                let q = hash3(h, k, 1, 0)
+                let x = (q & 15).to_i32()
+                let z = ((q >> 4) & 15).to_i32()
+                if s.form.len() > 0 { r.stand(mut c, seed, cx, cz, (cx + nx) * 16 + x, (cz + nz) * 16 + z, s) } else { r.strew(mut c, seed, cx, cz, x, z, q, s) }
+            }
+        } }
+    }
+}
+
+/// The highest solid cell of a column, or -1.
+fn ground_in(c: Vec<u32>, r: Registry, x: i32, z: i32) -> i32 {
+    let y = CH - 2
+    while y > 0 { if r.blocks[(c[cell_at(x, y, z)] & ID).to_u64()].shape is .Cube { return y }; if r.blocks[(c[cell_at(x, y, z)] & ID).to_u64()].shape is .Liquid { return -1 }; y -= 1 }
+    -1
+}
+
+fn Registry.strew(r: Registry, mut c: Vec<u32>, seed: u32, cx: i32, cz: i32, x: i32, z: i32, q: u32, s: Scatter) {
+    for n in 0..s.size.to_i32() {
+        let w = hash3(q, n, 5, 0)
+        let wide = 1 + s.size.to_i32() / 3
+        let px = if n == 0 { x } else { x + (w % (2 * wide + 1).to_u32()).to_i32() - wide }
+        let pz = if n == 0 { z } else { z + ((w >> 8) % (2 * wide + 1).to_u32()).to_i32() - wide }
+        if px < 0 || pz < 0 || px > 15 || pz > 15 { continue }
+        if s.lands != "any" && !s.lands.contains(" ${region_word(seed, cx * 16 + px, cz * 16 + pz)} ") { continue }
+        let y = ground_in(c, r, px, pz)
+        if y < s.low || y > s.high || c[cell_at(px, y, pz)] & ID == s.b || (s.on != 0 && c[cell_at(px, y, pz)] & ID != s.on) { continue }
+        if s.sunk { c[cell_at(px, y, pz)] = s.b; continue }
+        let up = 1 + ((w >> 16) % s.tall).to_i32()
+        for k in 1..=up { put(mut c, px, y + k, pz, s.b, false) }
+    }
+}
+
+/// Stands a form on the ground at a column of the world. Its foot must be known without looking at
+/// the finished chunk there, since that one may not exist yet: so it is where the bare land lies.
+fn Registry.stand(r: Registry, mut c: Vec<u32>, seed: u32, cx: i32, cz: i32, x: i32, z: i32, s: Scatter) {
+    if realm_of(x) != 0 { return }
+    if s.lands != "any" && !s.lands.contains(" ${region_word(seed, x, z)} ") { return }
+    let y = height_at(seed, x, z)
+    if y < s.low || y > s.high || y <= SEA { return }
+    let .Some(f) = r.forms.find_index({ q => q.name == s.form }) else { return }
+    for p in r.forms[f].parts { for m in p.cells { put(mut c, x + m.x - cx * 16, y + 1 + m.y, z + m.z - cz * 16, m.b, true) } }
+}
+
+/// Whether something that keeps to `lands` may be at a column.
+fn in_lands(lands: str, seed: u32, x: i32, z: i32) -> bool { lands == "any" || (realm_of(x) == 0 && lands.contains(" ${region_word(seed, x, z)} ")) }
+
+/// `in=moor,rime` as it is searched: with a space on both sides of every word.
+fn lands_of(s: str) -> Option<str> {
+    if s == "any" { return .Some("any") }
+    for w in s.split(",") { if !" moor goldwood ash rime ".contains(" $w ") { return .None } }
+    .Some(" ${s.replace(",", " ")} ")
+}
+
+const NO_LAND: str = "error: in= takes moor, goldwood, ash and rime, with commas"
+const SCATTER: str = "error: defscatter BLOCK|form:NAME [in=moor,goldwood,ash,rime] [on=BLOCK] [chance=0..1 of chunks] [many=groups] [size=blocks in one] [tall=] [low=] [high=] [sunk=yes]"
+
+fn Game.exec_defscatter(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 { return SCATTER }
+    let s = Scatter { key: a[1].clone() }
+    if a[1].starts_with("form:") {
+        s.form = a[1][5..a[1].len()].clone()
+        if !g.r.forms.any({ f => f.name == s.form }) { return "error: no form named ${s.form}; defform it first" }
+    } else {
+        let .Some(b) = g.r.find_block(a[1]) else { return "error: no block named ${a[1]}; defblock it first" }
+        s.b = b
+    }
+    if opt(a, "on") is .Some(n) { let .Some(b) = g.r.find_block(n) else { return "error: no block named $n" }; s.on = b }
+    let .Some(l) = lands_of(opt(a, "in") ?? "any") else { return NO_LAND }
+    s.lands = l
+    s.chance = clampf(optf(a, "chance", 1.0), 0.0, 1.0)
+    s.many = clampf(optf(a, "many", 1.0), 1.0, if s.form.len() > 0 { 4.0 } else { 32.0 }).to_u32()
+    s.size = clampf(optf(a, "size", 1.0), 1.0, 40.0).to_u32()
+    s.tall = clampf(optf(a, "tall", 1.0), 1.0, 40.0).to_u32()
+    s.low = clampf(optf(a, "low", 1.0), 1.0, 126.0).to_i32()
+    s.high = clampf(optf(a, "high", 126.0), 1.0, 126.0).to_i32()
+    s.sunk = optb(a, "sunk")
+    let at = g.r.scatters.find_index({ q => q.key == s.key })
+    if at is .Some(i) {
+        // A plugin that is reloaded says the same again, and then the land stays as it is.
+        if g.r.scatters[i] == s { return "ok unchanged" }
+        g.r.scatters[i] = move s
+    } else {
+        if g.r.scatters.len() >= 100 { return "error: too much is scattered already" }
+        g.r.scatters.push(move s)
+    }
+    g.w.forget()
+    "ok"
+}
+
+fn Game.exec_defform(mut g: Game, a: Vec<str>) -> str {
+    let usage = "error: defform NAME PART X Y Z BLOCK [X Y Z BLOCK ...]; PART is any word, and sending it again replaces that part"
+    if a.len() < 7 || (a.len() - 3) % 4 != 0 || !valid_name(a[1]) || !valid_name(a[2]) { return usage }
+    let new: Vec<FormCell> = []
+    let k: u64 = 3
+    while k < a.len() {
+        let x = num(a[k]) ?? 99.0
+        let y = num(a[k + 1]) ?? 99.0
+        let z = num(a[k + 2]) ?? 99.0
+        let far = FORM_REACH.to_f32()
+        if x.abs() > far || z.abs() > far || y < -8.0 || y > 40.0 { return "error: a form reaches $FORM_REACH blocks to each side, 8 down and 40 up" }
+        let .Some(b) = g.r.find_block(a[k + 3]) else { return "error: no block named ${a[k + 3]}" }
+        new.push(FormCell { x: x.to_i32(), y: y.to_i32(), z: z.to_i32(), b })
+        k += 4
+    }
+    let i = g.r.forms.find_index({ f => f.name == a[1] }) ?? g.r.forms.len()
+    if i == g.r.forms.len() { if i >= 100 { return "error: too many forms" }; g.r.forms.push(Form { name: a[1].clone() }) }
+    let at = g.r.forms[i].parts.find_index({ p => p.name == a[2] })
+    if at is .Some(q) { if g.r.forms[i].parts[q].cells == new { return "ok unchanged" } }
+    let all = new.len()
+    for p in g.r.forms[i].parts { if p.name != a[2] { all += p.cells.len() } }
+    if all > FORM_CELLS { return "error: a form holds up to $FORM_CELLS blocks" }
+    if at is .Some(q) { g.r.forms[i].parts[q].cells = move new } else { g.r.forms[i].parts.push(FormPart { name: a[2].clone(), cells: move new }) }
+    if g.r.scatters.any({ s => s.form == a[1] }) { g.w.forget() }
+    "ok $all"
+}
+
+/// `form NAME X Y Z`: stands a form there now.
+fn Game.exec_form(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 5 { return "error: form NAME X Y Z" }
+    let .Some(i) = g.r.forms.find_index({ f => f.name == a[1] }) else { return "error: no form named ${a[1]}" }
+    let .Some(p) = g.point(a, 2) else { return "error: form NAME X Y Z" }
+    let n: u64 = 0
+    for q in g.r.forms[i].parts { for m in q.cells { if g.w.set(fi(p.x) + m.x, fi(p.y) + m.y, fi(p.z) + m.z, m.b) { n += 1 } } }
+    "ok $n"
+}

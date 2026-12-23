@@ -1,0 +1,200 @@
+/// Making music and sounds from words, on the player's own computer, by whatever program they like. The file
+/// `maker` in the game's folder holds one command. It is started with the path of a request as its only argument:
+///
+///     {"kind":"music","prompt":"...","seconds":90,"mood":"night","loops":false,"seed":7,"out":"/.../new.ogg"}
+///
+/// It writes an Ogg Vorbis file (or a WAV, for a sound) to `out` and ends with 0. Anything it prints last is what the player
+/// is told if it fails. What a player asks for is only ever inside that file: it is never part of a command.
+/// One thing is made at a time, at the lowest priority, and only if there is memory to spare. Then it
+/// plays, and waits to be kept or dropped. See docs/MUSIC.md.
+namespace game
+
+pub enum MakerState { Idle, Making, Ready, Failed }
+
+pub struct Wanted { pub music: bool, pub prompt: str, pub mood: str = "any", pub secs: u32 = 90, pub loops: bool = false }
+
+pub struct Maker {
+    pub state: MakerState = .Idle
+    pub now: Wanted
+    /// Waiting to start: `tick` has the means, whoever asked has not.
+    ask: bool = false
+    pub said: str = ""
+    pid: i32 = 0
+    pub t: f32 = 0.0
+    root: str = ""
+    need: u64 = MAKER_ROOM
+    /// Give up what is being made.
+    pub halt: bool = false
+    look: f32 = 0.0
+    /// Its command, as last read.
+    pub command: str = ""
+    count: u32 = 0
+    /// Play or silence the thing just made.
+    hear: bool = false
+    /// Files to load again: a piece or a sound was kept.
+    changed: bool = false
+    redo: str = ""
+}
+
+pub fn Maker.new(root: str, megabytes: str) -> Maker { Maker { root: root.clone(), need: std.num.parse_u64(megabytes) ?? MAKER_ROOM, now: Wanted { music: true, prompt: "" } } }
+
+const PROMPT_MOST: u64 = 500
+/// Longer than this and something is wrong with it.
+const MAKER_PATIENCE: f32 = 5400.0
+/// Memory that must be free before a program that may want gigabytes is started, in megabytes. `BLOODCRAFT_MAKER_MB` changes it.
+const MAKER_ROOM: u64 = 12000
+const SONG_MOST: u64 = 12000000
+
+const MAKER_NONE: str = "Nothing on this computer makes music yet. docs/MUSIC.md says how to set one up: the ready script for ACE-Step and MOSS-SoundEffect needs about 50 GB of disk, and asks before it downloads anything."
+
+fn Maker.new_path(m: Maker, music: bool) -> str { "${m.root}/.build/maker/new.${if music { "ogg" } else { "snd" }}" }
+
+/// Asks for something. Returns what to tell the player.
+pub fn Maker.want(mut m: Maker, w: Wanted) -> str {
+    if m.command.len() == 0 { return "error: $MAKER_NONE" }
+    if m.state is .Making { return "error: still making \"${m.now.prompt}\"; music stop gives it up" }
+    let p = w.prompt.trim().clone()
+    if p.len() < 3 { return "error: describe it in a few words" }
+    if p.len() > PROMPT_MOST { return "error: that is too long; $PROMPT_MOST letters is the most" }
+    m.now = Wanted { music: w.music, prompt: p, mood: w.mood.clone(), secs: w.secs, loops: w.loops }
+    m.ask = true
+    m.state = .Making
+    m.t = 0.0
+    m.said = ""
+    "ok making it; you can go on playing, and will hear it when it is done"
+}
+
+/// `night`, `90s` and `loop` before the description are for the game; the rest is the description.
+pub fn read_wanted(music: bool, words: Vec<str>) -> Wanted {
+    let w = Wanted { music, prompt: "", secs: if music { 90 } else { 3 } }
+    let i: u64 = 0
+    while i < words.len() {
+        let s = words[i].clone()
+        if s.starts_with("mood=") { let v = s[5..s.len()].clone(); if mood_known(v) { w.mood = v } }
+        else if s.starts_with("seconds=") { w.secs = (std.num.parse_u64(s[8..s.len()]) ?? 90).to_u32() }
+        else if s == "loop=yes" { w.loops = true }
+        else { break }
+        i += 1
+    }
+    let lo: u32 = if music { 20 } else { 1 }
+    let hi: u32 = if music { 240 } else { 20 }
+    w.secs = if w.secs < lo { lo } else if w.secs > hi { hi } else { w.secs }
+    w.prompt = std.text.join([words[k].clone() for k in i..words.len()], " ")
+    w
+}
+
+pub fn Maker.request(m: Maker) -> str {
+    "{\"kind\":\"${if m.now.music { "music" } else { "sound" }}\",\"prompt\":${std.json.encode(m.now.prompt)},\"seconds\":${m.now.secs},\"mood\":\"${m.now.mood}\",\"loops\":${m.now.loops},\"seed\":${(std.perf.now_ns() / 1000 % 1000000000)},\"out\":${std.json.encode(m.new_path(m.now.music))}}\n"
+}
+
+fn memory_free() -> u64 needs { std.sys.Fs } {
+    let raw: str = (try std.sys.Fs.read_text("/proc/meminfo")).ok() ?? ""
+    for l in raw.lines() { if l.starts_with("MemAvailable:") { let a = core.words(l); if a.len() > 1 { return (std.num.parse_u64(a[1]) ?? 0) / 1024 } } }
+    // Not Linux, or nothing to read: let the program judge for itself.
+    1000000
+}
+
+/// Once a frame: starts, watches and finishes.
+pub fn Maker.tick(mut m: Maker, mut s: Sound, dt: f32) needs { Plug, std.sys.Fs } {
+    m.look -= dt
+    if m.look <= 0.0 {
+        m.look = 3.0
+        let raw: str = (try std.sys.Fs.read_text("${m.root}/maker")).ok() ?? ""
+        m.command = ""
+        for l in raw.lines() { if m.command.len() == 0 && l.trim().len() > 0 && !l.trim().starts_with("#") { m.command = l.trim().clone() } }
+    }
+    if m.changed { m.changed = false; if m.redo.len() > 0 { s.again_take(m.redo); m.redo = "" }; s.load_recordings(m.root) }
+    if m.hear { m.hear = false; s.preview(m.new_path(m.now.music), m.now.music, m.now.prompt) }
+    if m.halt { m.halt = false; m.ask = false; if m.state is .Making { m.quit() } }
+    if m.ask { m.ask = false; m.begin(); return }
+    if !(m.state is .Making) || m.pid == 0 { return }
+    m.t += dt
+    if m.t > MAKER_PATIENCE { m.quit(); m.fail("it took over an hour and a half, so it was stopped"); return }
+    let code = Plug.built(m.pid)
+    if code == -1 { return }
+    m.pid = 0
+    let path = m.new_path(m.now.music)
+    if code != 0 { m.fail(m.last_words()); return }
+    let st = (try std.sys.Fs.stat(path)).ok()
+    let most = if m.now.music { SONG_MOST } else { core.ASSET_MOST }
+    let size: u64 = if st is .Some(q) { q.len } else { 0 }
+    if size == 0 { m.fail("it finished without writing anything"); return }
+    if size > most { m.fail("what it wrote is over ${most / 1000000} MB"); return }
+    let why = if m.now.music { song_trouble(path) } else { let f = ""; let x = decode_clip((try std.sys.Fs.read(path)).ok() ?? [], mut f); if x.len() < 400 && f.len() == 0 { "it is empty" } else { f } }
+    if why.len() > 0 { m.fail("what it wrote cannot be played: $why"); return }
+    m.state = .Ready
+    m.said = if m.now.music { "Your piece is ready, and playing. music keep NAME or music drop." } else { "Your sound is ready. sound keep NAME or sound drop." }
+    m.hear = true
+}
+
+/// Reads as much of a song as it takes to know it is one.
+fn song_trouble(path: str) -> str needs { std.sys.Fs } {
+    let open: Vec<Spool> = []
+    let got = reel_work(ReelOrder { ask: .Open, id: 1, path: path.clone() }, mut open)
+    if got is .Some(x) { if x.fault.len() > 0 { return x.fault.clone() }; if x.x.len() == 0 { return "it is empty" } }
+    ""
+}
+
+fn Maker.begin(mut m: Maker) needs { Plug, std.sys.Fs } {
+    let need = m.need
+    let free = memory_free()
+    if free < need { m.fail("this computer has ${free / 1000} GB of memory free and it may want ${need / 1000}; close something and ask again"); return }
+    let dir = "${m.root}/.build/maker"
+    let out = m.new_path(m.now.music)
+    let wish = m.request()
+    let ok = try { std.sys.Fs.make_dir_all(dir)?; if std.sys.Fs.exists(out)? { std.sys.Fs.remove(out)? }; let raw: [u8] = wish; put_loose("$dir/request.json", raw)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { m.fail("$dir is not writable"); return }
+    // The player's own command is a shell line, as it is for a companion. The request is a file it is told of.
+    let sep = "\u{1}"
+    m.pid = Plug.run(m.root, "nice$sep-n${sep}19${sep}sh$sep-c$sep${m.command} \"$$1\"${sep}maker$sep$dir/request.json", "BLOODCRAFT_HOME=${m.root}", "$dir/log.txt")
+    if m.pid <= 0 { m.pid = 0; m.fail("it could not be started") }
+}
+
+fn Maker.fail(mut m: Maker, why: str) { m.state = .Failed; m.said = "That didn't work: $why." }
+pub fn Maker.quit(mut m: Maker) needs { Plug } { if m.pid > 0 { Plug.stop(m.pid) }; m.pid = 0; m.state = .Idle }
+
+/// The last thing it printed.
+fn Maker.last_words(m: Maker) -> str needs { std.sys.Fs } {
+    let b = (try std.sys.Fs.read("${m.root}/.build/maker/log.txt")).ok() ?? []
+    let from: u64 = if b.len() > 4000 { b.len() - 4000 } else { 0 }
+    let t = std.text.from_utf8_lossy(b.view_of()[from..b.len()])
+    let last = "it stopped without saying why"
+    for l in t.lines() { if l.trim().len() > 0 { last = l.trim().clone() } }
+    last[0..last.floor_char_boundary(if last.len() < 200 { last.len() } else { 200 })].clone()
+}
+
+fn made_name(s: str) -> str {
+    let b: Vec<u8> = []
+    let raw: [u8] = s
+    for c in raw { if b.len() < 40 { if c >= 'a' && c <= 'z' || c >= '0' && c <= '9' { b.push(c) } else if c >= 'A' && c <= 'Z' { b.push(c + 32) } else if b.len() > 0 && b[b.len() - 1] != '_' { b.push('_') } } }
+    if b.len() == 0 { "piece" } else { std.text.from_utf8_lossy(b) }
+}
+
+/// Keeps what was made: a piece for its moment, or a sound in place of the game's own of that name.
+pub fn Maker.keep(mut m: Maker, name: str, g: core.Game) -> str needs { std.sys.Fs } {
+    if !(m.state is .Ready) { return "error: nothing new to keep" }
+    let from = m.new_path(m.now.music)
+    if m.now.music {
+        let dir = "${m.root}/music"
+        let title = (if name.len() > 0 { name.clone() } else { m.now.prompt[0..m.now.prompt.floor_char_boundary(if m.now.prompt.len() < 40 { m.now.prompt.len() } else { 40 })].clone() }).replace("|", " ")
+        let file = made_name(title)
+        let n: u32 = 1
+        while n < 1000 && (try std.sys.Fs.stat("$dir/$file-$n.ogg")).ok().is_some() { n += 1 }
+        let old: str = (try std.sys.Fs.read_text("$dir/music.list")).ok() ?? ""
+        let ok = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.rename(from, "$dir/$file-$n.ogg")?; let raw: [u8] = "$old$file-$n.ogg | $title | ${m.now.mood} | lufs=-19 secs=${m.now.secs}${if m.now.loops { " loop" } else { "" }}\n"; put_loose("$dir/music.list", raw)?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { return "error: could not write in $dir" }
+        m.state = .Idle
+        m.changed = true
+        return "ok kept as \"$title\", for ${if m.now.mood == "any" { "any quiet moment" } else { m.now.mood }}"
+    }
+    if g.sounds.find(name).is_none() { return "error: sound keep NAME, with the name of the sound it should replace; sounds lists them" }
+    let dir = "${m.root}/music/effects"
+    let ok = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.rename(from, "$dir/$name")?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return "error: could not write in $dir" }
+    m.state = .Idle
+    m.changed = true
+    m.redo = name.clone()
+    "ok $name sounds like that now, for you; sound forget $name brings the old one back"
+}
+
+pub fn Maker.drop(mut m: Maker) -> str { if m.state is .Making { return "error: it is still being made; music stop gives it up" }; m.state = .Idle; m.said = ""; "ok gone" }

@@ -1,0 +1,114 @@
+/// Hearing sounds without playing the game:
+///
+///     bloodcraft --wav OUT.wav --play NAME        one sound, every take in turn
+///     bloodcraft --wav FOLDER --play all          each sound in its own file
+///     bloodcraft --wav OUT.wav --play music:day   a piece of music (day dusk night cave under danger red build boss)
+///     bloodcraft --play check                     measures every sound and fails if one is unfit
+namespace game
+
+struct ClipFit { peak: f32, loud: f32, first: f32, last: f32, jump: f32, secs: f32, bad: bool }
+
+fn clip_measure(x: [f32], loops: bool) -> ClipFit {
+    let f = ClipFit { peak: 0.0, loud: loudness(x, loops), first: 0.0, last: 0.0, jump: 0.0, secs: x.len().to_f32() / SND_RATE, bad: false }
+    if x.len() == 0 { f.bad = true; return f }
+    f.first = x[0].abs()
+    f.last = x[x.len() - 1].abs()
+    for i in 0..x.len() { let a = x[i].abs(); if !x[i].is_finite() { f.bad = true }; if a > f.peak { f.peak = a } }
+    // Where a loop meets its own start.
+    if loops { f.jump = (x[0] - x[x.len() - 1]).abs() }
+    f
+}
+
+fn snd_milli(x: f32) -> str { let k = (x * 1000.0).to_i32(); "${k / 1000}.${(k % 1000) / 100}${(k % 100) / 10}${k % 10}" }
+
+/// Measures every sound the game ships, and the made-up voices of its creatures. Returns the faults.
+pub fn check_sounds(g: core.Game, mut report: str) -> u32 {
+    let faults: u32 = 0
+    for i in 1..(g.sounds.list.len() + g.kinds.len() * 4) {
+        let n = g.sounds.list.len()
+        let id = if i < n { i.to_u32() } else { core.VOICE_BASE + (i - n).to_u32() }
+        let q = sound_for(g, id) ?? core.Sound { name: "?", spec: "" }
+        for take in 0..q.takes {
+            let t0 = std.perf.now_ns()
+            let x = make_clip(q, take, 1.0)
+            let us = (std.perf.now_ns() - t0) / 1000
+            let f = clip_measure(x, q.cycle > 0.0)
+            let want = SND_REFERENCE * q.vol
+            let why = ""
+            if f.bad { why.push(" broken") }
+            if f.peak > 0.985 { why.push(" clips") }
+            // Very short sounds may fall a little under: their peaks run out of room first.
+            if f.loud < want * 0.6 || f.loud > want * 1.1 { why.push(" loudness") }
+            if q.cycle <= 0.0 && (f.first > 0.001 || f.last > 0.001) { why.push(" click") }
+            if q.cycle > 0.0 && f.jump > 0.08 { why.push(" seam") }
+            if why.len() > 0 { faults += 1 }
+            report.push("${q.name}/$take secs=${snd_milli(f.secs)} peak=${snd_milli(f.peak)} loud=${snd_milli(f.loud)} want=${snd_milli(want)} us=$us$why\n")
+        }
+    }
+    faults
+}
+
+fn put_wav(path: str, x: [f32]) -> bool needs { std.sys.Fs } { let b = wav_bytes(x); try { std.sys.Fs.write(path, b)?; true } catch { std.sys.IoError { .. } => false } }
+
+/// Every take of a sound, or three turns of a loop, on both channels.
+fn audition(q: core.Sound) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let times = if q.cycle > 0.0 { 3u32 } else { q.takes }
+    for k in 0..times {
+        let x = make_clip(q, if q.cycle > 0.0 { 0 } else { k }, 1.0)
+        for v in x { out.push(v); out.push(v) }
+        if q.cycle <= 0.0 { for _i in 0..30000u32 { out.push(0.0) } }
+    }
+    out
+}
+
+pub fn listen(g: core.Game, wav: str, name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if name == "check" || name == "" {
+        let r = ""
+        let bad = check_sounds(g, mut r)
+        for k in 0..g.kinds.len() { if g.voice_id(k.to_u32(), core.ALERT) >= core.VOICE_BASE { r.push("${g.kinds[k].name} has no voice of its own yet and gets one made up from its body\n") } }
+        std.sys.Stdio.eprintln("$r$bad unfit")
+        return if bad == 0 { 0 } else { 1 }
+    }
+    if wav.len() == 0 { std.sys.Stdio.eprintln("bloodcraft: --play $name needs --wav OUT.wav"); return 2 }
+    if name == "all" {
+        let _ = try { std.sys.Fs.make_dir_all(wav)?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+        for q in g.sounds.list { if q.name != "silence" && !put_wav("$wav/${q.name}.wav", audition(q)) { return 1 } }
+        std.sys.Stdio.eprintln("${g.sounds.list.len() - 1} sounds in $wav")
+        return 0
+    }
+    if name.starts_with("heard:") { return hear_moments(g, wav, name[6..name.len()].clone()) }
+    if name.starts_with("recorded:") { return hear_recorded(g, wav, name[9..name.len()].clone()) }
+    if name.starts_with("music:") { return listen_music(g, wav, name[6..name.len()].clone()) }
+    let .Some(id) = g.sounds.find(name) else {
+        std.sys.Stdio.eprintln("bloodcraft: no sound named $name. There are: ${std.text.join([q.name.clone() for q in g.sounds.list], " ")}")
+        return 1
+    }
+    let ok = put_wav(wav, audition(g.sounds.list[id.to_u64()]))
+    std.sys.Stdio.eprintln(if ok { "$wav: $name" } else { "bloodcraft: could not write $wav" })
+    if ok { 0 } else { 1 }
+}
+
+/// Up to two minutes of the music for a moment. `--seed` chooses the world whose tune it is.
+fn listen_music(g: core.Game, wav: str, name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let want: Option<u8> = .None
+    for i in 0..MUSIC_NAMES.len() { if MUSIC_NAMES[i] == name { want = .Some(live_mood(i.to_u8())) } }
+    let .Some(m) = want else { std.sys.Stdio.eprintln("bloodcraft: music is one of ${std.text.join([n.clone() for n in MUSIC_NAMES], " ")}"); return 1 }
+    let s = Sound.new()
+    s.rng = core.Rng { s: g.w.seed }
+    s.u.rest = 0.0
+    s.m.levels = MixLevels { all: 1.0, effects: 1.0, music: 1.0, ambience: 1.0 }
+    let begun = false
+    let left: u64 = 130 * 44100
+    while left > 0 {
+        s.conduct(g, m, 512)
+        s.m.render_some(1000000)
+        if s.u.playing && !begun { begun = true; s.out.clear() }
+        if begun && !s.u.playing && s.m.voices.len() == 0 { break }
+        s.m.pull(s.e.ear, 512, mut s.out)
+        left = if left > 512 { left - 512 } else { 0 }
+    }
+    let ok = put_wav(wav, s.out)
+    std.sys.Stdio.eprintln(if ok { "$wav: ${snd_milli(s.out.len().to_f32() / 88200.0)} s, theme of seed ${g.w.seed}" } else { "bloodcraft: could not write $wav" })
+    if ok { 0 } else { 1 }
+}

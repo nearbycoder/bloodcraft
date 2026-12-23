@@ -1,0 +1,123 @@
+/// What a save keeps of a factory beyond each machine's slots: tanks, settings, upgrades, drives, and
+/// everything on the move. Things are stored by name, as in the rest of the file.
+namespace core
+
+fn put_pile(mut b: Vec<u8>, r: Registry, s: Stack) { let one = s; if one.n > 1 { one.n = 1 }; save_stack(mut b, r, one); b.push_u32_le(s.n) }
+fn get_pile(mut q: std.bytes.Reader, r: Registry) -> Option<Stack> { let s = load_stack(mut q, r, false)?; let n = q.u32_le()?; if s.n > 0 { s.n = n }; .Some(s) }
+
+fn Game.save_works(g: Game) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(g.f.units.len().to_u32())
+    for u in g.f.units {
+        b.push_u64_le(spot(u.x, u.y, u.z))
+        let q: Vec<u8> = []
+        q.push(u.dir)
+        q.push_u32_le(u.sides)
+        q.push(u.gate)
+        put_f(mut q, u.done)
+        q.push_u32_le(u.stage)
+        put_s(mut q, if u.pin >= 0 { g.r.item_name(g.f.processes[u.pin.to_u64()].out.item) } else { "" })
+        q.push(u.tanks.len().to_u8())
+        for t in u.tanks { put_s(mut q, if t.n > 0 { g.f.fluid_name(t.fluid) } else { "" }); q.push_u32_le(t.n) }
+        q.push(u.plugs.len().to_u8())
+        for s in u.plugs { put_pile(mut q, g.r, s) }
+        q.push_u16_le(u.sieve.len().to_u16())
+        for s in u.sieve { put_s(mut q, g.r.item_name(s)) }
+        q.push_u16_le(u.knows.len().to_u16())
+        for s in u.knows { put_s(mut q, g.r.item_name(s)) }
+        q.push_u32_le(u.cargo.len().to_u32())
+        for s in u.cargo { put_pile(mut q, g.r, s) }
+        b.push_u32_le(q.len().to_u32())
+        b.append_copy(q)
+    }
+    b.push_u32_le(g.f.belts.len().to_u32())
+    for t in g.f.belts {
+        b.push_u64_le(t.k)
+        put_s(mut b, if t.want != 0 { g.r.item_name(t.want) } else { "" })
+        b.push(t.n.to_u8())
+        for i in 0..t.n { put_pile(mut b, g.r, t.on[i].s); b.push_u32_le(t.on[i].p.to_u32()); b.push(t.on[i].from) }
+    }
+    b.push_u32_le(g.f.parcels.len().to_u32())
+    for p in g.f.parcels { put_pile(mut b, g.r, p.s); b.push_u64_le(p.at); b.push(p.d); put_f(mut b, p.t); b.push_u64_le(p.to) }
+    b.push_u32_le(g.f.signals.len().to_u32())
+    for i in 0..g.f.signals.len() { b.push_u64_le(g.f.signals.keys_view()[i]); b.push(g.f.signals.values_view()[i]) }
+    b
+}
+
+/// Read once the machines and the blocks around them are back.
+fn Game.load_works(mut g: Game, mut r: std.bytes.Reader) -> Option<()> {
+    g.survey()
+    for _i in 0..r.u32_le()? {
+        let k = r.u64_le()?
+        let n = r.u32_le()?.to_u64()
+        let q = std.bytes.Reader.new(r.take(n)?)
+        if g.f.at.lookup(k) is .Some(i) { g.load_unit(i.to_u64(), mut q)? }
+    }
+    for _i in 0..r.u32_le()? {
+        let k = r.u64_le()?
+        let want = g.r.find_item(get_s(mut r)?) ?? 0
+        let b: Option<u64> = if g.f.cells.lookup(k) is .Some(c) { if c.role is .Belt { .Some(c.slot.to_u64()) } else { .None } } else { .None }
+        if b is .Some(j) { g.f.belts[j].want = want }
+        for _q in 0..r.u8()? {
+            let s = get_pile(mut r, g.r)?
+            let p = clampf(r.i32_le()?.to_f32(), 0.0, 1000.0).to_i32()
+            let from = r.u8()? % 6
+            if s.n == 0 { continue }
+            if b is .Some(j) { let at = g.f.belts[j].n; if at < 4 { g.f.belts[j].on[at] = Rider { s, id: g.parcel_id(), p, from }; g.f.belts[j].n = at + 1; continue } }
+            g.spill(middle(k), s)
+        }
+    }
+    for _i in 0..r.u32_le()? {
+        let s = get_pile(mut r, g.r)?
+        let p = Parcel { id: g.parcel_id(), s, at: r.u64_le()?, d: r.u8()? % 6, t: get_f(mut r)?, to: r.u64_le()? }
+        if s.n == 0 { continue }
+        if p.to != 0 { if g.f.at.lookup(p.to) is .Some(u) { g.owe(u.to_u64(), s) } else { p.to = 0; p.t = 1.0 } }
+        g.f.parcels.push(p)
+    }
+    for _i in 0..r.u32_le()? { let k = r.u64_le()?; let v = r.u8()?; let (x, y, z) = unspot(k); g.set_signal(x, y, z, v) }
+    .Some(())
+}
+
+fn Game.load_unit(mut g: Game, i: u64, mut q: std.bytes.Reader) -> Option<()> {
+    let _ = q.u8()?
+    g.f.units[i].sides = q.u32_le()? & 4095
+    g.f.units[i].gate = q.u8()? % 3
+    g.f.units[i].done = clampf(get_f(mut q)?, 0.0, 0.999)
+    g.f.units[i].stage = q.u32_le()?
+    let pin = get_s(mut q)?
+    if pin.len() > 0 { g.pin_to(i, g.r.find_item(pin) ?? 0) }
+    for t in 0..q.u8()?.to_u64() {
+        let fluid = g.f.fluid_named(get_s(mut q)?) ?? 0
+        let n = q.u32_le()?
+        if t < g.f.units[i].tanks.len() && fluid > 0 { g.f.units[i].tanks[t] = Sip { fluid, n } }
+    }
+    for t in 0..q.u8()?.to_u64() { let s = get_pile(mut q, g.r)?; if s.n > 0 { if t < g.f.units[i].plugs.len() { g.f.units[i].plugs[t] = s } else { g.spill_at(i, s) } } }
+    g.f.units[i].sieve.clear()
+    for _t in 0..q.u16_le()? { if g.r.find_item(get_s(mut q)?) is .Some(it) { g.f.units[i].sieve.push(it) } }
+    g.f.units[i].knows.clear()
+    for _t in 0..q.u16_le()? { if g.r.find_item(get_s(mut q)?) is .Some(it) { g.f.units[i].knows.push(it) } }
+    g.f.units[i].cargo.clear()
+    for _t in 0..q.u32_le()? { let s = get_pile(mut q, g.r)?; if s.n > 0 { g.f.units[i].cargo.push(s) } }
+    g.retune(i)
+    g.rouse(i)
+    .Some(())
+}
+
+fn Game.retune(mut g: Game, i: u64) {
+    let (a, b, c) = g.f.plug_sum(g.f.units[i].plugs)
+    g.f.units[i].speed = a
+    g.f.units[i].thrift = b
+    g.f.units[i].luck = c
+    g.rouse(i)
+}
+
+/// Holds a machine to making one thing; 0 lets it make anything. False when it can't make that.
+fn Game.pin_to(mut g: Game, i: u64, item: u32) -> bool {
+    g.f.units[i].pin = -1
+    g.f.units[i].job = -1
+    g.f.units[i].done = 0.0
+    g.rouse(i)
+    if item == 0 { return true }
+    for q in g.f.machines[g.f.units[i].m.to_u64()].does { if g.f.processes[q.to_u64()].out.item == item { g.f.units[i].pin = q.to_i32(); return true } }
+    false
+}

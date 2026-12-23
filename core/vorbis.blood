@@ -1,0 +1,445 @@
+/// Plays Ogg Vorbis, the format of every recording in the game: about a tenth of the size of a WAV, and
+/// what most programs can write. Give it bytes as they come and it gives back sound, so a song is never
+/// in memory whole.
+///
+///     let v = Ogg.new()
+///     v.feed(bytes)                      as much as you have; v.done() after the last
+///     while v.step(mut out) is .Sound {} each call decodes one page into pairs or singles of samples
+///
+/// A recording may come from a server nobody knows. Damage of any kind ends the sound, and nothing else.
+/// Mono and stereo only; the old kind 0 floor isn't read, since no encoder has written one for twenty years.
+namespace core
+
+pub enum OggStep { Sound, Hungry, End }
+
+pub struct Ogg {
+    raw: Vec<u8> = []
+    at: u64 = 0
+    last: bool = false
+    over: bool = false
+    /// What was wrong with it, or nothing.
+    pub fault: str = ""
+    serial: u32 = 0
+    heads: u32 = 0
+    pack: Vec<u8> = []
+    pub rate: u32 = 0
+    pub channels: u64 = 0
+    /// Samples a channel given out so far.
+    pub made: u64 = 0
+    sizes: [u64; 2] = [0; 2]
+    books: Vec<OggBook> = []
+    floors: Vec<OggFloor> = []
+    residues: Vec<OggResidue> = []
+    maps: Vec<OggMap> = []
+    modes: Vec<(bool, u64)> = []
+    turn: [OggTurn; 2] = [OggTurn {}, OggTurn {}]
+    db: Vec<f32> = []
+    crc: Vec<u32> = []
+    /// The spectrum of each channel, and the later half of the block before.
+    work: [Vec<f32>; 2] = [[], []]
+    tail: [Vec<f32>; 2] = [[], []]
+    behind: u64 = 0
+    re: Vec<f32> = []
+    im: Vec<f32> = []
+    pair: Vec<f32> = []
+    class: [Vec<u8>; 2] = [[], []]
+    lines: [Vec<i32>; 2] = [[], []]
+}
+
+/// Tables for turning a spectrum of one size back into sound.
+struct OggTurn { n: u64 = 0, wr: Vec<f32> = [], wi: Vec<f32> = [], fr: Vec<f32> = [], fi: Vec<f32> = [], flip: Vec<u32> = [], rise: Vec<f32> = [] }
+
+pub fn Ogg.new() -> Ogg { Ogg {} }
+pub fn Ogg.feed(mut v: Ogg, b: [u8]) {
+    if v.at > 65536 { let left = v.raw.len() - v.at; v.raw.copy_within(0, v.at, left); v.raw.truncate(left); v.at = 0 }
+    v.raw.push_bytes(b)
+}
+pub fn Ogg.done(mut v: Ogg) { v.last = true }
+
+const OGG_CRC: u32 = 0x04c11db7
+fn ogg_crc_table() -> Vec<u32> {
+    let t: Vec<u32> = []
+    for i in 0..256u32 { let r = i << 24; for _k in 0..8u32 { r = if r >> 31 == 1 { (r << 1) ^ OGG_CRC } else { r << 1 } }; t.push(r) }
+    t
+}
+
+fn ogg_u32(b: [u8], i: u64) -> u32 { b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24) }
+fn ogg_u64(b: [u8], i: u64) -> u64 { ogg_u32(b, i).to_u64() | (ogg_u32(b, i + 4).to_u64() << 32) }
+
+fn Ogg.stop(mut v: Ogg, why: str) -> OggStep { if v.fault.len() == 0 { v.fault = why.clone() }; v.over = true; .End }
+
+/// Decodes the next page. `Hungry` asks for more bytes first.
+pub fn Ogg.step(mut v: Ogg, mut out: Vec<f32>) -> OggStep {
+    if v.over { return .End }
+    let have = v.raw.len() - v.at
+    // A whole file says where it ends, on its last page; so one that just stops has been cut off.
+    if have < 27 { return if v.last { v.stop("it ends too soon") } else { .Hungry } }
+    let p = v.at
+    if v.raw[p] != 'O' || v.raw[p + 1] != 'g' || v.raw[p + 2] != 'g' || v.raw[p + 3] != 'S' || v.raw[p + 4] != 0 { return v.stop("it is not an Ogg file") }
+    let segs = v.raw[p + 26].to_u64()
+    if have < 27 + segs { return if v.last { v.stop("it ends too soon") } else { .Hungry } }
+    let size: u64 = 27 + segs
+    for i in 0..segs { size += v.raw[p + 27 + i].to_u64() }
+    if have < size { return if v.last { v.stop("it ends too soon") } else { .Hungry } }
+    if v.crc.len() == 0 { v.crc = ogg_crc_table() }
+    let sum: u32 = 0
+    for i in 0..size { let b = if i >= 22 && i < 26 { 0u8 } else { v.raw[p + i] }; sum = (sum << 8) ^ v.crc[((sum >> 24) ^ b.to_u32()).to_u64()] }
+    if sum != ogg_u32(v.raw, p + 22) { return v.stop("it is damaged") }
+    let serial = ogg_u32(v.raw, p + 14)
+    if v.heads == 0 && v.pack.len() == 0 { v.serial = serial }
+    v.at = p + size
+    // Pictures and other streams woven in are passed over.
+    if serial != v.serial { return .Sound }
+    let grain = ogg_u64(v.raw, p + 6)
+    let ends = v.raw[p + 5] & 4 != 0
+    let from = p + 27 + segs
+    let before = out.len()
+    for i in 0..segs {
+        let n = v.raw[p + 27 + i].to_u64()
+        if v.pack.len() + n > 400000 { return v.stop("a part of it is too long") }
+        v.pack.push_bytes(v.raw.view_of()[from..from + n])
+        from += n
+        if n == 255 { continue }
+        let b = std.mem.take(mut v.pack)
+        if v.heads < 3 { if v.head(move b).is_none() { return v.stop(if v.heads == 0 { "it is Ogg, but not Vorbis in mono or stereo" } else { "its setup makes no sense" }) }; v.heads += 1 } else { v.block(move b, mut out) }
+    }
+    if ends {
+        // The last page says where the sound really stops, part way through its last block.
+        v.over = true
+        if v.channels > 0 && grain < v.made { let extra = (v.made - grain) * v.channels; let got = out.len() - before; out.truncate(out.len() - (if extra < got { extra } else { got })); v.made = grain }
+        if v.heads < 3 { v.fault = "it ends too soon" }
+    }
+    .Sound
+}
+
+fn Ogg.head(mut v: Ogg, move b: Vec<u8>) -> Option<()> {
+    let s = OggBits { b: move b }
+    let kind = s.take(8)
+    let name: [u8; 6] = ['v', 'o', 'r', 'b', 'i', 's']
+    for c in name { if s.take(8) != c.to_u32() { return .None } }
+    if kind != v.heads * 2 + 1 { return .None }
+    // What the file says about itself in words is of no use here.
+    if kind == 3 { return .Some(()) }
+    if kind == 1 {
+        if s.take(32) != 0 { return .None }
+        v.channels = s.take(8).to_u64()
+        v.rate = s.take(32)
+        for _i in 0..3u32 { let _ = s.take(32) }
+        let a = s.take(4).to_u64()
+        let z = s.take(4).to_u64()
+        if v.channels < 1 || v.channels > 2 || v.rate < 8000 || v.rate > 96000 || a < 6 || z > 13 || a > z || !s.flag() || s.over { return .None }
+        v.sizes = [1u64 << a, 1u64 << z]
+        return .Some(())
+    }
+    let room = OGG_VALUES_MOST
+    let n = s.take(8) + 1
+    for _i in 0..n { v.books.push(ogg_book(mut s, mut room)?) }
+    let times = s.take(6) + 1
+    for _i in 0..times { if s.take(16) != 0 { return .None } }
+    let fs = s.take(6) + 1
+    for _i in 0..fs { v.floors.push(ogg_floor(mut s, v.books)?) }
+    let rs = s.take(6) + 1
+    for _i in 0..rs { v.residues.push(ogg_residue(mut s, v.books)?) }
+    let ms = s.take(6) + 1
+    for _i in 0..ms { v.maps.push(ogg_map(mut s, v.channels, v.floors.len(), v.residues.len())?) }
+    let ks = s.take(6) + 1
+    for _i in 0..ks { let long = s.flag(); if s.take(32) != 0 { return .None }; let m = s.take(8).to_u64(); if m >= v.maps.len() { return .None }; v.modes.push((long, m)) }
+    if !s.flag() || s.over { return .None }
+    for i in 0..2u64 { v.turn[i] = OggTurn.new(v.sizes[i]) }
+    v.db = [(1.0649863e-07f64).pow(1.0 - i.to_f64() / 255.0).to_f32() for i in 0..256u32]
+    let half = v.sizes[1] / 2
+    for c in 0..2u64 { v.work[c] = Vec.filled<f32>(half, 0.0); v.tail[c] = Vec.filled<f32>(half, 0.0) }
+    v.re = Vec.filled<f32>(half / 2, 0.0)
+    v.im = Vec.filled<f32>(half / 2, 0.0)
+    v.pair = Vec.filled<f32>(half * 2, 0.0)
+    .Some(())
+}
+
+/// One packet of sound. A bad one is silence.
+fn Ogg.block(mut v: Ogg, move b: Vec<u8>, mut out: Vec<f32>) {
+    let s = OggBits { b: move b }
+    if s.b.len() == 0 || s.flag() { return }
+    let k = s.take(ogg_ilog((v.modes.len() - 1).to_u32())).to_u64()
+    if k >= v.modes.len() { return }
+    let (long, mi) = v.modes[k]
+    if long { let _ = s.take(2) }
+    if s.over { return }
+    let n = v.sizes[if long { 1 } else { 0 }]
+    let half = n / 2
+    let ch = v.channels
+    let used: [bool; 2] = [false; 2]
+    for c in 0..ch { used[c] = ogg_line(v.floors[v.maps[mi].floor[v.maps[mi].mux[c]]], v.books, mut s, mut v.lines[c]) }
+    let real = used
+    for (a, z) in v.maps[mi].pairs { if used[a] || used[z] { used[a] = true; used[z] = true } }
+    for c in 0..ch { for i in 0..half { v.work[c][i] = 0.0 } }
+    for m in 0..v.maps[mi].residue.len() {
+        let who: Vec<u64> = []
+        for c in 0..ch { if v.maps[mi].mux[c] == m { who.push(c) } }
+        if who.len() > 0 { v.detail(v.maps[mi].residue[m], who, used, half, mut s) }
+    }
+    let i = v.maps[mi].pairs.len()
+    while i > 0 {
+        i -= 1
+        let (a, z) = v.maps[mi].pairs[i]
+        for j in 0..half {
+            let m = v.work[a][j]
+            let q = v.work[z][j]
+            if m > 0.0 { if q > 0.0 { v.work[z][j] = m - q } else { v.work[z][j] = m; v.work[a][j] = m + q } }
+            else { if q > 0.0 { v.work[z][j] = m + q } else { v.work[z][j] = m; v.work[a][j] = m - q } }
+        }
+    }
+    let t: u64 = if long { 1 } else { 0 }
+    for c in 0..ch {
+        if real[c] { ogg_draw(v.floors[v.maps[mi].floor[v.maps[mi].mux[c]]], v.lines[c], v.db, half, mut v.work[c]) } else { for j in 0..half { v.work[c][j] = 0.0 } }
+        v.turn[t].run(mut v.work[c], mut v.re, mut v.im)
+    }
+    v.join(n, mut out)
+}
+
+/// Lays this block over the end of the last, and gives out what lies between their middles.
+fn Ogg.join(mut v: Ogg, n: u64, mut out: Vec<f32>) {
+    let was = v.behind
+    v.behind = n
+    let ch = v.channels
+    if was > 0 {
+        let len = was / 4 + n / 4
+        let lap = (if was < n { was } else { n }) / 2
+        let from = was / 4 - lap / 2
+        let t: u64 = if lap * 2 == v.sizes[0] { 0 } else { 1 }
+        let q = n / 4
+        let start = out.len()
+        for _i in 0..len * ch { out.push(0.0) }
+        for c in 0..ch {
+            for i in 0..len {
+                let x: f32 = 0.0
+                if i < from + lap { let k: f32 = if i < from { 1.0 } else { v.turn[t].rise[lap - 1 - (i - from)] }; x += v.tail[c][i] * k }
+                if i >= from {
+                    let j = i + n / 2 - len
+                    let k: f32 = if i >= from + lap { 1.0 } else { v.turn[t].rise[i - from] }
+                    x += (if j < q { -v.work[c][q - 1 - j] } else { v.work[c][j - q] }) * k
+                }
+                // A broken file may add up to anything. One endless number would silence the whole mixer.
+                out[start + i * ch + c] = if x.abs() < 8.0 { x } else { 0.0 }
+            }
+        }
+        v.made += len
+    }
+    let q = n / 4
+    for c in 0..ch { for i in 0..q { v.tail[c][i] = v.work[c][q + i]; v.tail[c][q + i] = v.work[c][q * 2 - 1 - i] } }
+}
+
+const OGG_RANGES: [u32; 4] = [256, 128, 86, 64]
+
+/// Reads the heights of a floor's points. False when the channel is silent in this block.
+fn ogg_line(f: OggFloor, books: [OggBook], mut s: OggBits, mut ys: Vec<i32>) -> bool {
+    ys.clear()
+    if !s.flag() { return false }
+    let range = OGG_RANGES[(f.mul - 1).to_u64()]
+    let bits = ogg_ilog(range - 1)
+    ys.push(s.take(bits).to_i32())
+    ys.push(s.take(bits).to_i32())
+    for p in f.parts {
+        let c = p.to_u64()
+        let sub = f.subs[c].to_u64()
+        let pick: u64 = 0
+        if sub > 0 { let w = books[f.master[c].to_u64()].word(mut s); if w < 0 { return false }; pick = w.to_u64() }
+        for _j in 0..f.dims[c] {
+            let b = f.books[c * 8 + (pick & ((1u64 << sub) - 1))]
+            pick = pick >> sub
+            if b < 0 { ys.push(0) } else { let w = books[b.to_u64()].word(mut s); if w < 0 { return false }; ys.push(w) }
+        }
+    }
+    !s.over
+}
+
+@inline fn ogg_byte(v: i32) -> i32 { if v < 0 { 0 } else if v > 255 { 255 } else { v } }
+
+fn ogg_between(x0: i32, y0: i32, x1: i32, y1: i32, x: i32) -> i32 {
+    let dy = y1 - y0
+    let off = dy.abs() * (x - x0) / (x1 - x0)
+    if dy < 0 { y0 - off } else { y0 + off }
+}
+
+/// Works out the real heights from what was sent, and shapes the spectrum with the line through them.
+fn ogg_draw(f: OggFloor, sent: [i32], db: [f32], half: u64, mut x: Vec<f32>) {
+    let n = f.xs.len()
+    if sent.len() != n { return }
+    let range = OGG_RANGES[(f.mul - 1).to_u64()].to_i32()
+    let y: [i32; 65] = [0; 65]
+    let on: [bool; 65] = [false; 65]
+    y[0] = sent[0]
+    y[1] = sent[1]
+    on[0] = true
+    on[1] = true
+    for i in 2..n {
+        let lo = f.low[i]
+        let hi = f.high[i]
+        let guess = ogg_between(f.xs[lo].to_i32(), y[lo], f.xs[hi].to_i32(), y[hi], f.xs[i].to_i32())
+        let v = sent[i]
+        let above = range - guess
+        let room = (if above < guess { above } else { guess }) * 2
+        if v == 0 { y[i] = guess; continue }
+        on[i] = true
+        on[lo] = true
+        on[hi] = true
+        y[i] = if v >= room { if above > guess { v } else { range - 1 - v } } else if v % 2 == 1 { guess - (v + 1) / 2 } else { guess + v / 2 }
+        // Only a damaged file goes outside.
+        if y[i] < 0 { y[i] = 0 }
+        if y[i] >= range { y[i] = range - 1 }
+    }
+    let mul = f.mul.to_i32()
+    let lx: i32 = 0
+    let ly = ogg_byte(y[0] * mul)
+    let end = half.to_i32()
+    for k in 1..n {
+        let i = f.order[k]
+        if !on[i] { continue }
+        let hx = f.xs[i].to_i32()
+        let hy = ogg_byte(y[i] * mul)
+        if lx < end { ogg_stroke(lx, ly, hx, hy, end, db, mut x) }
+        lx = hx
+        ly = hy
+    }
+    let rest = db[ly.to_u64()]
+    let j = lx
+    while j < end { x[j.to_u64()] *= rest; j += 1 }
+}
+
+fn ogg_stroke(x0: i32, y0: i32, x1: i32, y1: i32, end: i32, db: [f32], mut x: Vec<f32>) {
+    let dx = x1 - x0
+    if dx <= 0 { return }
+    let dy = y1 - y0
+    let base = dy / dx
+    let step = if dy < 0 { base - 1 } else { base + 1 }
+    let more = dy.abs() - base.abs() * dx
+    let y = y0
+    let err: i32 = 0
+    let to = if x1 < end { x1 } else { end }
+    for i in x0..to {
+        x[i.to_u64()] *= db[ogg_byte(y).to_u64()]
+        err += more
+        if err >= dx { err -= dx; y += step } else { y += base }
+    }
+}
+
+/// Adds up what the floor's line leaves out, in up to eight passes, each finer than the last.
+fn Ogg.detail(mut v: Ogg, ri: u64, who: [u64], used: [bool; 2], half: u64, mut s: OggBits) {
+    let q = v.residues[ri].clone()
+    let woven = q.kind == 2
+    let any = false
+    for c in who { if used[c] { any = true } }
+    if !any { return }
+    let whole = if woven { half * who.len() } else { half }
+    let from = if q.from < whole { q.from } else { whole }
+    let to = if q.to < whole { q.to } else { whole }
+    let parts = (to - from) / q.size
+    if parts == 0 { return }
+    let runs: u64 = if woven { 1 } else { who.len() }
+    if woven { for i in 0..whole { v.pair[i] = 0.0 } }
+    for r in 0..runs { v.class[r].clear() }
+    let words = v.books[q.class].dims
+    for pass in 0..8u64 {
+        let p: u64 = 0
+        while p < parts {
+            if pass == 0 {
+                for r in 0..runs {
+                    if !woven && !used[who[r]] { continue }
+                    let w = v.books[q.class].word(mut s)
+                    if w < 0 { v.unweave(woven, who, half); return }
+                    // The first of the group is the highest digit.
+                    let at = v.class[r].len()
+                    for _i in 0..words { v.class[r].push(0) }
+                    let d = w.to_u64()
+                    let i = words
+                    while i > 0 { i -= 1; v.class[r][at + i] = (d % q.kinds).to_u8(); d = d / q.kinds }
+                }
+            }
+            let stop = if p + words < parts { p + words } else { parts }
+            while p < stop {
+                for r in 0..runs {
+                    if !woven && !used[who[r]] { continue }
+                    let b = q.books[v.class[r][p].to_u64() * 8 + pass]
+                    if b < 0 { continue }
+                    let at = from + p * q.size
+                    let fine = if woven { ogg_pour(v.books[b.to_u64()], mut s, mut v.pair, at, q.size, false) } else { ogg_pour(v.books[b.to_u64()], mut s, mut v.work[who[r]], at, q.size, q.kind == 0) }
+                    if !fine { v.unweave(woven, who, half); return }
+                }
+                p += 1
+            }
+        }
+    }
+    v.unweave(woven, who, half)
+}
+
+fn Ogg.unweave(mut v: Ogg, woven: bool, who: [u64], half: u64) {
+    if !woven { return }
+    let n = who.len()
+    for k in 0..n { let c = who[k]; for i in 0..half { v.work[c][i] = v.pair[i * n + k] } }
+}
+
+fn ogg_pour(b: OggBook, mut s: OggBits, mut x: Vec<f32>, at: u64, size: u64, apart: bool) -> bool {
+    let d = b.dims
+    let steps = size / d
+    for i in 0..steps {
+        let w = b.word(mut s)
+        if w < 0 { return false }
+        let from = w.to_u64() * d
+        if apart { for j in 0..d { x[at + i + j * steps] += b.vals[from + j] } } else { for j in 0..d { x[at + i * d + j] += b.vals[from + j] } }
+    }
+    true
+}
+
+fn OggTurn.new(n: u64) -> OggTurn {
+    let q = n / 4
+    let t = OggTurn { n }
+    let pi: f64 = 3.141592653589793
+    for i in 0..q { let a = 2.0 * pi * (i.to_f64() + 0.125) / n.to_f64(); t.wr.push(a.cos().to_f32()); t.wi.push((-a.sin()).to_f32()) }
+    for i in 0..q / 2 { let a = 2.0 * pi * i.to_f64() / q.to_f64(); t.fr.push(a.cos().to_f32()); t.fi.push((-a.sin()).to_f32()) }
+    let bits = ogg_ilog((q - 1).to_u32())
+    for i in 0..q { let r: u64 = 0; for k in 0..bits { if i & (1u64 << k) != 0 { r = r | (1u64 << (bits - 1 - k)) } }; t.flip.push(r.to_u32()) }
+    for i in 0..n / 2 { let a = (pi * (i.to_f64() + 0.5) / n.to_f64()).sin(); t.rise.push((pi / 2.0 * a * a).sin().to_f32()) }
+    t
+}
+
+/// Turns `n / 2` values of a spectrum into the middle half of the block; its first and last quarters
+/// mirror it, and `join` reads them from there.
+fn OggTurn.run(t: OggTurn, mut x: Vec<f32>, mut re: Vec<f32>, mut im: Vec<f32>) {
+    let q = t.n / 4
+    let half = t.n / 2
+    for i in 0..q {
+        let a = x[i * 2]
+        let b = x[half - 1 - i * 2]
+        let j = t.flip[i].to_u64()
+        re[j] = a * t.wr[i] - b * t.wi[i]
+        im[j] = a * t.wi[i] + b * t.wr[i]
+    }
+    let size: u64 = 1
+    while size < q {
+        let hop = q / (size * 2)
+        let g: u64 = 0
+        while g < q {
+            for k in 0..size {
+                let wr = t.fr[k * hop]
+                let wi = t.fi[k * hop]
+                let i = g + k
+                let j = i + size
+                let br = re[j] * wr - im[j] * wi
+                let bi = re[j] * wi + im[j] * wr
+                let ar = re[i]
+                let ai = im[i]
+                re[i] = ar + br
+                im[i] = ai + bi
+                re[j] = ar - br
+                im[j] = ai - bi
+            }
+            g += size * 2
+        }
+        size *= 2
+    }
+    for i in 0..q {
+        let a = re[i]
+        let b = im[i]
+        x[i * 2] = a * t.wi[i] + b * t.wr[i]
+        x[half - 1 - i * 2] = -(a * t.wr[i] - b * t.wi[i])
+    }
+}

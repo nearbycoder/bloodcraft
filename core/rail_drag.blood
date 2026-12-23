@@ -1,0 +1,74 @@
+/// Dragging out a line of track: with rails in hand, press where it starts, look where it should
+/// end, let go. While the button is down the line shows as a ghost, with what it takes.
+namespace core
+
+const DRAG_REACH: f32 = 72.0
+const DRAG_WAYS: [u8; 5] = [0, LAY_BRIDGE, LAY_TUNNEL, 3, LAY_CLIMB]
+const DRAG_WORDS: [str; 5] = ["follows the ground", "even bridge", "even tunnel", "even, bridge and tunnel", "climbs walls"]
+
+fn nowhere() -> (i32, i32, i32) { (0, 0, 0) }
+
+pub struct Drag {
+    pub on: bool = false
+    /// It has gone somewhere: letting go lays a line, not one rail.
+    pub far: bool = false
+    pub way: u64 = 0
+    from: (i32, i32, i32) = nowhere()
+    to: (i32, i32, i32) = nowhere()
+    pub plan: TrackPlan = TrackPlan {}
+    age: u32 = 0
+    /// What to say under the crosshair, and whether it can be laid.
+    pub note: str = ""
+    pub good: bool = false
+}
+
+/// The empty cell, or the rail, that a look goes to.
+fn Game.aimed_cell(g: Game, reach: f32) -> Option<(i32, i32, i32)> {
+    let h = raycast(g.w, g.r, g.eye(), look_dir(g.p.yaw, g.p.pitch), reach)?
+    if firm(g.w, g.r, h.x, h.y, h.z) { .Some((h.x + h.nx, h.y + h.ny, h.z + h.nz)) } else { .Some((h.x, h.y, h.z)) }
+}
+
+fn Drag.how(d: Drag, g: Game) -> u8 { DRAG_WAYS[d.way] | (if g.held().item == PULSERAIL { LAY_POWER } else { 0 }) }
+
+/// One frame of the right button with rails in hand. True when a single rail should be placed.
+pub fn Client.drag(mut c: Client, pressed: bool, down: bool, wheel: i32, off: bool) -> bool {
+    let h = c.g.held()
+    let rails = h.n > 0 && (h.item == SPINERAIL || h.item == PULSERAIL)
+    if !rails || off || c.g.p.perch.on != 0 { c.g.fleet.track.on = false; c.g.fleet.track.far = false; return false }
+    if pressed {
+        // Pointing at a cart gets in as ever.
+        if c.g.look_ride().is_some() { return true }
+        let .Some(at) = c.g.aimed_cell(REACH) else { return false }
+        c.g.fleet.track = Drag { on: true, way: c.g.fleet.track.way, from: at, to: at }
+        return false
+    }
+    if !c.g.fleet.track.on { return false }
+    if !down {
+        c.g.fleet.track.on = false
+        let far = c.g.fleet.track.far
+        c.g.fleet.track.far = false
+        if !far { return true }
+        if c.g.fleet.track.good { let how = c.g.fleet.track.how(c.g); c.lay(c.g.fleet.track.from, c.g.fleet.track.to, how) } else { let note = c.g.fleet.track.note.clone(); c.g.say(note) }
+        return false
+    }
+    let news = c.g.fleet.track.age % 30 == 29
+    c.g.fleet.track.age += 1
+    if wheel != 0 { c.g.fleet.track.way = (c.g.fleet.track.way.to_i32() + wheel + 5).to_u64() % 5; news = true }
+    if c.g.aimed_cell(DRAG_REACH) is .Some(q) { if q != c.g.fleet.track.to { c.g.fleet.track.to = q; news = true } }
+    if c.g.fleet.track.to != c.g.fleet.track.from { c.g.fleet.track.far = true }
+    if !news || !c.g.fleet.track.far { return false }
+    let p = plan_line(c.g.w, c.g.r, c.g.fleet.track.from, c.g.fleet.track.to, c.g.fleet.track.how(c.g))
+    let good = p.fault.len() == 0
+    let parts: Vec<str> = []
+    for (b, n) in p.needs(c.g.w) {
+        let have = c.g.count(b)
+        let free = c.g.p.mode is .Creative
+        if !free && have < n { good = false }
+        parts.push("$n ${label_of(c.g.r.blocks[b.to_u64()].name)}${if free { "" } else { " of $have" }}")
+    }
+    if p.dig.len() > 0 { parts.push("${p.dig.len()} to dig") }
+    c.g.fleet.track.note = "${if p.fault.len() > 0 { p.fault.clone() } else { std.text.join(parts, ", ") }}   ${DRAG_WORDS[c.g.fleet.track.way]}, wheel changes"
+    c.g.fleet.track.good = good
+    c.g.fleet.track.plan = p
+    false
+}

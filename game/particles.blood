@@ -1,0 +1,181 @@
+/// Particles on the screen. Each is written to the GPU once, when it is born, and needs nothing from
+/// us again: its whole flight is a formula of its age. Tens of thousands cost one draw call.
+///
+/// `core/puffs.blood` holds the kinds and the requests; `ambient.blood` adds what the land and the
+/// weather give off by themselves.
+namespace game
+
+const ROOM: u64 = 65536
+const MOTE_WORDS: u64 = 20
+
+pub struct Motes {
+    program: u32
+    /// Born since the last upload, twenty words each.
+    fresh: Vec<u32>
+    /// How many have ever been born. The ring's write place is this modulo its size.
+    born: u64 = 0
+    sent: u64 = 0
+    /// Oldest that may still be alive.
+    oldest: u64 = 0
+    ends: Vec<f32>
+    pub now: f32 = 0.0
+    pub rng: core.Rng = core.Rng { s: 4711 }
+    /// Light around, looked up once in a while: cell key to (sky and lamp, when).
+    lights: Map<u64, (u32, f32)>
+    /// How many to show against the usual, from 0 to 1.5.
+    pub much: f32 = 1.0
+    pub drops: f32 = 0.0
+    pub probe: f32 = 0.0
+}
+
+pub fn Motes.new(program: u32) -> Motes { Motes { program, fresh: [], ends: Vec.filled<f32>(ROOM, 0.0), lights: Map.new() } }
+pub fn Motes.alive(m: Motes) -> u64 { m.born - m.oldest }
+
+/// One particle, fully worked out. `drift` is wind and the steady speed it would fall at.
+@derive(Copy) pub struct Mote {
+    pub sprite: u32 = 0
+    pub p: core.V3
+    pub v: core.V3 = core.V3 {}
+    pub drift: core.V3 = core.V3 {}
+    pub drag: f32 = 0.5
+    pub size: f32 = 0.1
+    pub grow: f32 = 1.0
+    pub life: f32 = 1.0
+    pub sway: f32 = 0.0
+    pub floor: f32 = -1000.0
+    pub color: u32 = 0xffffff
+    pub glow: f32 = 0.0
+    pub lit: u32 = 15
+    pub tex: u32 = 65535
+    /// Seconds from now until it appears.
+    pub late: f32 = 0.0
+}
+
+pub fn Motes.add(mut m: Motes, q: Mote) {
+    let i = m.born % ROOM
+    m.born += 1
+    let start = m.now + q.late
+    m.ends[i] = start + q.life
+    for x in [q.p.x, q.p.y, q.p.z, start, q.v.x, q.v.y, q.v.z, q.life, q.size, q.grow, q.drag, q.sway, q.drift.x, q.drift.y, q.drift.z, q.floor] { m.fresh.push(x.to_bits()) }
+    m.fresh.push((q.sprite << 24) | (q.color & 0xffffff))
+    m.fresh.push((q.tex & 65535) | ((q.lit & 255) << 16) | ((core.clampf(q.glow, 0.0, 1.0) * 255.0).to_u32() << 24))
+    m.fresh.push(m.rng.next())
+    m.fresh.push(0)
+}
+
+/// Sky light in the low four bits, lamp light in the next four, for the space around a point.
+pub fn Motes.light(mut m: Motes, g: core.Game, p: core.V3) -> u32 {
+    let x = p.x.floor().to_i32()
+    let y = p.y.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    let key = ((x >> 1) + 0x800000).to_u64() << 32 | ((z >> 1) + 0x800000).to_u64() << 8 | ((y >> 1) & 127).to_u64()
+    if m.lights.lookup(key) is .Some((v, t)) { if m.now - t < 1.5 && m.now >= t { return v } }
+    if m.lights.len() > 4000 { m.lights.clear() }
+    let v = light_near(g, x, y, z)
+    m.lights.insert(key, (v, m.now))
+    v
+}
+
+/// Close to what the mesher floods, for one cell: straight up for the sky, a box for lamps.
+fn light_near(g: core.Game, x: i32, y: i32, z: i32) -> u32 {
+    let sky: i32 = 0
+    if g.open_sky(x, y, z) { sky = 15 } else {
+        for (dx, dz) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+            for k in 1..=9i32 {
+                if g.r.blocks[g.w.get(x + dx * k, y, z + dz * k).to_u64()].opaque { break }
+                if 15 - k <= sky { break }
+                if g.open_sky(x + dx * k, y, z + dz * k) { sky = 15 - k; break }
+            }
+        }
+    }
+    let lamp: i32 = 0
+    for dy in -4..=4i32 { for dz in -6..=6i32 { for dx in -6..=6i32 {
+        let v = g.r.blocks[g.w.get(x + dx, y + dy, z + dz).to_u64()].glow.to_i32() - dx.abs() - dy.abs() - dz.abs()
+        if v > lamp { lamp = v }
+    } } }
+    sky.to_u32() | (lamp.to_u32() << 4)
+}
+
+/// Top of the first solid thing under a point, or far below when there is none near.
+pub fn floor_under(g: core.Game, p: core.V3) -> f32 {
+    let x = p.x.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    let y = p.y.floor().to_i32()
+    for k in 0..14i32 { if core.solid_at(g.w, g.r, x, y - k, z) { return (y - k + 1).to_f32() + 0.02 } }
+    -1000.0
+}
+
+fn pick(want: f32, usual: f32) -> f32 { if want >= 0.0 { want } else { usual } }
+
+/// Turns one request into particles.
+pub fn Motes.burst(mut m: Motes, g: core.Game, q: core.Puff) {
+    if q.kind.to_u64() >= g.puffs.len() { return }
+    let k = q.kind.to_u64()
+    let sprite = core.sprite_code(g.puffs[k].sprite)
+    let line = g.puffs[k].sprite is .Beam | .Bolt
+    let glow = pick(q.glow, g.puffs[k].glow)
+    let color = if q.color == core.NO_COLOR { g.puffs[k].color } else { q.color }
+    let tex: u32 = if g.puffs[k].sprite is .Shard && q.block != 0 { g.r.blocks[q.block.to_u64()].side } else { 65535 }
+    let drag = core.clampf(g.puffs[k].drag, 0.05, 20.0)
+    let wind = if g.puffs[k].wind > 0.0 { g.wind_at(q.at).mul(g.puffs[k].wind) } else { core.V3 {} }
+    let lit = if glow >= 1.0 { 15u32 } else { m.light(g, q.at) }
+    let floor: f32 = if g.puffs[k].lands { floor_under(g, q.at) } else { -1000.0 }
+    let size = core.clampf(pick(q.size, g.puffs[k].size), 0.004, 60.0)
+    let life = core.clampf(pick(q.life, g.puffs[k].life), 0.02, 60.0)
+    let speed = pick(q.speed, g.puffs[k].speed)
+    let spread = pick(q.spread, g.puffs[k].spread)
+    let n = if q.n > 0 { q.n } else { g.puffs[k].n }
+    if n > 3 { n = (n.to_f32() * m.much).ceil().to_u32() }
+    for _i in 0..n {
+        let o = Mote { sprite, p: q.at, color, glow, lit, tex, size, grow: g.puffs[k].grow, life, floor, sway: g.puffs[k].sway, drag }
+        if line { o.v = q.to; m.add(o); continue }
+        // Evenly over a ball, a little more upward than down.
+        let z = m.rng.range(-0.7, 1.0)
+        let a = m.rng.range(0.0, 6.2831853)
+        let r = (1.0 - z * z).sqrt()
+        let d = core.v3(r * a.cos(), z, r * a.sin())
+        let s = m.rng.f()
+        o.p = q.at.add(core.v3(m.rng.range(-1.0, 1.0), m.rng.range(-1.0, 1.0), m.rng.range(-1.0, 1.0)).mul(spread))
+        o.v = q.to.add(d.mul(speed * (0.35 + 0.65 * s)))
+        o.drift = core.v3(wind.x, -g.puffs[k].fall / drag, wind.z)
+        o.size = size * m.rng.range(0.7, 1.3)
+        o.life = life * m.rng.range(0.65, 1.15)
+        if g.puffs[k].spread > 0.0 && o.p.y < floor { o.p.y = floor + 0.02 }
+        m.add(o)
+    }
+}
+
+/// Moves time on and turns every waiting request into particles.
+pub fn Motes.step(mut m: Motes, mut g: core.Game, dt: f32) {
+    m.now += dt
+    // Ages are kept as small numbers; everything alive at the hour simply ends.
+    if m.now > 3600.0 { m.now = 0.0; m.oldest = m.born; m.lights.clear(); for i in 0..ROOM { m.ends[i] = 0.0 } }
+    let todo = std.mem.take(mut g.motes)
+    for q in todo { m.burst(g, q) }
+}
+
+pub fn Motes.draw(mut m: Motes, eye: core.V3, fwd: core.V3) needs { Gl } {
+    if m.born - m.oldest > ROOM { m.oldest = m.born - ROOM }
+    if m.born - m.sent > ROOM { let skip = (m.born - m.sent - ROOM) * MOTE_WORDS; let rest = [m.fresh[k] for k in skip..m.fresh.len()]; m.fresh = move rest; m.sent = m.born - ROOM }
+    while m.oldest < m.born && m.ends[m.oldest % ROOM] <= m.now { m.oldest += 1 }
+    let done: u64 = 0
+    while m.sent < m.born {
+        let at = m.sent % ROOM
+        let n = if m.born - m.sent < ROOM - at { m.born - m.sent } else { ROOM - at }
+        Gl.parts_put(at.to_u32(), m.fresh.view_of()[done * MOTE_WORDS..(done + n) * MOTE_WORDS])
+        done += n
+        m.sent += n
+    }
+    m.fresh.clear()
+    if m.oldest == m.born { return }
+    let right = norm(cross(fwd, core.v3(0.0, 1.0, 0.0)))
+    let up = cross(right, fwd)
+    Gl.vec("now", m.now, 0.0, 0.0, 0.0)
+    Gl.vec("cam_r", right.x, right.y, right.z, 0.0)
+    Gl.vec("cam_u", up.x, up.y, up.z, 0.0)
+    let from = m.oldest % ROOM
+    let n = m.born - m.oldest
+    let a = if n < ROOM - from { n } else { ROOM - from }
+    Gl.parts_draw(from.to_u32(), a.to_u32())
+    if n > a { Gl.parts_draw(0, (n - a).to_u32()) }
+}

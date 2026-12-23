@@ -1,0 +1,110 @@
+/// Tools that build and look, for a model: the same helpers the command line has.
+namespace cli
+
+const PLACE: str = "X Y Z, such as 10 64 -3, or ~5 ~ ~ from the player, or ^ ^ ^ for the block they look at"
+const SHARED_NOTE: str = "The name of a file in the game's `exchange` folder, with no path"
+
+fn world_tools() -> Vec<Tool> { [
+    Tool { name: "query", title: "Ask about the world", note: "Exact answers as JSON: the player, everyone here, the world, creatures and machines nearby, the blocks in a box, or everything that exists by name (blocks, items, creature kinds, recipes, machine kinds) with its properties. Use it before building, to learn real names and heights.", reads: true, shaped: true, params: [
+        one_of("what", "What to ask about", "player players world creatures machines region blocks items kinds recipes machine_kinds commands", true),
+        may("name", "player: whose, if not the first"), may_be("reach", .Number, "creatures, machines: how far to look, in blocks"), may("box", "region: two corners, X Y Z X Y Z; at most 262144 blocks. The answer has a palette and [index, count] runs, x fastest, then z, then y")] },
+    Tool { name: "build", title: "Build something", note: "Raises a whole structure in one go, facing the player unless told otherwise. Sizes and materials are optional; block names come from query.", breaks: true, params: [
+        one_of("shape", "What to build", "house tower castle bridge dome tree wall pyramid", true), must("at", PLACE), may("to", "bridge, wall: the other end, X Y Z"),
+        may("options", "Any of w= d= h= r= (sizes), facing=north|south|east|west, wall= trim= roof= floor= glass= light= (blocks), separated by spaces")] },
+    Tool { name: "write_text", title: "Write in blocks", note: "Letters five wide and seven high, bottom left corner at a place.", breaks: true, params: [
+        must("at", PLACE), must("words", "What to write; a line break starts a new line below"), may("block", "What the letters are made of"), may("back", "A block to put behind them"),
+        one_of("facing", "The side it is read from; up lays it on the ground", "north south east west up", false), may_be("size", .Whole, "Blocks per dot, 1 to 8")] },
+    Tool { name: "script", title: "Run a script", note: "Commands with variables and loops, for shapes the other tools lack. One statement a line: `let r = 6`, `for a = 0 to 359 step 10` .. `end`, `repeat 5` .. `end`, `while x < 3`, `if x > 2 and y == 1` .. `else` .. `end`, `define post x h` .. `end` with `call post 5, 3`, `print`, `wait 0.5`. Any other line is a command in which {r * cos(a)} is worked out first. Angles are in degrees; sin cos tan atan2 sqrt abs floor ceil round min max random(lo, hi) are there. It stops at the first command that fails and names the line.", breaks: true, params: [
+        must("source", "The whole script"), may("values", "Starting values, such as `n=5 r=2.5`"), may_be("dry", .Yes, "Only say which commands it would send")] },
+    Tool { name: "draw_picture", title: "Draw a picture in blocks", note: "Builds pixel art from a PNG or JPEG, choosing the block nearest in color for every dot. Give data or file.", breaks: true, params: [
+        must("at", PLACE), may("data", "The picture in base64"), may("file", SHARED_NOTE), may_be("width", .Whole, "How many blocks wide, 1 to 512; 64 at most by default"),
+        one_of("facing", "The side it is seen from; up lays it on the ground", "north south east west up", false), may_be("dither", .Yes, "Mix blocks for smoother shades")] },
+    Tool { name: "import_schematic", title: "Build a schematic", note: "Builds a Sponge .schem file. Foreign block names become the closest of ours.", breaks: true, params: [
+        must("file", SHARED_NOTE), must("at", PLACE), may_be("turn", .Whole, "0, 90, 180 or 270 degrees clockwise"), may_be("air", .Yes, "Also clear the empty parts")] },
+    Tool { name: "export_schematic", title: "Save a schematic", note: "Saves a box of the world as a .schem file in the game's `exchange` folder. It never replaces a file.", params: [
+        must("file", SHARED_NOTE), must("box", "Two corners, X Y Z X Y Z"), one_of("names", "Whose block names to write", "bloodcraft minecraft", false)] },
+] }
+
+fn call_world(name: str, a: Args, who: str) -> Option<str> needs { std.sys.Host, std.os.Libc } {
+    if world_tools().any({ t => t.name == name }) { .Some(do_world(name, a, who)) } else { .None }
+}
+
+fn tell_of(r: Report) -> str { text(r.text, !r.ok) }
+/// One argument may not smuggle in a second command.
+fn one_line(s: str) -> str { s.replace("\n", " ").replace("\r", " ") }
+
+fn do_world(name: str, a: Args, who: str) -> str needs { std.sys.Host, std.os.Libc } {
+    let bad = ""
+    if name == "query" {
+        let w = a.get("what")
+        let q = if spaced("blocks items kinds recipes").contains(w) { "registry $w" } else if w == "machine_kinds" { "registry machines" }
+            else if w == "player" { "player ${a.get("name")}" } else if w == "region" { "region ${a.get("box")}" } else if w == "creatures" || w == "machines" { "$w ${a.get("reach")}" } else { w }
+        let r_ = send(as_who("query ${one_line(q)}", who))
+        let .Some(r) = r_ else { return say(.None) }
+        return if r.starts_with("ok {") { shaped(r.trim()[3..r.trim().len()].clone()) } else { text(r.trim(), true) }
+    }
+    if name == "build" { return say(send(as_who(one_line("build ${a.get("shape")} ${a.get("at")} ${a.get("to")} ${a.get("options")}"), who))) }
+    if name == "write_text" {
+        let opts = ""
+        for k in ["block", "back", "facing", "size"] { if a.has(k) { opts.push(" $k=${a.get(k)}") } }
+        return say(send(as_who("text ${one_line(a.get("at"))}${one_line(opts)} ${a.get("words").replace("\r", "").replace("\n", "\\n")}", who)))
+    }
+    if name == "script" {
+        let given = values_of(spaced(one_line(a.get("values"))), mut bad)
+        if bad.len() > 0 { return text(bad, true) }
+        let said = ""
+        let r = play_script(a.get("source"), given, who, a.get("dry") == "true", false, mut said)
+        return text("$said${r.text}", !r.ok)
+    }
+    if name == "export_schematic" {
+        let file = a.get("file")
+        if !file_ok(file) { return text(FILE_RULE, true) }
+        let box = spaced(one_line(a.get("box")))
+        let side = ""
+        let p_ = spot_of(box, 0, who, mut side, mut bad)
+        let .Some(p) = p_ else { return text("box: $bad", true) }
+        let q_ = spot_of(box, 3, who, mut side, mut bad)
+        let .Some(q) = q_ else { return text("box: $bad", true) }
+        let full = if file.ends_with(".schem") { file.clone() } else { "$file.schem" }
+        if there("${exchange()}/$full") { return text("$full already exists; pick another name", true) }
+        let b_ = export_schem(p, q, a.or("names", "bloodcraft"), mut bad)
+        let .Some(b) = b_ else { return text(bad, true) }
+        let ok = try { std.sys.Fs.make_dir_all(exchange())?; std.sys.Fs.write("${exchange()}/$full", b)?; true } catch { std.sys.IoError { .. } => false }
+        return if ok { text("Saved $full, ${b.len()} bytes", false) } else { text("could not write $full", true) }
+    }
+    // What is left builds from a file.
+    let raw: Vec<u8> = []
+    if a.has("data") {
+        let d: Option<Vec<u8>> = (try std.enc.base64_decode_vec(a.get("data").replace("\n", ""), .Standard)).ok()
+        let .Some(b) = d else { return text("data is not base64", true) }
+        raw = b.clone()
+    } else {
+        if a.get("file").len() == 0 { return text("give data or file", true) }
+        if !file_ok(a.get("file")) { return text(FILE_RULE, true) }
+        let d: Option<Vec<u8>> = (try std.sys.Fs.read("${exchange()}/${a.get("file")}")).ok()
+        let .Some(b) = d else { return text("There is no ${a.get("file")} in ${exchange()}. It holds: ${std.text.join(exchange_files(), ", ")}", true) }
+        raw = b.clone()
+    }
+    let side = ""
+    let at_ = spot_of(spaced(one_line(a.get("at"))), 0, who, mut side, mut bad)
+    let .Some(at) = at_ else { return text("at: $bad", true) }
+    let set: Vec<(str, str)> = []
+    if name == "import_schematic" {
+        for k in ["turn", "air"] { if a.has(k) { set.push((k.clone(), a.get(k))) } }
+        return tell_of(import_schem(raw, at, set, [], who))
+    }
+    if a.has("width") { set.push(("w", a.get("width"))) }
+    if a.has("dither") { set.push(("dither", a.get("dither"))) }
+    tell_of(build_image(raw, at, a.or("facing", side), set, who))
+}
+
+/// A model may be led by what it reads in the world, so it gets one folder and nothing beside it.
+const FILE_RULE: str = "file is a plain name in the exchange folder: letters, digits, spaces, _ - and ."
+fn exchange() -> str needs { std.sys.Host } { "${home()}/exchange" }
+fn exchange_files() -> Vec<str> needs { std.sys.Host } { let f: Vec<std.sys.DirEntry> = (try std.sys.Fs.list(exchange())).ok() ?? []; if f.len() == 0 { ["nothing yet"] } else { [e.name.clone() for e in f] } }
+fn file_ok(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 100 || b[0] == '.' { return false }
+    for c in b { if !(wordy(c) || c == '-' || c == '.' || c == ' ') { return false } }
+    true
+}

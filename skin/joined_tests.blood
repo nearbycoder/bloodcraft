@@ -1,0 +1,65 @@
+namespace skin
+
+const J: str = "assets/minecraft/optifine/ctm"
+
+fn says(name: str, body: str) -> TestFile { file(name, body) }
+fn solid(c: [u8; 3]) -> Vec<u8> { dot(16, 16, [c[0], c[1], c[2], 255]) }
+fn Dressed.joint(d: Dressed, name: str) -> Option<core.Seam> { let l = layer_of(name); for f in d.tailor.joints { if f.layer == l { return .Some(f.joint.clone()) } }; .None }
+/// Wears one pack and keeps it open, since tiles are made when asked for.
+struct Fitting { d: Dressed, packs: Vec<Source> }
+fn fitting(all: Vec<TestFile>) -> Fitting needs { std.sys.Fs, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(SHELF)?
+    std.sys.Fs.write("$SHELF/fit.zip", zipped(all))?
+    let packs: Vec<Source> = []
+    if Source.open("$SHELF/fit.zip", "fit.zip") is .Ok(s) { packs.push(s) }
+    let d = dress(packs, core.Registry.standard(), Choices {})
+    Fitting { d, packs }
+}
+fn Fitting.px(f: Fitting, j: core.Seam, k: u64) -> Vec<u8> needs { std.sys.Fs, std.tasks.Tasks } { let got = f.d.tailor.sew(f.packs, [(j.pics[k] - 1).to_u64()]); if got[0] is .Some(l) { l.px.clone() } else { [0u8, 0, 0, 0] } }
+fn Fitting.tile(f: Fitting, j: core.Seam, k: u64) -> [u8; 4] needs { std.sys.Fs, std.tasks.Tasks } { let p = f.px(j, k); [p[0], p[1], p[2], p[3]] }
+
+test "a rule's tiles, faces and names are read as packs write them" {
+    assert tiles_of("0-2 a.png, ./b") == ["0", "1", "2", "a.png", "./b"] && tiles_of("<default> 4") == ["", "4"] && tiles_of("0-9999999").len() == 1 && tiles_of("0-600").len() == 0
+    assert faces_of("all") == 63 && faces_of("sides") == 60 && faces_of("top bottom") == 3 && faces_of("NORTH up") == 33
+    assert block_name("minecraft:oak_log:axis=y") == .Some("oak_log") && block_name("oak_log:axis=x").is_none() && block_name("20") == .Some("glass") && block_name("95:3") == .Some("stained_glass") && block_name("create:cog").is_none()
+    assert tile_name("minecraft:block/glass.png") == .Some("glass") && tile_name("mod:glass").is_none()
+    assert belongs("sandstone_top", "sandstone") && !belongs("stone_bricks", "stone") && belongs("stone", "stone")
+    assert rule("method=repeat\ntiles=0-3\nwidth=2\nheight=2", "$J/stone.properties", 0).is_some() && rule("method=repeat\ntiles=0-3\nwidth=2\nheight=3", "$J/stone.properties", 0).is_none()
+    // What we have no match for is passed over, not guessed at.
+    for t in ["method=overlay\ntiles=0-16", "method=ctm\ntiles=0-9", "tiles=0-46\nbiomes=desert", "method=fixed\ntiles=1\nminHeight=60", "method=random\ntiles=1 2\nweights=0 0", "", "method=horizontal\ntiles=0-3\nfaces=nowhere"] { assert rule(t, "$J/stone.properties", 0).is_none() }
+}
+
+test "a pack's joined glass, random stone and compact panes become joints" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let all: Vec<TestFile> = [file("$T/block/glass.png", solid([200, 200, 200])), file("$T/block/stone.png", solid([90, 90, 90])), file("$T/block/blue_stained_glass.png", solid([20, 30, 200])), file("$T/block/cobblestone.png", solid([70, 70, 70])),
+            says("$J/glass/glass.properties", "# joined\nmatchBlocks=minecraft:glass\nmethod=ctm\ntiles=0-46\n"), says("$J/a/rocks.properties", "matchTiles=stone\nmethod=random\ntiles=x <default>\nweights=3 1\nsymmetry=all"), file("$J/a/x.png", solid([10, 250, 10])),
+            says("$J/blue/blue.properties", "matchTiles=blue_stained_glass\nmethod=ctm_compact\ntiles=0-4")]
+        for k in 0..47u64 { all.push(file("$J/glass/$k.png", solid([(k * 5).to_u8() + 20, 100, 100]))) }
+        for k in 0..5u64 { all.push(file("$J/blue/$k.png", solid([(k * 40).to_u8() + 25, 100, 100]))) }
+        let f = fitting(all)?
+        let d = f.d
+        let .Some(g) = d.joint("clearglass") else { assert false; return }
+        assert g.way is .Full && g.pics.len() == 47
+        for k in 0..47u64 { let c = f.tile(g, k); assert c[0] == (k * 5).to_u8() + 20 && c[3] == 128 }
+        let .Some(s) = d.joint("bonestone") else { assert false; return }
+        assert s.way is .Chance && s.odds == [3, 4] && s.alike && s.pics[1] == 0 && f.tile(s, 0)[1] == 250
+        let .Some(b) = d.joint("starpane") else { assert false; return }
+        assert b.pics.len() == 47
+        // Alone all round is the first of the five; inside is the second; the last has only its corners.
+        assert f.tile(b, 0)[0] == 25 && f.tile(b, 26)[0] == 65 && f.tile(b, 46)[0] == 185
+        // With a neighbor on the right, the left half stands alone and the right half is joined sideways.
+        let half = f.px(b, 1)
+        assert half[0] == 25 && half[15 * 4] > 120
+    }
+}
+
+test "damaged and greedy joining rules cost a pack nothing else" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let f = fitting([file("$T/block/stone.png", solid([90, 90, 90])), says("$J/a.properties", "matchTiles=stone\nmethod=repeat\nwidth=99999\nheight=99999\ntiles=0-510"), says("$J/b.properties", "matchTiles=stone\nmethod=fixed\ntiles=../../../../../../etc/passwd"),
+            says("$J/c.properties", "=\n==\nmethod"), says("$J/d.properties", "matchTiles=stone\nmethod=fixed\ntiles=broken"), file("$J/broken.png", [1, 2, 3])])?
+        let d = f.d
+        assert d.first("bonestone")[3] == 128
+        // A tile that can't be read is found out when it is wanted, and comes to nothing.
+        assert d.tailor.count() >= 1 && d.tailor.count() < 110 && f.d.tailor.sew(f.packs, [0])[0].is_none()
+    }
+}

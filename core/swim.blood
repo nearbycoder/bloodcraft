@@ -1,0 +1,99 @@
+/// Bodies in liquid: how deep they are, what the current does to them, staying afloat and running out
+/// of air. Client and server both run this, so it reads only the world and the body.
+namespace core
+
+/// Seconds of air in a full chest.
+const LUNGS: f32 = 20.0
+
+/// How high liquid stands in its cell, 0 to 1. A cell with the same liquid above it is full.
+pub fn level(r: Registry, c: u32) -> f32 {
+    let s = c >> STATE
+    if s == 0 { return 0.88 }
+    if s >= POUR { return 1.0 }
+    0.88 * (1.0 - s.to_f32() / (r.blocks[(c & ID).to_u64()].reach.to_f32() + 1.0))
+}
+
+@inline fn is_liquid(r: Registry, c: u32) -> bool { r.blocks[(c & ID).to_u64()].shape is .Liquid }
+
+fn level_at(w: World, r: Registry, x: i32, y: i32, z: i32) -> f32 {
+    let c = w.cell(x, y, z)
+    if !is_liquid(r, c) { return 0.0 }
+    if w.get(x, y + 1, z) == c & ID { 1.0 } else { level(r, c) }
+}
+
+/// The liquid at a point, or AIR above its surface.
+pub fn liquid_at(w: World, r: Registry, p: V3) -> u32 {
+    let y = p.y.floor()
+    let c = w.cell(p.x.floor().to_i32(), y.to_i32(), p.z.floor().to_i32())
+    if is_liquid(r, c) && p.y - y <= level_at(w, r, p.x.floor().to_i32(), y.to_i32(), p.z.floor().to_i32()) { c } else { AIR }
+}
+
+/// Which way liquid is running here and how hard, up to about 1. Still liquid gives nothing.
+pub fn current(w: World, r: Registry, x: i32, y: i32, z: i32) -> V3 {
+    let near: [u32; 4] = [0; 4]
+    for k in 0..4u64 { near[k] = w.cell(x + AROUND[k].0, y, z + AROUND[k].1) }
+    drift(r, w.cell(x, y, z), near)
+}
+
+/// The same from the cell and its four neighbours, in the order of AROUND.
+fn drift(r: Registry, c: u32, near: [u32; 4]) -> V3 {
+    if !is_liquid(r, c) { return V3 {} }
+    let here = level(r, c)
+    let v = V3 {}
+    for k in 0..4u64 {
+        let (dx, dz) = AROUND[k]
+        let q = near[k]
+        let there: f32 = if is_liquid(r, q) { if q & ID == c & ID { level(r, q) } else { here } } else if r.blocks[(q & ID).to_u64()].shape is .Air | .Plant { if c >> STATE == 0 { here } else { 0.0 } } else { here }
+        let d = here - there
+        v.x += dx.to_f32() * d
+        v.z += dz.to_f32() * d
+    }
+    let n = v.len()
+    if n > 0.02 { v = v.mul(1.0 / (n + 0.12)) }
+    if c >> STATE == POUR { v.y = -0.9 }
+    v
+}
+
+/// Gravity, drag and current for one step. `probe` is how far up the body to test.
+fn soak(w: World, r: Registry, mut b: Body, probe: f32, gravity: f32, dt: f32) {
+    let at = v3(b.p.x, b.p.y + probe, b.p.z)
+    let c = liquid_at(w, r, at)
+    b.wet = c != AIR
+    if !b.wet { b.v.y -= gravity * dt; return }
+    let thick = r.blocks[(c & ID).to_u64()].thick.to_f32()
+    b.v.y -= gravity * 0.25 * dt
+    b.v = b.v.mul(1.0 - clampf(dt * (2.2 + thick * 0.08), 0.0, 0.9))
+    b.v = b.v.add(current(w, r, at.x.floor().to_i32(), at.y.floor().to_i32(), at.z.floor().to_i32()).mul(dt * 16.0))
+}
+
+/// Up and down for a swimmer; returns the gravity left to apply. Hands off, you float: up to the
+/// surface when under it, and there with your face clear.
+fn Game.swim(g: Game, input: Input, mut b: Body, speed: f32, dt: f32) -> f32 {
+    let under = is_liquid(g.r, liquid_at(g.w, g.r, v3(b.p.x, b.p.y + b.tall - BROW, b.p.z)))
+    let want: f32 = 0.0
+    let pull: f32 = 6.0
+    if input.jump { want = 6.0; pull = 9.0 }
+    else if input.sink { want = -5.6 }
+    // Under the surface, or looking well down at it, swim where you look.
+    else if input.fwd > 0.0 && (under || g.p.pitch < -0.45) { want = g.p.pitch.sin() * speed * 1.2 + (if under { 0.5 } else { 0.0 }) }
+    else if under { want = 1.8 }
+    else {
+        let x = b.p.x.floor().to_i32()
+        let z = b.p.z.floor().to_i32()
+        let y = (b.p.y + 0.7).floor().to_i32()
+        while y < CH && level_at(g.w, g.r, x, y, z) >= 1.0 { y += 1 }
+        let top = y.to_f32() + level_at(g.w, g.r, x, y, z)
+        want = clampf((top - 1.36 - b.p.y) * 5.0, -2.4, 2.0)
+    }
+    b.v.y += (want - b.v.y) * clampf(dt * pull, 0.0, 1.0)
+    0.0
+}
+
+/// Whether the player's face is in liquid.
+pub fn Game.under(g: Game) -> bool { liquid_at(g.w, g.r, g.eye()) != AIR }
+
+/// Air runs down while your face is under and comes back fast. Below nothing, you drown.
+fn Game.breathe(mut g: Game, dt: f32) {
+    if g.under() && g.gifts().k[G_BREATHE] <= 0.0 { g.p.air = clampf(g.p.air - dt * 100.0 / LUNGS, 0.0, 100.0) } else { g.p.air = clampf(g.p.air + dt * 55.0, 0.0, 100.0) }
+    if g.p.air <= 0.0 { g.hurt_quiet(dt * 9.0, "lack of air") }
+}

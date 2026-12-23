@@ -1,0 +1,84 @@
+/// Resources a client can read, and prompts a person can pick from a menu.
+namespace cli
+
+struct Page { uri: str, name: str, title: str, note: str, kind: str, from: str }
+
+/// `from` is a file in docs/, or the query that answers it.
+fn pages() -> Vec<Page> { [
+    Page { uri: "bloodcraft://guide/plugins", name: "plugin-guide", title: "Writing a plugin", note: "Events, the SDK and examples", kind: "text/markdown", from: "PLUGINS.md" },
+    Page { uri: "bloodcraft://guide/tools", name: "tools-guide", title: "bcraft and these tools", note: "Every way to change the game from outside, with examples", kind: "text/markdown", from: "TOOLS.md" },
+    Page { uri: "bloodcraft://commands", name: "commands", title: "Game commands", note: "Every command `run` takes", kind: "text/plain", from: "" },
+    Page { uri: "bloodcraft://registry/blocks", name: "blocks", title: "Blocks", note: "Every block with its shape, color and light", kind: "application/json", from: "query registry blocks" },
+    Page { uri: "bloodcraft://registry/items", name: "items", title: "Items", note: "Every item that isn't a block", kind: "application/json", from: "query registry items" },
+    Page { uri: "bloodcraft://registry/creatures", name: "creatures", title: "Creatures", note: "Every kind of creature with its build and behavior", kind: "application/json", from: "query registry kinds" },
+    Page { uri: "bloodcraft://registry/recipes", name: "recipes", title: "Recipes", note: "What can be made from what", kind: "application/json", from: "query registry recipes" },
+    Page { uri: "bloodcraft://registry/machines", name: "machines", title: "Machines", note: "Every machine and what it makes", kind: "application/json", from: "query registry machines" },
+    Page { uri: "bloodcraft://world", name: "world", title: "The world now", note: "Time, weather, seed and size", kind: "application/json", from: "query world" },
+    Page { uri: "bloodcraft://players", name: "players", title: "Who is here", note: "Every player, where they are and what they hold", kind: "application/json", from: "query players" },
+] }
+
+fn Page.json(p: Page) -> str { "{\"uri\":${quote(p.uri)},\"name\":${quote(p.name)},\"title\":${quote(p.title)},\"description\":${quote(p.note)},\"mimeType\":\"${p.kind}\"}" }
+const PLUGIN_AT: str = "bloodcraft://plugin/"
+
+/// The text at an address, with its kind, or why there is none.
+fn read_page(uri: str) -> Option<(str, str)> needs { std.sys.Host, std.os.Libc } {
+    if uri.starts_with(PLUGIN_AT) {
+        let n = uri[PLUGIN_AT.len()..uri.len()].clone()
+        if !name_ok(n) { return .None }
+        let why = ""
+        let got = whole_plugin(n, "", mut why)
+        return if got is .Some(g) { .Some((g.1.clone(), "text/x-blood")) } else { .None }
+    }
+    for p in pages() {
+        if p.uri != uri { continue }
+        if p.from.len() == 0 { return .Some((core.HELP, p.kind.clone())) }
+        if p.from.ends_with(".md") { let s: Option<str> = (try std.sys.Fs.read_text("${home()}/docs/${p.from}")).ok(); return if s is .Some(t) { .Some((t, p.kind.clone())) } else { .None } }
+        let r = (send("${p.from}\n") ?? "").trim().clone()
+        return if r.starts_with("ok ") { .Some((r[3..r.len()].clone(), p.kind.clone())) } else { .None }
+    }
+    .None
+}
+
+struct Ask { name: str, title: str, note: str, params: Vec<Param>, words: str }
+
+/// `{name}` in the words is replaced by that argument.
+fn asks() -> Vec<Ask> { [
+    Ask { name: "build", title: "Build something here", note: "Plans and builds something where the player is looking, then checks it with a picture", params: [must("what", "What to build, such as `a lighthouse on the shore`"), may("where", "Where, if not where the player is looking")], words: "Build this in the running Bloodcraft world: {what}\nWhere: {where}\n\nFirst use query for the player and the ground around the place, and query blocks for real block names and colors. Choose three or four blocks that suit each other. Use the build tool for whole houses, towers and bridges, script for curves and repetition, and run with fill, hollow and line for the rest. Leave what others made alone. When it stands, take a screenshot, look at it critically, and fix what looks wrong. Say in two sentences what you built and where." },
+    Ask { name: "creature", title: "Invent a creature", note: "Designs a new creature, with a plugin if it does something special", params: [must("idea", "What it is like")], words: "Invent a creature for this Bloodcraft world: {idea}\n\nLook at query kinds so it differs from those that exist, and give it a name of your own. `help` in run lists what defmob accepts. If it should do something when it dies, at dusk or near players, write a plugin (read plugin_guide first) so that it lasts; otherwise defmob is enough. Spawn two or three a few blocks in front of the player, take a screenshot, and adjust size and colors until they look right." },
+    Ask { name: "plugin", title: "Write a plugin", note: "Turns an idea into a live plugin and tests it", params: [must("idea", "What it should do")], words: "Write a Bloodcraft plugin that does this: {idea}\n\nRead plugin_guide and one existing plugin with read_plugin before writing. Keep it small. Use write_plugin; if it does not compile, read the error, fix it and try again. Then test it for real with run and query: cause what it reacts to and check that the world changed as intended. Finish by telling the player how to use it." },
+    Ask { name: "fix_plugin", title: "Fix a plugin", note: "Reads a plugin and its errors, and repairs it", params: [must("name", "The plugin"), may("trouble", "What goes wrong, if it isn't an error")], words: "The Bloodcraft plugin {name} needs repair. {trouble}\n\nUse list_plugins for its state and errors and read_plugin for its source; plugin_guide explains the SDK. Find the cause before changing anything, make the smallest change that fixes it, write it with write_plugin and test it in the running world." },
+] }
+
+fn Ask.json(k: Ask) -> str {
+    "{\"name\":\"${k.name}\",\"title\":${quote(k.title)},\"description\":${quote(k.note)},\"arguments\":[${std.text.join(["{\"name\":\"${p.name}\",\"description\":${quote(p.note)},\"required\":${p.need}}" for p in k.params], ",")}]}"
+}
+
+/// Resources and prompts; `.None` when the method is neither.
+fn respond_pages(q: Wants, method: str, p: std.json.Cursor) -> Option<str> needs { std.sys.Host, std.os.Libc } fails { std.json.Bad } {
+    let lists = method == "resources/list" || method == "resources/templates/list" || method == "prompts/list"
+    if lists && p.get_field("cursor")?.is_some() { return .Some(oops(q.id, -32602, "unknown cursor")) }
+    if method == "resources/list" { return .Some(done(q, "\"resources\":[${std.text.join([k.json() for k in pages()], ",")}]", true)) }
+    if method == "resources/templates/list" { return .Some(done(q, "\"resourceTemplates\":[{\"uriTemplate\":\"$PLUGIN_AT{name}\",\"name\":\"plugin\",\"title\":\"A plugin's source\",\"description\":\"list_plugins names them\",\"mimeType\":\"text/x-blood\"}]", true)) }
+    if method == "resources/read" {
+        let uri = p.field("uri")?.as_str()?
+        let got = read_page(uri)
+        let .Some(t) = got else { return .Some(oops_with(q.id, if q.modern { -32602 } else { -32002 }, "Resource not found", "{\"uri\":${quote(uri)}}")) }
+        return .Some(done(q, "\"contents\":[{\"uri\":${quote(uri)},\"mimeType\":\"${t.1}\",\"text\":${quote(t.0)}}]", true))
+    }
+    if method == "prompts/list" { return .Some(done(q, "\"prompts\":[${std.text.join([k.json() for k in asks()], ",")}]", true)) }
+    if method != "prompts/get" { return .None }
+    let name = p.field("name")?.as_str()?
+    for k in asks() {
+        if k.name != name { continue }
+        let words = k.words.clone()
+        let got = p.get_field("arguments")?
+        for a in k.params {
+            let v = ""
+            if got is .Some(g) { v = g.str_or(a.name, "")? }
+            if a.need && v.trim().len() == 0 { return .Some(oops(q.id, -32602, "${a.name} is missing")) }
+            words = words.replace("{${a.name}}", if v.len() > 0 { v } else if a.name == "where" { "where the player is looking" } else { "" })
+        }
+        return .Some(done(q, "\"description\":${quote(k.note)},\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":${quote(words)}}}]", false))
+    }
+    .Some(oops(q.id, -32602, "Unknown prompt: $name"))
+}

@@ -1,0 +1,241 @@
+/// Who wears what, across the network. A player's skin travels to the server as bytes, the server
+/// tells everyone the name of each player's skin, and a client asks once for a name it doesn't know,
+/// when it first sees someone who wears it.
+///
+///     wear     client: WEAR, [companion's name], bytes, or nothing to go back to the ordinary look
+///     seek     client: SEEK, name
+///     looks    server: DRESSED, a list of (player, name)
+///     skin     server: SKIN, name, bytes
+///
+/// A look is the player's own: it comes from their machine every time they join, so it survives
+/// leaving and goes with them from world to world. The server keeps only who may not have one, and
+/// what companions wear. `rule skins off` turns them all off; `skin reset NAME` one.
+namespace core
+
+const WEAR: u8 = 17
+const SEEK: u8 = 18
+const DRESSED: u8 = 46
+const SKIN: u8 = 47
+
+/// Skins a client remembers, and companions a server keeps clothes for.
+const SKINS_KEPT: u64 = 96
+const DRESSED_MOST: u64 = 40
+/// A change every three seconds, and a few at once after a pause.
+const WEAR_RATE: f32 = 0.34
+const WEAR_BURST: f32 = 5.0
+
+/// What a server knows about skins.
+pub struct Wardrobe {
+    /// Each skin someone wears, by its name.
+    have: Map<str, Vec<u8>> = Map.new()
+    /// Companions' skins, kept with the world: their name, then their skin's.
+    dressed: Vec<(str, str)> = []
+    /// Keys and names of players an admin has taken their skin from.
+    barred: Vec<(str, str)> = []
+    changed: bool = false
+    /// Whether skins were allowed the last time anyone was told.
+    was: bool = true
+}
+
+// ---- server ----
+
+fn Server.take_wear(mut s: Server, i: u64, mut r: std.bytes.Reader) -> Option<()> {
+    let whom = get_s(mut r)?
+    let b: Vec<u8> = [c for c in r.take(r.remaining())?]
+    if whom.len() > 40 || b.len() > SKIN_PACK_MOST { return .None }
+    if s.peers[i].wear_left < 1.0 { s.tell(i, "You are changing your skin too often; wait a moment and try again."); return .Some(()) }
+    s.peers[i].wear_left -= 1.0
+    // Garbage is a broken or hostile client, not a mistake a player can make.
+    if b.len() > 0 && unpack_skin(b).is_none() { return .None }
+    let name = if b.len() > 0 { skin_name(b) } else { "" }
+    if whom.len() > 0 { s.dress(i, whom, name, move b); return .Some(()) }
+    let token = s.peers[i].token.clone()
+    if b.len() > 0 && s.wardrobe.barred.any({ q => q.0 == token }) { s.tell(i, "An admin has turned your skin off in this world."); return .Some(()) }
+    if b.len() > 0 { s.wardrobe.have.insert(name.clone(), move b) }
+    s.peers[i].skin = name
+    s.wardrobe.changed = true
+    .Some(())
+}
+
+fn Server.tell(mut s: Server, i: u64, t: str) { let k = s.seat(s.peers[i].id); if k >= 0 { s.g.seats[k.to_u64()].p.mail.push(t.clone()) } }
+
+/// Gives a companion a look, if whoever asks may direct it.
+fn Server.dress(mut s: Server, i: u64, whom: str, name: str, move b: Vec<u8>) {
+    let .Some(k) = s.named(whom) else { s.tell(i, "There is no companion called $whom here."); return }
+    if !s.peers[k].agent { s.tell(i, "$whom is not a companion; players choose their own skins."); return }
+    if s.peers[k].boss != s.peers[i].token && !s.allows(s.speaker(s.peers[i].id), .Companions) { s.tell(i, "Only admins can dress $whom."); return }
+    if b.len() > 0 { s.wardrobe.have.insert(name.clone(), move b) }
+    s.wardrobe.dressed.retain { q => q.0 != whom }
+    if name.len() > 0 { if s.wardrobe.dressed.len() >= DRESSED_MOST { let _ = s.wardrobe.dressed.remove(0) ?? ("", "") }; s.wardrobe.dressed.push((whom.clone(), name.clone())) }
+    s.wardrobe.changed = true
+}
+
+/// The name of the skin a player shows, or nothing.
+fn Server.shown_skin(s: Server, i: u64) -> str {
+    if !s.g.rule_on("skins") { return "" }
+    if !s.peers[i].agent { return s.peers[i].skin.clone() }
+    let n = s.name_of(s.peers[i].id)
+    for (who, name) in s.wardrobe.dressed { if who == n { return name.clone() } }
+    ""
+}
+
+fn Server.take_seek(mut s: Server, i: u64, mut r: std.bytes.Reader) -> Option<()> {
+    let name = get_s(mut r)?
+    // Few answers for each name, so asking again and again gets nobody anything.
+    let times: u32 = 0
+    for q in s.peers[i].sought { if q == name { times += 1 } }
+    if name.len() != 32 || times >= 3 { return .Some(()) }
+    if !s.g.rule_on("skins") { return .Some(()) }
+    if s.peers[i].sought.len() >= 256 { s.peers[i].sought.clear() }
+    if s.wardrobe.have.get_view(name) is .Some(b) {
+        let out = std.mem.take(mut s.peers[i].out)
+        let at = begin(mut out, SKIN)
+        put_s(mut out, name)
+        out.append_copy(b)
+        end(mut out, at)
+        s.peers[i].out = move out
+        s.peers[i].sought.push(name)
+    }
+    .Some(())
+}
+
+/// Once for every publish: earns changes back and tells everyone when somebody's look is new.
+fn Server.put_wardrobe(mut s: Server, mut shared: Vec<u8>) {
+    for i in 0..s.peers.len() { s.peers[i].wear_left = clampf(s.peers[i].wear_left + WEAR_RATE * STEP * 2.0, 0.0, WEAR_BURST) }
+    let on = s.g.rule_on("skins")
+    if !s.wardrobe.changed && !s.roster_new && on == s.wardrobe.was { return }
+    s.wardrobe.changed = false
+    s.wardrobe.was = on
+    let list: Vec<(u32, str)> = []
+    let used: Vec<str> = [q.1.clone() for q in s.wardrobe.dressed]
+    for i in 0..s.peers.len() {
+        if s.peers[i].skin.len() > 0 { used.push(s.peers[i].skin.clone()) }
+        if s.peers[i].joined { let n = s.shown_skin(i); if n.len() > 0 && list.len() < 255 { list.push((s.peers[i].id, n)) } }
+    }
+    // What nobody wears any more is let go.
+    for k in [k.clone() for k in s.wardrobe.have.keys_view()] { if !used.contains(k) { let _ = s.wardrobe.have.remove(k) } }
+    let at = begin(mut shared, DRESSED)
+    shared.push(list.len().to_u8())
+    for (id, n) in list { shared.push_u32_le(id); put_s(mut shared, n) }
+    end(mut shared, at)
+}
+
+/// `skin reset NAME` takes a player's skin away until `skin allow NAME`.
+fn Server.exec_skin(mut s: Server, by: Speaker, a: Vec<str>) -> str {
+    let use = "error: skin reset NAME, or skin allow NAME; everything else about skins is typed on a player's own screen"
+    if a.len() != 3 { return use }
+    if a[1] == "allow" {
+        let n = s.wardrobe.barred.len()
+        s.wardrobe.barred.retain { q => q.1 != a[2] }
+        return if s.wardrobe.barred.len() < n { "ok ${a[2]} can wear a skin again" } else { "error: ${a[2]} has no skin turned off" }
+    }
+    if a[1] != "reset" { return use }
+    let .Some(i) = s.named(a[2]) else { return "error: no player named ${a[2]}" }
+    if s.peers[i].agent { s.wardrobe.dressed.retain { q => q.0 != a[2] }; s.wardrobe.changed = true; return "ok" }
+    if by.voice is .Player && s.peers[i].id != by.id && !s.above(by, s.peers[i].token, s.at_home(s.peers[i].id)) { return "error: ${a[2]} stands as high as you do" }
+    let token = s.peers[i].token.clone()
+    s.wardrobe.barred.retain { q => q.0 != token }
+    if s.wardrobe.barred.len() >= 500 { let _ = s.wardrobe.barred.remove(0) ?? ("", "") }
+    s.wardrobe.barred.push((token, a[2].clone()))
+    s.peers[i].skin = ""
+    s.wardrobe.changed = true
+    s.tell(i, "An admin has turned your skin off in this world.")
+    "ok ${a[2]} wears the ordinary look until `skin allow ${a[2]}`"
+}
+
+fn Server.save_wardrobe(s: Server) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u16_le(s.wardrobe.barred.len().to_u16())
+    for (t, n) in s.wardrobe.barred { put_s(mut b, t); put_s(mut b, n) }
+    let kept = [q.clone() for q in s.wardrobe.dressed if s.wardrobe.have.contains(q.1)]
+    b.push(kept.len().to_u8())
+    for (who, name) in kept {
+        put_s(mut b, who)
+        if s.wardrobe.have.get_view(name) is .Some(v) { b.push_u16_le(v.len().to_u16()); b.append_copy(v) }
+    }
+    b
+}
+
+fn Server.load_wardrobe(mut s: Server, mut r: std.bytes.Reader) -> Option<()> {
+    s.wardrobe = Wardrobe {}
+    for _i in 0..r.u16_le()? { let t = get_s(mut r)?; let n = get_s(mut r)?; if s.wardrobe.barred.len() < 500 { s.wardrobe.barred.push((t, n)) } }
+    for _i in 0..r.u8()? {
+        let who = get_s(mut r)?
+        let n = r.u16_le()?.to_u64()
+        let b: Vec<u8> = [c for c in r.take(n)?]
+        // A world file may come from anyone too.
+        if s.wardrobe.dressed.len() < DRESSED_MOST && unpack_skin(b).is_some() { let k = skin_name(b); s.wardrobe.have.insert(k.clone(), move b); s.wardrobe.dressed.push((who, k)) }
+    }
+    .Some(())
+}
+
+// ---- client ----
+
+/// What a client knows about skins.
+pub struct Closet {
+    /// Which skin each player shows.
+    pub worn: Map<u32, str> = Map.new()
+    /// The skins it has been given, by name.
+    pub have: Map<str, Skin> = Map.new()
+    asked: Vec<str> = []
+    /// Whether others' own skins are hidden, all of them or by player's name.
+    pub hidden: bool = false
+    pub hiding: Vec<str> = []
+}
+
+/// Sends a skin to wear, already packed, or nothing for the ordinary look. `whom` is a companion's
+/// name, or empty for the player.
+pub fn Client.wear(mut c: Client, whom: str, b: Vec<u8>) {
+    let at = begin(mut c.out, WEAR)
+    put_s(mut c.out, whom)
+    c.out.append_copy(b)
+    end(mut c.out, at)
+}
+
+/// Reads DRESSED and SKIN.
+fn Client.take_dressed(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    c.closet.worn.clear()
+    for _i in 0..r.u8()? { let id = r.u32_le()?; let n = get_s(mut r)?; if n.len() != 32 { return .None }; c.closet.worn.insert(id, n) }
+    c.seek_skins()
+    .Some(())
+}
+
+fn Client.take_skin(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let n = get_s(mut r)?
+    let b = r.take(r.remaining())?
+    // A server only gives what was asked for, under its true name.
+    if !c.closet.asked.contains(n) || skin_name(b) != n { return .None }
+    c.closet.asked.retain { q => q != n }
+    let s = unpack_skin(b)?
+    if c.closet.have.len() >= SKINS_KEPT { c.closet.prune() }
+    c.closet.have.insert(n, move s)
+    .Some(())
+}
+
+fn Closet.prune(mut q: Closet) {
+    let used = q.worn.values_view()
+    let gone: Vec<str> = []
+    for k in q.have.keys_view() { let on = false; for u in used { if u == k { on = true; break } }; if !on { gone.push(k.clone()) } }
+    for k in gone { let _ = q.have.remove(k) }
+    if q.have.len() >= SKINS_KEPT { q.have.clear() }
+}
+
+/// Asks for the skins of people in sight that it doesn't have yet, and for its own as the server has
+/// it, so players see on themselves what others see. Call it now and then while playing.
+pub fn Client.seek_skins(mut c: Client) {
+    for i in 0..=c.others.len() {
+        let .Some(n) = c.closet.worn.lookup(if i < c.others.len() { c.others[i].id } else { c.id }) else { continue }
+        if c.closet.have.contains(n) || c.closet.asked.contains(n) || c.closet.asked.len() >= 40 { continue }
+        text_frame(mut c.out, SEEK, n)
+        c.closet.asked.push(n)
+    }
+}
+
+/// The name of the skin to draw someone in, or nothing for the ordinary look. Use it with
+/// `closet.have`, and as the key for whatever the drawing keeps.
+pub fn Client.look_of(c: Client, id: u32) -> Option<str> {
+    if c.closet.hidden { return .None }
+    let n = c.closet.worn.lookup(id)?
+    if c.names.lookup(id) is .Some(who) { if c.closet.hiding.contains(who) { return .None } }
+    if c.closet.have.contains(n) { .Some(n) } else { .None }
+}

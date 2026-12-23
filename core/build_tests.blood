@@ -1,0 +1,153 @@
+namespace core
+
+/// A creative world with the first few chunks loaded and a clear box of air at 0..15, 90..105.
+fn builders_yard() -> Game {
+    let g = Game.new(5)
+    g.mode = .Creative
+    g.p.mode = .Creative
+    for z in -1..=1i32 { for x in -1..=1i32 { let _ = g.w.fetch(g.r, x * 16, z * 16) } }
+    assert g.exec("fill 0 90 0 15 105 15 air").starts_with("ok")
+    g.builders.clear()
+    g
+}
+
+fn roll(mut q: Rng, n: u32) -> i32 { (q.next() % n).to_i32() }
+
+fn all_cells(g: Game) -> Vec<u32> { let o: Vec<u32> = []; for y in 90..106i32 { for z in 0..16i32 { for x in 0..16i32 { o.push(g.w.cell(x, y, z)) } } }; o }
+
+test "every shape turned four times or mirrored twice is itself again" {
+    let g = builders_yard()
+    let n: i32 = 0
+    for k in 0..BUILD_BLOCK_COUNT {
+        let id = BUILD_BLOCKS + k
+        for s in 0..g.r.blocks[id.to_u64()].made.count { let c = id | (s << STATE); let q = c; for _t in 0..4u32 { q = g.r.turned_cell(q) }; assert q == c; for z in [false, true] { assert g.r.mirrored_cell(g.r.mirrored_cell(c, z), z) == c }; n += 1 }
+    }
+    assert n > 400
+}
+
+test "a copy pastes what was marked, turned and mirrored with its blocks" {
+    let g = builders_yard()
+    assert g.exec("set 2 90 2 bonebrick_stairs@north") == "ok 1" && g.exec("set 3 90 2 brass") == "ok 1" && g.exec("set 2 90 4 ribplank_fence") == "ok 1"
+    assert g.exec("copy").starts_with("error") && g.exec("paste 0 90 0").starts_with("error")
+    assert g.exec("select 2 90 2 3 90 4") == "ok 6 blocks"
+    assert g.exec("copy") == "ok 6 blocks"
+    assert g.exec("paste 8 95 8") == "ok 3"
+    assert g.exec("get 8 95 8") == "ok bonebrick_stairs" && g.exec("get 9 95 8") == "ok brass" && g.exec("get 8 95 10") == "ok ribplank_fence"
+    assert g.exec("undo") == "ok 3 blocks, 1 step"
+    // Clockwise from above: north becomes east, and the west edge becomes the north one.
+    assert g.exec("rotate 90") == "ok 3 by 1 by 2"
+    assert g.exec("paste 8 95 8") == "ok 3"
+    assert g.exec("get 10 95 8") == "ok bonebrick_stairs@east" && g.exec("get 10 95 9") == "ok brass" && g.exec("get 8 95 8") == "ok ribplank_fence"
+    assert g.exec("undo").starts_with("ok") && g.exec("mirror x") == "ok 3 by 1 by 2" && g.exec("paste 8 95 8 noair") == "ok 3"
+    assert g.exec("get 8 95 8") == "ok bonebrick_stairs@west" && g.exec("get 10 95 8") == "ok ribplank_fence"
+    // `noair` leaves what is already there.
+    assert g.exec("fill 8 95 8 10 95 9 marrow").starts_with("ok") && g.exec("paste 8 95 8 noair") == "ok 3" && g.exec("get 9 95 8") == "ok marrow"
+    assert g.exec("fill sel ashstone") == "ok 6" && g.exec("get 2 90 3") == "ok ashstone"
+    assert g.exec("cut") == "ok 6 blocks" && g.exec("get 2 90 3") == "ok air" && g.exec("undo") == "ok 6 blocks, 1 step" && g.exec("get 2 90 3") == "ok ashstone"
+}
+
+test "undo and redo retrace any run of building commands" (seed: u64) {
+    let g = builders_yard()
+    let q = Rng { s: seed.to_u32() | 1 }
+    let stages: Vec<Vec<u32>> = [all_cells(g)]
+    let names = ["brass", "bonebrick_stairs@south_top", "ribplank_slab@full", "air", "rose_glass"]
+    for _k in 0..12u32 {
+        let p = [roll(mut q, 12), roll(mut q, 12), roll(mut q, 12)]
+        let b = names[roll(mut q, 5).to_u64()]
+        let line = match roll(mut q, 5) {
+            0 => "fill ${p[0]} ${90 + p[1]} ${p[2]} ${p[0] + 3} ${92 + p[1]} ${p[2] + 2} $b"
+            1 => "sphere ${p[0]} ${93 + p[1]} ${p[2]} 2 $b"
+            2 => "replace 0 90 0 15 105 15 brass $b"
+            3 => "set ${p[0]} ${90 + p[1]} ${p[2]} $b"
+            _ => "line 0 90 0 ${p[0]} ${90 + p[1]} ${p[2]} $b"
+        }
+        assert g.exec(line).starts_with("ok")
+        let now = all_cells(g)
+        if now != stages[stages.len() - 1] { stages.push(move now) }
+    }
+    // A step that changed only cells outside the box is not possible here, so steps match stages.
+    for k in 1..stages.len() { assert g.exec("undo").starts_with("ok"); assert all_cells(g) == stages[stages.len() - 1 - k] }
+    assert g.exec("undo") == "error: nothing to undo"
+    for k in 1..stages.len() { assert g.exec("redo").starts_with("ok"); assert all_cells(g) == stages[k] }
+    assert g.exec("redo") == "error: nothing to redo"
+    assert g.exec("undo 2").starts_with("ok") && g.exec("set 0 90 0 verdite").starts_with("ok")
+    assert g.exec("redo") == "error: nothing to redo"
+}
+
+test "replace keeps how blocks stand, and history has an end" {
+    let g = builders_yard()
+    let _ = g.exec("set 1 90 1 bonebrick_stairs@west_top")
+    let _ = g.exec("set 2 90 1 bonebrick_slab@top")
+    assert g.exec("replace 0 90 0 5 91 5 bonebrick_stairs ember_brick_stairs") == "ok 1" && g.exec("get 1 90 1") == "ok ember_brick_stairs@west_top"
+    assert g.exec("replace 0 90 0 5 91 5 bonebrick_slab@bottom brass").starts_with("error") && g.exec("replace 0 90 0 5 91 5 bonebrick_slab brass") == "ok 1"
+    assert g.exec("replace 0 90 0 5 91 5 brass").starts_with("error") && g.exec("replace 0 0 0 200 120 200 air brass").starts_with("error")
+    for k in 0..100i32 { let _ = g.exec("set 1 95 1 ${if k % 2 == 0 { "brass" } else { "air" }}") }
+    assert g.builders[0].past.len() == STEPS_KEPT
+    assert g.exec("undo 100") == "ok $STEPS_KEPT blocks, $STEPS_KEPT steps"
+}
+
+test "the mason wand marks corners in creative, and its owner is told" {
+    let (s, cs, ids) = party(1)
+    s.g.mode = .Creative
+    s.g.seats[0].p.mode = .Creative
+    let p = s.g.seats[0].p.body.p
+    let (x, y, z) = (fi(p.x), fi(p.y), fi(p.z))
+    assert s.command(ids[0], "fill ${x - 3} $y ${z - 6} ${x + 3} ${y + 4} ${z - 4} brass").starts_with("ok")
+    assert s.command(ids[0], "give mason_wand").starts_with("ok")
+    let k = [q for q in 0..32u64 if s.g.seats[0].p.bag[q].item == MASON_WAND]
+    assert k.len() == 1
+    s.g.seats[0].p.bag[0] = s.g.seats[0].p.bag[k[0]]
+    turns(mut s, mut cs, ids, 6, Input { hit: true, mine: true })
+    turns(mut s, mut cs, ids, 6, Input { place: true })
+    let .Some(a) = cs[0].g.sketch.a else { assert false; return }
+    assert cs[0].g.sketch.b == .Some(a) && s.g.w.get(a.0, a.1, a.2) != AIR
+    assert s.command(ids[0], "copy") == "ok 1 blocks"
+    turns(mut s, mut cs, ids, 4, Input {})
+    assert cs[0].g.sketch.w == 1
+}
+
+test "signs are written within reach, read by everyone, and forgotten when broken" {
+    let (s, cs, ids) = party(2)
+    let p = s.g.seats[1].p.body.p
+    let (x, y, z) = (fi(p.x), fi(p.y) + 3, fi(p.z))
+    assert s.command(ids[1], "sign $x $y $z hello").starts_with("error")
+    assert s.command(0, "set $x $y $z ribplank_sign@north_standing").starts_with("ok")
+    assert s.command(ids[1], "sign $x $y $z Mind the|gap below") == "ok"
+    assert s.command(ids[1], "sign ${x + 40} $y $z far").starts_with("error")
+    turns(mut s, mut cs, ids, 4, Input {})
+    for c in cs { assert c.g.signs.len() == 1 && c.g.signs[0].text == "Mind the|gap below" }
+    assert sign_lines("Mind the|gap below") == ["Mind the", "gap below"]
+    assert sign_lines("one two three four five six") == ["one two three", "four five six"]
+    let kept = s.save()
+    let .Some(back) = Server.load(kept) else { assert false; return }
+    assert back.g.signs.len() == 1 && back.g.signs[0].text == "Mind the|gap below"
+    assert s.command(0, "set $x $y $z air").starts_with("ok")
+    turns(mut s, mut cs, ids, 70, Input {})
+    for c in cs { assert c.g.signs.len() == 0 }
+}
+
+test "shapes that only stand can be built onto a ship, turned as they were placed" {
+    let g = builders_yard()
+    assert g.r.still_shape(g.r.find_block("ribplank_stairs") ?? 0) && g.r.still_shape(g.r.find_block("ember_lantern") ?? 0)
+    for name in ["ribplank_door", "teal_chair", "ribplank_sign", "ribplank_gate", "brass"] { assert !g.r.still_shape(g.r.find_block(name) ?? 0) }
+}
+
+test "gates, organs, machines and belts turn and flip with the copy they are in" {
+    let g = Game.new(3)
+    let seen: u32 = 0
+    for i in 0..g.r.blocks.len() {
+        let b = g.r.blocks[i]
+        let from: u32 = if b.turns { 0 } else if b.role is .Machine | .Belt | .Shaft { 1 } else { continue }
+        for s in from..from + 6 {
+            let cell = i.to_u32() | (s << STATE)
+            let q = g.r.turned_cell(cell)
+            assert g.r.turned_cell(g.r.turned_cell(g.r.turned_cell(q))) == cell
+            for z in [false, true] { assert g.r.mirrored_cell(g.r.mirrored_cell(cell, z), z) == cell }
+            // Two quarter turns are a flip both ways.
+            assert g.r.turned_cell(q) == g.r.mirrored_cell(g.r.mirrored_cell(cell, false), true)
+        }
+        seen += 1
+    }
+    let .Some(east) = g.r.find_cell("and_gate:east") else { assert false; return }
+    assert seen > 10 && g.r.turned_cell(east) == (g.r.find_cell("and_gate:south") ?? 0) && g.r.mirrored_cell(east, false) == (g.r.find_cell("and_gate:west") ?? 0)
+}

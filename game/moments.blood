@@ -1,0 +1,158 @@
+/// The moments between playing: dying, sleeping, a world being made or joined, and one that was lost.
+/// Each says what is happening and nothing more, and none says a word before half a second has gone by.
+namespace game
+
+/// Before this, a wait is not worth a word.
+const HUSHED: f32 = 0.5
+const DYING: f32 = 4.2
+
+pub struct Moments {
+    /// Seconds since the player fell, or past `DYING`.
+    fell: f32 = 99.0
+    why: str = ""
+    kept: bool = false
+    heard: u64 = 0
+    begun: bool = false
+    /// Seconds spent waiting for the world, and how much the curtain still covers.
+    wait: f32 = 0.0
+    cover: f32 = 1.0
+    ready: bool = false
+    lids: f32 = 0.0
+    lost: f32 = 0.0
+}
+
+/// Whose end a line tells of, if it is ours. Only the game's own lines count: what people say begins with a name.
+fn undone(m: core.Msg, me: str) -> Option<str> {
+    if m.lead > 0 { return .None }
+    for start in ["You were undone by ", "$me was undone by "] { if m.text.starts_with(start) { let w = m.text[start.len()..m.text.len()].trim().clone(); return .Some(if w.ends_with(".") { w[0..w.len() - 1].clone() } else { w }) } }
+    .None
+}
+
+/// How much of the ground around the player has arrived, from 0 to 1.
+fn footing(g: core.Game) -> f32 {
+    let x = g.p.body.p.x.floor().to_i32() >> 4
+    let z = g.p.body.p.z.floor().to_i32() >> 4
+    let n: f32 = 0.0
+    for dz in -2..=2i32 { for dx in -2..=2i32 { if g.w.has(x + dx, z + dz) { n += 1.0 } } }
+    n / 25.0
+}
+
+fn Moments.follow(mut q: Moments, c: core.Client, me: str, lost: bool, dt: f32) {
+    let g: view core.Game = c.g
+    // Another world counts its own lines, and an old end is not told twice.
+    if !q.begun || g.spoken < q.heard { q.begun = true; q.heard = g.spoken }
+    let fresh = g.spoken - q.heard
+    q.heard = g.spoken
+    q.fell += dt
+    let n = g.msgs.len()
+    for i in 0..n { if n - i <= fresh { if undone(g.msgs[i], me) is .Some(w) { q.fell = 0.0; q.why = w; q.kept = g.p.graves.len() == 0 } } }
+    if q.fell < DYING && g.p.graves.len() > 0 { q.kept = false }
+    // The curtain rises once there is ground to stand on, and never comes back in the same world.
+    if !q.ready { q.wait += dt; if c.joined && g.w.has(g.p.body.p.x.floor().to_i32() >> 4, g.p.body.p.z.floor().to_i32() >> 4) && footing(g) > 0.95 { q.ready = true } }
+    if q.ready { q.cover = std.f32.max(q.cover - dt * 3.2, 0.0) }
+    ease(mut q.lids, if g.p.abed > 0.0 { core.clampf(g.p.abed * 0.8, 0.0, 1.0) } else { 0.0 }, if g.p.abed > 0.0 { 6.0 } else { 4.0 }, dt)
+    ease(mut q.lost, if lost { 1.0 } else { 0.0 }, 9.0, dt)
+}
+
+/// How far something has come, for a wait whose end is known.
+fn Ui.coming(mut u: Ui, y: f32, part: f32, a: f32) {
+    let w = (240.0 * u.s).round()
+    if a > 0.5 { u.ichor(Box { x: ((u.w - w) * 0.5).round(), y: y.round(), w, h: (9.0 * u.s).round() }, 5.0 * u.s, 0.0, Flow { v: part, was: part, stuff: 0 }) }
+}
+
+/// Large words and the lines under them, on a pane in the middle. Answers the pane's foot.
+fn Ui.tell(mut u: Ui, y: f32, title: str, size: f32, lines: Vec<str>, a: f32) -> f32 {
+    let s = u.s
+    let big = if u.width_in(.Display, title, size) > u.w * 0.8 { size * 0.62 } else { size }
+    let w = u.width_in(.Display, title, big)
+    for l in lines { w = std.f32.max(w, u.text_width(l, 10.0)) }
+    let h = (big + 44.0 + lines.len().to_f32() * 19.0) * s
+    let x = ((u.w - w) * 0.5 - 28.0 * s).round()
+    u.faded(x, y.round(), (w + 56.0 * s).round(), h.round(), 16.0 * s, a)
+    u.text_in(.Display, (u.w - u.width_in(.Display, title, big)) * 0.5, y + 22.0 * s, title, big, -0.2, u.look.words, a)
+    let at = y + (big + 34.0) * s
+    for l in lines { u.text((u.w - u.text_width(l, 10.0)) * 0.5, at, l, 10.0, u.look.faint, a); at += 19.0 * s }
+    y + h
+}
+
+fn Ui.headline(mut u: Ui, y: f32, t: str, size: f32, a: f32) {
+    let w = u.width_in(.Display, t, size)
+    let x = (u.w * 0.5 - w * 0.5).round()
+    u.letters(.Display, x, y + 1.2 * u.s, t, size, std.f32.min(2.4 * u.s, 4.0 * size * u.s / (u.fonts.cap[1] * u.fonts.em[1])), SHADE, a * 0.75)
+    u.letters(.Display, x, y, t, size, 0.0, 0xfff4e6, a)
+}
+
+/// The world arriving. `where_to` is its name, and `joining` whether it is on another machine.
+fn Moments.draw_arrival(q: Moments, mut u: Ui, c: core.Client, where_to: str, joining: bool) {
+    if q.cover <= 0.0 { return }
+    u.shroud(2.0, 1.0, 0x1c0a10, q.cover)
+    let a = core.clampf((q.wait - HUSHED) * 4.0, 0.0, 1.0) * q.cover
+    if a <= 0.0 || q.ready && q.wait < HUSHED { return }
+    let s = u.s
+    let y = u.h * 0.44
+    if where_to.len() > 0 { u.headline(y - 30.0 * s, u.fit(where_to, 24.0, u.w * 0.8), 24.0, a) }
+    // Nobody can tell how long an answer takes, so nothing pretends to.
+    if c.joined { u.coming(y + 22.0 * s, footing(c.g), a) }
+    let t = if !c.joined { if joining { "Waiting for the world to answer" } else { "Opening the world" } } else { "Laying the ground around you" }
+    u.inked_mid(u.w * 0.5, y + (if c.joined { 46.0 } else { 14.0 }) * s, t, 9.8, 0xf3e6d3, a)
+}
+
+/// The dark a fall ends in, behind everything else on screen. Closed at once, open again in a second and
+/// a half; the words stay a little longer.
+fn Moments.darken(q: Moments, mut u: Ui) {
+    if q.fell < DYING { u.shroud(0.0, if q.fell < 0.10 { q.fell * 10.0 } else { core.clampf(1.0 - (q.fell - 0.9) / 1.5, 0.0, 1.0) }, 0x0a0305, 1.0) }
+}
+
+/// Falling, and waking somewhere else. The world goes on underneath, so it gets out of the way by itself.
+fn Moments.draw_death(q: Moments, mut u: Ui, c: core.Client) {
+    if q.fell >= DYING { return }
+    let s = u.s
+    let t = q.fell
+    let a = core.clampf(t * 6.0 - 0.6, 0.0, 1.0) * core.clampf((DYING - t) * 2.0, 0.0, 1.0)
+    let g: view core.Game = c.g
+    let n = g.p.graves.len()
+    let lines: Vec<str> = []
+    if n > 0 {
+        let (x, _y, z) = g.p.graves[n - 1]
+        let far = core.v3(x.to_f32() - g.p.body.p.x, 0.0, z.to_f32() - g.p.body.p.z).len()
+        lines.push("What you carried waits in a cairn where you fell, ${far_text(far)} away.")
+        lines.push("Follow the stacked stones on your screen.")
+    } else if t > 1.2 { lines.push("Nothing was left behind.") }
+    let _ = u.tell(u.h * 0.34, "Undone by ${q.why}", 26.0, lines, a)
+}
+
+/// Eyes closing, and who else must close theirs before the night passes.
+fn Moments.draw_sleep(q: Moments, mut u: Ui, g: core.Game) {
+    if q.lids < 0.01 { return }
+    u.shroud(1.0, q.lids, 0x07030c, 0.97)
+    let a = core.clampf(q.lids * 1.6 - 0.5, 0.0, 1.0)
+    let y = u.h * 0.42
+    u.headline(y, "Asleep", 22.0, a)
+    let more = g.resting[1] - g.resting[0]
+    let t = if g.resting[1] <= 1 { "The night passes while you sleep." } else if more > 0 { "${g.resting[0]} of ${g.resting[1]} asleep. The night passes when everyone is." } else { "Everyone is asleep. The night passes." }
+    u.inked_mid(u.w * 0.5, y + 38.0 * u.s, t, 9.6, 0xd8c4ff, a)
+}
+
+/// A world that stopped answering. What is behind it is the last that was heard, and dimmed for that reason.
+fn Moments.draw_lost(q: Moments, mut u: Ui, text: str) {
+    if q.lost < 0.01 || text.len() == 0 { return }
+    let s = u.s
+    u.shroud(2.0, 0.62, 0x1c0a10, q.lost)
+    let title = ""
+    let rest: Vec<str> = []
+    for l in text.lines() { if title.len() == 0 { title = l.trim().clone() } else { for part in u.wrap(l, 10.0, 460.0 * s) { rest.push(part.clone()) } } }
+    let _ = u.tell(u.h * 0.36, title, 20.0, rest, q.lost)
+}
+
+/// The view itself says when something is about to go wrong: veins gather in the corners with little vigor
+/// left, frost grows in from the edges (below, a hot glow), and the dark closes in as breath runs out.
+fn trouble(mut u: Ui, g: core.Game) {
+    if g.p.mode is .Creative || g.p.abed > 0.0 { return }
+    let hurt = core.clampf((LOW * 100.0 - g.p.health) / (LOW * 100.0), 0.0, 1.0)
+    let beat = if u.still { 0.5 } else { (-(u.clock / 0.8).fract() * 5.0).exp() }
+    if hurt > 0.0 { u.shroud(0.0, 0.16 + 0.12 * hurt + 0.05 * beat * hurt, 0x2a040c, 0.85) }
+    let cold = core.clampf((22.0 - g.p.warmth) / 22.0, 0.0, 1.0)
+    if cold > 0.0 { if below(g) { u.shroud(4.0, cold * 0.8, 0x7a2408, 0.72) } else { u.shroud(3.0, cold, 0xdcf0ff, 0.80) } }
+    let gasp = core.clampf((35.0 - g.p.air) / 35.0, 0.0, 1.0)
+    if gasp > 0.0 { u.shroud(4.0, gasp, 0x030814, 0.94) }
+}

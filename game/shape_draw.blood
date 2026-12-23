@@ -1,0 +1,95 @@
+/// Drawing shaped blocks: their chunk meshes, their icons, and the small ones in hands and on the ground.
+namespace game
+
+/// With a terrain program in use: the solid ones (`SHAPED`), or with the glass program the `TINT` ones.
+fn Gpu.draw_fine(mut u: Gpu, layer: u64) needs { Gl } {
+    Gl.int("fine", 1)
+    let _ = u.land.draw(layer)
+    Gl.int("fine", 0)
+}
+
+/// The parts of a block's model as it looks alone. Joined shapes show a short run.
+fn shown_cuts(r: core.Registry, item: u32) -> Vec<core.Cut> {
+    let f = r.blocks[item.to_u64()].made
+    // Doors and the like look best closed and from the front, which is how state 0 stands.
+    let state: u32 = if f.kit is .Sign | .Mount { 4 } else if f.kit is .Slab | .Fixed | .Axis | .Trap { 0 } else { 0 }
+    let m = (f.model + state).to_u64()
+    let j: u8 = match r.models[m].join { .Rail | .Pane => 10, _ => 0 }
+    let out: Vec<core.Cut> = []
+    for c in r.models[m].cuts { if (c.parts & core.SHOWN != 0 || r.models[m].facets.len() > 0) && j & c.need == c.need && j & c.deny == 0 { out.push(c) } }
+    out
+}
+
+/// A shaped block at a fraction of its size, in plain colors. False when the item isn't one.
+fn small_shape(mut g: Vec<f32>, r: core.Registry, item: u32, f: Frame, at: core.V3, size: f32, glow: f32) -> bool {
+    if item >= core.ITEM_BASE || !(r.blocks[item.to_u64()].shape is .Model) { return false }
+    let b = r.blocks[item.to_u64()]
+    let side = r.texs[b.side.to_u64()].base
+    let trim = r.texs[b.made.trim.to_u64()].base
+    for c in shown_cuts(r, item) {
+        let lo = core.v3(c.x0.to_f32(), c.y0.to_f32(), c.z0.to_f32())
+        let hi = core.v3(c.x1.to_f32(), c.y1.to_f32(), c.z1.to_f32())
+        let mid = lo.add(hi).mul(1.0 / 32.0).sub(core.v3(0.5, 0.5, 0.5)).mul(size)
+        boxy(mut g, f, at.add(mid), hi.sub(lo).mul(size / 32.0), 0.0, if c.skin == 1 { trim } else { side }, if c.skin == 1 && b.glow > 0 { 0.8 } else { glow })
+    }
+    true
+}
+
+/// A shaped block at a fraction of its size with its textures on, for one's own hand and the ground.
+fn shape_in_hand(mut g: Vec<f32>, r: core.Registry, item: u32, f: Frame, at: core.V3, size: f32, glow: f32) {
+    let b = r.blocks[item.to_u64()]
+    let q: [[u64; 3]; 8] = [[0, 0, 0], [1, 0, 0], [1, 0, 1], [0, 0, 1], [0, 1, 0], [1, 1, 0], [1, 1, 1], [0, 1, 1]]
+    let sides: [[u64; 4]; 6] = [[7, 6, 5, 4], [0, 1, 2, 3], [2, 1, 5, 6], [0, 3, 7, 4], [3, 2, 6, 7], [1, 0, 4, 5]]
+    // Turned about, since a model's front looks the way its owner does.
+    let ns = [f.y, f.y.mul(-1.0), f.x.mul(-1.0), f.x, f.z.mul(-1.0), f.z]
+    for c in shown_cuts(r, item) {
+        let e = [[c.x0.to_f32() / 16.0, c.y0.to_f32() / 16.0, c.z0.to_f32() / 16.0], [c.x1.to_f32() / 16.0, c.y1.to_f32() / 16.0, c.z1.to_f32() / 16.0]]
+        for s in 0..6u64 {
+            let layer = if c.skin == 1 { b.made.trim } else if s == 0 { b.top } else if s == 1 { b.bottom } else { b.side }
+            for k in 0..4u64 {
+                let v = q[sides[s][k]]
+                let (x, y, z) = (e[v[0]][0], e[v[1]][1], e[v[2]][2])
+                let (tu, tv) = if s < 2 { (x, z) } else if s < 4 { (z, 1.0 - y) } else { (x, 1.0 - y) }
+                stuff_point(mut g, f.p(at.x + (0.5 - x) * size, at.y + (y - 0.5) * size, at.z + (0.5 - z) * size), norm(ns[s]), core.v3(1.0, 1.0, 1.0), if c.skin == 1 && b.glow > 0 { 0.6 } else { glow }, tu, tv, layer.to_f32())
+            }
+        }
+    }
+}
+
+/// A model seen from above one corner, its parts drawn back to front.
+fn shape_icon(mut u: Ui, r: core.Registry, item: u32, cx: f32, cy: f32, z: f32) {
+    let b = r.blocks[item.to_u64()]
+    let cuts = shown_cuts(r, item)
+    // Nearer the eye is further along +x, +y and +z.
+    let order = [k for k in 0..cuts.len()]
+    for i in 0..order.len() { for k in (i + 1)..order.len() { if behind(cuts[order[k]], cuts[order[i]]) { let t = order[i]; order[i] = order[k]; order[k] = t } } }
+    for k in order {
+        let c = cuts[k]
+        let trim = c.skin == 1
+        let l = b.made.trim
+        let (x0, y0, z0, x1, y1, z1) = (c.x0.to_f32() / 16.0, c.y0.to_f32() / 16.0, c.z0.to_f32() / 16.0, c.x1.to_f32() / 16.0, c.y1.to_f32() / 16.0, c.z1.to_f32() / 16.0)
+        let o = [cx, cy, z]
+        u.patch([iso(o, x0, y1, z0), iso(o, x1, y1, z0), iso(o, x1, y1, z1), iso(o, x0, y1, z1)], [[x0, z0], [x1, z0], [x1, z1], [x0, z1]], 1.0, if trim { l } else { b.top })
+        u.patch([iso(o, x0, y1, z1), iso(o, x1, y1, z1), iso(o, x1, y0, z1), iso(o, x0, y0, z1)], [[x0, 1.0 - y1], [x1, 1.0 - y1], [x1, 1.0 - y0], [x0, 1.0 - y0]], 2.0, if trim { l } else { b.side })
+        u.patch([iso(o, x1, y1, z1), iso(o, x1, y1, z0), iso(o, x1, y0, z0), iso(o, x1, y0, z1)], [[z1, 1.0 - y1], [z0, 1.0 - y1], [z0, 1.0 - y0], [z1, 1.0 - y0]], 3.0, if trim { l } else { b.side })
+    }
+}
+
+/// Where a point of a unit block lands in an icon.
+fn iso(o: [f32; 3], x: f32, y: f32, q: f32) -> [f32; 2] { [o[0] + (x - q) * o[2] * 0.92, o[1] + o[2] - (2.0 - x - q) * o[2] * 0.46 - y * o[2] * 1.08] }
+
+fn behind(a: core.Cut, b: core.Cut) -> bool {
+    if a.y1 <= b.y0 || a.x1 <= b.x0 || a.z1 <= b.z0 { return !(b.y1 <= a.y0 || b.x1 <= a.x0 || b.z1 <= a.z0) || a.y1 <= b.y0 }
+    false
+}
+
+/// `side` lights it as a top (1), a left (2) or a right (3).
+fn Ui.patch(mut u: Ui, p: [[f32; 2]; 4], uv: [[f32; 2]; 4], side: f32, layer: u32) { u.wants.push(layer); for i in 0..4u64 { u.put(p[i][0], p[i][1], uv[i][0], uv[i][1], 0xffffff, 1.0, layer.to_f32(), [side, 0.0, 0.0, 0.0]) } }
+
+/// Someone sitting: knees out over the edge of the seat, feet down.
+fn lap(mut g: Vec<f32>, f: Frame, robe: u32) {
+    for side in [-1.0f32, 1.0] {
+        boxy(mut g, f, core.v3(side * 0.12, 0.28, 0.27), core.v3(0.1, 0.1, 0.24), 0.0, robe, 0.02)
+        boxy(mut g, f, core.v3(side * 0.12, -0.08, 0.44), core.v3(0.075, 0.3, 0.075), 0.0, 0x2a1a20, 0.0)
+    }
+}

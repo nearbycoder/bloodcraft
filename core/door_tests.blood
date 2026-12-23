@@ -1,0 +1,268 @@
+namespace core
+
+/// Knocks on a server as a stranger from `from` and carries bytes until it is settled. Returns the
+/// client, which has either joined or been refused.
+fn visit(mut s: Server, link: i32, from: str, key: u8, name: str, word: str) -> Client {
+    let id = s.open_from(link, from)
+    let c = Client.new()
+    c.hello([key; 16], name, word)
+    for _k in 0..3u32 {
+        if s.peer(id) is .Some(i) {
+            c.inb.append_copy(s.peers[i].out)
+            s.peers[i].out.clear()
+            assert c.receive()
+            s.peers[i].inb.append_copy(c.out)
+            c.out.clear()
+            s.receive(i)
+            if s.peers[i].gone { c.inb.append_copy(s.peers[i].out); assert c.receive(); s.sweep() }
+        }
+    }
+    s.closed.clear()
+    move c
+}
+
+fn hosted_door() -> Server {
+    let s = Server.new(7)
+    s.g.time = 0.25
+    s.g.spawn_t = 1000000.0
+    let c = visit(mut s, -1, "", 200, "Host", "")
+    assert c.joined
+    move s
+}
+
+test "every reason not to let someone in reaches them as itself" {
+    let s = hosted_door()
+    s.lock("marrow")
+    assert visit(mut s, 3, "10.0.0.3", 1, "ruth", "").refusal == .Some(.PasswordNeeded)
+    assert visit(mut s, 3, "10.0.0.3", 1, "ruth", "guess").refusal == .Some(.PasswordWrong)
+    assert visit(mut s, 3, "10.0.0.3", 1, "ruth", "marrow").joined
+    assert visit(mut s, 4, "10.0.0.4", 1, "ruth", "marrow").refusal == .Some(.AlreadyHere)
+    s.most = 2
+    assert visit(mut s, 5, "10.0.0.5", 2, "anna", "marrow").refusal == .Some(.Full)
+    s.most = 32
+    assert s.command(0, "invite only").starts_with("ok")
+    assert visit(mut s, 5, "10.0.0.5", 2, "anna", "marrow").refusal == .Some(.NotInvited)
+    assert s.command(0, "invite anna") == "ok"
+    assert visit(mut s, 5, "10.0.0.5", 2, "anna", "marrow").joined
+    // The name was hers from then on.
+    assert s.command(0, "kick anna") == "ok"
+    s.sweep()
+    assert visit(mut s, 5, "10.0.0.5", 9, "anna", "marrow").refusal == .Some(.NotInvited)
+    assert s.command(0, "ban ruth") == "ok"
+    s.sweep()
+    assert visit(mut s, 6, "10.0.0.6", 1, "other", "marrow").refusal == .Some(.Banned)
+    assert visit(mut s, 6, "10.0.0.3", 77, "other", "marrow").refusal == .Some(.Banned)
+}
+
+test "a client that speaks another version is told so" {
+    let c = Client.new()
+    c.hello([1u8; 16], "x", "")
+    let at = begin(mut c.inb, GREETING)
+    c.inb.push_u32_le(MAGIC)
+    c.inb.push_u32_le(PROTOCOL + 1)
+    end(mut c.inb, at)
+    assert c.receive()
+    assert c.refusal == .Some(.WrongVersion) && c.out.len() == 0
+}
+
+test "the greeting tells the mode, the crowd and whether there is a password" {
+    let s = hosted_door()
+    s.title = "Barrow"
+    s.g.mode = .Creative
+    s.lock("marrow")
+    let c = visit(mut s, 3, "10.0.0.3", 1, "ruth", "")
+    assert c.greeting.title == "Barrow" && c.greeting.creative && c.greeting.locked && c.greeting.players == 1 && c.greeting.most == 32
+    assert !c.joined && !visit(mut s, 3, "10.0.0.3", 1, "ruth", "marrow").refusal.is_some()
+}
+
+test "a password changes while people play: they stay, newcomers need the new one" {
+    let s = hosted_door()
+    let ruth = visit(mut s, 3, "10.0.0.3", 1, "ruth", "")
+    assert ruth.joined
+    assert s.command(0, "password old one").starts_with("ok")
+    assert s.crowd() == 2 && s.opens("old one")
+    assert s.command(0, "password new").starts_with("ok")
+    assert visit(mut s, 4, "10.0.0.4", 2, "anna", "old one").refusal == .Some(.PasswordWrong)
+    assert visit(mut s, 4, "10.0.0.4", 2, "anna", "new").joined
+    assert s.command(0, "password off").starts_with("ok")
+    assert visit(mut s, 5, "10.0.0.5", 3, "nils", "").joined
+    assert s.crowd() == 4
+}
+
+test "neither the password nor the player's secret is ever on the wire, or in the save" {
+    let s = hosted_door()
+    s.lock("tin-whistle")
+    let id = s.open_from(3, "10.0.0.3")
+    let c = Client.new()
+    c.hello("sixteen byte key", "ruth", "tin-whistle")
+    let i = s.peer(id) ?? 0
+    let heard: Vec<u8> = s.peers[i].out.clone()
+    c.inb.append_copy(s.peers[i].out)
+    assert c.receive()
+    heard.append_copy(c.out)
+    s.peers[i].inb.append_copy(c.out)
+    s.receive(i)
+    assert s.peers[i].joined
+    heard.append_copy(s.save())
+    let all = std.text.from_utf8_lossy(heard)
+    assert !all.contains("whistle") && !all.contains("sixteen byte key") && !all.contains(hex_of("sixteen byte key"))
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    assert t.locked() && t.opens("tin-whistle") && !t.opens("whistle")
+}
+
+test "a recorded hello can't be played back, nor a stranger wear someone's key" {
+    let s = hosted_door()
+    let id = s.open_from(3, "10.0.0.3")
+    let i = s.peer(id) ?? 0
+    let c = Client.new()
+    c.hello([1u8; 16], "ruth", "")
+    c.inb.append_copy(s.peers[i].out)
+    assert c.receive()
+    let tape = c.out.clone()
+    let k = s.open_from(4, "10.0.0.4")
+    let j = s.peer(k) ?? 0
+    s.peers[j].inb.append_copy(tape)
+    s.receive(j)
+    assert s.peers[j].gone && !s.peers[j].joined
+}
+
+test "wrong passwords run out, for the guesser only, and come back" {
+    let s = hosted_door()
+    s.lock("marrow")
+    for k in 0..5u8 { assert visit(mut s, 3, "10.0.0.3", 1, "m", "guess$k").refusal == .Some(.PasswordWrong) }
+    assert visit(mut s, 3, "10.0.0.3", 1, "m", "marrow").refusal == .Some(.TooManyTries)
+    assert visit(mut s, 4, "10.0.0.4", 2, "ruth", "marrow").joined
+    for _k in 0..60u32 { s.beat = 60; s.tick_door() }
+    assert visit(mut s, 3, "10.0.0.3", 1, "m", "marrow").joined
+}
+
+test "only the host may open, close, lock or appoint, and nobody borrows the host's voice" {
+    let s = hosted_door()
+    let host = s.peers[0].id
+    assert visit(mut s, 3, "10.0.0.3", 1, "ruth", "").joined
+    let ruth = s.peers[1].id
+    for l in ["host off", "host on 9", "port 5", "password x", "address", "op ruth", "kick host", "ban host", "bans", "players x"] { let r = s.command(ruth, l); assert r.starts_with("error") || l == "players x" }
+    assert s.command(host, "op ruth").starts_with("ok")
+    for l in ["host off", "password x", "op ruth", "deop ruth", "as host host off", "as host password x", "as host as host password x", "as host @ivo dig", "kick host", "ban host"] { assert s.command(ruth, l).starts_with("error") }
+    assert !s.locked() && s.errands.len() == 0
+    assert s.command(host, "host off") == "host" && s.errands.len() == 1
+    assert visit(mut s, 4, "10.0.0.4", 2, "anna", "").joined
+    assert s.command(ruth, "kick anna be nice") == "ok"
+    assert s.peers[2].gone && std.text.from_utf8_lossy(s.peers[2].out).contains("be nice")
+}
+
+test "operators, bans and invitations outlast a restart" {
+    let s = hosted_door()
+    assert visit(mut s, 3, "10.0.0.3", 1, "ruth", "").joined
+    assert visit(mut s, 4, "10.0.0.4", 2, "anna", "").joined
+    for l in ["op ruth", "ban anna", "invite nils", "invite only"] { assert s.command(0, l).starts_with("ok") }
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    assert visit(mut t, 4, "10.0.0.9", 2, "anna", "").refusal == .Some(.Banned)
+    assert visit(mut t, 5, "10.0.0.5", 5, "eve", "").refusal == .Some(.NotInvited)
+    assert visit(mut t, 5, "10.0.0.5", 5, "nils", "").joined
+    assert visit(mut t, 3, "10.0.0.3", 1, "ruth", "").joined
+    assert t.guests().any({ g => g.name == "ruth" && g.role is .Operator })
+    assert t.command(0, "unban anna") == "ok" && t.command(0, "unban anna").starts_with("error")
+}
+
+test "closing the world tells guests why and keeps their things" {
+    let s = hosted_door()
+    let c = visit(mut s, 3, "10.0.0.3", 1, "ruth", "")
+    let _ = s.command(s.peers[1].id, "say hi")
+    s.g.seats[1].p.bag[0] = Stack { item: COAL, n: 9 }
+    s.dismiss(.Closed, "")
+    c.inb.append_copy(s.peers[1].out)
+    s.sweep()
+    assert c.receive() && c.refusal == .Some(.Closed)
+    assert s.crowd() == 1 && s.closed.len() == 1
+    assert visit(mut s, 4, "10.0.0.3", 1, "ruth", "").joined && s.g.seats[1].p.bag[0].n == 9
+}
+
+test "someone cut off comes back to the same place while the old line still hangs" {
+    let s = hosted_door()
+    assert visit(mut s, 3, "10.0.0.3", 1, "ruth", "").joined
+    s.g.seats[1].p.body.p = v3(40.0, 70.0, 12.0)
+    s.g.seats[1].p.bag[3] = Stack { item: COAL, n: 5 }
+    assert visit(mut s, 4, "10.0.0.3", 1, "ruth", "").refusal == .Some(.AlreadyHere)
+    s.peers[1].quiet = 3.0
+    let c = visit(mut s, 4, "10.0.0.3", 1, "ruth", "")
+    assert c.joined && s.crowd() == 2
+    assert c.g.p.body.p.sub(v3(40.0, 70.0, 12.0)).len() < 0.01 && s.g.seats[1].p.bag[3].n == 5
+}
+
+test "a host's own things from before keys are still theirs" {
+    let s = Server.new(7)
+    let p = Player.new()
+    p.bag[0] = Stack { item: COAL, n: 7 }
+    s.vault.push(Saved { token: hex_of([200u8; 16]), name: "host", p: move p })
+    let id = s.open(-1)
+    s.peers[0].old_token = hex_of([200u8; 16])
+    let c = Client.new()
+    c.hello([200u8; 16], "Host", "")
+    c.inb.append_copy(s.peers[0].out)
+    assert c.receive()
+    s.peers[0].inb.append_copy(c.out)
+    s.receive(0)
+    assert s.peer(id).is_some() && s.g.seats[0].p.bag[0].n == 7
+}
+
+test "calls on the local network are heard, forgotten, and nonsense is ignored" (seed: u64) {
+    let l = Lan {}
+    l.hear(call_out("Barrow", true, 3, 25077), "10.0.0.5")
+    l.hear(call_out("Barrow", true, 4, 25077), "10.0.0.5")
+    assert l.worlds.len() == 1 && l.worlds[0].players == 4 && l.worlds[0].creative && l.worlds[0].title == "Barrow" && l.worlds[0].same_version
+    let q = Rng { s: seed.to_u32() | 1 }
+    let good = call_out("x", false, 1, 9)
+    for k in 0..200u64 {
+        let b = if k % 2 == 0 { good.clone() } else { [(q.next() >> 7).to_u8() for _i in 0..(q.next() % 60)] }
+        if k % 2 == 0 { b[(q.next() % 8).to_u64()] = 0; b.truncate((q.next() % b.len().to_u32()).to_u64()) }
+        l.hear(b, "10.0.0.6")
+    }
+    assert l.worlds.len() == 1
+    l.tick(8.0)
+    assert l.worlds.len() == 0
+}
+
+test "guests through a tunnel share an address, so a ban or a bad guess is not held against the others" {
+    let s = Server.make(7, .Survival)
+    s.lock("tin-whistle")
+    for k in 0..8i32 { assert visit(mut s, 40 + k, "127.0.0.1", 1, "m", "marrow").refusal == .Some(.PasswordWrong) }
+    let a = visit(mut s, 3, "127.0.0.1", 1, "ruth", "tin-whistle")
+    assert a.joined
+    assert s.command(0, "ban ruth") == "ok"
+    assert visit(mut s, 3, "127.0.0.1", 1, "ruth", "tin-whistle").refusal == .Some(.Banned)
+    assert visit(mut s, 4, "127.0.0.1", 2, "anna", "tin-whistle").joined
+}
+
+test "a lying echo or a repeated ban harms nobody" {
+    let s = hosted_door()
+    assert visit(mut s, 3, "10.0.0.3", 1, "mal", "").joined
+    for stamp in [0xffffffffu32, 0x80000000, s.beat + 1, s.beat, 0] {
+        let at = begin(mut s.peers[1].inb, PONG)
+        s.peers[1].inb.push_u32_le(stamp)
+        end(mut s.peers[1].inb, at)
+        s.receive(1)
+        assert !s.peers[1].gone && s.peers[1].ping < 60000
+    }
+    s.beat = 400000000
+    let at = begin(mut s.peers[1].inb, PONG)
+    s.peers[1].inb.push_u32_le(1)
+    end(mut s.peers[1].inb, at)
+    s.receive(1)
+    assert !s.peers[1].gone
+    s.peers[1].gone = true
+    s.sweep()
+    for _k in 0..3000u32 { let _ = s.command(0, "ban mal") }
+    assert s.access.bans.len() == 1
+    assert Server.load(s.save()) is .Some(_)
+}
+
+test "a server's words can't drive the terminal" {
+    let s = hosted_door()
+    s.title = "Bar\u{1b}[2Jrow\n"
+    let c = visit(mut s, 3, "10.0.0.3", 1, "ruth", "")
+    assert c.greeting.title == "Bar[2Jrow"
+    s.dismiss(.Closed, "bye\u{1b}]0;x\u{7}\r\n")
+    c.inb.append_copy(s.peers[1].out)
+    assert c.receive() && c.ended == "bye]0;x"
+}

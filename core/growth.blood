@@ -1,0 +1,186 @@
+/// Random ticks: the slow life of the world. Each step the server looks at a few cells picked at
+/// random in the chunks around players, so any one cell is seen about once every seventy seconds.
+/// Blocks with an entry in `Registry.grows` get a chance to change when they are seen.
+///
+/// Add one from a plugin with `defblock NAME ... grows=NAME chance=0.2` (needs light, does better by
+/// a liquid) or `turns_into=NAME chance=0.2` (just happens). Natively, call `r.grows_into(..)`, or
+/// `r.wakes(block)` and handle the block in `Game.random_tick`.
+namespace core
+
+pub struct Growth {
+    pub block: u32
+    /// The next block by name, because a plugin may name one it hasn't defined yet.
+    pub into: str = ""
+    pub to: u32 = AIR
+    /// Of changing each time the block is seen.
+    pub chance: f32 = 1.0
+    pub alive: bool = false
+}
+
+pub struct Grows {
+    pub rules: Vec<Growth>
+    /// For each block id, one more than its rule's place, or 0.
+    at: Vec<u32>
+}
+
+/// How far from a player things grow, in chunks.
+const GROW_REACH: i32 = 5
+/// Cells drawn per chunk visited. At sixty steps a second this decides the seventy seconds.
+const DRAWS: u32 = 8
+/// Most chunks visited in one step. With more than this many in reach all of them slow down evenly.
+pub const GROW_BUDGET: u64 = 320
+
+/// Where the server is in its rounds.
+pub struct Rounds {
+    near: Vec<(i32, i32)>
+    turn: u64 = 0
+    stale: f32 = 0.0
+    rng: Rng = Rng { s: 90210 }
+    /// Cells looked at and blocks woken, for measuring.
+    pub looked: u64 = 0
+    pub woke: u64 = 0
+}
+
+pub fn Rounds.new() -> Rounds { Rounds { near: [] } }
+pub fn Grows.new() -> Grows { Grows { rules: [], at: [] } }
+
+fn Registry.set_growth(mut r: Registry, move q: Growth) {
+    let i = q.block.to_u64()
+    while r.grows.at.len() <= i { r.grows.at.push(0) }
+    if r.grows.at[i] > 0 { r.grows.rules[r.grows.at[i].to_u64() - 1] = move q; return }
+    r.grows.rules.push(move q)
+    r.grows.at[i] = r.grows.rules.len().to_u32()
+}
+
+/// A block whose random ticks are handled in code.
+pub fn Registry.wakes(mut r: Registry, b: u32) { r.set_growth(Growth { block: b }) }
+/// A living block that becomes `to` in good conditions.
+pub fn Registry.grows_into(mut r: Registry, b: u32, to: u32, chance: f32) { r.set_growth(Growth { block: b, to, chance, alive: true }) }
+/// A block that becomes `to` whatever happens around it.
+pub fn Registry.turns_into(mut r: Registry, b: u32, to: u32, chance: f32) { r.set_growth(Growth { block: b, to, chance }) }
+
+pub fn Registry.growth_of(r: Registry, b: u32) -> Option<view Growth> {
+    let i = b.to_u64()
+    if i >= r.grows.at.len() || r.grows.at[i] == 0 { return .None }
+    r.grows.rules.get_view(r.grows.at[i].to_u64() - 1)
+}
+
+/// Reads `grows=`, `turns_into=` and `chance=` from a `defblock` line.
+fn Registry.growth_options(mut r: Registry, id: u32, a: Vec<str>) {
+    let into: Option<str> = opt(a, "grows")
+    let alive = into.is_some()
+    if into.is_none() { into = opt(a, "turns_into") }
+    if into is .Some(n) { r.set_growth(Growth { block: id, into: n.clone(), chance: clampf(optf(a, "chance", 0.25), 0.0001, 1.0), alive }) }
+    else if r.growth_of(id).is_some() { r.set_growth(Growth { block: id, chance: 0.0 }) }
+    for i in 0..r.grows.rules.len() {
+        if r.grows.rules[i].into.len() == 0 { continue }
+        let n = r.grows.rules[i].into.clone()
+        r.grows.rules[i].to = r.find_block(n) ?? AIR
+    }
+}
+
+/// One step of the rounds. Costs the same however much is planted.
+pub fn Game.tick_growth(mut g: Game, all: [Person], dt: f32) {
+    g.rounds.stale -= dt
+    if g.rounds.stale <= 0.0 {
+        g.rounds.stale = 1.0
+        g.rounds.near.clear()
+        for q in all {
+            let px = q.p.x.floor().to_i32() >> 4
+            let pz = q.p.z.floor().to_i32() >> 4
+            for dz in -GROW_REACH..=GROW_REACH { for dx in -GROW_REACH..=GROW_REACH {
+                if dx * dx + dz * dz <= GROW_REACH * GROW_REACH + 2 && g.w.has(px + dx, pz + dz) && !g.rounds.near.contains((px + dx, pz + dz)) { g.rounds.near.push((px + dx, pz + dz)) }
+            } }
+        }
+    }
+    let n = g.rounds.near.len()
+    for _k in 0..(if n < GROW_BUDGET { n } else { GROW_BUDGET }) {
+        g.rounds.turn = (g.rounds.turn + 1) % n
+        let (cx, cz) = g.rounds.near[g.rounds.turn]
+        let s = g.w.find(cx, cz)
+        if s == TABLE { continue }
+        let base = g.w.base(s)
+        for _j in 0..DRAWS {
+            let c = g.rounds.rng.next() & 32767
+            let b = (g.w.cells[base + c.to_u64()] & ID).to_u64()
+            if b >= g.r.grows.at.len() || g.r.grows.at[b] == 0 { continue }
+            g.rounds.woke += 1
+            g.random_tick(cx * 16 + (c & 15).to_i32(), (c >> 8).to_i32(), cz * 16 + ((c >> 4) & 15).to_i32(), b.to_u32())
+        }
+        g.rounds.looked += DRAWS.to_u64()
+    }
+}
+
+/// Gives one block its chance. Features with blocks of their own add a line here.
+pub fn Game.random_tick(mut g: Game, x: i32, y: i32, z: i32, b: u32) {
+    if g.farm_tick(x, y, z, b) || g.crop_tick(x, y, z, b) || g.flora_tick(x, y, z, b) { return }
+    let .Some(q) = g.r.growth_of(b) else { return }
+    let to = q.to
+    let odds = q.chance
+    if to == AIR || to == b { return }
+    if q.alive {
+        if g.light_at(x, y, z) < 7.0 { return }
+        if g.liquid_near(x, y - 1, z, 3) { odds *= 1.8 }
+        odds *= g.grow_rate(x, y, z)
+    }
+    if g.rounds.rng.f() >= odds { return }
+    // Stairs stay the way they were turned.
+    let turned = g.r.blocks[b.to_u64()].shape is .Model && g.r.blocks[to.to_u64()].shape is .Model
+    let _ = g.w.set(x, y, z, if turned { to | (g.w.cell(x, y, z) >> STATE << STATE) } else { to })
+}
+
+/// Runs `n` random ticks on whatever grows within `radius` of a point. Returns how many blocks it found.
+pub fn Game.ripen(mut g: Game, at: V3, radius: i32, n: u32) -> u32 {
+    let x = at.x.floor().to_i32()
+    let y = at.y.floor().to_i32()
+    let z = at.z.floor().to_i32()
+    let found: u32 = 0
+    for dy in -radius..=radius { for dz in -radius..=radius { for dx in -radius..=radius {
+        if g.r.growth_of(g.w.get(x + dx, y + dy, z + dz)).is_none() { continue }
+        found += 1
+        for _k in 0..n { let b = g.w.get(x + dx, y + dy, z + dz); if g.r.growth_of(b).is_some() { g.random_tick(x + dx, y + dy, z + dz, b) } }
+    } } }
+    found
+}
+
+/// Whether nothing opaque stands above a cell.
+pub fn Game.open_sky(g: Game, x: i32, y: i32, z: i32) -> bool {
+    for k in (y + 1)..CH { if g.r.blocks[g.w.get(x, k, z).to_u64()].opaque { return false } }
+    true
+}
+
+/// Light on a cell, 0 to 15, close to what the mesher draws: the sky by day, lamps at any hour.
+pub fn Game.light_at(g: Game, x: i32, y: i32, z: i32) -> f32 {
+    let best: f32 = 0.0
+    if g.open_sky(x, y, z) { best = 15.0 }
+    else {
+        for (dx, dz) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+            for k in 1..=4i32 {
+                if g.r.blocks[g.w.get(x + dx * k, y, z + dz * k).to_u64()].opaque { break }
+                if g.open_sky(x + dx * k, y, z + dz * k) { let v = 15.0 - k.to_f32() * 1.5; if v > best { best = v }; break }
+            }
+        }
+    }
+    best *= g.daylight_at(x.to_f32())
+    if best >= 12.0 { return best }
+    for dy in -5..=5i32 { for dz in -7..=7i32 { for dx in -7..=7i32 {
+        let v = g.r.blocks[g.w.get(x + dx, y + dy, z + dz).to_u64()].glow.to_f32() - (dx.abs() + dy.abs() + dz.abs()).to_f32()
+        if v > best { best = v }
+    } } }
+    best
+}
+
+pub fn Game.liquid_near(g: Game, x: i32, y: i32, z: i32, reach: i32) -> bool {
+    for dy in 0..=1i32 { for dz in -reach..=reach { for dx in -reach..=reach {
+        if g.r.blocks[g.w.get(x + dx, y + dy, z + dz).to_u64()].shape is .Liquid { return true }
+    } } }
+    false
+}
+
+fn Game.exec_ripen(mut g: Game, a: Vec<str>) -> str {
+    let radius = if a.len() > 1 { clampf(num(a[1]) ?? 6.0, 0.0, 16.0).to_i32() } else { 6 }
+    let n = if a.len() > 2 { clampf(num(a[2]) ?? 40.0, 1.0, 1000.0).to_u32() } else { 40 }
+    let at = g.p.body.p
+    if a.len() > 3 { let .Some(p) = g.point(a, 3) else { return "error: ripen [RADIUS] [TIMES] [X Y Z]" }; at = p }
+    "ok ${g.ripen(at, radius, n)} growing"
+}

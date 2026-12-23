@@ -1,0 +1,133 @@
+/// A controller, turned into the keys and mouse everything else already understands: both sticks to
+/// walk and look, the triggers as mouse buttons, and in menus the pad and A in place of the arrows
+/// and enter. Where things are moved by hand, the left stick moves the pointer.
+namespace game
+
+pub enum Hands { Playing, Choosing, Pointing }
+
+pub struct Pad {
+    raw: [f32; 8] = [0.0; 8]
+    was: u32 = 0
+    /// Until an arrow held down moves on again.
+    wait: f32 = 0.0
+}
+
+/// SDL's order: south east west north, back guide start, the sticks pressed, the shoulders, the four arrows.
+const P_A: u32 = 1
+const P_B: u32 = 2
+const P_X: u32 = 4
+const P_Y: u32 = 8
+const P_BACK: u32 = 16
+const P_START: u32 = 64
+const P_LEFT_STICK: u32 = 128
+const P_RIGHT_STICK: u32 = 256
+const P_LB: u32 = 512
+const P_RB: u32 = 1024
+const P_UP: u32 = 2048
+const P_DOWN: u32 = 4096
+const P_LEFT: u32 = 8192
+const P_RIGHT: u32 = 16384
+
+/// A stick at rest is never quite still. Beyond that, a small push is a fine one.
+fn push_of(v: f32) -> f32 { let a = core.clampf((v.abs() - 0.16) / 0.80, 0.0, 1.0); a * a * (if v < 0.0 { -1.0 } else { 1.0 }) }
+
+/// Reads the controller, if there is one, into this frame's input.
+pub fn Pad.poll(mut q: Pad, set: Settings, hands: Hands, mut keys: [u8], mut hits: [u8], mut m: [f32], dt: f32) needs { Win } {
+    if Win.pad(mut q.raw) == 0 { q.was = 0; return }
+    let (x, y) = (m[3], m[4])
+    q.turn(set, hands, mut keys, mut hits, mut m, dt)
+    if m[3] != x || m[4] != y { Win.warp(m[3], m[4]) }
+}
+
+fn Pad.turn(mut q: Pad, set: Settings, hands: Hands, mut keys: [u8], mut hits: [u8], mut m: [f32], dt: f32) {
+    // The triggers count as buttons too.
+    let now = q.raw[6].to_u32() | (if q.raw[4] > 0.4 { 1u32 << 16 } else { 0 }) | (if q.raw[5] > 0.4 { 1u32 << 17 } else { 0 })
+    let fresh = now & ~q.was
+    q.was = now
+    let (lx, ly, rx, ry) = (push_of(q.raw[0]), push_of(q.raw[1]), push_of(q.raw[2]), push_of(q.raw[3]))
+    let mice = m[5].to_u32()
+    let clicks = m[6].to_u32()
+    match hands {
+        .Playing => {
+            for (name, on) in [("right", q.raw[0] > 0.4), ("left", q.raw[0] < -0.4), ("back", q.raw[1] > 0.4), ("forward", q.raw[1] < -0.4)] { if on { keys[set.key(name)] = 1 } }
+            for (bit, name) in [(P_A, "jump"), (P_B, "sink"), (P_LEFT_STICK, "sprint"), (P_X, "alight"), (P_Y, "satchel"), (P_BACK, "map"), (P_RIGHT_STICK, "sight"), (P_DOWN, "toss"), (P_UP, "journal"), (P_RIGHT, "mark")] {
+                if now & bit != 0 { keys[set.key(name)] = 1 }
+                if fresh & bit != 0 { hits[set.key(name)] = 1 }
+            }
+            m[0] += rx * dt * 1300.0
+            m[1] += ry * dt * 900.0
+            if fresh & P_LB != 0 { m[2] = 1.0 } else if fresh & P_RB != 0 { m[2] = -1.0 }
+            if now & (1u32 << 17) != 0 { mice |= 2 }
+            if now & (1u32 << 16) != 0 { mice |= 8 }
+            if fresh & (1u32 << 17) != 0 { clicks |= 2 }
+            if fresh & (1u32 << 16) != 0 { clicks |= 8 }
+        }
+        .Choosing => {
+            q.arrows(now, q.raw[0], q.raw[1], mut keys, mut hits, dt)
+            if fresh & P_A != 0 { hits[KEY_ENTER] = 1 }
+            if ry != 0.0 { m[2] -= ry * dt * 14.0 }
+        }
+        .Pointing => {
+            q.arrows(now, 0.0, 0.0, mut keys, mut hits, dt)
+            let fast = std.f32.max(m[8], 400.0) * 1.1 * dt
+            m[3] = core.clampf(m[3] + lx * fast, 0.0, m[7] - 1.0)
+            m[4] = core.clampf(m[4] + ly * fast, 0.0, m[8] - 1.0)
+            if now & P_Y != 0 { keys[225] = 1 }
+            if now & (P_A | P_Y) != 0 { mice |= 2 }
+            if now & P_X != 0 { mice |= 8 }
+            if fresh & (P_A | P_Y) != 0 { clicks |= 2 }
+            if fresh & P_X != 0 { clicks |= 8 }
+            if fresh & P_LB != 0 { m[2] = 1.0 } else if fresh & P_RB != 0 { m[2] = -1.0 }
+        }
+    }
+    if fresh & P_START != 0 || (fresh & P_B != 0 && !(hands is .Playing)) { hits[KEY_ESC] = 1 }
+    m[5] = mice.to_f32()
+    m[6] = clicks.to_f32()
+}
+
+/// Arrow keys from the pad or a stick, which go on moving while held.
+fn Pad.arrows(mut q: Pad, now: u32, x: f32, y: f32, mut keys: [u8], mut hits: [u8], dt: f32) {
+    let k: u64 = if now & P_UP != 0 || y < -0.5 { KEY_UP } else if now & P_DOWN != 0 || y > 0.5 { KEY_DOWN } else if now & P_LEFT != 0 || x < -0.5 { KEY_LEFT } else if now & P_RIGHT != 0 || x > 0.5 { KEY_RIGHT } else { 0 }
+    if k == 0 { q.wait = 0.0; return }
+    keys[k] = 1
+    if q.wait == 0.0 { hits[k] = 1; q.wait = 0.38; return }
+    q.wait -= dt
+    if q.wait <= 0.0 { hits[k] = 2; q.wait = 0.11 }
+}
+
+test "a controller walks, looks and strikes" {
+    let q = Pad {}
+    let set = Settings.new()
+    let keys: Vec<u8> = Vec.zeroed_u8(512)
+    let hits: Vec<u8> = Vec.zeroed_u8(512)
+    let m: Vec<f32> = [0.0, 0.0, 0.0, 100.0, 100.0, 0.0, 0.0, 1280.0, 720.0, 0.0]
+    q.raw = [0.05, -1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0]
+    q.turn(set, .Playing, mut keys, mut hits, mut m, 0.016)
+    assert keys[set.key("forward")] == 1 && keys[set.key("back")] == 0 && keys[set.key("left")] == 0 && keys[set.key("right")] == 0
+    assert m[0] > 5.0 && m[1] == 0.0 && m[5] == 2.0 && m[6] == 2.0 && hits[set.key("jump")] == 1
+    hits[set.key("jump")] = 0
+    m[5] = 0.0
+    m[6] = 0.0
+    q.turn(set, .Playing, mut keys, mut hits, mut m, 0.016)
+    assert m[5] == 2.0 && m[6] == 0.0 && hits[set.key("jump")] == 0
+}
+
+test "in menus it steps once, then again while held, and B goes back" {
+    let q = Pad {}
+    let set = Settings.new()
+    let m: Vec<f32> = [0.0, 0.0, 0.0, 100.0, 100.0, 0.0, 0.0, 1280.0, 720.0, 0.0]
+    let steps: u32 = 0
+    q.raw[6] = P_DOWN.to_f32()
+    for _i in 0..60u32 {
+        let keys: Vec<u8> = Vec.zeroed_u8(512)
+        let hits: Vec<u8> = Vec.zeroed_u8(512)
+        q.turn(set, .Choosing, mut keys, mut hits, mut m, 0.0166)
+        if hits[KEY_DOWN] != 0 { steps += 1 }
+    }
+    assert steps > 4 && steps < 9
+    let keys: Vec<u8> = Vec.zeroed_u8(512)
+    let hits: Vec<u8> = Vec.zeroed_u8(512)
+    q.raw = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, P_B.to_f32(), 0.0]
+    q.turn(set, .Pointing, mut keys, mut hits, mut m, 0.0166)
+    assert hits[KEY_ESC] == 1 && m[3] > 105.0 && m[4] == 100.0
+}

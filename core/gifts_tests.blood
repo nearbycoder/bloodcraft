@@ -1,0 +1,104 @@
+namespace core
+
+test "worn, held and carried things give their gifts, and only there" {
+    let g = arena()
+    for l in ["defitem plume kind=armor slot=body gifts=fly,soft", "defitem stilts gifts=step:1.02,fast:2", "defitem lung gifts=breathe when=carried"] { assert g.exec(l).starts_with("ok") }
+    assert g.exec("defitem bad gifts=omnipotence").starts_with("error") && g.exec("defitem bad gifts=fly when=wished").starts_with("error")
+    assert g.exec("gift") == "ok"
+    g.p.bag[5] = Stack { item: g.r.find_item("plume") ?? 0, n: 1 }
+    g.p.bag[6] = Stack { item: g.r.find_item("stilts") ?? 0, n: 1 }
+    g.p.bag[20] = Stack { item: g.r.find_item("lung") ?? 0, n: 1 }
+    g.p.held = 0
+    assert g.exec("gift") == "ok breathe:1.0"
+    g.p.held = 6
+    assert g.gifts().k[G_FAST] == 2.0
+    g.p.worn[1] = g.p.bag[5]
+    assert g.may_fly()
+    // A world that wants none of it has none of it.
+    assert g.exec("rule gifts off").starts_with("ok") && !g.may_fly() && g.exec("gift") == "ok"
+}
+
+test "a lent gift runs out, and a flier without it comes down unhurt only if soft" {
+    let g = arena()
+    g.p.mode = .Survival
+    assert g.exec("gift fly:1,soft 2") == "ok" && g.may_fly()
+    g.p.flying = true
+    run(mut g, Input { jump: true }, 1.5)
+    assert g.p.body.p.y > 48.0 && g.p.flying
+    run(mut g, Input {}, 1.0)
+    assert !g.p.flying && !g.may_fly()
+    assert g.exec("gift soft 20") == "ok"
+    run(mut g, Input {}, 4.0)
+    assert g.p.body.grounded && g.p.health > 99.0
+    // No strength beyond the limit, whoever asks.
+    assert g.exec("gift fast:900 5") == "ok" && g.gifts().k[G_FAST] == 3.0
+}
+
+test "treading keeps a body on top of a liquid until it wants to go under" {
+    let g = arena()
+    let _ = g.exec("fill -12 38 -12 12 40 12 ichor")
+    g.p.body.p = v3(0.5, 43.0, 0.5)
+    assert g.exec("gift tread 60") == "ok"
+    run(mut g, Input {}, 1.0)
+    assert g.p.body.grounded && g.p.body.p.y > 40.7 && !g.p.body.wet
+    run(mut g, Input { fwd: 1.0 }, 1.0)
+    assert g.p.body.p.y > 40.7 && g.p.body.p.sub(v3(0.5, 40.9, 0.5)).len() > 3.0
+    run(mut g, Input { fwd: 1.0, jump: true }, 0.2)
+    assert g.p.body.p.y > 41.2
+    run(mut g, Input {}, 1.0)
+    run(mut g, Input { sink: true }, 1.0)
+    assert g.p.body.wet && g.p.body.p.y < 40.2
+}
+
+test "pull brings loose things from afar, but not what there is no room for" {
+    let g = arena()
+    g.p.body.p = v3(0.5, 41.0, 0.5)
+    assert g.exec("gift pull:12 60") == "ok"
+    g.toss(v3(8.5, 41.5, 0.5), Stack { item: COAL, n: 3 })
+    run(mut g, Input {}, 4.0)
+    assert g.count(COAL) == 3 && g.drops.len() == 0
+    for k in 0..32u64 { g.p.bag[k] = Stack { item: HEMITE, n: 99 } }
+    g.toss(v3(9.5, 41.5, 0.5), Stack { item: COAL, n: 3 })
+    run(mut g, Input {}, 3.0)
+    assert g.drops.len() == 1 && g.drops[0].body.p.x > 5.0
+}
+
+test "a ward keeps hunters off and lets friends by" {
+    let g = arena()
+    g.p.body.p = v3(0.5, 41.0, 0.5)
+    g.p.mode = .Survival
+    assert g.exec("defmob brute build=biped hostile=yes speed=4 damage=9 behavior=wander").starts_with("ok")
+    assert g.exec("gift ward:6 60") == "ok"
+    for x in ["9", "-9"] { assert g.exec("spawn brute $x 41 0").starts_with("ok") }
+    for _i in 0..600u32 {
+        g.tick(Input {}, STEP)
+        for m in g.mobs { assert m.body.p.sub(g.p.body.p).len() > 3.5 }
+    }
+    assert g.p.health > 99.0 && g.mobs.len() == 2
+}
+
+test "every gift is predicted through 100 ms of delay" {
+    let (s, cs, ids, ls) = stage(1)
+    for l in [
+        "defitem plume kind=armor slot=body gifts=fly,fast:2.5,step:2,tread,spring:4,soft",
+        "fill -8 61 -8 8 61 -8 bonebrick", "fill -8 61 -14 8 62 -14 bonebrick", "fill -20 58 -36 20 60 -20 ichor",
+    ] { assert s.command(0, l).starts_with("ok") }
+    s.g.seats[0].p.mode = .Survival
+    s.g.seats[0].p.worn[1] = Stack { item: s.g.r.find_item("plume") ?? 0, n: 1 }
+    far_turns(mut s, mut cs, ids, mut ls, 30, Input {})
+    assert cs[0].g.may_fly()
+    cs[0].jolt = 0.0
+    let run_in = Input { fwd: 1.0, sprint: true }
+    far_turns(mut s, mut cs, ids, mut ls, 150, run_in)                       // over both walls and out over the lake
+    assert cs[0].g.p.body.p.z < -16.0
+    far_turns(mut s, mut cs, ids, mut ls, 40, Input { fwd: 1.0, jump: true })
+    far_turns(mut s, mut cs, ids, mut ls, 1, Input { lift: true })
+    assert cs[0].g.p.flying
+    far_turns(mut s, mut cs, ids, mut ls, 60, Input { jump: true, fwd: 1.0, sprint: true })
+    assert cs[0].g.p.flying && cs[0].g.p.body.p.y > 66.0 && s.g.seats[0].p.flying
+    far_turns(mut s, mut cs, ids, mut ls, 1, Input { lift: true })
+    far_turns(mut s, mut cs, ids, mut ls, 120, Input { side: 1.0 })
+    assert !cs[0].g.p.flying && s.g.seats[0].p.health > 99.0
+    if cs[0].jolt >= 0.05 { dbg("jolt ${cs[0].jolt}") }
+    assert cs[0].jolt < 0.05
+}

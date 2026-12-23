@@ -1,0 +1,498 @@
+/// What each way of being looks like, and how they add up to a body. See pose.blood.
+namespace core
+
+const STILL: [f32; 32] = [0.0; 32]
+
+fn set_arm(mut j: [f32; 32], right: bool, fwd: f32, out: f32, twist: f32, elbow: f32) {
+    let at = if right { J_ARM_R } else { J_ARM_L }
+    j[at] = fwd
+    j[at + 1] = out
+    j[at + 2] = twist
+    j[at + 3] = elbow
+}
+fn set_foot(mut j: [f32; 32], right: bool, x: f32, y: f32, z: f32, point: f32) {
+    let at = if right { J_FOOT_R } else { J_FOOT_L }
+    j[at] = if right { x } else { -x }
+    j[at + 1] = y
+    j[at + 2] = z
+    j[at + 3] = point
+}
+
+/// On their feet, still or at any speed.
+fn Poser.standing(m: Poser, c: Cue, low: f32) -> [f32; 32] {
+    let j = STILL
+    let s = m.pace
+    let k = clampf(s / 2.4, 0.0, 1.0)
+    let run = ease((s - 2.6) / 4.6)
+    let rest = 1.0 - k
+    // Which foot is ahead, -1 to 1, as seen from the way the hips face.
+    let f = upright(V3 {}, m.hips)
+    let d = if s > 0.05 { v3(m.v.x, 0.0, m.v.z).unit() } else { V3 {} }
+    let along = clampf(d.dot(f.z) * 1.2, -1.0, 1.0)
+    let duty = duty_of(s)
+    let turn = m.phase * 6.2831853
+    let legs = (turn - 0.25).cos() * along
+    let arms = (turn - 0.62).cos() * along
+    let breath = (m.clock * 1.75).sin()
+    let shift = (m.clock * 0.43).sin() + (m.clock * 0.27 + 1.3).sin() * 0.6
+
+    // Walking vaults over a straight leg and is highest there; running is lowest there.
+    let beat = ((m.phase - duty * 0.5) * 12.5663706).cos()
+    let bounce = beat * (0.014 * k * (1.0 - run) - 0.042 * run)
+    j[J_LIFT] = -0.014 - 0.022 * k - 0.040 * run + bounce + breath * 0.004 * rest
+    j[J_SIDE] = shift * 0.016 * rest + (turn - 0.6).cos() * -0.016 * k * (1.0 - run)
+    j[J_HIPS] = (0.02 + 0.13 * run) * along + 0.02 * k
+    j[J_HIPS + 1] = 0.15 * k * legs
+    j[J_HIPS + 2] = shift * 0.022 * rest + (turn - 0.25 + 1.2).sin() * 0.045 * k
+    j[J_CHEST] = 0.02 + breath * 0.016 + 0.05 * run + (1.0 - (turn * 2.0).cos()) * 0.012 * run
+    j[J_CHEST + 1] = -(0.20 + 0.16 * run) * k * legs
+    j[J_CHEST + 2] = -j[J_HIPS + 2] * 0.9
+    j[J_HEAD] = -breath * 0.010
+    j[J_HEAD + 2] = -shift * 0.012 * rest
+
+    let swing = 0.42 * k + 0.44 * run
+    let fold = 0.24 + 0.30 * k + 0.95 * run
+    let ahead = 0.05 + 0.04 * k - 0.10 * run
+    for i in 0..2u64 {
+        let right = i == 1
+        let q = if right { arms } else { -arms }
+        set_arm(mut j, right, ahead + q * swing + breath * 0.012 * rest, 0.10 + 0.05 * run + breath * 0.012 * rest, 0.10 + 0.36 * run * (0.6 + 0.4 * q), fold + q * (0.10 * k + 0.26 * run))
+    }
+    if low > 0.001 {
+        j[J_LIFT] += -0.27 * low
+        j[J_HIPS] += 0.36 * low
+        j[J_CHEST] += 0.30 * low
+        for at in [J_ARM_L, J_ARM_R] { j[at] = mix(j[at], 0.62 + j[at] * 0.35, low); j[at + 1] += 0.16 * low; j[at + 2] += 0.3 * low; j[at + 3] = mix(j[at + 3], 1.05, low) }
+    }
+    let _ = c
+    j
+}
+
+fn Poser.airborne(m: Poser) -> [f32; 32] {
+    let j = STILL
+    // 1 on the way up, 0 falling; long falls are flailed at.
+    let up = ease((m.v.y + 4.0) / 8.0)
+    let fall = ease((-m.v.y - 7.0) / 14.0)
+    let t = (m.clock * 9.0).sin() * fall
+    let u = (m.clock * 9.0 + 1.9).sin() * fall
+    let run = clampf(v3(m.v.x, 0.0, m.v.z).len() / 7.0, 0.0, 1.0)
+    // The leg that was swinging leads.
+    let lead: f32 = if frac(m.phase) > 0.5 { 1.0 } else { -1.0 }
+    j[J_LIFT] = 0.02
+    j[J_HIPS] = 0.10 + 0.08 * run - 0.12 * fall
+    j[J_CHEST] = mix(0.16, -0.04, up)
+    j[J_CHEST + 1] = 0.10 * lead * up
+    for i in 0..2u64 {
+        let right = i == 1
+        let a = if right == (lead > 0.0) { 1.0 } else { 0.0 }
+        let q = if right { t } else { u }
+        set_arm(mut j, right, mix(0.35 + q * 0.7 + fall * 1.2, mix(1.15, -0.45, a), up), mix(0.62 + fall * 0.7 + q * 0.3, 0.26, up), 0.1, mix(0.55 - fall * 0.2, 0.85, up))
+        // Rising, one knee comes up and the other leg trails. Falling, both reach for the ground.
+        set_foot(mut j, right, 0.125 + 0.03 * fall, mix(-0.655 + q * 0.05 + a * 0.03, mix(-0.62, -0.46, a), up), mix(0.05 - a * 0.10 + q * 0.12, mix(-0.24, 0.17, a) * (0.6 + 0.4 * run), up), mix(0.10, mix(0.75, 0.30, a), up))
+    }
+    j
+}
+
+fn Poser.sliding(m: Poser) -> [f32; 32] {
+    let j = STILL
+    let q = (m.clock * 13.0).sin() * 0.012
+    j[J_LIFT] = -0.585 + q
+    j[J_HIPS] = -1.20
+    j[J_CHEST] = 0.62
+    j[J_CHEST + 1] = 0.16
+    set_arm(mut j, false, -0.75, 0.62, 0.0, 0.30)
+    set_arm(mut j, true, 0.95, 0.30, 0.0, 0.70)
+    set_foot(mut j, true, 0.115, -0.715, 0.03, -0.10)
+    set_foot(mut j, false, 0.135, -0.470, 0.215, 0.25)
+    j
+}
+
+fn Poser.gliding(m: Poser, c: Cue) -> [f32; 32] {
+    let j = STILL
+    let q = (m.clock * 2.6).sin()
+    j[J_LIFT] = -0.06
+    j[J_HIPS] = clampf(1.32 - c.pitch * 0.7, 0.4, 1.7)
+    j[J_CHEST] = -0.12 + q * 0.015
+    for right in [false, true] {
+        let e = if right { q } else { -q }
+        set_arm(mut j, right, 0.42 + e * 0.03, 1.36 + e * 0.04, 0.0, 0.22)
+        set_foot(mut j, right, 0.10, -0.715, -0.05 + e * 0.03, 1.10)
+    }
+    j
+}
+
+fn Poser.climbing(m: Poser) -> [f32; 32] {
+    let j = STILL
+    let t = m.stroke * 6.2831853
+    j[J_LIFT] = -0.03
+    j[J_SIDE] = t.cos() * 0.018
+    j[J_HIPS] = 0.02
+    j[J_HIPS + 2] = t.cos() * 0.05
+    j[J_CHEST] = 0.05
+    j[J_CHEST + 1] = t.sin() * 0.12
+    for i in 0..2u64 {
+        let right = i == 1
+        let q = if right { t.sin() } else { -(t.sin()) }
+        let r = if right { t.cos() } else { -(t.cos()) }
+        // A hand comes away from the rope while it reaches up.
+        set_arm(mut j, right, 2.12 + q * 0.46, 0.02, 0.22, 0.95 - q * 0.50 + std.f32.max(r, 0.0) * 0.35)
+        set_foot(mut j, right, 0.115, -0.50 - q * 0.115, 0.20 - std.f32.max(-r, 0.0) * 0.07, 0.35)
+    }
+    j
+}
+
+/// Arms through one stroke: gathered, thrown forward, and swept round to the ribs.
+const PULL: [[f32; 4]; 5] = [[1.35, 0.10, 1.9, 0.0], [2.75, 0.16, 0.25, 0.30], [2.70, 0.55, 0.12, 0.52], [1.70, 1.10, 0.65, 0.72], [0.95, 0.42, 1.70, 0.88]]
+
+fn stroke(t: f32, k: u64) -> f32 {
+    let u = frac(t)
+    for i in 0..5u64 {
+        let a = PULL[i][3]
+        let b = if i == 4 { 1.0 } else { PULL[i + 1][3] }
+        if u <= b { return mix(PULL[i][k], PULL[(i + 1) % 5][k], ease((u - a) / (b - a))) }
+    }
+    PULL[0][k]
+}
+
+fn Poser.swimming(m: Poser, c: Cue) -> [f32; 32] {
+    let j = STILL
+    let go = ease((m.v.len() - 0.5) / 2.2)
+    let t = m.stroke
+    let kick = (t * 4.0 * 3.1415927).sin()
+    let tread = (t * 2.0 * 3.1415927).sin()
+    let calm = (t * 2.0 * 3.1415927).cos()
+    j[J_LIFT] = mix(-0.02 + tread * 0.022, -0.10 + stroke(t, 0) * 0.02, go)
+    j[J_HIPS] = mix(0.16, clampf(1.30 - c.pitch * 0.55, 0.5, 1.7), go)
+    j[J_CHEST] = mix(0.05, -0.20 + stroke(t, 1) * 0.10, go)
+    for i in 0..2u64 {
+        let right = i == 1
+        let e: f32 = if right { 1.0 } else { -1.0 }
+        set_arm(mut j, right, mix(0.62 + calm * 0.16, stroke(t, 0), go), mix(0.95 + tread * 0.30, stroke(t, 1), go), mix(0.5, 0.15, go), mix(0.75 - tread * 0.20, stroke(t, 2), go))
+        let a = (t * 6.2831853 + e * 1.5708).sin()
+        let b = (t * 6.2831853 + e * 1.5708).cos()
+        set_foot(mut j, right, mix(0.17 + a * 0.05, 0.10, go), mix(-0.60 + b * 0.055, -0.705, go), mix(0.05 + a * 0.13, e * kick * 0.14, go), mix(0.45, 1.05 + e * kick * 0.15, go))
+    }
+    j
+}
+
+fn Poser.seated(m: Poser, steers: bool) -> [f32; 32] {
+    let j = STILL
+    let breath = (m.clock * 1.6).sin()
+    if steers {
+        j = m.standing(Cue {}, 0.0)
+        j[J_CHEST] += 0.08
+        for right in [false, true] { set_arm(mut j, right, 1.02 + breath * 0.01 + (if right { m.turn } else { -m.turn }) * 0.10, 0.10, 0.10, 0.55); set_foot(mut j, right, 0.14, -0.735, if right { -0.04 } else { 0.06 }, 0.0) }
+        return j
+    }
+    j[J_LIFT] = -0.53
+    j[J_HIPS] = -0.10
+    j[J_CHEST] = 0.12 + breath * 0.014
+    for right in [false, true] {
+        set_arm(mut j, right, 0.62, 0.06, 0.24, 0.92)
+        set_foot(mut j, right, 0.13, -0.235, 0.345, -0.10)
+    }
+    j
+}
+
+/// On a creature's back: knees wide, hands at the reins, giving with every step.
+/// In a chair: on the front of the seat, hands on the knees. Seats are high, so the feet hang and swing a little.
+fn Poser.chaired(m: Poser) -> [f32; 32] {
+    let j = STILL
+    let breath = (m.clock * 1.6).sin()
+    j[J_LIFT] = 0.655 - HIP_Y * PX
+    j[J_FORE] = 0.06
+    j[J_HIPS] = -0.06
+    j[J_CHEST] = 0.08 + breath * 0.014
+    for right in [false, true] {
+        let idle = (m.clock * 1.3 + (if right { 1.9 } else { 0.0 })).sin()
+        set_arm(mut j, right, 0.56, 0.05, 0.20, 0.80)
+        set_foot(mut j, right, 0.125, -0.375, 0.415 + idle * 0.025, 0.10)
+    }
+    j
+}
+
+fn Poser.astride(m: Poser) -> [f32; 32] {
+    let j = STILL
+    let go = clampf(v3(m.v.x, 0.0, m.v.z).len() / 9.0, 0.0, 1.0)
+    let t = m.clock * (7.0 + go * 5.0)
+    j[J_LIFT] = t.sin().abs() * 0.05 * go
+    j[J_HIPS] = 0.05 + go * 0.12
+    j[J_CHEST] = 0.10 + go * 0.12 + (t + 0.7).sin() * 0.05 * go + (m.clock * 1.6).sin() * 0.012
+    for right in [false, true] {
+        set_arm(mut j, right, 0.66 + (t + 0.4).sin() * 0.07 * go, 0.04, 0.30, 0.86)
+        set_foot(mut j, right, 0.335, -0.500, 0.10 - go * 0.05, -0.12)
+    }
+    j
+}
+
+/// Flat on the back on a mat, one hand on the chest.
+fn Poser.asleep(m: Poser) -> [f32; 32] {
+    let j = STILL
+    let breath = (m.clock * 1.1).sin()
+    j[J_LIFT] = -HIP_Y * PX + 0.135
+    j[J_HIPS] = -1.52
+    j[J_CHEST] = 0.02 + breath * 0.018
+    j[J_HEAD] = 0.10
+    j[J_HEAD + 1] = 0.17
+    set_arm(mut j, false, 0.31, 0.24, 0.35, 0.52)
+    set_arm(mut j, true, 0.70 + breath * 0.02, -0.07, 1.05, 1.66)
+    set_foot(mut j, false, 0.13, -0.735, 0.0, 0.78)
+    set_foot(mut j, true, 0.13, -0.715, 0.05, 0.78)
+    j
+}
+
+fn Poser.hovering(m: Poser) -> [f32; 32] {
+    let j = STILL
+    let bob = (m.clock * 1.9).sin()
+    let f = upright(V3 {}, m.hips)
+    let go = clampf(m.v.dot(f.z) / 13.0, -0.6, 1.4)
+    j[J_LIFT] = 0.02 + bob * 0.03
+    j[J_HIPS] = 0.06 + go * 0.55
+    j[J_CHEST] = 0.04 - go * 0.10
+    for i in 0..2u64 {
+        let right = i == 1
+        let e = if right { (m.clock * 1.9 + 0.8).sin() } else { (m.clock * 1.9 - 0.5).sin() }
+        set_arm(mut j, right, 0.12 - go * 0.45 + e * 0.04, 0.34 - std.f32.max(go, 0.0) * 0.12, 0.0, 0.34)
+        set_foot(mut j, right, 0.115, -0.66 + (if right { 0.07 } else { 0.0 }) + e * 0.015, (if right { -0.17 } else { -0.05 }) - go * 0.06, 0.75)
+    }
+    j
+}
+
+/// The body this moment, for a build. Where the feet must be is already settled.
+pub fn Poser.bones(m: Poser, c: Cue, b: Figure, moves: Vec<Passage>) -> Bones {
+    let j = STILL
+    let sum: f32 = 0.0
+    for i in 0..MODES {
+        let w = m.w2[i]
+        if w < 0.004 { continue }
+        sum += w
+        let q = match i {
+            0 => m.standing(c, 0.0), 1 => m.standing(c, 1.0), 2 => m.sliding(), 3 => m.gliding(c), 4 => m.climbing(), 5 => m.swimming(c), 6 => m.seated(false), 7 => m.airborne(), 8 => m.hovering(), 9 => m.seated(true), 10 => m.astride(), 11 => m.asleep(), _ => m.chaired(),
+        }
+        for k in 0..JOINTS { j[k] += q[k] * w }
+    }
+    for k in 0..JOINTS { j[k] /= sum }
+
+    let foot_w = m.loose
+    // What they hold changes how the arms hang.
+    m.carry(mut j, c)
+    let aim = 0.0
+    if m.dig > 0.01 && moves.len() > 3 { let _ = moves[3].play(mut j, m.dig_t, m.dig * (1.0 - m.emote_k)); aim = m.dig }
+    let spin: f32 = 0.0
+    let feet_free: f32 = 0.0
+    let limp = m.w2[W_LIE]
+    for old in [true, false] {
+        let k = if old { m.old_clip } else { m.clip }
+        let w = if old { m.old_w * (1.0 - ease(m.deed_t / m.old_for)) } else { m.clip_w }
+        let t = if old { m.old_t } else { m.deed_t }
+        // Once over their heels they go all the way round, whatever comes next.
+        if k == DEED_ROLL.to_u64() && t < 0.40 { spin = ease(t / 0.40) * 6.2831853 }
+        if k == 0 || k >= moves.len() || w < 0.004 { continue }
+        if k == DEED_DIE.to_u64() { limp = std.f32.max(limp, ease(t / 0.3) * w) }
+        if moves[k].play(mut j, t, w) { feet_free = std.f32.max(feet_free, w) }
+        if k < FIRST_EMOTE && k != DEED_ROLL.to_u64() && k != DEED_FLINCH.to_u64() && k != DEED_DIE.to_u64() { aim = std.f32.max(aim, w) }
+    }
+    if m.draw > 0.01 || m.guard > 0.01 { aim = std.f32.max(aim, std.f32.max(m.draw * 4.0, m.guard)) }
+    aim = clampf(aim, 0.0, 1.0)
+    // Fetching something new: the arm drops and comes back.
+    if m.swap > 0.0 { let k = (m.swap * 3.1415927).sin(); j[J_ARM_R] -= k * 0.55; j[J_ELBOW_R] -= k * 0.25; j[J_ARM_R + 1] += k * 0.10 }
+    for k in 0..JOINTS { j[k] = clampf(j[k], LOW_END[k], HIGH_END[k]) }
+
+    let tall = b.height.to_f32() / 100.0
+    let px = PX * tall
+    let legs = 1.0 - feet_free
+    let up = HIP_Y * px + j[J_LIFT] - (m.dip * (1.0 - foot_w) * legs) + m.squat - m.rise
+    let root = upright(c.p.add(v3(0.0, up, 0.0)), m.hips)
+    root = root.at(root.p(v3(j[J_SIDE], 0.0, j[J_FORE])))
+    if spin > 0.0 {
+        // Head over heels, whichever way they went.
+        let w = root.spin(m.roll_to).tip(spin).spin(-m.roll_to)
+        root = w
+    }
+    let hips = root.spin(j[J_HIPS + 1]).tip(j[J_HIPS] + m.lean).roll(j[J_HIPS + 2] - m.bank)
+    let o = Bones { go: clampf(m.pace / 7.0, 0.0, 1.0) }
+    o.part[PART_HIPS] = hips.at(hips.p(v3(0.0, (29.0 - HIP_Y) * px, 0.0)))
+
+    let nod = clampf(c.pitch, -1.5, 1.5)
+    let twist = wrap(m.chest - m.hips) * (1.0 - clampf(j[J_HIPS].abs() * 0.5, 0.0, 0.6))
+    let chest = hips.at(hips.p(v3(0.0, (WAIST_Y - HIP_Y) * px, 0.0))).spin(twist + j[J_CHEST + 1]).tip(j[J_CHEST] - nod * (0.14 + aim * 0.22) - m.lean * 0.35).roll(j[J_CHEST + 2] + m.bank * 0.4)
+    o.part[PART_CHEST] = chest.at(chest.p(v3(0.0, 6.0 * px, 0.0)))
+
+    // The head looks where they look, as far as a neck goes.
+    let neck = chest.p(v3(0.0, (NECK_Y - WAIST_Y) * px, 0.0))
+    let sight = upright(neck, c.yaw).tip(-nod * 0.86)
+    if spin > 0.0 || limp > 0.0 { sight = sight.toward(chest.at(neck), if spin > 0.0 { 1.0 } else { limp }) }
+    if m.emote_k > 0.0 && feet_free > 0.0 { sight = sight.toward(chest.at(neck).tip(-nod * 0.5), feet_free * 0.8) }
+    let head = chest.at(neck).reach(sight, 1.12)
+    head = head.spin(j[J_HEAD + 1]).tip(j[J_HEAD]).roll(j[J_HEAD + 2])
+    let half = chest.at(neck).toward(head, 0.5)
+    o.part[PART_NECK] = half.at(half.p(v3(0.0, 1.0 * px, 0.0)))
+    let up_neck = half.p(v3(0.0, 2.0 * px, 0.0))
+    // Looking down, the head also comes forward, so the chin clears the chest.
+    o.part[PART_HEAD] = head.at(up_neck.add(head.y.mul(b.half(PART_HEAD).y)).add(half.z.mul(clampf(-nod, 0.0, 1.0) * 0.045)))
+
+    for i in 0..2u64 { m.reach_leg(mut o, hips, j, b, i, clampf(foot_w + feet_free, 0.0, 1.0)) }
+    m.reach_arms(mut o, chest, j, c, b, nod * aim * 0.62)
+    o
+}
+
+fn Poser.reach_leg(m: Poser, mut o: Bones, hips: Pose3, j: [f32; 32], b: Figure, i: u64, free: f32) {
+    let right = i == 1
+    let px = PX * b.height.to_f32() / 100.0
+    let at = if right { J_FOOT_R } else { J_FOOT_L }
+    let thigh = if right { PART_THIGH_R } else { PART_THIGH_L }
+    let hip = hips.p(v3(b.rest(thigh).x, 0.0, 0.0))
+    let f = m.foot[i]
+    let set = f.ankle()
+    let hung = hips.p(v3(j[at], j[at + 1] * b.height.to_f32() / 100.0, j[at + 2]))
+    let to = set.add(hung.sub(set).mul(free))
+    // A lifted foot never comes so near the hip that the leg could turn over.
+    if f.q < 1.0 || free > 0.0 {
+        let q = to.sub(hip)
+        let least: f32 = 0.33
+        if q.len() < least { let dn = -q.dot(hips.y); let flat = q.dot(q) - dn * dn; to = to.sub(hips.y.mul((least * least - flat).sqrt() - dn)) }
+    }
+    let ground = upright(f.at, f.yaw)
+    // Knees go where the toes and the hips point.
+    // It swings up as the leg goes out in front, so a knee never has to choose a side.
+    let ahead = hips.z.add(ground.z.mul(0.7 * (1.0 - free))).add(hips.x.mul(if right { 0.10 } else { -0.10 }))
+    let u = to.sub(hip).unit()
+    let mid = u.sub(hips.y)
+    let v = ahead.sub(hips.y.mul(ahead.dot(hips.y)))
+    let pole = v.sub(mid.mul(u.dot(v) / std.f32.max(1.0 - u.dot(hips.y), 0.05)))
+    let leg = bend_limb(hip, to, (HIP_Y - KNEE_Y) * px, (KNEE_Y - ANKLE_Y) * px, pole, 1.0)
+    let sole = ground.tip(f.tilt)
+    let loose = leg.b.tip(j[at + 3])
+    let foot = sole.toward(loose, free)
+    o.part[thigh] = leg.a.at(hip.add(leg.mid.sub(hip).mul(0.5)).add(leg.a.y.mul(-0.75 * px)))
+    o.part[thigh + 1] = leg.b.at(leg.mid.add(leg.end.sub(leg.mid).mul(0.5)))
+    o.part[thigh + 2] = foot.at(leg.end.add(foot.y.mul(-1.5 * PX)).add(foot.z.mul(1.5 * PX)))
+}
+
+/// Where the shoulder is, coming in as the arm goes out so the joint stays closed.
+fn arm_root(chest: Pose3, b: Figure, right: bool, out: f32) -> V3 {
+    let px = PX * b.height.to_f32() / 100.0
+    let x = b.rest(PART_ARM_R).x - clampf(out, 0.0, 1.6).sin() * 2.1 * PX
+    chest.p(v3(if right { x } else { -x }, (SHOULDER_Y - WAIST_Y) * px, 0.0))
+}
+
+fn Poser.reach_arms(m: Poser, mut o: Bones, chest: Pose3, j: [f32; 32], c: Cue, b: Figure, aim: f32) {
+    let px = PX * b.height.to_f32() / 100.0
+    let upper = (SHOULDER_Y - ELBOW_Y) * px
+    let lower = (ELBOW_Y - WRIST_Y) * px
+    for i in 0..2u64 {
+        let right = i == 1
+        let side: f32 = if right { 1.0 } else { -1.0 }
+        let at = if right { J_ARM_R } else { J_ARM_L }
+        let from = arm_root(chest, b, right, j[at + 1])
+        let a = chest.at(from).tip(-j[at] - aim).roll(j[at + 1] * side).spin(-j[at + 2] * side)
+        let elbow = a.p(v3(0.0, -upper, 0.0))
+        let f = a.at(elbow).tip(-j[at + 3])
+        let wrist = f.p(v3(0.0, -lower, 0.0))
+        let hand = f.at(wrist).tip(-j[at + 4])
+        o.put_arm(right, from, a, elbow, f, wrist, hand, px)
+        let g = hand.at(hand.p(v3(0.0, -2.2 * px, 0.0)))
+        // What is held stands across the fist, its top toward the thumb.
+        let t = j[at + 5]
+        let grip = Pose3 { o: g.o, x: g.x, y: g.z.mul(t.cos()).sub(g.y.mul(t.sin())), z: g.y.mul(-(t.cos())).sub(g.z.mul(t.sin())) }
+        if right { o.grip = grip } else { o.grip_l = grip }
+    }
+    let _ = c
+    m.both_hands(mut o, chest, b, px)
+}
+
+fn Bones.put_arm(mut o: Bones, right: bool, from: V3, a: Pose3, elbow: V3, f: Pose3, wrist: V3, hand: Pose3, px: f32) {
+    let k = if right { PART_ARM_R } else { PART_ARM_L }
+    // The arm's own box starts a little above the pivot.
+    o.part[k] = a.at(a.at(from).p(v3(0.0, -2.5 * px, 0.0)))
+    o.part[k + 1] = f.at(elbow.add(wrist.sub(elbow).mul(0.5)))
+    o.part[k + 2] = hand.at(hand.at(wrist).p(v3(0.0, -2.0 * px, 0.0)))
+}
+
+/// Puts a fist on a point of what the other hand holds.
+fn Bones.fist_to(mut o: Bones, chest: Pose3, b: Figure, right: bool, to: V3, pole: V3, w: f32, px: f32) {
+    if w < 0.01 { return }
+    let k = if right { PART_ARM_R } else { PART_ARM_L }
+    let was = o.part[k + 2]
+    let from = arm_root(chest, b, right, 0.35)
+    let goal = was.o.add(to.sub(was.o).mul(w))
+    let q = bend_limb(from, goal, (SHOULDER_Y - ELBOW_Y) * px, (ELBOW_Y - WRIST_Y + 2.2) * px, pole, -1.0)
+    let wrist = q.end.add(q.b.y.mul(2.2 * px))
+    o.put_arm(right, from, q.a, q.mid, q.b, wrist, q.b, px)
+    let g = q.b.at(q.end)
+    let grip = Pose3 { o: g.o, x: g.x, y: g.z, z: g.y.mul(-1.0) }
+    if right { o.grip = grip } else { o.grip_l = grip }
+}
+
+/// How the arms hang with something in the hand, and what guarding and drawing do to them.
+fn Poser.carry(m: Poser, mut j: [f32; 32], c: Cue) {
+    //  forward, out, twist, elbow, tilt of the thing, how much of the swing is left
+    let ways: [[f32; 6]; 8] = [[0.0, 0.0, 0.0, 0.0, 0.0, 1.0], [0.30, 0.06, 0.34, 1.25, 0.0, 0.25], [0.12, 0.10, 0.05, 0.78, 0.10, 0.50], [0.02, 0.16, 0.0, 0.62, 0.36, 0.55], [0.10, 0.14, 0.10, 0.55, 0.0, 0.50], [0.05, 0.12, 0.0, 0.95, 0.0, 0.45], [0.34, 0.04, 0.40, 1.35, 0.0, 0.25], [0.26, 0.06, 0.24, 1.10, 0.0, 0.40]]
+    // Swimmers, climbers and fliers have their hands full of something else.
+    let free = 1.0 - clampf(m.w2[W_CLIMB] + m.w2[W_SWIM] + m.w2[W_SAIL] + m.w2[W_STEER] + m.w2[W_AIR] * 0.4 + m.w2[W_SLIDE] * 0.5, 0.0, 1.0)
+    for i in 1..8u64 {
+        let w = m.hold_w[i] * free
+        if w < 0.004 { continue }
+        let q = ways[i]
+        let at = if i == 4 { J_ARM_L } else { J_ARM_R }
+        j[at] = mix(j[at], q[0] + j[at] * q[5], w)
+        j[at + 1] = mix(j[at + 1], q[1] + j[at + 1] * 0.4, w)
+        j[at + 2] = mix(j[at + 2], q[2], w)
+        j[at + 3] = mix(j[at + 3], q[3] + (j[at + 3] - 0.24) * 0.30, w)
+        j[at + 5] = mix(j[at + 5], q[4], w)
+    }
+    let g = m.guard * free
+    if g > 0.004 {
+        // The blade across the body, both arms behind it.
+        for (k, v) in [(J_ARM_R, 1.02f32), (J_ARM_R + 1, -0.10), (J_ARM_R + 2, 0.75), (J_ELBOW_R, 1.35), (J_GRIP_R, -0.25), (J_ARM_L, 0.95), (J_ARM_L + 1, -0.02), (J_ARM_L + 2, 0.55), (J_ELBOW_L, 1.45)] { j[k] = mix(j[k], v, g) }
+        j[J_CHEST] += 0.10 * g
+        j[J_CHEST + 1] += 0.22 * g
+        j[J_LIFT] -= 0.055 * g
+    }
+    let d = m.draw * free
+    if d > 0.004 && c.hold is .Bow {
+        let k = ease(d * 3.0)
+        j[J_CHEST + 1] += 0.80 * k
+        j[J_HIPS + 1] += 0.18 * k
+        j[J_CHEST] -= 0.04 * k
+    }
+    if d > 0.004 && !(c.hold is .Bow) {
+        // Wound up: the arm back over the shoulder, the other hand out for balance.
+        let k = ease(d * 1.6)
+        let spear = c.hold is .Throw
+        for (i, v) in [(J_ARM_R, if spear { 1.75f32 } else { 2.35 }), (J_ARM_R + 1, if spear { 0.90 } else { 0.70 }), (J_ARM_R + 2, 0.0), (J_ELBOW_R, if spear { 1.75 } else { 1.45 }), (J_GRIP_R, if spear { 0.0 } else { -0.45 }), (J_ARM_L, 1.05), (J_ARM_L + 1, 0.22), (J_ARM_L + 2, 0.2), (J_ELBOW_L, 0.45)] { j[i] = mix(j[i], v, k) }
+        j[J_CHEST + 1] += 0.62 * k
+        j[J_CHEST] -= 0.08 * k
+        j[J_HIPS + 1] += 0.16 * k
+        j[J_LIFT] -= 0.03 * k
+    }
+}
+
+/// Things that need a hand in a certain place: a bow, a blade across the body, a spear about to fly.
+fn Poser.both_hands(m: Poser, mut o: Bones, chest: Pose3, b: Figure, px: f32) {
+    let see = o.part[PART_HEAD]
+    let eye = see.p(v3(0.0, 0.0, 0.10))
+    let ready = ease(m.draw * 5.0)
+    let g = m.guard * m.hold_w[3]
+    if g > 0.01 {
+        // Across the body from the right hip to the left temple, the other palm behind it.
+        let lie = chest.x.mul(-0.74).add(chest.y.mul(0.66)).add(chest.z.mul(0.12)).unit()
+        let fist = chest.p(v3(0.24, 7.0 * px, 0.40))
+        o.fist_to(chest, b, true, fist, chest.x.sub(chest.y), g, px)
+        o.fist_to(chest, b, false, fist.add(lie.mul(0.42)).sub(chest.z.mul(0.05)), chest.x.mul(-1.0).sub(chest.y), g, px)
+        o.grip = o.grip.toward(framed(o.grip.o, lie, chest.z.add(chest.x.mul(-0.2)).add(chest.y.mul(-0.4))), g)
+    }
+    let t = m.hold_w[5] * ready
+    if t > 0.01 { o.grip = o.grip.toward(framed(o.grip.o, see.z.add(see.y.mul(0.10)), see.y.mul(-1.0)), t) }
+    let w = m.hold_w[4] * ready
+    if w < 0.01 { return }
+    // Side on, the bow at arm's length on the line of sight and the string at the cheek.
+    let out = eye.add(see.z.mul(0.60)).add(see.y.mul(-0.12)).add(see.x.mul(-0.02))
+    o.fist_to(chest, b, false, out, chest.y.mul(-1.0).sub(chest.x.mul(0.6)), w, px)
+    let back = 0.34 - 0.36 * m.draw
+    let hand = eye.add(see.z.mul(0.06 + back)).add(see.y.mul(-0.13)).add(see.x.mul(0.09))
+    o.fist_to(chest, b, true, hand, chest.x.mul(0.6).add(chest.y.mul(-0.15)).sub(chest.z), w, px)
+    // The bow stands upright whatever the wrist does.
+    let up = framed(o.grip_l.o, see.y.add(see.x.mul(0.22)), see.z)
+    o.grip_l = o.grip_l.toward(up, w)
+}

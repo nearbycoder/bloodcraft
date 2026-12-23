@@ -1,0 +1,60 @@
+namespace core
+
+test "a file travels once, whole, and only as itself" {
+    let n = Sim { s: Server.new(7) }
+    let a = n.add(Road { delay: 0.02 }, 1, "ruth")
+    let b = n.add(Road { delay: 0.02 }, 2, "anna")
+    n.run(90)
+    let skin: Vec<u8> = []
+    let q = Rng { s: 3 }
+    for _k in 0..20000u32 { skin.push((q.next() >> 9).to_u8()) }
+    let id = n.all[a].c.send_file("skin", skin)
+    n.run(60)
+    let .Some(r) = n.all[a].c.answer_to(id) else { assert false; return }
+    assert r.ok && r.text == "ok ${hash_of(skin)}" && n.s.bundles.all.len() == 1 && n.s.bundles.fresh.len() == 1
+    let got = n.all[b].c.fetch_file(hash_of(skin))
+    let none = n.all[b].c.fetch_file("00")
+    n.run(60)
+    let .Some(w) = n.all[b].c.answer_to(got) else { assert false; return }
+    assert w.ok && w.data == skin
+    assert !(n.all[b].c.answer_to(none) ?? Answer { id: 0, ok: true, text: "" }).ok
+    // A server that sends something else under that name is caught.
+    let bad = n.all[b].c.fetch_file(hash_of(skin))
+    n.s.bundles.all[0].data[7] = n.s.bundles.all[0].data[7] ^ 1
+    n.run(60)
+    assert !(n.all[b].c.answer_to(bad) ?? Answer { id: 0, ok: true, text: "" }).ok
+}
+
+fn send_try(mut n: Sim, sort: str, size: u64) -> str {
+    let id = n.all[0].c.send_file(sort, Vec.filled<u8>(size, 1))
+    n.run(60)
+    (n.all[0].c.answer_to(id) ?? Answer { id: 0, ok: true, text: "nothing" }).text
+}
+
+test "files too big, too many, switched off or above someone's role are refused" {
+    let n = Sim { s: Server.new(7) }
+    let _ = n.add(Road {}, 1, "mal")
+    n.run(60)
+    assert send_try(mut n, "skin", 40001).contains("up to")
+    assert send_try(mut n, "plugin", 10).contains("only admins")
+    assert send_try(mut n, "movie", 10).contains("doesn't take")
+    n.s.bundles.allow("skin", false)
+    assert send_try(mut n, "skin", 10).contains("switched off")
+    n.s.bundles.allow("skin", true)
+    let ok: u32 = 0
+    for k in 0..12u64 { if send_try(mut n, "skin", 10 + k).starts_with("ok") { ok += 1 } }
+    assert ok >= 4 && ok <= 6
+    // Whatever anyone sends, only so much is kept.
+    for k in 0..300u32 {
+        n.s.peers[0].files_left = 4.0
+        let b: Vec<u8> = [0]
+        put_s(mut b, "skin")
+        for j in 0..39000u32 { b.push(((j * k) >> 3).to_u8()) }
+        assert n.s.take_bundle(0, 0, b) is .Some(_)
+    }
+    let held: u64 = 0
+    for q in n.s.bundles.all { held += q.data.len() }
+    assert held <= 8000000 && n.s.bundles.fresh.len() <= 100
+    n.s.bundles.drop_from(n.s.peers[0].token)
+    assert n.s.bundles.all.len() == 0
+}

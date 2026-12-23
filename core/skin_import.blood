@@ -1,0 +1,79 @@
+/// Brings a skin from the common 64x64 layout (or the older 64x32) onto our body. Whoever plays gives
+/// the picture from their own disk; nothing like it comes with the game. Their body has six boxes and
+/// ours sixteen, so each limb is cut into its pieces and stretched to fit.
+namespace core
+
+/// One of their boxes: where its unfolded faces begin, for both layers, and its size.
+@derive(Copy) struct Their { u: i32, v: i32, u2: i32, v2: i32, w: i32, h: i32, d: i32 }
+
+fn at64(px: Vec<u8>, x: i32, y: i32) -> Dye {
+    if x < 0 || y < 0 || x > 63 || y > 63 { return Dye { alpha: 0 } }
+    let i = (y * 64 + x).to_u64() * 4
+    if i + 3 >= px.len() { return Dye { alpha: 0 } }
+    Dye { color: (px[i].to_u32() << 16) | (px[i + 1].to_u32() << 8) | px[i + 2].to_u32(), alpha: if px[i + 3] < 128 { 0 } else { 255 } }
+}
+
+/// Where a face of theirs lies, laid out just as ours are.
+fn Their.face(t: Their, layer: u64, side: u64) -> Rect {
+    let (u, v) = if layer == 0 { (t.u, t.v) } else { (t.u2, t.v2) }
+    if side == SIDE_FRONT { return Rect { x: u + t.d, y: v + t.d, w: t.w, h: t.h } }
+    if side == SIDE_BACK { return Rect { x: u + t.d * 2 + t.w, y: v + t.d, w: t.w, h: t.h } }
+    if side == SIDE_LEFT { return Rect { x: u + t.d + t.w, y: v + t.d, w: t.d, h: t.h } }
+    if side == SIDE_RIGHT { return Rect { x: u, y: v + t.d, w: t.d, h: t.h } }
+    Rect { x: u + t.d + (if side == SIDE_TOP { 0 } else { t.w }), y: v, w: t.w, h: t.d }
+}
+
+/// Which of their boxes a part comes from, and which rows of it, in our pixels of `long` altogether.
+fn cut_of(part: u64) -> (u64, i32, i32) {
+    match part {
+        0 => (0, 0, 12), 1 => (0, 0, 12), 2 => (1, 0, 18), 3 => (1, 12, 18),
+        4 | 7 => (if part == 4 { 3 } else { 2 }, 0, 23), 5 | 8 => (if part == 5 { 3 } else { 2 }, 10, 23), 6 | 9 => (if part == 6 { 3 } else { 2 }, 19, 23),
+        10 | 13 => (if part == 10 { 5 } else { 4 }, 0, 26), 11 | 14 => (if part == 11 { 5 } else { 4 }, 12, 26), _ => (if part == 12 { 5 } else { 4 }, 23, 26),
+    }
+}
+
+/// `px` is the picture, four bytes to a pixel. Tells arms three pixels wide from four by what is empty.
+pub fn import_skin(px: Vec<u8>, w: u32, h: u32) -> Result<Skin, str> {
+    if w != 64 || (h != 64 && h != 32) || px.len() != (w * h * 4).to_u64() { return .Err("a skin to import is 64x64 or 64x32 pixels, and this is ${w}x$h; our own pictures are 128x128") }
+    let old = h == 32
+    let slim = !old
+    if slim { for y in 20..32i32 { for x in 54..56i32 { if at64(px, x, y).alpha > 0 { slim = false } } } }
+    let arm: i32 = if slim { 3 } else { 4 }
+    let boxes = [
+        Their { u: 0, v: 0, u2: 32, v2: 0, w: 8, h: 8, d: 8 }, Their { u: 16, v: 16, u2: 16, v2: 32, w: 8, h: 12, d: 4 },
+        Their { u: 40, v: 16, u2: 40, v2: 32, w: arm, h: 12, d: 4 }, Their { u: 32, v: 48, u2: 48, v2: 48, w: arm, h: 12, d: 4 },
+        Their { u: 0, v: 16, u2: 0, v2: 32, w: 4, h: 12, d: 4 }, Their { u: 16, v: 48, u2: 0, v2: 48, w: 4, h: 12, d: 4 },
+    ]
+    let s = Skin.blank()
+    s.prime()
+    for part in 0..16u64 {
+        let (which, from, long) = cut_of(part)
+        // The older layout has one arm and one leg, worn on both sides, and only a hat.
+        let copied = old && (which == 3 || which == 5)
+        let t = boxes[if copied { which - 1 } else { which }]
+        for layer in 0..(if old && which != 0 { 1u64 } else { 2 }) { for side in 0..6u64 {
+            if part == PART_NECK && layer == 1 { continue }
+            let r = face(part, layer, side)
+            let theirs = if !copied { side } else if side == SIDE_LEFT { SIDE_RIGHT } else if side == SIDE_RIGHT { SIDE_LEFT } else { side }
+            let last = part == PART_HEAD || part == PART_HIPS || part == PART_HAND_L || part == PART_HAND_R || part == PART_FOOT_L || part == PART_FOOT_R
+            // A joint's hidden end takes the row of the front it was cut at.
+            let whole = side < 4 || (side == SIDE_TOP && from == 0) || (side == SIDE_BOTTOM && last)
+            let q = t.face(layer, if part == PART_NECK { SIDE_BOTTOM } else if whole { theirs } else { SIDE_FRONT })
+            for y in 0..r.h { for x in 0..r.w {
+                let u = q.x + (x * 2 + 1) * q.w / (r.w * 2)
+                let v = if part == PART_NECK { q.y + q.h - 2 } else if side < 4 { q.y + ((from + y) * 2 + 1) * q.h / (long * 2) } else if whole { q.y + (y * 2 + 1) * q.h / (r.h * 2) } else { q.y + ((from + (if side == SIDE_TOP { 0 } else { PARTS[part].h - 1 })) * 2 + 1) * q.h / (long * 2) }
+                let d = at64(px, if copied { q.x + q.w - 1 - (u - q.x) } else { u }, v)
+                if d.alpha > 0 || layer == 1 { s.dot(r, x, y, d.color, d.alpha) }
+            } }
+        } }
+    }
+    .Ok(s)
+}
+
+/// Takes a picture in our own layout, from any paint program. Half clear pixels glow.
+pub fn own_picture(px: Vec<u8>, w: u32, h: u32) -> Result<Vec<u8>, str> {
+    if w != 128 || h != 128 || px.len() != SKIN_BYTES { return .Err("our own skin pictures are 128x128 pixels, and this is ${w}x$h") }
+    let s = Skin { px: px.clone() }
+    s.seal()
+    .Ok(s.px.clone())
+}

@@ -1,0 +1,165 @@
+/// What a pack says about itself, and how its models lead to textures under unusual names.
+namespace skin
+
+/// Reads `pack.mcmeta`. A pack with a broken one still loads; it just goes undescribed.
+fn Source.read_about(mut s: Source) needs { std.sys.Fs } {
+    let .Some(i) = s.find("pack.mcmeta") else { return }
+    let raw = s.text(i)
+    let c = std.json.Cursor.new(raw)
+    let .Ok(p) = (try c.field("pack")) else { return }
+    if (try p.field("description")) is .Ok(d) { let t = ""; spell(d, mut t, 0); s.about = tidy(t) }
+    let newest: i64 = 0
+    for k in ["pack_format", "max_format", "supported_formats"] { if (try p.field(k)) is .Ok(v) { let n = top_number(v); if n > newest { newest = n } } }
+    s.format = newest.to_u32()
+    let .Ok(o) = (try c.field("overlays")) else { return }
+    let .Ok(list) = (try o.field("entries")) else { return }
+    let layers: Vec<str> = []
+    for k in 0..64u64 {
+        let .Ok(e) = (try list.index(k)) else { break }
+        let dir = ((try e.str_or("directory", "")).ok() ?? "").lower()
+        let low: i64 = 0
+        let high: i64 = 1_000_000
+        if (try e.field("formats")) is .Ok(f) { let (a, b) = span(f); low = a; high = b }
+        if (try e.field("min_format")) is .Ok(f) { low = top_number(f) }
+        if (try e.field("max_format")) is .Ok(f) { high = top_number(f) }
+        if plain_path(dir) && newest >= low && newest <= high { layers.push(dir) }
+    }
+    s.layers = move layers
+}
+
+/// Formats are written as 15, [15, 34], [84, 0] or {min_inclusive, max_inclusive}.
+fn span(c: std.json.Cursor) -> (i64, i64) {
+    if (try c.as_i64()) is .Ok(n) { return (n, n) }
+    if (try c.field("max_inclusive")) is .Ok(b) { return ((try c.i64_or("min_inclusive", 0)).ok() ?? 0, (try b.as_i64()).ok() ?? 1_000_000) }
+    let a = if (try c.index(0)) is .Ok(x) { (try x.as_i64()).ok() ?? 0 } else { 0 }
+    let b = if (try c.index(1)) is .Ok(x) { (try x.as_i64()).ok() ?? a } else { a }
+    (a, b)
+}
+
+/// The largest whole format named. In `[84, 0]` the second number is a minor version.
+fn top_number(c: std.json.Cursor) -> i64 { let (a, b) = span(c); let n = if a > b { a } else { b }; core_clamp(n) }
+fn core_clamp(n: i64) -> i64 { if n < 0 { 0 } else if n > 1_000_000 { 1_000_000 } else { n } }
+
+/// Flattens a text component: a string, or a tree of them.
+fn spell(c: std.json.Cursor, mut out: str, deep: u32) {
+    if deep > 12 || out.len() > 400 { return }
+    if (try c.as_str()) is .Ok(t) { out.push(t); return }
+    if (try c.field("text")) is .Ok(t) { spell(t, mut out, deep + 1) }
+    if (try c.field("extra")) is .Ok(t) { spell(t, mut out, deep + 1) }
+    if (try c.kind()) is .Ok(.Array) { for k in 0..32u64 { let .Ok(e) = (try c.index(k)) else { break }; spell(e, mut out, deep + 1) } }
+}
+
+/// Drops formatting codes (a section sign and one letter), line breaks and anything unprintable.
+fn tidy(t: str) -> str {
+    let out = ""
+    let skip = false
+    for ch in t.replace("\n", " ").chars() {
+        let n: u32 = ch
+        if skip { skip = false; continue }
+        if n == 0xa7 { skip = true; continue }
+        if n < 32 || out.len() > 160 { continue }
+        out.push_char(ch)
+    }
+    out.trim().clone()
+}
+
+/// A block's model and those it builds on, nearest first, as they are written.
+fn Source.models(s: Source, block: str) -> Vec<str> needs { std.sys.Fs } {
+    let model = "block/$block"
+    if s.find("assets/minecraft/blockstates/$block.json") is .Some(i) {
+        // The first model named is enough: variants differ in detail, not in material.
+        if quoted_after(s.text(i), "\"model\"") is .Some(m) { model = m }
+    }
+    let out: Vec<str> = []
+    for _k in 0..8u32 {
+        let (space, path) = split_name(model)
+        if !plain_path(path) { break }
+        let .Some(i) = s.find("assets/$space/models/$path.json") else { break }
+        let raw = s.text(i)
+        model = (try std.json.Cursor.new(raw).str_or("parent", "")).ok() ?? ""
+        out.push(move raw)
+        if model.len() == 0 { break }
+    }
+    out
+}
+
+/// Follows a block's state and model files to the texture on one face. This is how packs that rename
+/// or sort their textures still work. Returns `namespace` and path without `.png`.
+fn Source.through_model(s: Source, block: str, faces: Vec<str>) -> Option<u64> needs { std.sys.Fs } {
+    let known: Vec<(str, str)> = []
+    for raw in s.models(block) {
+        let c = std.json.Cursor.new(raw)
+        if (try c.field("textures")) is .Ok(t) {
+            let it = t
+            for _j in 0..64u32 {
+                let next: Option<std.json.Field> = try { it.next_field()? } catch { std.json.Bad { .. } => .None }
+                let .Some(f) = next else { break }
+                let key = (try f.key_str()).ok() ?? ""
+                let v = (try f.value.as_str()).ok() ?? (try f.value.str_or("sprite", "")).ok() ?? ""
+                // A child's own choice beats its parent's.
+                if key.len() > 0 && v.len() > 0 && !known.any({ x => x.0 == key }) { known.push((key, v)) }
+            }
+        }
+    }
+    for face in faces { if s.follow(known, face) is .Some(i) { return .Some(i) } }
+    .None
+}
+
+/// Resolves `#name` references between texture slots, then looks for the file.
+fn Source.follow(s: Source, known: Vec<(str, str)>, face: str) -> Option<u64> {
+    let want = face.clone()
+    for _k in 0..8u32 {
+        let .Some(j) = known.find_index { x => x.0 == want } else { return .None }
+        let v = known[j].1.clone()
+        if v.starts_with("#") { want = v[1..v.len()].clone(); continue }
+        let (space, path) = split_name(v)
+        if !plain_path(path) { return .None }
+        return s.find("assets/$space/textures/$path.png")
+    }
+    .None
+}
+
+fn split_name(n: str) -> (str, str) {
+    let t = n.lower()
+    if (try t.find(":")) is .Ok(k) { return (t[0..k].clone(), t[k + 1..t.len()].clone()) }
+    ("minecraft", t)
+}
+
+/// The quoted value after a key. Packs often have state files that strict JSON readers refuse.
+fn quoted_after(t: str, key: str) -> Option<str> {
+    let .Ok(a) = (try t.find(key)) else { return .None }
+    let .Ok(b) = (try t.find_from("\"", a + key.len())) else { return .None }
+    let .Ok(c) = (try t.find_from("\"", b + 1)) else { return .None }
+    if c - b > 300 { return .None }
+    .Some(t[b + 1..c].clone())
+}
+
+/// How an animated texture plays: which frames, and for how many twentieths of a second.
+pub struct Motion { pub steps: Vec<(u64, u32)>, pub time: u32 = 1, pub blend: bool = false, w: u64 = 0, h: u64 = 0 }
+
+/// A frame is a number, or {index, time}.
+fn one_step(e: std.json.Cursor, time: u32) -> (u64, u32) {
+    if (try e.as_u64()) is .Ok(n) { return (n, time) }
+    ((try e.u64_or("index", 0)).ok() ?? 0, core.clampf(((try e.i64_or("time", time.to_i64())).ok() ?? 1).to_f32(), 1.0, 1200.0).to_u32())
+}
+
+fn all_steps(mut f: std.json.Cursor, time: u32) -> Vec<(u64, u32)> {
+    let out: Vec<(u64, u32)> = []
+    while out.len() < 1024 {
+        let next: Option<std.json.Cursor> = try { f.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(e) = next else { return out }
+        out.push(one_step(e, time))
+    }
+    out
+}
+
+fn motion(raw: str) -> Option<Motion> {
+    let c = std.json.Cursor.new(raw)
+    let .Ok(a) = (try c.field("animation")) else { return .None }
+    let time = core.clampf(((try a.i64_or("frametime", 1)).ok() ?? 1).to_f32(), 1.0, 1200.0).to_u32()
+    // Left empty, it means every frame in order.
+    let steps = if (try a.field("frames")) is .Ok(f) { let it = f; all_steps(mut it, time) } else { [] }
+    let w = core.clampf(((try a.i64_or("width", 0)).ok() ?? 0).to_f32(), 0.0, 4096.0).to_u64()
+    let h = core.clampf(((try a.i64_or("height", 0)).ok() ?? 0).to_f32(), 0.0, 4096.0).to_u64()
+    .Some(Motion { steps, time, blend: (try a.bool_or("interpolate", false)).ok() ?? false, w, h })
+}

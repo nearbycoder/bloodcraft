@@ -1,0 +1,200 @@
+/// Running: what each machine does with its time. Work is spread over six ticks, so a big factory
+/// costs a little every tick instead of a lot every sixth.
+namespace core
+
+/// How often each machine is run, in seconds.
+const BEAT: f32 = 0.1
+
+pub fn Game.tick_factory(mut g: Game, dt: f32) {
+    if !g.f.live { return }
+    if g.f.stale { g.f.stale = false; g.survey() }
+    g.f.lag = clampf(g.f.lag + dt, 0.0, 0.25)
+    while g.f.lag >= STEP * 0.999 { g.f.lag -= STEP; g.factory_step() }
+}
+
+fn Game.factory_step(mut g: Game) {
+    g.f.beat += 1
+    let beat = g.f.beat
+    g.mend_nets()
+    let i = (beat % 6).to_u64()
+    while i < g.f.units.len() {
+        if g.w.has(g.f.units[i].x >> 4, g.f.units[i].z >> 4) { g.run_unit(i, BEAT, beat) }
+        i += 6
+    }
+    for n in 0..g.f.nets.len() {
+        match g.f.nets[n].role {
+            .Wire => if (beat + n.to_u32()) % 6 == 0 { g.share_power(n, BEAT) }
+            .Pipe => if (beat + n.to_u32()) % 6 == 0 { g.share_items(n, beat / 6) }
+            .Tube => if (beat + n.to_u32()) % 6 == 0 { g.share_fluid(n, BEAT) }
+            .Shaft => if (beat + n.to_u32()) % 6 == 0 { g.turn_shafts(n) }
+            _ => {}
+        }
+    }
+    if beat % 2 == 0 { g.move_parcels(STEP * 2.0) } else { g.move_belts(STEP * 2.0, beat) }
+}
+
+fn Game.run_unit(mut g: Game, i: u64, h: f32, beat: u32) {
+    if g.f.units[i].block == FORGE { g.run_forge(i, h); return }
+    let m = g.f.units[i].m.to_u64()
+    let was = g.f.units[i].busy
+    if !g.f.units[i].allowed() || g.reined(g.f.units[i].x, g.f.units[i].y, g.f.units[i].z) { g.f.units[i].busy = false; g.f.units[i].spin = if g.f.machines[m].mover is .Still { g.f.units[i].spin } else { 0.0 } }
+    else {
+        if g.f.machines[m].odd() { g.f.units[i].busy = g.run_odd(i, m, h, beat) }
+        if g.f.machines[m].makes > 0.0 { g.f.units[i].busy = g.make_power(i, m, h, beat) }
+        if g.f.machines[m].does.len() > 0 { g.f.units[i].busy = g.work(i, m, h) }
+    }
+    // Lights and wheels linger a moment, so work in short bursts doesn't flicker.
+    if g.f.units[i].busy { g.f.units[i].warm = 0.8 } else if g.f.units[i].warm > 0.0 { g.f.units[i].warm -= h }
+    if was || g.f.units[i].busy || beat % 60 < 6 { g.tell_look(i) }
+    if g.f.units[i].rate > 0.0 || g.f.units[i].tally > 0.0 {
+        g.f.units[i].rate += (g.f.units[i].tally * 60.0 / h - g.f.units[i].rate) * 0.01
+        g.f.units[i].tally = 0.0
+        if g.f.units[i].rate < 0.05 { g.f.units[i].rate = 0.0 }
+    }
+}
+
+@inline fn Machine.odd(m: Machine) -> bool { m.pump > 0 || m.arm > 0.0 || m.bore >= 0 || !(m.mover is .Still) || !(m.post is .None) }
+
+/// Pumps, arms, borers and whatever turns shafts.
+fn Game.run_odd(mut g: Game, i: u64, m: u64, h: f32, beat: u32) -> bool {
+    if !(g.f.machines[m].mover is .Still) { return g.push_shaft(i, m, h, beat) }
+    if g.f.machines[m].pump > 0 { return g.run_pump(i, m, h) }
+    if g.f.machines[m].arm > 0.0 { return g.run_arm(i, m, h) }
+    if g.f.machines[m].bore >= 0 { return g.run_borer(i, m, h) }
+    g.run_post(i, m, h, beat)
+}
+
+/// How fast a machine may go right now: its upgrades, and the shaft it hangs on if it needs one.
+@inline fn Game.pace_of(g: Game, i: u64, m: u64) -> f32 {
+    let k = g.f.units[i].speed
+    if g.f.machines[m].strain > 0.0 { k * clampf(g.f.units[i].spin / g.f.machines[m].pace, 0.0, 4.0) } else { k }
+}
+
+/// Spends `draw` for a moment's work. False when there isn't enough.
+fn Game.use_power(mut g: Game, i: u64, m: u64, h: f32) -> bool {
+    let cost = g.f.machines[m].draw * g.f.units[i].thrift * h
+    if cost <= 0.0 { return true }
+    if g.f.units[i].power < cost { return false }
+    g.f.units[i].power -= cost
+    true
+}
+
+/// Turns ingredients into products. True while it is at it.
+fn Game.work(mut g: Game, i: u64, m: u64, h: f32) -> bool {
+    if g.f.units[i].wake {
+        g.f.units[i].wake = false
+        let j = g.f.units[i].job
+        if j >= 0 && !g.ready(i, g.f.processes[j.to_u64()]) { j = -1 }
+        if j < 0 { j = g.find_job(i, m); if j != g.f.units[i].job && g.f.units[i].job >= 0 { g.f.units[i].done = 0.0 } }
+        g.f.units[i].job = j
+    }
+    let j = g.f.units[i].job
+    if j < 0 { return false }
+    let q = j.to_u64()
+    let pace = g.pace_of(i, m)
+    if pace <= 0.0 { return false }
+    // An oven with no power of its own still needs its fire lit.
+    if g.f.machines[m].burns && g.f.machines[m].makes <= 0.0 && !g.burn(i, m, h) { return false }
+    let cost = g.f.processes[q].power * g.f.units[i].thrift * h
+    if g.f.units[i].power < cost { return false }
+    g.f.units[i].power -= cost
+    g.f.units[i].done += h * pace / g.f.processes[q].secs
+    if g.f.units[i].done < 1.0 { return true }
+    g.f.units[i].wake = true
+    let p = g.f.processes[q]
+    // Anything may have changed since it began, so look again before taking.
+    if !g.ready(i, p) { g.f.units[i].done = 0.0; g.f.units[i].job = -1; return true }
+    g.f.units[i].done = clampf(g.f.units[i].done - 1.0, 0.0, 0.999)
+    g.finish(i, m, p)
+    true
+}
+
+/// Takes a process's ingredients and leaves what it made.
+fn Game.finish(mut g: Game, i: u64, m: u64, p: Process) {
+    let ins = g.f.machines[m].ins.to_u64()
+    for part in [p.a, p.b, p.c] { if part.n > 0 && g.stocked(i, part, ins) is .Some(s) { g.f.units[i].slots[s].n -= part.n; g.f.units[i].slots[s].wear = 0 } }
+    if p.drinks.n > 0 && g.holding(i, p.drinks) is .Some(t) { g.f.units[i].tanks[t].n -= p.drinks.n }
+    if p.pours.n > 0 { let _ = g.pour_in(i, p.pours, 2) }
+    g.leave(i, ins, p.out)
+    if p.extra.n > 0 && (p.odds >= 1.0 || g.rng.f() < p.odds + g.f.units[i].luck * p.odds) { g.leave(i, ins, p.extra) }
+    g.f.units[i].tally += p.out.n.to_f32()
+}
+
+fn Game.leave(mut g: Game, i: u64, ins: u64, p: Part) {
+    if p.n == 0 { return }
+    if g.landing(i, p, ins) is .Some(to) { let have = g.f.units[i].slots[to].n; g.f.units[i].slots[to] = Stack { item: p.item, n: have + p.n } }
+}
+
+fn Game.find_job(g: Game, i: u64, m: u64) -> i32 {
+    let pin = g.f.units[i].pin
+    if pin >= 0 { return if g.ready(i, g.f.processes[pin.to_u64()]) { pin } else { -1 } }
+    for q in g.f.machines[m].does { if g.ready(i, g.f.processes[q.to_u64()]) { return q.to_i32() } }
+    -1
+}
+
+/// Whether a machine has all a process needs, and room for what it makes.
+fn Game.ready(g: Game, i: u64, p: Process) -> bool {
+    let m = g.f.units[i].m.to_u64()
+    let ins = g.f.machines[m].ins.to_u64()
+    for part in [p.a, p.b, p.c] { if part.n > 0 && g.stocked(i, part, ins).is_none() { return false } }
+    if p.drinks.n > 0 && g.holding(i, p.drinks).is_none() { return false }
+    if p.pours.n > 0 && g.vat_room(i, p.pours.fluid, 2) < p.pours.n { return false }
+    if p.out.n == 0 { return true }
+    let .Some(first) = g.landing(i, p.out, ins) else { return false }
+    if p.extra.n == 0 { return true }
+    // Both products need room at once, and two kinds can't share the last empty slot.
+    for s in ins..g.f.units[i].slots.len() {
+        let st = g.f.units[i].slots[s]
+        if s == first && st.n == 0 && p.extra.item != p.out.item { continue }
+        if st.n == 0 || (st.item == p.extra.item && st.wear == 0 && st.n + p.extra.n + (if p.extra.item == p.out.item { p.out.n } else { 0 }) <= g.r.most(p.extra.item)) { return true }
+    }
+    false
+}
+
+/// Makes power from fuel or daylight. True while it is at it.
+fn Game.make_power(mut g: Game, i: u64, m: u64, h: f32, beat: u32) -> bool {
+    let store = g.f.machines[m].store
+    if g.f.units[i].power >= store { return false }
+    let k: f32 = 1.0
+    if g.f.machines[m].solar {
+        // Looking up is slow and roofs are rare, so only now and then.
+        if (beat / 6 + i.to_u32()) % 20 == 0 || beat < 12 { g.f.units[i].sky = g.open_sky(g.f.units[i].x, g.f.units[i].y, g.f.units[i].z) }
+        k = if g.f.units[i].sky { g.daylight_at(g.f.units[i].x.to_f32()) * g.sun_share(g.f.units[i].x, g.f.units[i].z) } else { 0.0 }
+    } else {
+        if g.f.machines[m].strain > 0.0 { k = clampf(g.f.units[i].spin / g.f.machines[m].pace, 0.0, 4.0); if k <= 0.0 { return false } }
+        if g.f.machines[m].drink.n > 0 && !g.drink(i, m, h) { return false }
+        if g.f.machines[m].burns && !g.burn(i, m, h) { return false }
+    }
+    g.f.units[i].power = clampf(g.f.units[i].power + g.f.machines[m].makes * k * h, 0.0, store)
+    k > 0.0
+}
+
+/// Keeps a fire going for `h` seconds, feeding it from the slots. False when there is no fuel.
+fn Game.burn(mut g: Game, i: u64, m: u64, h: f32) -> bool {
+    if g.f.units[i].fuel <= 0.0 {
+        for s in 0..g.f.machines[m].ins.to_u64() {
+            let st = g.f.units[i].slots[s]
+            let f = if st.n > 0 { g.fuel_of(st.item) } else { 0.0 }
+            if f > 0.0 { let _ = split(mut st, 1); g.f.units[i].slots[s] = st; g.f.units[i].fuel = f; break }
+        }
+    }
+    if g.f.units[i].fuel <= 0.0 { return false }
+    g.f.units[i].fuel -= h
+    true
+}
+
+pub fn Game.fuel_of(g: Game, item: u32) -> f32 {
+    if item == RIBWOOD { return 12.0 }
+    if item == RIBPLANK { return 5.0 }
+    if g.r.item(item) is .Some(it) { it.fuel } else { 0.0 }
+}
+
+fn Game.stocked(g: Game, i: u64, p: Part, ins: u64) -> Option<u64> {
+    for s in 0..ins { let st = g.f.units[i].slots[s]; if st.n >= p.n && st.n > 0 && st.item == p.item { return .Some(s) } }
+    .None
+}
+
+fn Game.landing(g: Game, i: u64, p: Part, ins: u64) -> Option<u64> {
+    for s in ins..g.f.units[i].slots.len() { let st = g.f.units[i].slots[s]; if st.n == 0 || (st.item == p.item && st.wear == 0 && st.n + p.n <= g.r.most(p.item)) { return .Some(s) } }
+    .None
+}

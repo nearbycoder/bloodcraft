@@ -1,0 +1,172 @@
+/// The forge: a station that turns ingredients and fuel into something better, over time. Recipes
+/// marked `forge` are made here and nowhere else. You order one from its screen and it takes what it
+/// needs from your satchel; pipes can keep it fed with the same thing after that.
+namespace core
+
+/// Slots 0 to 2 hold ingredients, the next one fuel, the rest finished things.
+pub const FORGE_FUEL: u64 = 3
+
+/// Seconds one batch takes.
+pub fn Registry.forge_time(r: Registry, c: Recipe) -> f32 {
+    if c.secs > 0.0 { return c.secs }
+    if r.item(c.out.item) is .Some(it) { if it.kind is .Food { 4.0 } else if it.kind is .Material { 5.0 } else { 8.0 } } else { 5.0 }
+}
+
+pub fn Game.has_parts(g: Game, c: Recipe) -> bool {
+    for q in [c.a, c.b, c.c] { if q.n > 0 && g.count(q.item) < q.n { return false } }
+    true
+}
+
+/// Loads one batch of a recipe from the player's satchel. Asking again adds another.
+pub fn Game.forge_order(mut g: Game, u: u64, i: u64) -> bool {
+    if g.f.units[u].block != FORGE || i >= g.r.recipes.len() { return false }
+    let c = g.r.recipes[i]
+    if !c.forge || !g.has_parts(c) { return false }
+    let parts = [c.a, c.b, c.c]
+    if g.f.units[u].want != c.out.item { g.f.units[u].want = c.out.item; g.f.units[u].done = 0.0 }
+    // What the last order left behind goes back to whoever is standing here.
+    for s in 0..FORGE_FUEL {
+        let st = g.f.units[u].slots[s]
+        if st.n == 0 || parts.any({ q => q.n > 0 && q.item == st.item }) { continue }
+        g.f.units[u].slots[s] = Stack {}
+        g.stash(mut st)
+        if st.n > 0 { let e = g.eye(); g.toss(e, st) }
+    }
+    for q in parts { if q.n > 0 && g.forge_slot(u, q).is_none() { return false } }
+    for q in parts {
+        if q.n == 0 { continue }
+        let s = g.forge_slot(u, q) ?? 0
+        g.f.units[u].slots[s] = Stack { item: q.item, n: g.f.units[u].slots[s].n + q.n }
+        g.take(q.item, q.n)
+    }
+    if g.f.units[u].fuel <= 0.0 && g.f.units[u].slots[FORGE_FUEL].n == 0 && g.count(COAL) > 0 { let _ = g.stoke(u) }
+    g.rouse(u)
+    g.sound_at("smelt", v3(g.f.units[u].x.to_f32() + 0.5, g.f.units[u].y.to_f32() + 0.5, g.f.units[u].z.to_f32() + 0.5), 1.0, 1.0)
+    true
+}
+
+fn Game.forge_slot(g: Game, u: u64, q: Part) -> Option<u64> {
+    for s in 0..FORGE_FUEL { let st = g.f.units[u].slots[s]; if st.n > 0 && st.item == q.item { return if st.n + q.n <= 99 { .Some(s) } else { .None } } }
+    for s in 0..FORGE_FUEL { if g.f.units[u].slots[s].n == 0 { return .Some(s) } }
+    .None
+}
+
+/// Puts one piece of fuel in: coal if there is any, or else whatever burns longest.
+pub fn Game.stoke(mut g: Game, u: u64) -> bool {
+    if g.f.units[u].block != FORGE { return false }
+    let st = g.f.units[u].slots[FORGE_FUEL]
+    let pick = if st.n > 0 { st.item } else if g.count(COAL) > 0 { COAL } else {
+        let best: u32 = 0
+        let secs: f32 = 0.0
+        for s in g.p.bag { if s.n > 0 && g.fuel_of(s.item) > secs { best = s.item; secs = g.fuel_of(s.item) } }
+        if secs <= 0.0 { return false }
+        best
+    }
+    if g.count(pick) == 0 || st.n >= 99 { return false }
+    g.take(pick, 1)
+    g.f.units[u].slots[FORGE_FUEL] = Stack { item: pick, n: st.n + 1 }
+    g.rouse(u)
+    g.sound_at("tap_stone", v3(g.f.units[u].x.to_f32() + 0.5, g.f.units[u].y.to_f32() + 0.5, g.f.units[u].z.to_f32() + 0.5), 1.0, 0.8)
+    true
+}
+
+/// The recipe a forge can make right now toward what was ordered.
+fn Game.forge_job(g: Game, u: u64) -> Option<u64> {
+    let want = g.f.units[u].want
+    if want == 0 { return .None }
+    for i in 0..g.r.recipes.len() {
+        let c = g.r.recipes[i]
+        if !c.forge || c.out.item != want { continue }
+        let ok = true
+        for q in [c.a, c.b, c.c] { if q.n > 0 && g.stocked(u, q, FORGE_FUEL).is_none() { ok = false } }
+        if ok { return .Some(i) }
+    }
+    .None
+}
+
+fn Game.run_forge(mut g: Game, u: u64, h: f32) {
+    // A cold or empty forge sleeps until somebody touches it or a duct brings something.
+    if !g.f.units[u].busy && !g.f.units[u].wake { return }
+    g.f.units[u].wake = false
+    g.f.units[u].busy = false
+    let .Some(i) = g.forge_job(u) else { g.f.units[u].done = 0.0; return }
+    let c = g.r.recipes[i]
+    let .Some(to) = g.landing(u, c.out, FORGE_FUEL + 1) else { return }
+    if g.f.units[u].fuel <= 0.0 {
+        let st = g.f.units[u].slots[FORGE_FUEL]
+        let f = if st.n > 0 { g.fuel_of(st.item) } else { 0.0 }
+        if f <= 0.0 { return }
+        let _ = split(mut st, 1)
+        g.f.units[u].slots[FORGE_FUEL] = st
+        g.f.units[u].fuel = f
+    }
+    g.f.units[u].fuel -= h
+    g.f.units[u].busy = true
+    g.f.units[u].done += h / g.r.forge_time(c)
+    if g.f.units[u].done < 1.0 { return }
+    g.f.units[u].done = 0.0
+    for q in [c.a, c.b, c.c] {
+        if q.n == 0 { continue }
+        let s = g.stocked(u, q, FORGE_FUEL) ?? 0
+        let n = g.f.units[u].slots[s].n - q.n
+        g.f.units[u].slots[s] = if n > 0 { Stack { item: q.item, n } } else { Stack {} }
+    }
+    g.f.units[u].slots[to] = Stack { item: c.out.item, n: g.f.units[u].slots[to].n + c.out.n }
+    let (x, y, z) = (g.f.units[u].x, g.f.units[u].y, g.f.units[u].z)
+    let at = v3(x.to_f32() + 0.5, y.to_f32() + 1.0, z.to_f32() + 0.5)
+    g.burst(at, 0xffa050, 14, 1.6, 1.0)
+    g.sound_at("craft", at, 1.0, 0.9)
+    g.events.push("make ${g.r.item_name(c.out.item)} ${c.out.n} $x $y $z")
+}
+
+/// Whether some forge could want this. Ducts ask about forges in general, then about each one.
+fn Game.forge_burns_or_uses(g: Game, item: u32) -> bool {
+    if g.fuel_of(item) > 0.0 { return true }
+    for c in g.r.recipes { if c.forge { for q in [c.a, c.b, c.c] { if q.n > 0 && q.item == item { return true } } } }
+    false
+}
+
+/// Where a duct's or a plugin's item goes: to what was ordered first, then to the fire.
+fn Game.forge_home(g: Game, u: u64, item: u32) -> Option<u64> {
+    if g.forge_uses(g.f.units[u].want, item) { return g.forge_slot(u, Part { item, n: 1 }) }
+    let st = g.f.units[u].slots[FORGE_FUEL]
+    if g.fuel_of(item) > 0.0 && (st.n == 0 || st.item == item) { .Some(FORGE_FUEL) } else { .None }
+}
+
+fn Game.forge_room(g: Game, u: u64, item: u32) -> u32 {
+    let .Some(s) = g.forge_home(u, item) else { return 0 }
+    let n = g.f.units[u].slots[s].n
+    if n < 16 { 16 - n } else { 0 }
+}
+
+fn Game.forge_uses(g: Game, want: u32, item: u32) -> bool {
+    for c in g.r.recipes { if want != 0 && c.forge && c.out.item == want { for q in [c.a, c.b, c.c] { if q.n > 0 && q.item == item { return true } } } }
+    false
+}
+
+/// Ingredients to their slots, anything else that burns to the fuel. Returns what didn't fit.
+fn Game.forge_put(mut g: Game, u: u64, item: u32, n: u32, per_slot: u32) -> u32 {
+    let .Some(s) = g.forge_home(u, item) else { return n }
+    let st = g.f.units[u].slots[s]
+    if st.n >= per_slot { return n }
+    let k = if per_slot - st.n < n { per_slot - st.n } else { n }
+    g.f.units[u].slots[s] = Stack { item, n: st.n + k }
+    n - k
+}
+
+fn put_forges(mut b: Vec<u8>, g: Game) {
+    let all = [i for i in 0..g.f.units.len() if g.f.units[i].want != 0]
+    b.push_u32_le(all.len().to_u32())
+    for i in all { put_i(mut b, g.f.units[i].x); put_i(mut b, g.f.units[i].y); put_i(mut b, g.f.units[i].z); put_s(mut b, g.r.item_name(g.f.units[i].want)) }
+}
+
+fn Game.get_forges(mut g: Game, mut r: std.bytes.Reader) -> Option<()> {
+    for _i in 0..r.u32_le()? {
+        let x = get_i(mut r)?
+        let y = get_i(mut r)?
+        let z = get_i(mut r)?
+        let name = get_s(mut r)?
+        if g.unit_at(x, y, z) is .Some(u) { g.f.units[u].want = g.r.find_item(name) ?? 0 }
+    }
+    .Some(())
+}

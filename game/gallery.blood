@@ -1,0 +1,183 @@
+/// The gallery: the pictures in `shots/`, newest first. F2 takes one, F4 opens this.
+namespace game
+
+pub extern service Album {
+    fn put(i: i32, w: i32, h: i32, d: [u8]) = "hm_pic"
+    fn use(i: i32) = "hm_pic_use"
+    fn free() = "hm_pic_free"
+}
+
+const PIC_FS: str = """
+#version 330 core
+in vec2 t; in vec4 col; flat in float layer; out vec4 o; uniform sampler2D pic;
+void main() { o = vec4(texture(pic, t).rgb * col.rgb, col.a); }
+"""
+
+const ACROSS: u64 = 4
+const PAGE: u64 = 12
+/// Where the picture shown whole lives, after the page of small ones.
+const FULL_SIZE: i32 = 12
+
+struct Snap { name: str, w: f32 = 0.0, h: f32 = 0.0, bad: bool = false }
+
+pub struct Gallery {
+    root: str
+    open: bool = false
+    prog: u32 = 0
+    list: Vec<Snap>
+    first: u64 = 0
+    /// Pictures ready on this page.
+    ready: u64 = 0
+    /// The one shown whole, and the one whose pixels are loaded for that.
+    one: Option<u64> = .None
+    loaded: Option<u64> = .None
+    sure: bool = false
+    v: Vec<f32>
+    desk: Desk
+}
+
+pub fn Gallery.new(root: str) -> Gallery { Gallery { root: root.clone(), list: [], v: [], desk: Desk.new() } }
+
+fn Gallery.load(mut y: Gallery) needs { std.sys.Fs } {
+    let found: Vec<(i64, str)> = []
+    let all: Vec<std.sys.DirEntry> = (try std.sys.Fs.list("${y.root}/shots")).ok() ?? []
+    for e in all { if e.name.ends_with(".png") { found.push((if (try std.sys.Fs.stat("${y.root}/shots/${e.name}")) is .Ok(q) { -q.modified.ns } else { 0 }, e.name.clone())) } }
+    found.sort()
+    y.list = [Snap { name: n.clone() } for (_t, n) in found]
+    y.open = true
+    y.first = 0
+    y.ready = 0
+    y.one = .None
+    y.loaded = .None
+    y.sure = false
+}
+
+fn Gallery.shut(mut y: Gallery) needs { Album } { if y.open { y.open = false; y.list.clear(); Album.free() } }
+
+fn Gallery.read(y: Gallery, i: u64) -> Option<image.Image> needs { std.sys.Fs } {
+    let raw: Vec<u8> = (try std.sys.Fs.read("${y.root}/shots/${y.list[i].name}")).ok()?
+    let img = (try image.decode(raw, image.Caps.default())).ok()?
+    if img.w < 1 || img.h < 1 || img.w > 8192 || img.h > 8192 || img.pixels.len() < img.w.to_u64() * img.h.to_u64() * 4 { .None } else { .Some(img) }
+}
+
+/// Shrinks a picture by averaging, to at most 400 across.
+fn thumb(img: image.Image) -> image.Image {
+    let step = if img.w > 400 { (img.w + 399) / 400 } else { 1 }
+    let w = img.w / step
+    let h = if img.h / step > 0 { img.h / step } else { 1 }
+    let px: Vec<u8> = Vec.with_capacity<u8>((w * h * 4).to_u64())
+    for z in 0..h { for x in 0..w {
+        let sum: [u32; 3] = [0; 3]
+        let n: u32 = 0
+        for dy in 0..step { for dx in 0..step {
+            if z * step + dy >= img.h { continue }
+            let o = (((z * step + dy).to_u64() * img.w.to_u64()) + (x * step + dx).to_u64()) * 4
+            for c in 0..3u64 { sum[c] += img.pixels[o + c].to_u32() }
+            n += 1
+        } }
+        for c in 0..3u64 { px.push((sum[c] / n).to_u8()) }
+        px.push(255)
+    } }
+    image.Image { w, h, pixels: move px }
+}
+
+pub fn Gallery.steer(mut y: Gallery, mut f: Face, keys: [u8], hits: [u8], m: [f32], dt: f32) needs { Win, std.sys.Fs, Album } {
+    if !(f.screen is .Gallery) { y.shut(); return }
+    if !y.open { y.load() }
+    f.click = m[6].to_u32() & 2 != 0
+    y.desk.begin(keys, hits, m, "", dt)
+    let n = y.list.len()
+    let page = if hits[79] != 0 || m[2] < 0.0 { 1i32 } else if hits[80] != 0 || m[2] > 0.0 { -1 } else { 0 }
+    if y.one is .Some(i) {
+        if page > 0 && i + 1 < n { y.one = .Some(i + 1); y.sure = false }
+        if page < 0 && i > 0 { y.one = .Some(i - 1); y.sure = false }
+        if hits[76] == 1 {
+            // Twice, so a slip of the hand loses nothing.
+            if !y.sure { y.sure = true } else {
+                let _ = try { std.sys.Fs.remove("${y.root}/shots/${y.list[i].name}")?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+                let at = y.first
+                y.load()
+                y.first = if at < y.list.len() { at } else { 0 }
+            }
+        }
+        if hits[41] == 1 || f.click { y.one = .None; y.sure = false; f.click = false }
+        return
+    }
+    if page > 0 && y.first + PAGE < n { y.first += PAGE; y.ready = 0 }
+    if page < 0 && y.first >= PAGE { y.first -= PAGE; y.ready = 0 }
+    if hits[41] == 1 || hits[61] == 1 { f.screen = .Play; Win.grab(1) }
+}
+
+fn Gallery.show(mut y: Gallery, u: Ui, i: i32, x: f32, z: f32, w: f32, h: f32) needs { Gl, Album, Mapper } {
+    y.v.clear()
+    for (a, b) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] { for q in [x + a * w, z + b * h, a, b, 1.0, 1.0, 1.0, 1.0, 0.0] { y.v.push(q) } }
+    Album.use(i)
+    Gl.vec("size", u.w, u.h, 0.0, 0.0)
+    Mapper.draw(y.v)
+}
+
+/// Draws the gallery. The dark page goes down first, through `under`, then pictures, then words.
+pub fn Gallery.draw(mut y: Gallery, mut gpu: Gpu, mut u: Ui, mut f: Face) needs { Gl, Album, Mapper, std.sys.Fs } {
+    if !(f.screen is .Gallery) { return }
+    // A picture taken from the command line has no controls to open it with.
+    if !y.open { y.load() }
+    let s = u.s
+    u.rect(0.0, 0.0, u.w, u.h, INK, 0.96)
+    let gap = 14.0 * s
+    let cw = (u.w - 48.0 * s - gap * 3.0) / 4.0
+    let ch = (u.h - 118.0 * s - gap * 2.0) / 3.0
+    let seen = if y.list.len() - y.first < PAGE { y.list.len() - y.first } else { PAGE }
+    // One picture a frame, so opening the gallery never freezes.
+    if y.one is .Some(i) {
+        if (if y.loaded is .Some(k) { k != i } else { true }) {
+            y.loaded = .Some(i)
+            if y.read(i) is .Some(img) { Album.put(FULL_SIZE, img.w.to_i32(), img.h.to_i32(), img.pixels); y.list[i].w = img.w.to_f32(); y.list[i].h = img.h.to_f32() } else { y.list[i].bad = true }
+        }
+    } else if y.ready < seen {
+        let i = y.first + y.ready
+        if y.read(i) is .Some(img) { let t = thumb(img); Album.put(y.ready.to_i32(), t.w.to_i32(), t.h.to_i32(), t.pixels); y.list[i].w = img.w.to_f32(); y.list[i].h = img.h.to_f32() } else { y.list[i].bad = true }
+        y.ready += 1
+    }
+    for k in 0..seen {
+        if y.one.is_some() { break }
+        let x = 24.0 * s + (k % ACROSS).to_f32() * (cw + gap)
+        let z = 52.0 * s + (k / ACROSS).to_f32() * (ch + gap)
+        u.leaf(x - 3.0 * s, z - 3.0 * s, cw + 6.0 * s, ch + 6.0 * s, 10.0 * s, 3.0 * s, SOOT, 1.0)
+        if u.row(mut y.desk, "pic$k", x - 4.0 * s, z - 4.0 * s, cw + 8.0 * s, ch + 8.0 * s, false) { y.one = .Some(y.first + k) }
+    }
+    gpu.flat(u)
+    u.v.clear()
+    u.clips.clear()
+    if y.prog == 0 { y.prog = Gl.program(MAP_VS, PIC_FS) }
+    Gl.state(4)
+    Gl.use_program(y.prog)
+    Gl.int("pic", 27)
+    if y.one is .Some(i) {
+        if !y.list[i].bad && y.list[i].w > 0.0 && (if y.loaded is .Some(k) { k == i } else { false }) {
+            let k = (u.w - 40.0 * s) / y.list[i].w
+            if y.list[i].h * k > u.h - 92.0 * s { k = (u.h - 92.0 * s) / y.list[i].h }
+            y.show(u, FULL_SIZE, u.w * 0.5 - y.list[i].w * k * 0.5, 44.0 * s + (u.h - 92.0 * s - y.list[i].h * k) * 0.5, y.list[i].w * k, y.list[i].h * k)
+        }
+        let t = y.list[i].name.clone()
+        u.shadow_text(24.0 * s, 16.0 * s, t, 10.0, BONE, 1.0)
+        let n = "${i + 1} of ${y.list.len()}"
+        u.shadow_text(u.w - 24.0 * s - u.text_width(n, 9.0), 16.0 * s, n, 9.0, 0xffd9a0, 1.0)
+        let hint = if y.list[i].bad { "This picture can't be read" } else if y.sure { "Press delete again to remove this picture for good" } else { "Left and right for the next one, delete to remove, esc to go back" }
+        u.shadow_text(u.w * 0.5 - u.text_width(hint, 9.0) * 0.5, u.h - 26.0 * s, hint, 9.0, if y.sure { 0xff8a94 } else { ASH }, 1.0)
+        return
+    }
+    for k in 0..(if y.ready < seen { y.ready } else { seen }) {
+        let q = y.first + k
+        if y.list[q].bad { continue }
+        let x = 24.0 * s + (k % ACROSS).to_f32() * (cw + gap)
+        let z = 52.0 * s + (k / ACROSS).to_f32() * (ch + gap)
+        let r = cw / y.list[q].w
+        if y.list[q].h * r > ch { r = ch / y.list[q].h }
+        y.show(u, k.to_i32(), x + (cw - y.list[q].w * r) * 0.5, z + (ch - y.list[q].h * r) * 0.5, y.list[q].w * r, y.list[q].h * r)
+    }
+    u.title(24.0 * s, 16.0 * s, "Gallery", 18.0)
+    let n = if y.list.len() == 0 { "F2 takes a picture" } else { "${y.first + 1} to ${y.first + seen} of ${y.list.len()}" }
+    u.shadow_text(u.w - 24.0 * s - u.text_width(n, 9.0), 18.0 * s, n, 9.0, 0xffd9a0, 1.0)
+    let hint = if y.list.len() > PAGE { "Click to look closer, wheel for more, esc to close" } else { "Click to look closer, esc to close" }
+    u.shadow_text(u.w * 0.5 - u.text_width(hint, 9.0) * 0.5, u.h - 26.0 * s, hint, 9.0, ASH, 1.0)
+}

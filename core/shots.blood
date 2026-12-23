@@ -1,0 +1,339 @@
+/// Things in flight: darts, spears, spit, ropes. A shot is data (`defshot`), so bows, creatures and
+/// plugins all use the same ones. The server flies them; clients fly their own copies between
+/// updates, which is why both use `fly`.
+namespace core
+
+pub struct ShotKind {
+    pub name: str
+    pub speed: f32 = 34.0
+    pub gravity: f32 = 11.0
+    pub power: f32 = 10.0
+    pub push: f32 = 4.0
+    /// How many bodies it passes through before it stops.
+    pub pierce: u32 = 0
+    /// Stays in what it hits; otherwise it bursts.
+    pub stick: bool = true
+    pub size: f32 = 1.0
+    pub color: u32 = 0xe2c9a6
+    /// The color of what it leaves behind it, or 0.
+    pub trail: u32 = 0
+    pub glow: f32 = 0.0
+    pub boon: Boon = Boon {}
+    /// What a bow spends to shoot it, and what can be picked up afterwards.
+    pub item: str = ""
+    /// Blows a hole this wide.
+    pub blast: f32 = 0.0
+    /// Pulls whoever threw it to where it holds.
+    pub grapple: bool = false
+    /// Drawn as a ball rather than a shaft.
+    pub orb: bool = false
+}
+
+@derive(Copy) pub struct Shot {
+    pub id: u32
+    pub kind: u32
+    pub p: V3
+    pub v: V3
+    pub age: f32 = 0.0
+    /// The player who sent it, or 0.
+    pub owner: u32 = 0
+    /// The creature that sent it, or 0.
+    pub beast: u32 = 0
+    pub power: f32 = 0.0
+    pub stuck: bool = false
+    /// What a player gets by picking it up.
+    pub s: Stack = Stack {}
+    met: [u32; 4] = [0; 4]
+    through: u32 = 0
+    /// On a client: how far off the drawing still is, faded out.
+    pub slip: V3 = V3 {}
+}
+
+const MOST_SHOTS: u64 = 300
+
+pub fn standard_shots() -> Vec<ShotKind> {
+    [
+        ShotKind { name: "rib_dart", item: "rib_dart", power: 13.0, color: 0xe2c9a6 },
+        ShotKind { name: "shard_dart", item: "shard_dart", power: 17.0, speed: 40.0, gravity: 8.0, pierce: 2, color: 0xffc83d, trail: 0xffd98a, glow: 0.6, boon: Boon { kind: GLOW, secs: 12.0 } },
+        ShotKind { name: "ember_dart", item: "ember_dart", power: 10.0, color: 0xff8a3c, trail: 0xff9a4a, glow: 0.9, boon: Boon { kind: BURNING, secs: 5.0 } },
+        ShotKind { name: "rib_spear", power: 20.0, speed: 25.0, gravity: 13.0, push: 8.0, size: 1.9, color: 0xe2c9a6 },
+        ShotKind { name: "hemite_spear", power: 34.0, speed: 29.0, gravity: 12.0, push: 9.0, size: 1.9, pierce: 1, color: 0xd1122f, trail: 0xff5a6e, boon: Boon { kind: BLEEDING, secs: 5.0 } },
+        ShotKind { name: "sinew_hook", power: 3.0, speed: 38.0, gravity: 5.0, color: 0xcfc3b4, grapple: true },
+        ShotKind { name: "rime_spit", power: 5.0, speed: 13.0, gravity: 3.0, push: 2.0, stick: false, orb: true, size: 0.8, color: 0x7fe8ff, trail: 0x46d6c8, glow: 1.0, boon: Boon { kind: CHILLED, secs: 4.0 } },
+    ]
+}
+
+pub fn Registry.find_shot(r: Registry, name: str) -> Option<u64> { for i in 0..r.shots.len() { if r.shots[i].name == name { return .Some(i) } }; .None }
+
+pub fn Shot.fly(mut s: Shot, gravity: f32, dt: f32) { s.v.y -= gravity * dt; s.p = s.p.add(s.v.mul(dt)) }
+
+/// Sends a shot on its way. Returns its id, or 0 when the sky is full.
+pub fn Game.shoot(mut g: Game, kind: u64, p: V3, v: V3, power: f32, owner: u32, beast: u32, s: Stack) -> u32 {
+    if g.replica || kind >= g.r.shots.len() { return 0 }
+    if g.shots.len() >= MOST_SHOTS { let old = g.shots.remove(0) ?? Shot { id: 0, kind: 0, p, v }; if old.s.n > 0 { g.toss(old.p, old.s) } }
+    let id = g.next_id
+    g.next_id += 1
+    g.shots.push(Shot { id, kind: kind.to_u32(), p, v, power, owner, beast, s })
+    id
+}
+
+fn Game.my_id(g: Game) -> u32 { if g.turn >= 0 { g.seats[g.turn.to_u64()].id } else { 1 } }
+
+/// The stack in the bag a bow would spend, and what it shoots. `.None` with an empty quiver.
+fn Game.quiver(g: Game) -> Option<(u64, Option<u64>)> {
+    let h = g.held()
+    let own = if g.r.item(h.item) is .Some(it) { it.shoots.clone() } else { "" }
+    if g.r.find_shot(own) is .Some(k) {
+        // A bow that makes its own shots never runs out.
+        if g.r.shots[k].item.len() == 0 { return .Some((k, .None)) }
+        let need = g.r.find_item(g.r.shots[k].item) ?? 0
+        for i in 0..g.p.bag.len() { if g.p.bag[i].n > 0 && g.p.bag[i].item == need { return .Some((k, .Some(i))) } }
+        return if g.p.mode is .Creative { .Some((k, .None)) } else { .None }
+    }
+    for i in 0..g.p.bag.len() {
+        if g.p.bag[i].n == 0 { continue }
+        if g.r.item(g.p.bag[i].item) is .Some(it) { if it.kind is .Material && g.r.find_shot(it.shoots) is .Some(k) { return .Some((k, .Some(i))) } }
+    }
+    if g.p.mode is .Creative { return .Some((0, .None)) }
+    .None
+}
+
+/// Lets go of a bowstring or a throwing arm drawn to `k`.
+fn Game.let_go(mut g: Game, k: f32) {
+    if k < 0.2 { return }
+    let h = g.held()
+    let kind = g.hand_kind()
+    let creative = g.p.mode is .Creative
+    let d = look_dir(g.p.yaw, g.p.pitch)
+    let from = g.eye().add(d.mul(0.4)).add(v3(0.0, -0.12, 0.0))
+    let me = g.my_id()
+    let name = g.r.item_name(h.item)
+    if kind is .Bow {
+        let .Some((shot, at)) = g.quiver() else { g.sound_at("ui_deny", g.eye(), 1.0, 1.0); g.tell("Nothing to shoot. A rib dart takes ribplank."); return }
+        let s = Stack {}
+        if at is .Some(i) && !creative { let q = g.p.bag[i]; s = split(mut q, 1); g.p.bag[i] = q }
+        let might = if g.r.item(h.item) is .Some(it) { it.power } else { 1.0 }
+        let v = d.mul(g.r.shots[shot].speed * (0.35 + 0.65 * k))
+        let _ = g.shoot(shot, from, v, g.r.shots[shot].power * might * (0.3 + 0.7 * k), me, 0, s)
+        g.wear_held(1)
+        g.sound_at("bow", from, 0.6 + 0.5 * k, 0.9 + 0.2 * k)
+        g.p.fight.begin(.Loose)
+        g.act_out(DEED_LOOSE)
+    } else if kind is .Throw {
+        let what = if g.r.item(h.item) is .Some(it) { it.shoots.clone() } else { "" }
+        let .Some(shot) = g.r.find_shot(what) else { return }
+        let v = d.mul(g.r.shots[shot].speed * (0.45 + 0.55 * k))
+        if g.r.shots[shot].grapple {
+            // The rope comes back by itself, so only its wear is spent.
+            g.shots.retain { q => !(q.owner == me && q.kind.to_u64() == shot) }
+            g.p.fight.hooked = false
+            let _ = g.shoot(shot, from, v, g.r.shots[shot].power, me, 0, Stack {})
+            g.wear_held(1)
+        } else {
+            let s = Stack {}
+            if !creative { let q = h; s = split(mut q, 1); g.p.bag[g.p.held] = q }
+            let _ = g.shoot(shot, from, v, g.r.shots[shot].power * (0.4 + 0.6 * k), me, 0, s)
+        }
+        g.p.fight.begin(.Throw)
+        g.act_out(DEED_THROW)
+        g.sound_at("swing", from, 1.4, 0.9)
+    } else { return }
+    let who = g.actor()
+    g.events.push("shoot $name $who")
+}
+
+/// A creature's shot, aimed where its prey's chest is now: keep moving and it misses.
+fn Game.mob_shoot(mut g: Game, m: Mob, from: V3, to: V3) {
+    let .Some(k) = g.r.find_shot(g.kinds[m.kind.to_u64()].shoots) else { return }
+    let speed = g.r.shots[k].speed
+    let t = to.len() / speed
+    let v = v3(to.x / t, to.y / t + g.r.shots[k].gravity * t * 0.5, to.z / t)
+    let _ = g.shoot(k, from.add(to.unit().mul(m.size * 0.5)), v, g.r.shots[k].power * g.peril(), 0, m.id, Stack {})
+    g.sound_at("bow", from, 0.9, 1.1)
+}
+
+fn Game.tick_shots(mut g: Game, all: Vec<Person>, dt: f32) {
+    let i: u64 = 0
+    while i < g.shots.len() {
+        let s = g.shots[i]
+        s.age += dt
+        let keep = if s.stuck { g.rest_shot(mut s, all) } else { g.fly_shot(mut s, all, dt) }
+        g.shots[i] = s
+        if keep { i += 1 } else { let _ = g.shots.remove(i) ?? s }
+    }
+}
+
+/// A shot waiting where it stuck. False when it is over.
+fn Game.rest_shot(mut g: Game, mut s: Shot, all: Vec<Person>) -> bool {
+    let grapple = g.r.shots[s.kind.to_u64()].grapple
+    if grapple {
+        for q in 0..g.seats.len() { if g.seats[q].id == s.owner { return if g.turn == q.to_i32() { g.p.fight.hooked } else { g.seats[q].p.fight.hooked } } }
+        return g.seats.len() == 0 && g.p.fight.hooked
+    }
+    // Whatever held it may be gone.
+    let d = s.v.unit()
+    let tip = s.p.add(d.mul(0.25))
+    if !solid_at(g.w, g.r, fi(tip.x), fi(tip.y), fi(tip.z)) { s.stuck = false; s.v = V3 {}; return true }
+    if s.age > 180.0 { return false }
+    if s.s.n == 0 { return s.age < 12.0 }
+    if s.age < 0.6 { return true }
+    let .Some(who) = nearest(all, s.p) else { return true }
+    if who.p.add(v3(0.0, 0.8, 0.0)).sub(s.p).len() > 1.7 { return true }
+    let was = g.turn
+    g.sit(who.seat)
+    g.stash(mut s.s)
+    if s.s.n == 0 { g.sound_at("pickup", g.p.body.p, 0.9, 1.0) }
+    g.sit(was)
+    s.s.n > 0
+}
+
+fn Shot.met_before(s: Shot, id: u32) -> bool { for k in 0..4u64 { if s.met[k] == id { return true } }; false }
+
+fn Game.fly_shot(mut g: Game, mut s: Shot, all: Vec<Person>, dt: f32) -> bool {
+    let k = s.kind.to_u64()
+    if s.age > 20.0 || s.p.y < -20.0 { return false }
+    if g.r.shots[k].grapple && s.age > 1.4 { return false }
+    let from = s.p
+    s.fly(g.r.shots[k].gravity, dt)
+    let step = s.p.sub(from)
+    let far = step.len()
+    if far < 0.00001 { return true }
+    let d = step.mul(1.0 / far)
+    // The first solid block on the way, sampled finely enough not to skip a corner that matters.
+    let wall = far
+    let blocked = false
+    let n = (far / 0.12).to_u32() + 1
+    for q in 1..=n {
+        let t = far * q.to_f32() / n.to_f32()
+        let at = from.add(d.mul(t))
+        if solid_at(g.w, g.r, fi(at.x), fi(at.y), fi(at.z)) { wall = far * (q - 1).to_f32() / n.to_f32(); blocked = true; break }
+    }
+    let wide: f32 = if g.r.shots[k].orb { 0.18 } else { 0.1 }
+    let first: Option<(f32, bool, u64)> = .None
+    let near = wall
+    for i in 0..g.mobs.len() {
+        // Creatures don't shoot each other.
+        if s.beast != 0 || s.met_before(g.mobs[i].id) || g.spared(g.mobs[i].id) { continue }
+        if g.mobs[i].body.crossed(from, d, near, wide) is .Some(t) { near = t; first = .Some((t, true, i)) }
+    }
+    let duel = g.rule_on("pvp")
+    for i in 0..all.len() {
+        let id = if all[i].seat >= 0 { g.seats[all[i].seat.to_u64()].id } else { 1 }
+        if !all[i].prey || (s.owner != 0 && (!duel || id == s.owner)) || s.met_before(id) { continue }
+        let b = Body { p: all[i].p }
+        if b.crossed(from, d, near, wide) is .Some(t) { near = t; first = .Some((t, false, i)) }
+    }
+    if first is .Some((t, mob, i)) { return g.shot_hits(mut s, from.add(d.mul(t)), d, mob, i, all) }
+    if !blocked { return true }
+    s.p = from.add(d.mul(wall))
+    let name = g.r.shots[k].name.clone()
+    let spot = s.p.add(d.mul(0.2))
+    g.events.push("land $name ${fi(spot.x)} ${fi(spot.y)} ${fi(spot.z)} ${g.name_by(s.owner)}")
+    if g.r.shots[k].blast > 0.0 { let r = g.r.shots[k].blast; g.explode(s.p, r); return false }
+    if g.r.shots[k].grapple { return g.hook_on(mut s, d) }
+    if g.r.shots[k].stick {
+        s.stuck = true
+        // Where it points still matters, for drawing it and for noticing its block is gone.
+        s.v = d
+        s.age = 0.0
+        if g.r.wear(mut s.s, 1) { g.burst(s.p, g.r.shots[k].color, 8, 1.6, 0.0); return false }
+        g.burst(s.p, 0xcfc3b4, 4, 1.2, 0.0)
+        g.sound_at("dart_hit", s.p, 1.0, 1.0)
+        return true
+    }
+    g.burst(s.p, g.r.shots[k].color, 12, 2.4, g.r.shots[k].glow)
+    g.sound_at("hit", s.p, 0.6, 1.2)
+    if s.s.n > 0 { g.toss(s.p, s.s) }
+    false
+}
+
+fn Game.name_by(g: Game, id: u32) -> str { for q in g.seats { if q.id == id { return q.name.clone() } }; if id == 0 { "creature" } else { "player" } }
+
+fn Game.hook_on(mut g: Game, mut s: Shot, d: V3) -> bool {
+    s.stuck = true
+    s.v = d
+    s.age = 0.0
+    g.sound_at("dart_hit", s.p, 1.2, 0.7)
+    let seat: i32 = -1
+    for q in 0..g.seats.len() { if g.seats[q].id == s.owner { seat = q.to_i32() } }
+    if seat < 0 && g.seats.len() > 0 { return false }
+    let was = g.turn
+    g.sit(seat)
+    g.p.fight.hooked = true
+    g.p.fight.hook = s.p
+    g.p.fight.hook_t = 0.0
+    g.sit(was)
+    true
+}
+
+/// A shot meets a body. False when that ended it.
+fn Game.shot_hits(mut g: Game, mut s: Shot, at: V3, d: V3, mob: bool, i: u64, all: Vec<Person>) -> bool {
+    let k = s.kind.to_u64()
+    let boon = g.r.shots[k].boon
+    let push = g.r.shots[k].push
+    let shove = v3(d.x * push, 1.6 + push * 0.2, d.z * push)
+    s.p = at
+    if s.through < 4 { s.met[s.through.to_u64()] = if mob { g.mobs[i].id } else if all[i].seat >= 0 { g.seats[all[i].seat.to_u64()].id } else { 1 } }
+    s.through += 1
+    g.burst(at, g.r.shots[k].color, 6, 2.0, g.r.shots[k].glow)
+    if s.owner != 0 { g.felt(s.owner) }
+    if mob { g.mobs[i].by = s.owner; g.hit_mob(i, s.power, shove, boon, 0.25) } else {
+        let why = if s.owner != 0 { g.name_by(s.owner) } else { "a ${label_of(g.r.shots[k].name)}" }
+        let blow = g.hit_seat(all[i].seat, s.power, shove, at.sub(d.mul(2.0)), boon, why)
+        if blow is .Missed { return true }
+        if blow is .Parried && s.owner == 0 {
+            // Turned back on its sender.
+            s.v = s.v.mul(-1.2)
+            s.owner = if all[i].seat >= 0 { g.seats[all[i].seat.to_u64()].id } else { 1 }
+            s.beast = 0
+            s.power *= 2.0
+            return true
+        }
+    }
+    if g.r.shots[k].blast > 0.0 { let r = g.r.shots[k].blast; g.explode(at, r); return false }
+    if s.through <= g.r.shots[k].pierce && s.through < 4 { s.power *= 0.8; return true }
+    // Slender things sometimes snap; anything that wears comes back, a little worse.
+    if s.s.n > 0 && (g.r.life(s.s.item) > 0 || g.rng.f() < 0.7) {
+        let broke = g.r.wear(mut s.s, 1)
+        if !broke { g.toss(at, s.s) }
+    }
+    false
+}
+
+/// Lets a player's screen know their shot told.
+fn Game.felt(mut g: Game, id: u32) {
+    let seat: i32 = -1
+    for q in 0..g.seats.len() { if g.seats[q].id == id { seat = q.to_i32() } }
+    if seat < 0 && g.seats.len() > 0 { return }
+    let was = g.turn
+    g.sit(seat)
+    g.p.fight.landed = g.p.fight.landed.wrapping_add(1)
+    g.sit(was)
+}
+
+fn Game.exec_defshot(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 || !valid_name(a[1]) { return "error: defshot NAME speed= gravity= power= push= pierce= stick=yes|no size= color= trail= glow= effect=NAME:SECS item=ITEM blast=RADIUS grapple=yes orb=yes" }
+    let boon = if opt(a, "effect") is .Some(s) { if boon_from(s) is .Some(b) { b } else { return "error: an effect looks like chilled:4:1" } } else { Boon {} }
+    let k = ShotKind {
+        name: a[1].clone(), speed: clampf(optf(a, "speed", 34.0), 1.0, 90.0), gravity: clampf(optf(a, "gravity", 11.0), -20.0, 60.0), power: clampf(optf(a, "power", 10.0), 0.0, 1000.0), push: clampf(optf(a, "push", 4.0), 0.0, 40.0),
+        pierce: clampf(optf(a, "pierce", 0.0), 0.0, 3.0).to_u32(), stick: opt(a, "stick").is_none() || optb(a, "stick"), size: clampf(optf(a, "size", 1.0), 0.1, 6.0), color: optc(a, "color", 0xe2c9a6), trail: optc(a, "trail", 0), glow: clampf(optf(a, "glow", 0.0), 0.0, 1.0),
+        boon, item: opt(a, "item") ?? "", blast: clampf(optf(a, "blast", 0.0), 0.0, 10.0), grapple: optb(a, "grapple"), orb: optb(a, "orb"),
+    }
+    if g.r.find_shot(a[1]) is .Some(i) { g.r.shots[i] = move k; return "ok updated" }
+    if g.r.shots.len() >= 250 { return "error: the shot table is full" }
+    g.r.shots.push(move k)
+    "ok added"
+}
+
+/// `shoot SHOT X Y Z DX DY DZ [SPEED]`: from a place, along a direction.
+fn Game.exec_shoot(mut g: Game, a: Vec<str>) -> str {
+    let usage = "error: shoot SHOT X Y Z DX DY DZ [SPEED]"
+    if a.len() < 8 { return usage }
+    let .Some(k) = g.r.find_shot(a[1]) else { return "error: no shot named ${a[1]}" }
+    let .Some(p) = g.point(a, 2) else { return usage }
+    let d = v3(num(a[5]) ?? 0.0, num(a[6]) ?? 0.0, num(a[7]) ?? 0.0).unit()
+    if d.len() < 0.5 { return usage }
+    let speed = clampf(if a.len() > 8 { num(a[8]) ?? 0.0 } else { g.r.shots[k].speed }, 1.0, 90.0)
+    let id = g.shoot(k, p, d.mul(speed), g.r.shots[k].power, 0, 0, Stack {})
+    "ok $id"
+}

@@ -1,0 +1,104 @@
+/// Death. What you carried waits under a cairn where you fell, each thing in the place it had in
+/// your satchel, until somebody opens it. `rule cairn off` scatters it instead, and
+/// `rule keep_satchel on` leaves it with you.
+namespace core
+
+/// A satchel, what the cursor held, and room for what is worn.
+pub const CAIRN_SLOTS: u32 = 48
+const GRAVES: u64 = 5
+
+/// The forge and the cairn hold things, so they are machines, and every world has them.
+fn Game.add_stations(mut g: Game) {
+    g.f.machines.push(Machine { block: FORGE, title: "forge", ins: FORGE_FUEL.to_u32() + 1, outs: 2, burns: true })
+    g.f.machines.push(Machine { block: CAIRN, title: "cairn", ins: CAIRN_SLOTS })
+    g.f.index_kinds()
+    g.f.live = true
+}
+
+/// Lays down everything the player held, after they have left `at`.
+fn Game.lay_to_rest(mut g: Game, at: V3) {
+    if g.rule_on("keep_satchel") { g.stow(); return }
+    let things = g.p.bag.clone()
+    things.push(g.p.carried)
+    for k in 0..4u64 { things.push(g.p.worn[k]); g.p.worn[k] = Stack {} }
+    for i in 0..g.p.bag.len() { g.p.bag[i] = Stack {} }
+    g.p.carried = Stack {}
+    if !things.any({ s => s.n > 0 }) { return }
+    if g.rule_on("cairn") && g.raise_cairn(at, things) { return }
+    for s in things { if s.n > 0 { g.toss(at.add(v3(0.0, 1.0, 0.0)), s) } }
+}
+
+fn Game.raise_cairn(mut g: Game, at: V3, things: Vec<Stack>) -> bool {
+    let .Some((x, y, z)) = g.resting_place(at) else { return false }
+    if !g.w.set(x, y, z, CAIRN) { return false }
+    g.add_unit(x, y, z, CAIRN, 0)
+    let .Some(u) = g.unit_at(x, y, z) else { return false }
+    for i in 0..things.len() {
+        if i < CAIRN_SLOTS.to_u64() { g.f.units[u].slots[i] = things[i] } else if things[i].n > 0 { g.toss(at, things[i]) }
+    }
+    g.f.units[u].note = "${g.actor()} fell here on day ${g.day + 1}"
+    if g.p.graves.len() >= GRAVES { let _ = g.p.graves.remove(0) ?? (0, 0, 0) }
+    g.p.graves.push((x, y, z))
+    g.p.journal.fresh = true
+    g.tell("Your things rest under a cairn at $x $y $z.")
+    true
+}
+
+/// The nearest free cell someone could walk or swim to: on the ground, or afloat on ichor.
+fn Game.resting_place(g: Game, at: V3) -> Option<(i32, i32, i32)> {
+    let x = at.x.floor().to_i32()
+    let z = at.z.floor().to_i32()
+    let y0 = clampf(at.y.floor(), 1.0, (CH - 2).to_f32()).to_i32()
+    if !g.w.has(x >> 4, z >> 4) { return .None }
+    for r in 0..7i32 { for dy in -r..=r { for dz in -r..=r { for dx in -r..=r {
+        if dx.abs() != r && dy.abs() != r && dz.abs() != r { continue }
+        let y = y0 + dy
+        if !g.w.has((x + dx) >> 4, (z + dz) >> 4) || !g.fits(x + dx, y, z + dz, CAIRN) { continue }
+        while y + 1 < CH - 1 && g.is_liquid(x + dx, y, z + dz) && g.fits(x + dx, y + 1, z + dz, CAIRN) { y += 1 }
+        while y > 1 && !g.is_liquid(x + dx, y - 1, z + dz) && g.fits(x + dx, y - 1, z + dz, CAIRN) { y -= 1 }
+        return .Some((x + dx, y, z + dz))
+    } } } }
+    .None
+}
+
+fn Game.is_liquid(g: Game, x: i32, y: i32, z: i32) -> bool { g.r.blocks[g.w.get(x, y, z).to_u64()].shape is .Liquid }
+
+/// Gives everything back, each thing where it was if that place is free, and crumbles when empty.
+fn Game.open_cairn(mut g: Game, x: i32, y: i32, z: i32) {
+    let .Some(u) = g.unit_at(x, y, z) else { let _ = g.w.set(x, y, z, AIR); return }
+    let things = g.f.units[u].slots.clone()
+    let left: u32 = 0
+    for i in 0..things.len() { if things[i].n > 0 && i < g.p.bag.len() && g.p.bag[i].n == 0 { g.p.bag[i] = things[i]; things[i] = Stack {} } }
+    // Armor goes back on, right after the satchel and what the cursor held.
+    let first = g.p.bag.len() + 1
+    for k in 0..4u64 { if first + k < things.len() && things[first + k].n > 0 && g.p.worn[k].n == 0 { g.p.worn[k] = things[first + k]; things[first + k] = Stack {} } }
+    for i in 0..things.len() {
+        if things[i].n == 0 { continue }
+        let s = things[i]
+        g.stash(mut s)
+        things[i] = s
+        left += s.n
+    }
+    g.f.units[u].slots = move things
+    g.sound_at("discover", g.eye(), 0.9, 1.0)
+    if left > 0 { g.tell("Your satchel is full. $left things stay under the stones."); return }
+    let _ = g.w.set(x, y, z, AIR)
+    g.burst(v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5), 0xf2c46a, 26, 2.0, 0.9)
+}
+
+/// What happens when a player reaches for a machine. True when that was all.
+fn Game.reach_for(mut g: Game, x: i32, y: i32, z: i32) -> bool {
+    let b = g.w.get(x, y, z)
+    if b == CAIRN { let who = g.actor(); g.open_cairn(x, y, z); g.events.push("open cairn $x $y $z $who"); return true }
+    // One that came with the terrain has no body until somebody touches it.
+    g.add_unit(x, y, z, b, 0)
+    false
+}
+
+/// Forgets cairns that are gone. One in a place that isn't loaded is still there.
+fn Game.tend_graves(mut g: Game) {
+    for i in 0..g.p.graves.len() {
+        let (x, y, z) = g.p.graves[i]
+        if g.w.has(x >> 4, z >> 4) && g.w.get(x, y, z) != CAIRN { let _ = g.p.graves.remove(i) ?? (0, 0, 0); g.p.journal.fresh = true; return }
+    }
+}

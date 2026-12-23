@@ -1,0 +1,118 @@
+/// The middle of the view: a crosshair that answers. A small ring with nothing in reach; a wider one with a
+/// point for what can be dug or built on; petals for what opens or is used; a barbed red one for a foe. The
+/// shape changes and not only the color. It fills as a block gives way and as a blow is drawn, and snaps
+/// outward when one lands. What is looked at is named once the eye rests on it.
+namespace game
+
+@derive(Copy, Eq) pub enum Find { Nothing, Block, Use, Foe, Beast }
+
+pub struct Aim {
+    /// How much of each shape is showing, eased, so one turns into the next.
+    wide: f32 = 0.0
+    petals: f32 = 0.0
+    barbs: f32 = 0.0
+    name: str = ""
+    note: str = ""
+    verb: str = ""
+    rest: f32 = 0.0
+    shown: f32 = 0.0
+    held: str = ""
+    held_t: f32 = 0.0
+}
+
+struct Sighting { find: Find = .Nothing, name: str = "", note: str = "", verb: str = "" }
+
+/// What is under the crosshair, and what the right button would do with it.
+fn sighted(g: core.Game) -> Sighting {
+    if g.fleet.list.len() > 0 && g.p.perch.seat < 0 {
+        if g.look_ship(core.REACH) is .Some((i, h)) { if g.fleet.list[i].hull[0].get(h.x, h.y, h.z) == core.HELM { return Sighting { find: .Use, name: "Helm", verb: "take the helm" } } }
+        if g.look_ride() is .Some((i, _d)) { let c: view core.Craft = g.fleet.craft_of(i); return Sighting { find: .Use, name: capital(label(c.name)), verb: if c.hold > 0 { "open" } else { "get in" } } }
+    }
+    if g.p.mount == 0 { if g.mob_in_view(4.2) is .Some(i) {
+        let m = g.mobs[i]
+        let k: view core.Kind = g.kinds[m.kind.to_u64()]
+        let note = creature_note(g)
+        let foe = !m.tame && (k.hostile || m.angry)
+        return Sighting { find: if foe { .Foe } else { .Beast }, name: if note.len() > 0 { capital(note) } else { capital(label(k.name)) } }
+    } }
+    let .Some(t) = g.look() else { return Sighting {} }
+    // A crop says how it is doing under its name.
+    let crop = g.crop_note()
+    if crop.len() > 0 { let at = crop.find(", ") ?? crop.len(); return Sighting { find: .Block, name: capital(crop[0..at].clone()), note: if at < crop.len() { capital(crop[at + 2..crop.len()].clone()) } else { "" } } }
+    let id = g.w.get(t.x, t.y, t.z)
+    let b: view core.Block = g.r.blocks[id.to_u64()]
+    let stop = if id == core.STATION { g.stop_named(t.x, t.y, t.z) } else { "" }
+    let verb = if id == core.SLEEP_MAT { "sleep" } else if b.role is .Machine { "open" } else if b.role is .Signal { "use" } else { "" }
+    let (_power, tier) = g.hand_power()
+    let short = b.tier > tier && !(g.p.mode is .Creative)
+    Sighting { find: if verb.len() > 0 { .Use } else { .Block }, name: if stop.len() > 0 { stop } else { capital(label(b.name)) }, note: if short { "Needs a better tool to keep" } else { "" }, verb }
+}
+
+fn Aim.follow(mut a: Aim, g: core.Game, q: Sighting, dt: f32) {
+    let on = !(q.find is .Nothing)
+    ease(mut a.wide, if on { 1.0 } else { 0.0 }, 22.0, dt)
+    ease(mut a.petals, if q.find is .Use { 1.0 } else { 0.0 }, 20.0, dt)
+    ease(mut a.barbs, if q.find is .Foe { 1.0 } else { 0.0 }, 24.0, dt)
+    if q.name != a.name && on { a.rest = 0.0; if a.shown < 0.05 { a.name = q.name.clone() } } else { a.rest += dt }
+    // The old name leaves before the new one comes, and a glance in passing names nothing.
+    let same = on && q.name == a.name
+    if a.shown < 0.05 && on { a.name = q.name.clone() }
+    if same || a.shown < 0.05 { a.note = q.note.clone(); a.verb = q.verb.clone() }
+    ease(mut a.shown, if same && a.rest > 0.22 { 1.0 } else { 0.0 }, if same { 12.0 } else { 18.0 }, dt)
+    let h = g.held()
+    let n = if h.n > 0 { g.r.stack_label(h) } else { "" }
+    if n != a.held { a.held = n; a.held_t = 2.4 } else { a.held_t = std.f32.max(a.held_t - dt, 0.0) }
+}
+
+/// A ring with a dark twin, so it reads on snow.
+fn Ui.ringed(mut u: Ui, x: f32, y: f32, r: f32, t: f32, part: f32, c: u32, a: f32) { u.ring(x, y, r, t + 1.8 * u.s, part, SHADE, a * 0.55); u.ring(x, y, r, t, part, c, a) }
+fn Ui.lined(mut u: Ui, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, c: u32, a: f32) { u.stroke(x0, y0, x1, y1, r + 1.0 * u.s, SHADE, a * 0.55); u.stroke(x0, y0, x1, y1, r, c, a) }
+
+fn Aim.draw(a: Aim, mut u: Ui, c: core.Client) {
+    let s = u.s
+    let g: view core.Game = c.g
+    let x = (u.w * 0.5).round()
+    let y = (u.h * 0.5).round()
+    let f = g.p.fight
+    let snap = core.clampf(c.told, 0.0, 1.0)
+    let r = (3.6 + 3.2 * a.wide + (if u.still { 0.0 } else { snap * 2.5 })) * s
+    let tone = blend(CAP, 0xff4a4f, a.barbs)
+    u.ringed(x, y, r, 1.4 * s, 1.0, tone, 0.80 + 0.20 * a.wide)
+    if a.wide > 0.4 && a.petals < 0.5 { u.disc(x, y, 1.9 * s, SHADE, 0.5); u.disc(x, y, 1.1 * s, tone, a.wide) }
+    if a.petals > 0.05 { for k in 0..4u32 { let t = k.to_f32() * 1.5708; let i = (12.5 - 2.5 * a.petals) * s; u.lined(x + t.cos() * i, y + t.sin() * i, x + t.cos() * (i + 3.4 * s), y + t.sin() * (i + 3.4 * s), 1.3 * s, CAP, a.petals) } }
+    if a.barbs > 0.05 { for k in 0..4u32 { let t = k.to_f32() * 1.5708 + 0.7854; let i = (11.0 - 3.0 * a.barbs) * s; u.lined(x + t.cos() * i, y + t.sin() * i, x + t.cos() * (i + 4.0 * s), y + t.sin() * (i + 4.0 * s), 1.2 * s, 0xff4a4f, a.barbs) } }
+    if g.p.mine_t > 0.0 { u.ringed(x, y, 10.0 * s, 2.6 * s, g.p.mine_t, EMBER, 1.0) }
+    // A blow is worth letting go from the notch on; the ring turns gold there.
+    let k = drawn_of(f)
+    let ripe = if f.charge > 0.12 { f.charge >= core.HEAVY } else { f.draw >= 0.98 }
+    if k > 0.0 { u.ring(x, y, 14.0 * s, 1.2 * s, 1.0, SHADE, 0.45); u.ringed(x, y, 14.0 * s, if ripe { 3.4 * s } else { 2.2 * s }, k, if ripe { 0xffc83d } else { CAP }, 1.0) }
+    else if f.cool > 0.05 { u.ringed(x, y, 14.0 * s, 1.6 * s, 1.0 - core.clampf(f.cool / 0.5, 0.0, 1.0), CAP, 0.70) }
+    if f.guard > 0.0 { for side in [-1.0f32, 1.0] { u.lined(x + side * 18.0 * s, y - 10.0 * s, x + side * 22.0 * s, y, 1.8 * s, 0xffe0a0, 1.0); u.lined(x + side * 22.0 * s, y, x + side * 12.0 * s, y + 16.0 * s, 1.8 * s, 0xffe0a0, 1.0) } }
+    if snap > 0.0 { let q = (9.0 + (if u.still { 0.0 } else { (1.0 - snap) * 6.0 })) * s; for (i, j) in [(1.0f32, 1.0f32), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] { u.lined(x + i * q, y + j * q, x + i * (q + 6.0 * s), y + j * (q + 6.0 * s), 1.7 * s, 0xffffff, snap) } }
+}
+
+/// The name of what is looked at and what the right button does, under the ring.
+fn Aim.say(a: Aim, mut u: Ui) {
+    if a.shown < 0.02 || a.name.len() == 0 { return }
+    let s = u.s
+    let x = u.w * 0.5
+    let y = u.h * 0.5 + 30.0 * s
+    u.inked_mid(x, y, a.name, 8.8, 0xffffff, a.shown)
+    if a.verb.len() > 0 {
+        let w = u.text_width(a.verb, 8.2)
+        let l = (x - (w + 17.0 * s) * 0.5).round()
+        mouse_mark(mut u, l + 5.0 * s, y + 20.6 * s, a.shown)
+        u.inked(l + 17.0 * s, y + 17.0 * s, a.verb, 8.2, 0xffd9a0, a.shown)
+    } else if a.note.len() > 0 { u.inked_mid(x, y + 17.0 * s, a.note, 8.2, 0xffd9a0, a.shown) }
+}
+
+/// A mouse with one button lit.
+fn mouse_mark(mut u: Ui, x: f32, y: f32, a: f32) { mouse_side(mut u, x, y, false, a) }
+fn mouse_side(mut u: Ui, x: f32, y: f32, left: bool, a: f32) {
+    let s = u.s
+    u.leaf(x - 5.6 * s, y - 7.6 * s, 11.2 * s, 15.2 * s, 5.6 * s, 5.6 * s, SHADE, a * 0.6)
+    u.leaf(x - 4.6 * s, y - 6.6 * s, 9.2 * s, 13.2 * s, 4.6 * s, 4.6 * s, CAP, a)
+    u.leaf(x - 3.4 * s, y - 5.4 * s, 6.8 * s, 10.8 * s, 3.4 * s, 3.4 * s, SHADE, a)
+    let (r, q) = if left { (2.6f32, 0.6f32) } else { (0.6f32, 2.6f32) }
+    u.leaf(x + (if left { -3.4 } else { 0.4 }) * s, y - 5.2 * s, 3.0 * s, 5.0 * s, r * s, q * s, 0xffb060, a)
+}

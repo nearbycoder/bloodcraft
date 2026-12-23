@@ -1,0 +1,458 @@
+/// How a body moves. `Poser.step` follows what someone is doing and remembers where their feet stand,
+/// how they lean and what they are in the middle of; `Poser.bones` turns that into sixteen parts in
+/// the world. Neither draws, so tests can walk a body about and measure it.
+///
+/// The legs are led by the feet. A foot on the ground stays exactly where it was put until it is
+/// lifted, and lands where the body is going to be, so nobody skates at any speed. The hips ride on
+/// the legs, and the knees bend to whatever is left. Off the ground each foot is held where the
+/// jump, the swimming stroke or the seat wants it. The trunk and arms blend between ways of moving by
+/// weights that never jump, and blows, bites and emotes (moves.blood) are laid over that.
+namespace core
+
+/// What can be known about someone by looking at them.
+@derive(Copy) pub struct Cue {
+    pub p: V3 = V3 {}
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+    /// One of the stances in stride.blood, without the folded sail.
+    pub stance: u8 = 0
+    pub ground: bool = true
+    pub fly: bool = false
+    pub hold: Hold = .Empty
+    pub guard: bool = false
+    /// How far a bow or an arm is drawn, 0 to 1.
+    pub draw: f32 = 0.0
+    pub deed: Gesture = Gesture {}
+    /// Digging just now, which goes on for as long as it takes.
+    pub digging: bool = false
+    /// What they stand on moves this way: a ship's deck.
+    pub base: V3 = V3 {}
+    /// Hands on a wheel rather than in a lap.
+    pub steers: bool = false
+}
+
+/// How a thing is held.
+@derive(Copy, Eq) pub enum Hold { Empty, Block, Tool, Blade, Bow, Throw, Food, Small }
+
+/// One foot. `at` is where its ankle would stand on the ground, sole down.
+@derive(Copy) pub struct Sole {
+    pub at: V3 = V3 {}
+    pub yaw: f32 = 0.0
+    /// Heel up is positive. It turns on the ball of the foot, or on the heel when negative.
+    pub tilt: f32 = 0.0
+    /// How far through its step it is; 1 is standing.
+    pub q: f32 = 1.0
+    /// Seconds a step of its own takes; 0 when the stride decides.
+    pub timed: f32 = 0.0
+    pub high: f32 = 0.0
+    pub from: f32 = 0.0
+}
+
+// Ways of being, blended by weight.
+const MODES: u64 = 13
+const W_STAND: u64 = 0
+const W_LOW: u64 = 1
+const W_SLIDE: u64 = 2
+const W_SAIL: u64 = 3
+const W_CLIMB: u64 = 4
+const W_SWIM: u64 = 5
+const W_SIT: u64 = 6
+const W_AIR: u64 = 7
+const W_FLY: u64 = 8
+const W_STEER: u64 = 9
+const W_RIDE: u64 = 10
+const W_LIE: u64 = 11
+const W_CHAIR: u64 = 12
+
+@derive(Copy) pub struct Poser {
+    pub begun: bool = false
+    pub clock: f32 = 0.0
+    p: V3 = V3 {}
+    yaw: f32 = 0.0
+    /// Speed across the ground and up, smoothed a little.
+    pub v: V3 = V3 {}
+    push: V3 = V3 {}
+    /// Where the hips face, and how fast they turn.
+    pub hips: f32 = 0.0
+    pub chest: f32 = 0.0
+    turn: f32 = 0.0
+    still: f32 = 0.0
+    pub back: bool = false
+    /// Strides taken; the left foot lands on whole numbers.
+    pub phase: f32 = 0.0
+    going: bool = false
+    pace: f32 = 0.0
+    pub foot: [Sole; 2] = [Sole {}; 2]
+    /// 1 when the feet are held by the pose and not the ground.
+    loose: f32 = 0.0
+    w: [f32; 13] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    w2: [f32; 13] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    was_ground: bool = true
+    drop: f32 = 0.0
+    /// A spring under the hips, for landings.
+    squat: f32 = 0.0
+    squat_v: f32 = 0.0
+    /// What is left of a step up or down that the body took in one go.
+    rise: f32 = 0.0
+    /// How far the hips have to come down for both feet to reach.
+    dip: f32 = 0.0
+    lean: f32 = 0.0
+    bank: f32 = 0.0
+    stroke: f32 = 0.0
+    /// The deed being shown, and the one before it while it fades.
+    pub deed: Gesture = Gesture {}
+    pub deed_t: f32 = 100.0
+    clip: u64 = 0
+    old_clip: u64 = 0
+    old_t: f32 = 0.0
+    old_w: f32 = 0.0
+    old_for: f32 = 0.2
+    clip_w: f32 = 0.0
+    dig: f32 = 0.0
+    dig_t: f32 = 0.0
+    guard: f32 = 0.0
+    draw: f32 = 0.0
+    held: Hold = .Empty
+    /// How fresh what is in hand is: the arm dips to fetch it.
+    swap: f32 = 0.0
+    hold_w: [f32; 8] = [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    /// Which way a roll goes, from the way they face.
+    roll_to: f32 = 0.0
+    emote_k: f32 = 0.0
+}
+
+/// A body in one moment. Each part's origin is its middle, as skin.blood wants. `grip` is the right
+/// fist: what is held stands up along its y and faces its z. `grip_l` is the left.
+@derive(Copy) pub struct Bones { pub part: [Pose3; 16] = [Pose3 {}; 16], pub grip: Pose3 = Pose3 {}, pub grip_l: Pose3 = Pose3 {}, pub go: f32 = 0.0 }
+
+// Heights of the pivots at rest, in pixels, feet at 0.
+const HIP_Y: f32 = 27.5
+const KNEE_Y: f32 = 14.0
+const ANKLE_Y: f32 = 3.0
+const WAIST_Y: f32 = 32.0
+const NECK_Y: f32 = 44.0
+const SHOULDER_Y: f32 = 41.5
+const ELBOW_Y: f32 = 34.0
+const WRIST_Y: f32 = 25.0
+/// From the ankle to the ball of the foot and to the heel, in metres.
+const BALL: f32 = 0.115
+const HEEL: f32 = 0.075
+
+fn frac(x: f32) -> f32 { x - x.floor() }
+fn keen(rate: f32, dt: f32) -> f32 { 1.0 - (-rate * dt).exp() }
+
+/// Metres covered by one whole stride, two steps, at a speed.
+pub fn stride_of(s: f32) -> f32 { clampf(0.50 + 0.37 * s - 0.006 * s * s, 0.55, 4.2) }
+/// The share of a stride each foot spends on the ground: over half walking, a third at a sprint.
+pub fn duty_of(s: f32) -> f32 { clampf(0.655 - 0.050 * s, 0.27, 0.62) }
+
+/// The top of the ground near `y`: no more than `up` above it or `down` below.
+pub fn floor_under(w: World, r: Registry, x: f32, z: f32, y: f32, up: f32, down: f32) -> Option<f32> {
+    let h: f32 = 0.02
+    let step: f32 = 0.24
+    let q = y + up
+    if collides(w, r, v3(x, q, z), 0.01, h) { return .None }
+    let n = ((up + down) / step).ceil().to_i32()
+    for _i in 0..n {
+        if !collides(w, r, v3(x, q - step, z), 0.01, h) { q -= step; continue }
+        let lo = q - step
+        let hi = q
+        for _k in 0..7u32 { let m = (lo + hi) * 0.5; if collides(w, r, v3(x, m, z), 0.01, h) { lo = m } else { hi = m } }
+        return .Some(hi)
+    }
+    .None
+}
+
+/// Forgets everything but who they are: they were somewhere else a moment ago.
+fn Poser.begin(mut m: Poser, c: Cue) {
+    m.begun = true
+    m.p = c.p
+    m.v = V3 {}
+    m.push = V3 {}
+    m.hips = c.yaw
+    m.chest = c.yaw
+    m.rise = 0.0
+    m.going = false
+    m.pace = 0.0
+    m.dip = 0.0
+    for i in 0..2u64 { m.foot[i] = Sole { at: foot_home(c.p, c.yaw, i, 0.0), yaw: c.yaw } }
+}
+
+/// Put somewhere else in one step, as through a gate: they go on there in the same stride, turned with
+/// the way they look. Returns how far that step took them besides.
+fn Poser.cross(mut m: Poser, c: Cue, dt: f32) -> V3 {
+    let n = quarters(c.yaw - m.yaw)
+    let turn = n.to_f32() * 1.5707964
+    m.v = quarter_turned(m.v, n)
+    m.push = quarter_turned(m.push, n)
+    let by = v3(m.v.x, 0.0, m.v.z).mul(dt)
+    let from = c.p.sub(by)
+    for i in 0..2u64 {
+        m.foot[i].at = from.add(quarter_turned(m.foot[i].at.sub(m.p), n))
+        m.foot[i].from += from.y - m.p.y
+        m.foot[i].yaw = wrap(m.foot[i].yaw + turn)
+    }
+    m.hips = wrap(m.hips + turn)
+    m.chest = wrap(m.chest + turn)
+    by
+}
+
+/// Where a foot stands when nothing is going on.
+fn foot_home(p: V3, hips: f32, i: u64, low: f32) -> V3 {
+    let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+    let f = upright(p, hips)
+    f.p(v3(side * (0.125 + low * 0.05), 0.0, if i == 0 { 0.045 + low * 0.12 } else { -0.035 - low * 0.08 }))
+}
+
+fn toe_out(i: u64) -> f32 { if i == 0 { -0.13 } else { 0.13 } }
+
+/// Follows someone for `dt` seconds. `w` is what their feet are on: the world, or a hull with
+/// positions measured from it.
+pub fn Poser.step(mut m: Poser, c: Cue, w: World, r: Registry, moves: Vec<Passage>, dt: f32) {
+    if dt <= 0.0 { return }
+    let by = c.p.sub(m.p)
+    if !m.begun { m.begin(c); by = V3 {} } else if by.len() > 4.0 { by = m.cross(c, dt) }
+    m.p = c.p
+    m.yaw = c.yaw
+    m.clock += dt
+    let raw = by.mul(1.0 / dt)
+
+    let way = if c.stance == SITTING { if c.steers { W_STEER } else { W_SIT } } else if c.stance == RIDING { W_RIDE } else if c.stance == LYING { W_LIE } else if c.stance == CHAIRED { W_CHAIR } else if c.stance == SAILING { W_SAIL } else if c.stance == CLIMBING { W_CLIMB } else if c.stance == SWIMMING { W_SWIM } else if c.stance == SLIDING { W_SLIDE } else if c.fly { W_FLY } else if !c.ground { W_AIR } else if c.stance == LOW { W_LOW } else { W_STAND }
+    let ground = way == W_STAND || way == W_LOW
+    // A block climbed in one tick is climbed by the eye in a tenth of a second.
+    if ground && m.was_ground && by.y.abs() > 0.02 { m.rise = clampf(m.rise + by.y, -1.1, 1.1); raw.y = 0.0 }
+    m.rise *= 1.0 - keen(12.0, dt)
+    let was = m.v
+    m.v = m.v.add(raw.sub(m.v).mul(keen(22.0, dt)))
+    let acc = m.v.sub(was).mul(1.0 / dt)
+    m.push = m.push.add(acc.sub(m.push).mul(keen(9.0, dt)))
+    if !ground && way == W_AIR { m.drop = raw.y }
+
+    for i in 0..MODES {
+        let to: f32 = if i == way { 1.0 } else { 0.0 }
+        // Landing and leaving the ground are quick; settling into a seat is not.
+        let rate: f32 = if way == W_AIR || m.w2[W_AIR] > 0.3 { 30.0 } else { 20.0 }
+        m.w[i] += (to - m.w[i]) * keen(rate, dt)
+        m.w2[i] += (m.w[i] - m.w2[i]) * keen(rate, dt)
+    }
+
+    if ground && !m.was_ground { m.squat_v -= clampf(-m.drop * 0.16, 0.0, 2.6); m.drop = 0.0 }
+    m.squat_v += (-m.squat * 210.0 - m.squat_v * 21.0) * dt
+    m.squat = clampf(m.squat + m.squat_v * dt, -0.30, 0.10)
+    m.was_ground = ground
+
+    let flat = v3(m.v.x, 0.0, m.v.z)
+    let s = flat.len()
+    m.face(c, flat, s, ground, dt)
+    m.walk(c, w, r, flat, s, by, ground, dt)
+
+    // Leaning into a start, back from a stop, and toward the inside of a turn.
+    let f = upright(V3 {}, m.hips)
+    let on = if ground { 1.0 } else { 0.35 }
+    m.lean += (clampf(m.push.dot(f.z) * 0.013, -0.22, 0.24) * on - m.lean) * keen(12.0, dt)
+    m.bank += (clampf(m.push.dot(f.x) * 0.010, -0.20, 0.20) * on - m.bank) * keen(10.0, dt)
+    m.stroke += dt * (if way == W_CLIMB { raw.y.abs() * 0.62 + s * 0.3 } else { 0.62 + clampf(m.v.len(), 0.0, 6.0) * 0.13 })
+    m.act(c, moves, dt)
+}
+
+/// Turns the body to suit: the head has already looked, the hips follow the feet, and the chest
+/// comes between.
+fn Poser.face(mut m: Poser, c: Cue, flat: V3, s: f32, ground: bool, dt: f32) {
+    let to = c.yaw
+    if s > 0.7 && ground {
+        let way = wrap(flat.x.atan2(-flat.z) - c.yaw)
+        // Past a right angle they walk backward, and don't change their mind at the edge of it.
+        if way.abs() > 2.05 { m.back = true } else if way.abs() < 1.70 { m.back = false }
+        let along = if m.back { wrap(way + 3.1415927) } else { way }
+        to = c.yaw + clampf(along, -0.92, 0.92) * 0.86
+        m.still = 0.0
+    } else if ground {
+        // Standing, they look around a while before the feet move.
+        m.still += dt
+        let off = wrap(c.yaw - m.hips)
+        let far: f32 = if m.turn.abs() > 0.4 { 0.05 } else if m.still > 1.2 { 0.42 } else { 0.85 }
+        if off.abs() < far { to = m.hips }
+    } else { m.back = false; m.still = 0.0 }
+    let want = wrap(to - m.hips) * (if s > 0.7 || !ground { 11.0 } else { 7.5 })
+    m.turn += (clampf(want, -13.0, 13.0) - m.turn) * keen(20.0, dt)
+    m.hips += m.turn * dt
+    // The waist only turns so far, however fast they spin.
+    let off = wrap(c.yaw - m.hips)
+    if off.abs() > 1.35 { m.hips = c.yaw - (if off > 0.0 { 1.35 } else { -1.35 }) }
+    m.chest += wrap(m.hips + wrap(c.yaw - m.hips) * 0.62 - m.chest) * keen(18.0, dt)
+    m.hips = wrap(m.hips)
+    m.chest = wrap(m.chest)
+}
+
+/// Moves the feet.
+fn Poser.walk(mut m: Poser, c: Cue, w: World, r: Registry, flat: V3, s: f32, by: V3, ground: bool, dt: f32) {
+    m.pace += (s - m.pace) * keen(14.0, dt)
+    m.loose += ((if ground { 0.0 } else { 1.0 }) - m.loose) * keen(if ground { 40.0 } else { 16.0 }, dt)
+    if !ground {
+        // Carried along by the body; the pose says where to. See `bones`.
+        for i in 0..2u64 { m.foot[i].at = m.foot[i].at.add(by); m.foot[i].q = 1.0; m.foot[i].timed = 0.0; m.foot[i].yaw += wrap(m.hips + toe_out(i) - m.foot[i].yaw) * keen(14.0, dt) }
+        m.going = false
+        m.dip += (0.0 - m.dip) * keen(12.0, dt)
+        return
+    }
+    let low = m.w2[W_LOW]
+    let moving = s > (if m.going { 0.35 } else { 0.6 })
+    let d = if s > 0.01 { flat.mul(1.0 / s) } else { V3 {} }
+    let duty = duty_of(s)
+    let long = stride_of(s)
+    if moving && !m.going {
+        // The foot left furthest behind goes first.
+        let a = m.foot[0].at.sub(c.p).dot(d)
+        let b = m.foot[1].at.sub(c.p).dot(d)
+        m.phase = if a < b { duty } else { duty + 0.5 }
+    }
+    if !moving && m.going { for i in 0..2u64 { if m.foot[i].q < 1.0 && m.foot[i].timed <= 0.0 { m.foot[i].timed = 0.24 } } }
+    m.going = moving
+    if moving { m.phase = frac((m.phase + s * dt / long) * 0.5) * 2.0 }
+    // How far ahead of the hips a foot comes down.
+    let ahead_by = std.f32.min(duty * long * 0.40, 0.31)
+    let need: f32 = 0.0
+    for i in 0..2u64 {
+        let f = m.foot[i]
+        let k = frac(m.phase + 0.5 * i.to_f32())
+        let spot = foot_home(c.p, m.hips, i, low)
+        let other = m.foot[1 - i]
+        let face = m.hips + toe_out(i)
+        let flight = (k - duty) / (1.0 - duty)
+        let to = f.q
+        if f.q >= 1.0 {
+            let off = f.at.sub(spot)
+            let far = v3(off.x, 0.0, off.z).len()
+            if moving {
+                if k >= duty && flight < 0.4 { f.q = 0.0; f.timed = 0.0; f.from = f.at.y; to = flight }
+                else if far > 0.60 { f.q = 0.0; f.timed = 0.16; f.from = f.at.y; to = 0.0 }
+            } else if other.q >= 1.0 && (far > 0.11 || wrap(face - f.yaw).abs() > 0.42) {
+                // One foot at a time, the one that is most out of place.
+                let theirs = other.at.sub(foot_home(c.p, m.hips, 1 - i, low))
+                if far + wrap(face - f.yaw).abs() * 0.2 >= v3(theirs.x, 0.0, theirs.z).len() + wrap(m.hips + toe_out(1 - i) - other.yaw).abs() * 0.2 - 0.0001 { f.q = 0.0; f.timed = 0.23; f.from = f.at.y; to = 0.0 }
+            }
+        }
+        if f.q < 1.0 {
+            let left: f32 = 0.0
+            // Slowing down hard can leave a foot in the air that should have been down: it finishes on its own.
+            if f.timed <= 0.0 && k < duty && f.q < 0.8 { f.timed = 0.24 }
+            if f.timed > 0.0 { to = std.f32.min(f.q + dt / f.timed, 1.0); left = (1.0 - to) * f.timed }
+            else { to = if k < duty { 1.0 } else { clampf(flight, f.q, 1.0) }; left = (1.0 - to) * (1.0 - duty) * long / std.f32.max(s, 0.3) }
+            let goal = spot.add(flat.mul(left)).add(d.mul(if moving { ahead_by } else { 0.0 }))
+            let a = ease(f.q)
+            let share = if to >= 1.0 { 1.0 } else { clampf((ease(to) - a) / (1.0 - a), 0.0, 1.0) }
+            let y = floor_under(w, r, goal.x, goal.z, c.p.y, 0.72, 0.72) ?? (floor_under(w, r, spot.x, spot.z, c.p.y, 0.4, 0.4) ?? c.p.y)
+            goal.y = y
+            f.at = f.at.add(goal.sub(f.at).mul(share))
+            f.yaw += wrap(face - f.yaw) * share
+            f.q = to
+            // Running lifts the heel up behind; walking barely clears the grass.
+            let lift = if f.timed > 0.0 { 0.055 + clampf(s, 0.0, 5.0) * 0.012 } else { 0.05 + clampf(s - 1.0, 0.0, 7.0) * 0.034 }
+            let arc = (to.sqrt() * 3.1415927).sin()
+            f.high = lift * arc + clampf((y - f.from).abs(), 0.0, 1.0) * 0.18 * (to * 3.1415927).sin()
+            if to >= 1.0 { f.high = 0.0; f.timed = 0.0 }
+        }
+        // Left behind, a foot comes up on its toes before it lets go.
+        let trail = if moving && f.q >= 1.0 { clampf((d.dot(c.p.sub(f.at)) - 0.28) * 1.8, 0.0, 0.62) } else { 0.0 }
+        let along = if s > 0.05 { d.dot(upright(V3 {}, f.yaw).z) } else { 1.0 }
+        let roll = heel_of(k, duty, clampf(s / 3.4, 0.0, 1.0), clampf((s - 5.0) / 2.5, 0.0, 1.0), along) * (if moving && f.timed <= 0.0 { 1.0 } else { 0.0 })
+        if along > 0.3 && f.q >= 1.0 { roll = std.f32.max(roll, trail) }
+        f.tilt += (roll + (if f.timed > 0.0 { (f.q * 3.1415927).sin() * 0.28 } else { 0.0 }) - f.tilt) * keen(38.0, dt)
+        m.foot[i] = f
+        if f.q >= 1.0 { let gap = m.short(c.p, i); if gap > need { need = gap } }
+    }
+    m.dip += (need - m.dip) * keen(if need > m.dip { 34.0 } else { 9.0 }, dt)
+}
+
+/// How a foot rolls through a stride: toe up as it lands, flat, then up on the ball and away. Going
+/// backward (`along` below 0) it comes down on the ball and leaves from the heel.
+fn heel_of(k: f32, duty: f32, on: f32, run: f32, along: f32) -> f32 {
+    let t = if k < duty { k / duty } else { (k - duty) / (1.0 - duty) }
+    if along < 0.0 {
+        let v = if k < duty { if t < 0.35 { 0.42 * (1.0 - ease(t / 0.35)) } else if t < 0.72 { 0.0 } else { -0.16 * ease((t - 0.72) / 0.28) } } else if t < 0.4 { -0.16 + 0.36 * ease(t / 0.4) } else { 0.20 + 0.22 * ease((t - 0.4) / 0.6) }
+        return v * on * clampf(-along * 1.5, 0.0, 1.0)
+    }
+    let land = -0.24 * (1.0 - run * 0.8)
+    let off: f32 = 0.62 + run * 0.38
+    let high: f32 = 0.70 + run * 0.60
+    let v = if k < duty {
+        if t < 0.22 { land * (1.0 - ease(t / 0.22)) } else if t < 0.50 { 0.0 } else { off * ease((t - 0.50) / 0.62) }
+    } else {
+        let top = off * ease(0.5 / 0.62)
+        if t < 0.30 { top + (high - top) * ease(t / 0.30) } else { high + (land - high) * ease((t - 0.30) / 0.70) }
+    }
+    v * on * clampf(0.35 + along * 0.8, 0.0, 1.0)
+}
+
+/// How much too far from the hips a standing foot is, as metres the hips must sink.
+fn Poser.short(m: Poser, p: V3, i: u64) -> f32 {
+    let side: f32 = if i == 0 { -1.0 } else { 1.0 }
+    let f = upright(p, m.hips)
+    let hip = f.p(v3(side * 0.113, HIP_Y * PX - 0.02, 0.0))
+    let a = m.foot[i].ankle()
+    let reach = (HIP_Y - ANKLE_Y) * PX * 0.992
+    let d = v3(a.x - hip.x, 0.0, a.z - hip.z).len()
+    let tall = std.f32.max(reach * reach - d * d, 0.04).sqrt()
+    clampf(hip.y - a.y - tall, 0.0, 0.22)
+}
+
+/// The ankle of a foot on the ground, turned about its ball or its heel.
+pub fn Sole.ankle(f: Sole) -> V3 {
+    let g = upright(f.at, f.yaw)
+    let along = if f.tilt > 0.0 { BALL } else { -HEEL }
+    let up = ANKLE_Y * PX
+    let (s, c) = (f.tilt.sin(), f.tilt.cos())
+    g.p(v3(0.0, up * c + along * s + f.high, along - along * c + up * s))
+}
+
+/// Starts, ends and fades deeds.
+fn Poser.act(mut m: Poser, c: Cue, moves: Vec<Passage>, dt: f32) {
+    m.deed_t += dt
+    m.old_t += dt
+    m.dig_t = if m.dig > 0.02 { m.dig_t + dt } else { 0.0 }
+    m.dig += ((if c.digging { 1.0 } else { 0.0 }) - m.dig) * keen(if c.digging { 22.0 } else { 11.0 }, dt)
+    m.guard += ((if c.guard { 1.0 } else { 0.0 }) - m.guard) * keen(20.0, dt)
+    m.draw += (c.draw - m.draw) * keen(24.0, dt)
+    if c.hold != m.held { m.held = c.hold; m.swap = 1.0 }
+    m.swap = clampf(m.swap - dt * 4.0, 0.0, 1.0)
+    for i in 0..8u64 { m.hold_w[i] += ((if i == hold_index(c.hold) { 1.0 } else { 0.0 }) - m.hold_w[i]) * keen(16.0, dt) }
+    if c.deed != m.deed {
+        let next = clip_of(c.deed, m.deed)
+        let news = c.deed.beat != m.deed.beat && (c.deed.kind != DEED_DIG || !c.digging) || c.deed.emote != m.deed.emote
+        if news {
+            // What a new deed cuts short fades from as strong as it was.
+            m.old_clip = m.clip
+            m.old_t = m.deed_t
+            m.old_w = m.clip_w
+            // Getting up off the ground takes longer than dropping an arm.
+            m.old_for = if m.clip < moves.len() && (moves[m.clip].stay || moves[m.clip].again >= 0.0) { 0.40 } else { 0.18 }
+            m.clip = next
+            m.deed_t = 0.0
+            if c.deed.kind == DEED_ROLL { let q = raw_way(m.v, c.yaw); m.roll_to = q }
+        }
+        m.deed = c.deed
+    }
+    if m.clip >= moves.len() { m.clip = 0 }
+    if m.old_clip >= moves.len() { m.old_clip = 0 }
+    m.clip_w = if m.clip == 0 { 0.0 } else { moves[m.clip].weight(m.deed_t) }
+    m.emote_k += ((if m.clip >= FIRST_EMOTE && m.clip_w > 0.5 { 1.0 } else { 0.0 }) - m.emote_k) * keen(9.0, dt)
+}
+
+fn raw_way(v: V3, yaw: f32) -> f32 { if v3(v.x, 0.0, v.z).len() < 0.5 { 0.0 } else { wrap(v.x.atan2(-v.z) - yaw) } }
+
+/// The clip for a deed. Light blows take turns, so no two in a row look alike.
+fn clip_of(d: Gesture, was: Gesture) -> u64 {
+    if d.emote != 0 { return d.emote.to_u64() }
+    if was.emote != 0 && d.kind == was.kind && d.kind == DEED_NONE { return 0 }
+    if d.kind == DEED_STRIKE { return [1u64, 12, 13][(d.beat % 3).to_u64()] }
+    if d.kind == DEED_DIG { return 0 }
+    if d.kind < DEEDS { d.kind.to_u64() } else { 0 }
+}
+
+pub fn hold_index(h: Hold) -> u64 { match h { .Empty => 0, .Block => 1, .Tool => 2, .Blade => 3, .Bow => 4, .Throw => 5, .Food => 6, .Small => 7 } }
+
+// What first person needs to know about the hands.
+/// The clip being shown and the seconds since it began.
+pub fn Poser.showing(m: Poser) -> (u64, f32) { if m.clip_w > 0.001 { (m.clip, m.deed_t) } else { (0, 0.0) } }
+pub fn Poser.digging(m: Poser) -> f32 { m.dig }
+pub fn Poser.dig_time(m: Poser) -> f32 { m.dig_t }

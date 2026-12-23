@@ -1,0 +1,522 @@
+/// What creatures do. A few times a second each one looks around (`notice`), every tick it decides
+/// where to face and how fast to go (`decide`), and then its body does its best (`carry_mob`).
+/// Looking and searching are spread over ticks, which is what keeps hundreds of them cheap.
+namespace core
+
+fn Mob.hold(mut m: Mob, p: Pose) { if m.pose != p { m.pose = p; m.pose_t = 0.0 } }
+fn Mob.face(mut m: Mob, at: V3) { let d = at.sub(m.body.p); if d.x * d.x + d.z * d.z > 0.0001 { m.aim = d.x.atan2(-d.z) } }
+fn flat_len(a: V3) -> f32 { (a.x * a.x + a.z * a.z).sqrt() }
+fn heading(yaw: f32) -> V3 { v3(yaw.sin(), 0.0, -(yaw.cos())) }
+
+fn tick_mobs(mut g: Game, all: Vec<Person>, dt: f32) {
+    g.spawn_t -= dt
+    if g.spawn_t <= 0.0 { g.spawn_t = (if g.red_hour() { 1.0f32 } else { 2.6 }) / g.peril(); natural_spawn(mut g, all) }
+    tick_fallen(mut g, dt)
+    let searches: u32 = 2
+    g.beat = (g.beat + 1) % 0x40000000
+    let i: u64 = 0
+    while i < g.mobs.len() {
+        let m = g.mobs[i]
+        let kind = m.kind.to_u64()
+        // Bosses and giants have minds of their own: see bosses.blood and events.blood.
+        if g.kinds[kind].titan > 0 { i += 1; continue }
+        let .Some(who) = nearest(all, m.body.p) else { return }
+        let far = who.p.sub(m.body.p).len()
+        if m.hp <= 0.0 { let _ = g.mobs.swap_remove(i) ?? m; die(mut g, m); continue }
+        if far > 110.0 && m.tame { g.herd.away.push(m); let _ = g.mobs.swap_remove(i) ?? m; continue }
+        if far > 110.0 { let _ = g.mobs.swap_remove(i) ?? m; if m.loot.n > 0 { g.toss(m.body.p, m.loot) }; continue }
+        if !g.w.has(m.body.p.x.floor().to_i32() >> 4, m.body.p.z.floor().to_i32() >> 4) { i += 1; continue }
+        // Kept creatures have a mind of their own: see herd.blood.
+        if m.tame && m.led <= 0.0 && !m.held { g.tend(i, dt); i += 1; continue }
+        m.think -= dt
+        m.cool -= dt
+        m.look_t -= dt
+        m.busy -= dt
+        m.way_t -= dt
+        m.led -= dt
+        m.slow -= dt
+        m.mind = clampf(m.mind - dt, 0.0, 60.0)
+        m.pose_t += dt
+        m.hurt = clampf(m.hurt - dt * 3.0, 0.0, 1.0)
+        if m.held { g.mobs[i] = m; i += 1; continue }
+        if m.look_t <= 0.0 { m.look_t = (if far < 40.0 { 0.22f32 } else { 0.5 }) + (m.id & 7).to_f32() * 0.01; notice(mut g, mut m, i, who, far) }
+        m.keen = false
+        if m.led > 0.0 { go_where_told(mut m) } else { decide(mut g, mut m, who, all, far) }
+        if m.wind > 0.0 || m.stun > 0.0 { m.pace = 0.0 }
+        carry_mob(mut g, mut m, mut searches, dt)
+        if g.in_gall(m.body) && !g.under_native(m.kind) { m.hp -= GALL_BURN * dt; m.hurt = 0.6 }
+        // Blows against players are combat.blood's: a warning, then the strike.
+        g.mob_fight(mut m, who, m.keen && who.prey && m.led <= 0.0, dt)
+        if m.wind > 0.0 && !(m.pose is .Strike) { m.hold(.Strike); m.face(who.p) }
+        if m.pose is .Strike && m.wind <= 0.0 { land_blow(mut g, mut m, who, dt) }
+        ail_mob(mut m, dt)
+        // A blow above may have made changes to this slot's neighbours, but never moves slots.
+        g.mobs[i] = m
+        i += 1
+    }
+}
+
+/// Someone has given it a place to be.
+fn go_where_told(mut m: Mob) {
+    let q = m.goal.sub(m.body.p)
+    m.hold(.Calm)
+    m.face(m.goal)
+    m.pace = if flat_len(q) < 0.5 { 0.0 } else { 1.5 }
+}
+
+/// Being hurt tells it where trouble is.
+fn Mob.rouse(mut m: Mob, from: V3) {
+    m.angry = true
+    m.mind = 12.0
+    m.last = from
+    m.look_t = 0.0
+    if m.pose is .Sleep { m.hold(.Alert); m.pose_t = 2.0 }
+}
+
+/// The dead sink into the ground and are gone.
+fn tick_fallen(mut g: Game, dt: f32) {
+    for i in 0..g.fallen.len() {
+        let m = g.fallen[i]
+        m.busy -= dt
+        m.hurt = clampf(m.hurt - dt * 3.0, 0.0, 1.0)
+        m.body.v.x *= 0.92
+        m.body.v.z *= 0.92
+        step_body(g.w, g.r, mut m.body, dt, 25.0, false)
+        g.fallen[i] = m
+    }
+    g.fallen.retain { m => m.busy > 0.0 }
+}
+
+/// Looks around: who is in sight, who is close, where the herd is.
+fn notice(mut g: Game, mut m: Mob, me: u64, who: Person, far: f32) {
+    let kind = m.kind.to_u64()
+    let habit = g.kinds[kind].habit
+    let hostile = g.kinds[kind].hostile && !m.tame
+    let day = g.daylight_at(m.body.p.x)
+    let asleep = m.pose is .Sleep
+    let eye = v3(m.body.p.x, m.body.p.y + m.body.tall * 0.85, m.body.p.z)
+    // Sight is a wide cone; close by, footsteps are enough.
+    let reach: f32 = if asleep { 4.0 } else if habit is .Toll | .Stalk { 26.0 } else if hostile { 23.0 } else { 13.0 }
+    if who.prey && !m.tame && far < reach {
+        let d = who.p.sub(m.body.p)
+        let ahead = heading(m.yaw)
+        let front = (d.x * ahead.x + d.z * ahead.z) / (flat_len(d) + 0.01)
+        if (far < (if hostile { 9.0f32 } else { 6.0 }) || front > -0.25) && sees(g.w, g.r, eye, who.p.add(v3(0.0, 1.4, 0.0))) {
+            // By day hunters are drowsy and only bother with what comes close.
+            let keen = !hostile || day < 0.6 || m.angry || far < 9.0 || habit is .Stalk
+            if hostile && keen { if m.mind <= 0.0 { m.hold(.Alert); g.voice(m, ALERT, 1.0) }; m.mind = 7.0; m.last = who.p; m.mark = 0 }
+            else if !hostile && !m.angry && far < 9.0 && g.offered(m).is_some() { m.mind = 0.0 }
+            else if m.angry || habit is .Toll | .Steal || (habit is .Graze | .Flock | .Roll && far < (if habit is .Roll { 4.0f32 } else { 6.5 })) { if m.mind <= 0.0 { g.voice(m, ALERT, 0.8) }; m.mind = if m.mind > 3.0 { m.mind } else { 3.0 }; m.last = who.p }
+            else if !hostile && far < 11.0 && m.mind <= 0.0 && m.pose is .Calm | .Feed && habit is .Graze { m.hold(.Alert); m.think = 1.2; m.pace = 0.0 }
+        }
+    }
+    if m.mind <= 0.0 { m.angry = false }
+    let sum = V3 {}
+    let kin: u32 = 0
+    let eats = g.kinds[kind].hunts && !m.tame && m.mind <= 0.0 && m.busy <= 0.0 && !asleep
+    let food: Option<u64> = .None
+    let near: f32 = 17.0 * 17.0
+    let leader: u32 = 0
+    let shy = g.kinds[kind].prey
+    for j in 0..g.mobs.len() {
+        if j == me { continue }
+        let dx = g.mobs[j].body.p.x - m.body.p.x
+        let dz = g.mobs[j].body.p.z - m.body.p.z
+        let d2 = dx * dx + dz * dz
+        if d2 > 400.0 { continue }
+        if g.mobs[j].kind == m.kind {
+            if g.mobs[j].tame == m.tame { sum = sum.add(g.mobs[j].body.p); kin += 1 }
+            // Fright runs through a herd.
+            if d2 < 144.0 && g.mobs[j].pose is .Flee | .Fly && g.mobs[j].mind > 1.0 && m.mind <= 0.0 && !hostile { m.mind = g.mobs[j].mind - 0.4; m.last = g.mobs[j].last }
+            if habit is .Pack && g.mobs[j].mind > 5.0 && m.mind <= 0.0 && !m.tame { m.mind = 5.0; m.last = g.mobs[j].last }
+            if g.mobs[j].id < m.id && g.mobs[j].id > leader { leader = g.mobs[j].id }
+            continue
+        }
+        let other = g.mobs[j].kind.to_u64()
+        if eats && d2 < near && g.kinds[other].prey && !g.mobs[j].tame && (g.mobs[j].body.p.y - m.body.p.y).abs() < 6.0 { near = d2; food = .Some(j) }
+        if shy && g.kinds[other].hunts && d2 < 81.0 && (g.mobs[j].mark == m.id || d2 < 20.0) { m.mind = 2.5; m.last = g.mobs[j].body.p }
+    }
+    m.kin = kin
+    if kin > 0 { m.flock = sum.mul(1.0 / kin.to_f32()) }
+    if habit is .March { m.mark = leader }
+    if m.mind > 0.0 && hostile { m.mark = 0 }
+    if eats {
+        m.mark = 0
+        if food is .Some(j) {
+            // Nothing hunts in a barrow's shadow.
+            let safe = false
+            for q in g.mobs { if g.kinds[q.kind.to_u64()].habit is .Garden && q.body.p.sub(g.mobs[j].body.p).len() < 7.0 + q.size { safe = true; break } }
+            if !safe && (habit is .Fish || sees(g.w, g.r, eye, g.mobs[j].body.p.add(v3(0.0, 0.4, 0.0)))) { m.mark = g.mobs[j].id }
+        }
+    }
+    if habit is .Toll && m.mind > 0.0 { toll(mut g, mut m, me) }
+}
+
+/// Every hunter in earshot learns where the player is.
+fn toll(mut g: Game, mut m: Mob, me: u64) {
+    if m.busy > 0.0 { return }
+    m.busy = 2.4
+    m.hold(.Alert)
+    let at = m.body.p
+    g.sound_at("bell", at, 1.0, 0.84)
+    g.burst(at.add(v3(0.0, m.size, 0.0)), g.kinds[m.kind.to_u64()].accent, 14, 3.0, 1.0)
+    for j in 0..g.mobs.len() {
+        if j == me || !g.kinds[g.mobs[j].kind.to_u64()].hostile || g.mobs[j].tame || g.mobs[j].body.p.sub(at).len() > 48.0 { continue }
+        g.mobs[j].mind = 10.0
+        g.mobs[j].last = m.last
+        if g.mobs[j].pose is .Sleep { g.mobs[j].hold(.Alert) }
+    }
+}
+
+/// Whether it is this kind's time to sleep.
+fn bedtime(k: Kind, day: f32) -> bool {
+    if k.build is .Kite | .Swimmer | .Bell | .Ray { return false }
+    if k.hours is .Night { return k.hostile && day > 0.75 }
+    // Those of the dusk doze through the bright hours and the darkest.
+    if k.hours is .Dusk { return !k.hostile && (day > 0.85 || day < 0.02) }
+    if k.hostile || k.glow > 0.5 { return false }
+    day < 0.15
+}
+
+/// Strolling, feeding, resting, keeping with the herd: what everything does when nothing is wrong.
+fn stroll(mut g: Game, mut m: Mob) {
+    let kind = m.kind.to_u64()
+    let habit = g.kinds[kind].habit
+    if bedtime(g.kinds[kind], g.body_clock(m.body.p.x)) && !m.tame {
+        m.pace = 0.0
+        if m.body.grounded || m.body.wet { m.hold(if g.kinds[kind].build is .Burrower && soft_ground(g, m) { .Buried } else { .Sleep }) }
+        return
+    }
+    if m.pose is .Alert && m.pose_t < 1.4 { m.pace = 0.0; return }
+    if m.think > 0.0 { if m.pose is .Chase | .Flee | .Sleep | .Alert | .Curl | .Fly | .Buried { m.hold(.Calm) }; return }
+    let roll = g.rng.f()
+    m.think = g.rng.range(1.6, 5.0)
+    let away = m.flock.sub(m.body.p)
+    let gap = flat_len(away)
+    if m.kin > 0 && habit is .Graze | .Pack | .Leap | .Flock && gap > 4.5 { m.hold(.Calm); m.face(m.flock); m.aim += g.rng.range(-0.4, 0.4); m.pace = 0.55; m.think = 1.5; return }
+    if roll < 0.34 && habit is .Graze | .Garden | .Roll | .Flock | .March { m.hold(.Feed); m.pace = 0.0; m.think += 1.5; return }
+    m.hold(.Calm)
+    if roll < 0.55 { m.pace = 0.0; return }
+    m.aim = m.yaw + g.rng.range(-1.5, 1.5)
+    m.pace = 0.42
+}
+
+/// Soil a digger can move through.
+fn soft_ground(g: Game, m: Mob) -> bool {
+    let b = g.w.get(m.body.p.x.floor().to_i32(), (m.body.p.y - 0.3).floor().to_i32(), m.body.p.z.floor().to_i32())
+    g.r.blocks[b.to_u64()].shape is .Cube && g.r.blocks[b.to_u64()].hard <= 1.0
+}
+
+/// Begins a blow at another creature, or a grab. It lands when the kind's warning time is up.
+fn swing_at(mut m: Mob, at: V3, rest: f32) { m.hold(.Strike); m.pose_t = 0.0; m.cool = rest; m.face(at) }
+
+/// How close it must be to touch what it hits.
+fn Mob.arm(m: Mob) -> f32 { m.body.half + 1.0 + m.size * 0.15 }
+
+fn find_mob(g: Game, id: u32) -> Option<u64> { if id == 0 { .None } else { g.mobs.find_index { q => q.id == id } } }
+
+fn decide(mut g: Game, mut m: Mob, who: Person, all: Vec<Person>, far: f32) {
+    let kind = m.kind.to_u64()
+    let habit = g.kinds[kind].habit
+    if m.pose is .Strike && m.pose_t < g.kinds[kind].wind + 0.32 {
+        m.keen = m.wind > 0.0
+        m.pace = 0.0
+        // Running prey is struck on the run.
+        if m.wind <= 0.0 && m.pose_t < g.kinds[kind].wind + 0.1 && !(habit is .March | .Steal | .Fish) { if find_mob(g, m.mark) is .Some(j) { m.face(g.mobs[j].body.p); m.pace = 1.3 } }
+        return
+    }
+    let hostile = g.kinds[kind].hostile && !m.tame
+    if m.tame && m.mind <= 0.0 {
+        if far > 4.0 + m.size && far < 40.0 { m.face(who.p); m.pace = clampf((far - 3.0) * 0.4, 0.5, 1.0); m.hold(.Calm); return }
+        stroll(mut g, mut m)
+        return
+    }
+    let aware = m.mind > 0.0 && who.prey
+    if !hostile && far < 9.0 && g.kinds[kind].body < 200 && tempted(mut g, mut m) { return }
+    if g.kinds[kind].body > 0 && own_mind(mut g, mut m, who, far, aware) { return }
+    match habit {
+        .Fish => { if fish(mut g, mut m, who, far) { return } }
+        .Roll => { if tumble(mut g, mut m, who, far) { return } }
+        .Toll => { if aware { m.face(m.last); m.aim += 3.1415927; m.pace = 0.7; if m.pose is .Alert && m.pose_t > 1.3 { m.hold(.Calm) }; return } }
+        .Stalk => { if stalk(mut g, mut m, who, all, far) { return } }
+        .Ambush => { if ambush(mut g, mut m, who, far, aware) { return } }
+        .Flock => { if fly_off(mut g, mut m) { return } }
+        .March => { if march(mut g, mut m) { return } }
+        .Garden => { garden(mut g, mut m); if m.angry && aware { chase(mut g, mut m, who, far, 1.6); return } }
+        .Steal => { if steal(mut g, mut m, who, far) { return } }
+        .Circle => { if aware && circle(mut g, mut m, who, far) { return } }
+        .Leap => { if m.body.wet && g.rng.f() < 0.003 && m.pace > 0.2 { m.body.v.y = 9.5; m.body.v = m.body.v.add(heading(m.yaw).mul(3.0)) } }
+        _ => {}
+    }
+    if hostile && aware && (far < 40.0) { chase(mut g, mut m, who, far, 1.0); return }
+    if m.mark != 0 && g.kinds[kind].hunts && !(habit is .March | .Steal) { if hunt_mob(mut g, mut m) { return } }
+    if !hostile && m.mind > 0.0 { flee(mut m, m.last); return }
+    stroll(mut g, mut m)
+}
+
+fn flee(mut m: Mob, from: V3) {
+    m.hold(.Flee)
+    m.face(from)
+    m.aim += 3.1415927 + (m.id % 7).to_f32() * 0.1 - 0.3
+    m.pace = 1.55
+}
+
+/// After a player it knows of. Packs come from several sides.
+fn chase(mut g: Game, mut m: Mob, who: Person, far: f32, pace: f32) {
+    let habit = g.kinds[m.kind.to_u64()].habit
+    // Close by it knows exactly where you are; further off it goes where it last saw you.
+    let to = if far < 5.0 { who.p } else { m.last }
+    if habit is .Pack && m.kin > 0 && far > 2.6 {
+        let side = ((m.id % 5).to_f32() - 2.0) * 0.8
+        let d = m.body.p.sub(to)
+        let a = d.x.atan2(-d.z) + side
+        to = to.add(heading(a).mul(clampf(far * 0.55, 1.2, 6.0)))
+    }
+    m.hold(.Chase)
+    m.face(to)
+    m.pace = pace
+    // Nothing where it last saw you: it stops and looks about.
+    if far >= 5.0 && flat_len(m.last.sub(m.body.p)) < 1.2 { m.mind = m.mind.min(1.5); m.pace = 0.0; m.hold(.Alert); return }
+    m.keen = true
+    if far < m.arm() * 0.8 { m.pace = 0.0 }
+}
+
+/// After another creature. True while there is something to hunt.
+fn hunt_mob(mut g: Game, mut m: Mob) -> bool {
+    let .Some(j) = find_mob(g, m.mark) else { m.mark = 0; return false }
+    let to = g.mobs[j].body.p
+    let d = to.sub(m.body.p).len()
+    if d > 26.0 { m.mark = 0; return false }
+    m.hold(.Chase)
+    m.face(to)
+    m.pace = if d > 9.0 { 0.55 } else { 1.05 }
+    if d < m.arm() + g.mobs[j].body.half && m.cool <= 0.0 { swing_at(mut m, to, 1.1) }
+    true
+}
+
+/// Swims around the player in rings that tighten, then lunges.
+fn circle(mut g: Game, mut m: Mob, who: Person, far: f32) -> bool {
+    if far > 11.0 { m.busy = 3.4; return false }
+    if m.busy <= 0.0 {
+        m.hold(.Chase)
+        m.face(who.p)
+        m.pace = 1.7
+        m.keen = true
+        if m.bite > 0.0 { m.busy = g.rng.range(2.4, 4.2) }
+        return true
+    }
+    m.hold(.Alert)
+    let ring = 2.2 + clampf(m.busy, 0.0, 3.4) * 1.3
+    let d = m.body.p.sub(who.p)
+    let a = d.x.atan2(-d.z) + m.bias * 0.55
+    m.face(who.p.add(heading(a).mul(ring)))
+    m.pace = 1.0
+    true
+}
+
+/// Behind the one ahead, at one body length.
+fn march(mut g: Game, mut m: Mob) -> bool {
+    if m.mind > 0.0 { return false }
+    let .Some(j) = find_mob(g, m.mark) else { return false }
+    if bedtime(g.kinds[m.kind.to_u64()], g.body_clock(m.body.p.x)) { return false }
+    let gap = m.size * 2.5
+    let to = g.mobs[j].body.p.sub(heading(g.mobs[j].yaw).mul(gap))
+    let d = flat_len(to.sub(m.body.p))
+    if d > 16.0 { return false }
+    m.hold(.Calm)
+    m.face(to)
+    m.pace = clampf(d * 0.9, 0.0, 1.5)
+    if d < 0.4 { m.pace = 0.0; m.aim = g.mobs[j].yaw }
+    true
+}
+
+/// Stands in the shallows and waits; whatever comes near gets the beak.
+fn fish(mut g: Game, mut m: Mob, who: Person, far: f32) -> bool {
+    if m.angry && m.mind > 0.0 { m.keen = true; m.hold(.Chase); m.face(who.p); m.pace = if far < m.arm() + 0.5 { 0.0 } else { 0.8 }; return true }
+    if m.mark != 0 {
+        if find_mob(g, m.mark) is .Some(j) {
+            let to = g.mobs[j].body.p
+            let d = to.sub(m.body.p)
+            let near = flat_len(d)
+            if near < m.arm() + 0.8 && d.y.abs() < 3.0 { if m.cool <= 0.0 { swing_at(mut m, to, 2.0) }; return true }
+            if near < 6.0 && m.body.wet { m.hold(.Alert); m.face(to); m.pace = 0.0; return true }
+        }
+    }
+    // Once its feet are wet it would rather stay.
+    if m.body.wet && !bedtime(g.kinds[m.kind.to_u64()], g.body_clock(m.body.p.x)) { m.hold(.Calm); m.pace = if m.think > 5.0 { 0.35 } else { 0.0 }; if m.think <= 0.0 { m.think = g.rng.range(4.0, 7.0); m.aim = m.yaw + g.rng.range(-0.9, 0.9) }; return true }
+    false
+}
+
+/// Shuts itself up and rolls: away when it is startled, straight at you when it is angry.
+fn tumble(mut g: Game, mut m: Mob, who: Person, far: f32) -> bool {
+    if m.pose is .Curl && m.busy > 0.0 {
+        m.pace = clampf(m.pose_t * 3.0, 0.0, 3.6)
+        if m.body.bumped && m.pose_t > 0.4 { m.aim = m.aim + 2.4 * m.bias; m.yaw = m.aim; m.head = m.aim; g.sound_at("land", m.body.p, 1.0, 1.3); m.body.v.y = 3.0 }
+        if m.pose_t > 0.4 && m.cool <= 0.0 && who.prey && far < m.body.half + 0.95 { m.cool = 1.0; touch(mut g, mut m, who, 7.0) }
+        return true
+    }
+    if m.mind <= 0.0 { return false }
+    m.hold(.Curl)
+    m.busy = 2.6
+    m.face(m.last)
+    if !m.angry { m.aim += 3.1415927 }
+    m.head = m.aim
+    m.mind = 0.4
+    true
+}
+
+/// Comes closer only while no player is looking.
+fn stalk(mut g: Game, mut m: Mob, who: Person, all: Vec<Person>, far: f32) -> bool {
+    if g.daylight_at(m.body.p.x) > 0.75 && !m.angry { return false }
+    if far > 40.0 || !who.prey { return false }
+    let mid = m.body.p.add(v3(0.0, m.body.tall * 0.6, 0.0))
+    let watched = false
+    for q in all {
+        let eye = q.p.add(v3(0.0, 1.58, 0.0))
+        let d = mid.sub(eye)
+        let len = d.len()
+        if len < 46.0 && (d.x * q.gaze.x + d.y * q.gaze.y + d.z * q.gaze.z) > len * 0.5 && sees(g.w, g.r, eye, mid) { watched = true; break }
+    }
+    if watched { m.pace = 0.0; m.body.v.x = 0.0; m.body.v.z = 0.0; m.hold(.Calm); m.head = m.yaw; m.aim = m.yaw; return true }
+    if m.mind <= 0.0 { return false }
+    if m.busy > 0.0 { flee(mut m, who.p); return true }
+    m.last = who.p
+    m.hold(.Chase)
+    m.face(who.p)
+    m.pace = 1.0
+    m.keen = true
+    if m.bite > 0.0 { m.busy = 2.0 }
+    true
+}
+
+/// Dives into soft ground, follows from below, and comes up under its prey.
+fn ambush(mut g: Game, mut m: Mob, who: Person, far: f32, aware: bool) -> bool {
+    if !aware || !g.kinds[m.kind.to_u64()].hostile { return false }
+    let soft = soft_ground(g, m)
+    if m.busy > 0.0 || !soft { if m.pose is .Buried && !soft { m.hold(.Alert) }; return false }
+    m.hold(.Buried)
+    if m.pose_t < 0.5 { m.pace = 0.0; return true }
+    m.face(who.p)
+    m.last = who.p
+    m.pace = 1.0
+    if g.rng.f() < 0.10 {
+        let x = m.body.p.x.floor().to_i32()
+        let b = g.w.get(x, (m.body.p.y - 0.3).floor().to_i32(), m.body.p.z.floor().to_i32())
+        g.burst(m.body.p, g.r.texs[g.r.blocks[b.to_u64()].top.to_u64()].base, 5, 1.6, 0.0)
+    }
+    if flat_len(who.p.sub(m.body.p)) < 1.3 && (who.p.y - m.body.p.y).abs() < 2.5 {
+        // Out of the ground already striking: the soil heaving toward you was the warning.
+        m.hold(.Strike)
+        m.wind = 0.22
+        m.aims = false
+        m.keen = true
+        m.body.v = v3(0.0, 6.5, 0.0)
+        m.busy = 4.0
+        g.burst(m.body.p, 0x5b3a3c, 40, 4.0, 0.0)
+        g.sound_at("break_soil", m.body.p, 1.4, 0.8)
+    }
+    true
+}
+
+/// The whole flock is up as soon as one of them is.
+fn fly_off(mut g: Game, mut m: Mob) -> bool {
+    if m.mind > 0.0 && !(m.pose is .Fly) { m.hold(.Fly); m.busy = g.rng.range(5.0, 8.0); m.body.v.y = 5.0; m.face(m.last); m.aim += 3.1415927 + g.rng.range(-0.5, 0.5); g.sound_at("flit", m.body.p, 1.0, 1.0) }
+    if !(m.pose is .Fly) { return false }
+    if m.busy > 0.0 {
+        // Wheel around the middle of the flock while leaning toward it.
+        if m.kin > 0 {
+            let d = m.flock.sub(m.body.p)
+            let want = d.x.atan2(-d.z) + (if flat_len(d) < 5.0 { 1.6f32 } else { 0.35 })
+            m.aim = m.aim + clampf(wrap(want - m.aim), -0.05, 0.05)
+        } else { m.aim += 0.012 }
+        m.pace = 3.2
+        return true
+    }
+    m.pace = 1.6
+    m.mind = 0.0
+    if m.body.grounded { m.hold(.Calm); m.pace = 0.0; m.think = 2.0; return false }
+    true
+}
+
+/// Leaves glowcaps and grass in its tracks, now and then, where there is room for them.
+fn garden(mut g: Game, mut m: Mob) {
+    if m.busy > 0.0 || m.pace < 0.1 { return }
+    m.busy = g.rng.range(14.0, 26.0)
+    let b = m.body.p.sub(heading(m.yaw).mul(m.size * 0.7))
+    let x = b.x.floor().to_i32()
+    let y = b.y.floor().to_i32()
+    let z = b.z.floor().to_i32()
+    if g.w.get(x, y, z) != AIR || !is_turf(g.w.get(x, y - 1, z)) { return }
+    for dz in -3..=3i32 { for dx in -3..=3i32 { if g.w.get(x + dx, y, z + dz) == GLOWCAP { return } } }
+    let _ = g.w.set(x, y, z, GLOWCAP)
+    g.burst(v3(b.x, b.y + 0.4, b.z), 0x46d6c8, 10, 1.0, 0.8)
+}
+
+/// Sidles up while your back is turned, takes one thing, and runs.
+fn steal(mut g: Game, mut m: Mob, who: Person, far: f32) -> bool {
+    if m.loot.n > 0 {
+        if far > 45.0 { return false }
+        flee(mut m, who.p)
+        m.pace = 1.25
+        return true
+    }
+    if m.angry && m.mind > 0.0 { return false }
+    if m.mind <= 0.0 || !who.prey || m.busy > 0.0 { return false }
+    let d = m.body.p.sub(who.p)
+    let watched = (d.x * who.gaze.x + d.z * who.gaze.z) > flat_len(d) * 0.6
+    m.last = who.p
+    m.face(who.p)
+    // Caught looking, it stops and studies its feet.
+    if watched && far > 2.4 { m.pace = 0.0; m.hold(.Feed); return true }
+    m.hold(.Alert)
+    m.pace = 0.8
+    if far < m.arm() && m.cool <= 0.0 { swing_at(mut m, who.p, 2.0) }
+    true
+}
+
+/// Takes a few of one thing, never what is in hand.
+fn pick_pocket(mut g: Game, mut m: Mob, who: Person) {
+    let was = g.turn
+    g.sit(who.seat)
+    let full = [i for i in 0..g.p.bag.len() if g.p.bag[i].n > 0 && i != g.p.held]
+    if full.len() > 0 {
+        let i = full[g.rng.next().to_u64() % full.len()]
+        let s = g.p.bag[i]
+        let n: u32 = if s.n < 4 { s.n } else { 4 }
+        m.loot = s
+        m.loot.n = n
+        g.p.bag[i].n -= n
+        if g.p.bag[i].n == 0 { g.p.bag[i] = Stack {} }
+        g.tell("A ${g.kinds[m.kind.to_u64()].name} took $n ${g.r.item_name(s.item).replace("_", " ")}. Catch it!")
+        g.sound_at("pickup", m.body.p, 1.0, 0.72)
+        m.mind = 20.0
+        m.busy = 0.0
+    } else { m.busy = 20.0; m.mind = 0.0 }
+    g.sit(was)
+}
+
+/// Bowls someone over in passing.
+fn touch(mut g: Game, mut m: Mob, who: Person, push: f32) {
+    let k = m.kind.to_u64()
+    let d = who.p.sub(m.body.p)
+    let len = flat_len(d) + 0.05
+    let why = "a ${g.kinds[k].name}"
+    let _ = g.hit_seat(who.seat, g.kinds[k].damage * g.peril(), v3(d.x / len * push, 3.5, d.z / len * push), m.body.p, g.kinds[k].boon, why)
+}
+
+/// The moment a grab or a blow at another creature lands.
+fn land_blow(mut g: Game, mut m: Mob, who: Person, dt: f32) {
+    let kind = m.kind.to_u64()
+    let when = g.kinds[kind].wind
+    if m.pose_t < when || m.pose_t - dt >= when { return }
+    let reach = m.arm() * 1.25 + (if g.kinds[kind].build is .Wader { 0.9 } else { 0.0 })
+    if g.kinds[kind].habit is .Steal && m.loot.n == 0 && !m.angry { if who.prey && who.p.sub(m.body.p).len() < reach { pick_pocket(mut g, mut m, who) }; return }
+    let .Some(j) = find_mob(g, m.mark) else { return }
+    if g.kinds[kind].habit is .March || g.mobs[j].body.p.sub(m.body.p).len() > reach + g.mobs[j].body.half { return }
+    g.mobs[j].hp -= g.kinds[kind].damage
+    g.mobs[j].hurt = 1.0
+    g.mobs[j].rouse(m.body.p)
+    g.mobs[j].body.v = heading(m.yaw).mul(4.0).add(v3(0.0, 3.0, 0.0))
+    // Fed: it eats where it stands and leaves the rest of the herd alone.
+    if g.mobs[j].hp <= 0.0 { m.mark = 0; m.busy = 30.0; m.hp = (m.hp + 8.0).min(g.kinds[kind].hp); m.hold(.Feed); m.think = 4.0; m.pace = 0.0 }
+}

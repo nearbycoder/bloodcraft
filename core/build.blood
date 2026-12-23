@@ -1,0 +1,287 @@
+/// Building tools: a marked-out box, a copy of it to paste, turn and mirror, and a history to undo.
+///
+/// Each person has their own, and so do outside tools and plugins together. Everything is bounded.
+namespace core
+
+@derive(Copy) pub struct Was { pub x: i32, pub y: i32, pub z: i32, pub old: u32, pub new: u32 }
+
+pub struct Clip { pub w: i32, pub h: i32, pub d: i32, pub cells: Vec<u32> }
+
+pub struct Builder {
+    pub name: str
+    /// The two corners marked out.
+    pub a: Option<(i32, i32, i32)> = .None
+    pub b: Option<(i32, i32, i32)> = .None
+    pub clip: Option<Clip> = .None
+    past: Vec<Vec<Was>> = []
+    future: Vec<Vec<Was>> = []
+    /// Changed since its owner was told.
+    fresh: bool = true
+}
+
+/// What a client knows of its own builder: enough to draw the box and the shadow of a paste.
+@derive(Copy) pub struct Sketch { pub a: Option<(i32, i32, i32)> = .None, pub b: Option<(i32, i32, i32)> = .None, pub w: i32 = 0, pub h: i32 = 0, pub d: i32 = 0 }
+
+const STEPS_KEPT: u64 = 40
+/// Changed cells one history may hold, about sixteen megabytes.
+const CELLS_KEPT: u64 = 1000000
+const MOST_CELLS: i64 = 400000
+const BUILDERS: u64 = 24
+
+/// Whose history the current command belongs to. Tools with no player of their own share the first person's.
+fn Game.builder(mut g: Game) -> u64 {
+    let who = g.actor()
+    let at = g.builders.find_index { b => b.name == who }
+    if at is .Some(i) { return i }
+    // The one quiet for longest makes room.
+    if g.builders.len() >= BUILDERS { let _ = g.builders.remove(0) ?? Builder { name: "" } }
+    g.builders.push(Builder { name: who })
+    g.builders.len() - 1
+}
+
+/// Files everything the world recorded as one step that can be undone.
+fn Game.file_step(mut g: Game) {
+    g.w.tracing = false
+    let step = std.mem.take(mut g.w.trace)
+    if step.len() == 0 { return }
+    let i = g.builder()
+    g.builders[i].future.clear()
+    g.builders[i].past.push(move step)
+    let n: u64 = 0
+    for q in g.builders[i].past { n += q.len() }
+    while g.builders[i].past.len() > STEPS_KEPT || (n > CELLS_KEPT && g.builders[i].past.len() > 1) { let gone = g.builders[i].past.remove(0) ?? []; n -= gone.len() }
+}
+
+/// Runs undo or redo for up to `n` steps.
+fn Game.rewind(mut g: Game, n: u32, back: bool) -> str {
+    let i = g.builder()
+    let steps: u32 = 0
+    let cells: u64 = 0
+    while steps < n {
+        let step: Vec<Was> = if back { if g.builders[i].past.len() == 0 { break }; g.builders[i].past.pop() ?? [] } else { if g.builders[i].future.len() == 0 { break }; g.builders[i].future.pop() ?? [] }
+        for k in 0..step.len() {
+            let q = if back { step[step.len() - 1 - k] } else { step[k] }
+            let _ = g.w.fetch(g.r, q.x, q.z)
+            let _ = g.w.set(q.x, q.y, q.z, if back { q.old } else { q.new })
+        }
+        cells += step.len()
+        if back { g.builders[i].future.push(move step) } else { g.builders[i].past.push(move step) }
+        steps += 1
+    }
+    if steps == 0 { return "error: nothing to ${if back { "undo" } else { "redo" }}" }
+    "ok $cells blocks, $steps step${if steps == 1 { "" } else { "s" }}"
+}
+
+/// `sel` stands for the six numbers of the marked box in any command that takes a box.
+fn Game.spell_out(mut g: Game, a: Vec<str>) -> Vec<str> {
+    if !a.contains("sel") { return a.clone() }
+    let i = g.builder()
+    let .Some((x0, y0, z0)) = g.builders[i].a else { return a.clone() }
+    let .Some((x1, y1, z1)) = g.builders[i].b else { return a.clone() }
+    let out: Vec<str> = []
+    for s in a { if s == "sel" { for n in [x0, y0, z0, x1, y1, z1] { out.push("$n") } } else { out.push(s.clone()) } }
+    out
+}
+
+/// The box a command names with six coordinates from `at`, or the marked one. Low corner first.
+fn Game.box_of(mut g: Game, a: Vec<str>, at: u64) -> Option<[i32; 6]> {
+    let p: (i32, i32, i32) = (0, 0, 0)
+    let q: (i32, i32, i32) = (0, 0, 0)
+    if g.point(a, at) is .Some(u) {
+        let v = g.point(a, at + 3)?
+        p = (fi(u.x), fi(u.y), fi(u.z))
+        q = (fi(v.x), fi(v.y), fi(v.z))
+    } else {
+        let i = g.builder()
+        p = g.builders[i].a?
+        q = g.builders[i].b?
+    }
+    let (x0, x1) = order(p.0, q.0)
+    let (y0, y1) = order(p.1, q.1)
+    let (z0, z1) = order(p.2, q.2)
+    .Some([x0, if y0 < 0 { 0 } else { y0 }, z0, x1, if y1 > CH - 1 { CH - 1 } else { y1 }, z1])
+}
+
+fn volume(b: [i32; 6]) -> i64 { (b[3] - b[0] + 1).to_i64() * (b[4] - b[1] + 1).to_i64() * (b[5] - b[2] + 1).to_i64() }
+
+const BUILD_WORDS: str = " select copy cut paste rotate mirror undo redo replace "
+/// Commands whose work can be undone.
+const UNDOABLE: str = " set fill hollow line sphere build text grow "
+
+/// The line with `sel` spelled out, if it is a building command; its changes are filed for `undo`.
+fn Game.exec_undoable(mut g: Game, line: str, a: Vec<str>) -> Option<str> {
+    let c = a[0].clone()
+    if BUILD_WORDS.contains(" $c ") { return .Some(g.exec_builder(c, a)) }
+    if g.w.tracing || !UNDOABLE.contains(" $c ") { return .None }
+    let full = if c != "text" && a.contains("sel") { std.text.join(g.spell_out(a), " ") } else { line.clone() }
+    g.w.tracing = true
+    let said = g.run_line(full)
+    g.file_step()
+    .Some(said)
+}
+
+/// The building commands. See HELP.
+fn Game.exec_builder(mut g: Game, c: str, a: Vec<str>) -> str {
+    let i = g.builder()
+    if c == "undo" || c == "redo" {
+        let n = if a.len() > 1 { num(a[1]) ?? 0.0 } else { 1.0 }
+        if n < 1.0 { return "error: $c [STEPS]" }
+        return g.rewind(clampf(n, 1.0, 100.0).to_u32(), c == "undo")
+    }
+    if c == "select" {
+        if a.len() == 2 && a[1] == "clear" { g.builders[i].a = .None; g.builders[i].b = .None; g.builders[i].fresh = true; return "ok" }
+        if a.len() == 1 { let .Some(b) = g.box_of(a, 1) else { return "ok nothing marked" }; return "ok ${b[0]} ${b[1]} ${b[2]} ${b[3]} ${b[4]} ${b[5]}, ${volume(b)} blocks" }
+        if a.len() != 7 { return "error: select X Y Z X Y Z, or select clear" }
+        let .Some(b) = g.box_of(a, 1) else { return "error: select X Y Z X Y Z, or select clear" }
+        g.builders[i].a = .Some((b[0], b[1], b[2]))
+        g.builders[i].b = .Some((b[3], b[4], b[5]))
+        g.builders[i].fresh = true
+        return "ok ${volume(b)} blocks"
+    }
+    if c == "rotate" || c == "mirror" {
+        if g.builders[i].clip.is_none() { return "error: nothing copied yet" }
+        let turns: u32 = 1
+        let z = false
+        if c == "rotate" {
+            let deg = if a.len() > 1 { num(a[1]) ?? 0.0 } else { 90.0 }
+            if deg != 90.0 && deg != 180.0 && deg != 270.0 && deg != -90.0 { return "error: rotate 90, 180 or 270" }
+            turns = if deg < 0.0 { 3 } else { (deg / 90.0).to_u32() }
+        } else {
+            // With no axis named, swap left and right as the player sees them.
+            let axis = if a.len() > 1 { a[1].clone() } else if quarter_of(g.p.yaw) & 1 == 0 { "x" } else { "z" }
+            if axis != "x" && axis != "z" { return "error: mirror x or mirror z" }
+            z = axis == "z"
+        }
+        let clip = std.mem.replace(mut g.builders[i].clip, .None) ?? Clip { w: 0, h: 0, d: 0, cells: [] }
+        for _k in 0..turns { clip = if c == "rotate" { clip.turned(g.r) } else { clip.mirrored(g.r, z) } }
+        let said = "ok ${clip.w} by ${clip.h} by ${clip.d}"
+        g.builders[i].clip = .Some(move clip)
+        g.builders[i].fresh = true
+        return said
+    }
+    if c == "copy" || c == "cut" {
+        let .Some(b) = g.box_of(a, 1) else { return "error: $c X Y Z X Y Z, or mark a box with select or the mason wand first" }
+        let n = volume(b)
+        if n > MOST_CELLS { return "error: that is $n blocks; the limit is $MOST_CELLS" }
+        let clip = Clip { w: b[3] - b[0] + 1, h: b[4] - b[1] + 1, d: b[5] - b[2] + 1, cells: [] }
+        for y in b[1]..=b[4] { for z in b[2]..=b[5] { for x in b[0]..=b[3] {
+            if (x == b[0] || x & 15 == 0) && y == b[1] { let _ = g.w.fetch(g.r, x, z) }
+            clip.cells.push(g.w.cell(x, y, z))
+        } } }
+        g.builders[i].clip = .Some(move clip)
+        g.builders[i].fresh = true
+        if c == "cut" {
+            g.w.tracing = true
+            for y in b[1]..=b[4] { for z in b[2]..=b[5] { for x in b[0]..=b[3] { let _ = g.w.set(x, y, z, AIR) } } }
+            g.file_step()
+        }
+        return "ok $n blocks"
+    }
+    if c == "paste" { return g.exec_paste(i, a) }
+    // replace [X Y Z X Y Z] FROM TO
+    let usage = "error: replace [X Y Z X Y Z] FROM TO"
+    if a.len() != 3 && a.len() != 9 { return usage }
+    let .Some(b) = g.box_of(a, 1) else { return usage }
+    let n = volume(b)
+    if n > MOST_CELLS { return "error: that is $n blocks; the limit is $MOST_CELLS" }
+    let from = a[a.len() - 2].clone()
+    let to = a[a.len() - 1].clone()
+    let .Some(old) = g.r.find_cell(from) else { return "error: no block named $from" }
+    let .Some(new) = g.r.find_cell(to) else { return "error: no block named $to" }
+    // Named without a stance, a block matches every way it can stand, and like for like keeps it.
+    let any = !from.contains("@")
+    let keep = any && !to.contains("@") && g.r.blocks[(old & ID).to_u64()].made.kit == g.r.blocks[(new & ID).to_u64()].made.kit
+    let done: u64 = 0
+    g.w.tracing = true
+    for y in b[1]..=b[4] { for z in b[2]..=b[5] { for x in b[0]..=b[3] {
+        if (x == b[0] || x & 15 == 0) && y == b[1] { let _ = g.w.fetch(g.r, x, z) }
+        let was = g.w.cell(x, y, z)
+        if (if any { was & ID != old } else { was != old }) { continue }
+        if g.w.set(x, y, z, if keep { new | (was >> STATE << STATE) } else { new }) { done += 1 }
+    } } }
+    g.file_step()
+    "ok $done"
+}
+
+/// Where a paste with no coordinates lands: the copy stands on what the player looks at, centred.
+pub fn paste_spot(h: Hit, w: i32, d: i32) -> (i32, i32, i32) { (h.x + h.nx - w / 2, h.y + h.ny, h.z + h.nz - d / 2) }
+
+fn Game.exec_paste(mut g: Game, i: u64, a: Vec<str>) -> str {
+    let .Some(clip) = std.mem.replace(mut g.builders[i].clip, .None) else { return "error: nothing copied yet" }
+    let bare = a.contains("noair")
+    let spot: Option<(i32, i32, i32)> = .None
+    if a.len() >= 4 { if g.point(a, 1) is .Some(p) { spot = .Some((fi(p.x), fi(p.y), fi(p.z))) } }
+    else if raycast(g.w, g.r, g.eye(), look_dir(g.p.yaw, g.p.pitch), 90.0) is .Some(h) { spot = .Some(paste_spot(h, clip.w, clip.d)) }
+    let said = "error: paste [X Y Z] [noair], or look at where it should stand"
+    if spot is .Some((x0, y0, z0)) {
+        let n: u64 = 0
+        g.w.tracing = true
+        for y in 0..clip.h { for z in 0..clip.d { for x in 0..clip.w {
+            let v = clip.cells[(x + (z + y * clip.d) * clip.w).to_u64()]
+            if y == 0 && (x == 0 || (x0 + x) & 15 == 0) { let _ = g.w.fetch(g.r, x0 + x, z0 + z) }
+            // Bedrock below the world and plugins that have gone are left out.
+            if (bare && v == AIR) || (v & ID).to_u64() >= g.r.blocks.len() || y0 + y < 1 { continue }
+            if g.w.set(x0 + x, y0 + y, z0 + z, v) { n += 1 }
+        } } }
+        g.file_step()
+        said = "ok $n"
+    }
+    g.builders[i].clip = .Some(clip.clone())
+    said
+}
+
+/// A quarter turn clockwise from above, with every block in it turned as well.
+fn Clip.turned(c: Clip, r: Registry) -> Clip {
+    let o = Clip { w: c.d, h: c.h, d: c.w, cells: Vec.filled<u32>(c.cells.len(), AIR) }
+    for y in 0..c.h { for z in 0..c.d { for x in 0..c.w { o.cells[(c.d - 1 - z + (x + y * o.d) * o.w).to_u64()] = r.turned_cell(c.cells[(x + (z + y * c.d) * c.w).to_u64()]) } } }
+    o
+}
+
+fn Clip.mirrored(c: Clip, r: Registry, over_z: bool) -> Clip {
+    let o = Clip { w: c.w, h: c.h, d: c.d, cells: Vec.filled<u32>(c.cells.len(), AIR) }
+    for y in 0..c.h { for z in 0..c.d { for x in 0..c.w {
+        let tx = if over_z { x } else { c.w - 1 - x }
+        let tz = if over_z { c.d - 1 - z } else { z }
+        o.cells[(tx + (tz + y * c.d) * c.w).to_u64()] = r.mirrored_cell(c.cells[(x + (z + y * c.d) * c.w).to_u64()], over_z)
+    } } }
+    o
+}
+
+/// Whether the mason wand is in hand and may be used. It breaks and places nothing.
+pub fn Game.wields_wand(g: Game) -> bool { let h = g.held(); h.n > 0 && h.item == MASON_WAND && g.p.mode is .Creative }
+
+/// The mason wand marks corners: strike for one, place for the other. True when the wand is in hand.
+fn Game.wave_wand(mut g: Game, input: Input) -> bool {
+    if !g.wields_wand() { return false }
+    if !input.hit && !input.place { return true }
+    let .Some(t) = raycast(g.w, g.r, g.eye(), look_dir(g.p.yaw, g.p.pitch), 90.0) else { return true }
+    let i = g.builder()
+    if input.hit { g.builders[i].a = .Some((t.x, t.y, t.z)) } else { g.builders[i].b = .Some((t.x, t.y, t.z)) }
+    g.builders[i].fresh = true
+    g.act_out(DEED_USE)
+    g.burst(v3(t.x.to_f32() + 0.5, t.y.to_f32() + 0.5, t.z.to_f32() + 0.5), if input.hit { 0xffd070 } else { 0x70e0ff }, 6, 1.0, 1.0)
+    true
+}
+
+fn put_corner(mut b: Vec<u8>, p: Option<(i32, i32, i32)>) { if p is .Some((x, y, z)) { b.push(1); put_i(mut b, x); put_i(mut b, y); put_i(mut b, z) } else { b.push(0) } }
+fn get_corner(mut r: std.bytes.Reader) -> Option<Option<(i32, i32, i32)>> { if r.u8()? == 0 { return .Some(.None) }; .Some(.Some((get_i(mut r)?, get_i(mut r)?, get_i(mut r)?))) }
+
+/// Tells a player what they have marked and copied, when that changed.
+fn Game.put_sketch(mut g: Game, mut b: Vec<u8>, name: str) {
+    let at = g.builders.find_index { q => q.name == name }
+    let .Some(i) = at else { return }
+    if !g.builders[i].fresh { return }
+    g.builders[i].fresh = false
+    let from = begin(mut b, SKETCH)
+    put_corner(mut b, g.builders[i].a)
+    put_corner(mut b, g.builders[i].b)
+    let size: (i32, i32, i32) = if g.builders[i].clip is .Some(c) { (c.w, c.h, c.d) } else { (0, 0, 0) }
+    put_i(mut b, size.0)
+    put_i(mut b, size.1)
+    put_i(mut b, size.2)
+    end(mut b, from)
+}
+
+fn Game.redraw_sketch(mut g: Game, name: str) { for i in 0..g.builders.len() { if g.builders[i].name == name { g.builders[i].fresh = true } } }
+
+fn Game.get_sketch(mut g: Game, mut r: std.bytes.Reader) -> Option<()> { g.sketch = Sketch { a: get_corner(mut r)?, b: get_corner(mut r)?, w: get_i(mut r)?, h: get_i(mut r)?, d: get_i(mut r)? }; .Some(()) }

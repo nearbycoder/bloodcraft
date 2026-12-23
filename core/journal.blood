@@ -1,0 +1,302 @@
+/// The journal: goals in chapters that teach the game in order. The server checks them, from the
+/// same events plugins hear and from what a player holds or where they stand. A goal is one line of
+/// data, so a plugin adds a chapter with `defgoal`. The goals every world has are in goals.blood.
+namespace core
+
+pub struct Chapter { pub key: str, pub title: str, pub about: str }
+
+pub struct Goal {
+    pub key: str
+    pub chapter: str
+    pub title: str
+    pub hint: str
+    /// `verb:what`. The verb is an event's name, or one of the states in `Game.state_of`. `what` may
+    /// list several names with commas, or be `*`.
+    pub on: str
+    pub n: u32 = 1
+    /// A small reward: `item:count`, or empty.
+    pub gift: str = ""
+}
+
+/// What one player has done and learned.
+pub struct Journal {
+    pub done: Vec<str> = []
+    /// Progress on goals that need more than one of something.
+    pub counts: Vec<(str, u32)> = []
+    /// Every item they have ever held. Recipes show up once something in them has been.
+    pub seen: Vec<u32> = []
+    /// Items whose recipes are pinned to their screen.
+    pub pins: Vec<u32> = []
+    /// Changed since their client was last told.
+    pub fresh: bool = true
+}
+
+pub const PINS: u64 = 3
+
+pub fn Journal.progress(j: Journal, key: str) -> u32 { for (k, n) in j.counts { if k == key { return n } }; 0 }
+pub fn Journal.has(j: Journal, key: str) -> bool { j.done.any({ k => k == key }) }
+
+fn Journal.count(mut j: Journal, key: str, n: u32) {
+    j.fresh = true
+    for i in 0..j.counts.len() { if j.counts[i].0 == key { j.counts[i] = (key.clone(), n); return } }
+    j.counts.push((key.clone(), n))
+}
+
+/// The first goal still to do, in reading order.
+pub fn Game.next_goal(g: Game) -> Option<u64> {
+    for c in g.chapters { for i in 0..g.goals.len() { if g.goals[i].chapter == c.key && !g.p.journal.has(g.goals[i].key) { return .Some(i) } } }
+    .None
+}
+
+fn split_at(s: str, c: str) -> (str, str) {
+    if (try s.find(c)).ok() is .Some(i) { (s[0..i].clone(), s[i + c.len()..s.len()].clone()) } else { (s.clone(), "") }
+}
+
+/// Whether a goal's `what` covers this name.
+fn covers(what: str, name: str) -> bool {
+    if what == "*" || what == name { return true }
+    for w in what.split(",") { if w == name { return true } }
+    false
+}
+
+/// Goes through events nobody's journal has heard yet. Call at the end of a step.
+pub fn Game.hear_events(mut g: Game) {
+    if g.heard > g.events.len() { g.heard = 0 }
+    let from = g.heard
+    g.heard = g.events.len()
+    if from == g.heard || g.goals.len() == 0 || !g.rule_on("journal") { return }
+    let lines = [g.events[i].clone() for i in from..g.events.len()]
+    for l in lines { g.hear(l) }
+    g.heard = g.events.len()
+}
+
+fn Game.hear(mut g: Game, line: str) {
+    let a = words(line)
+    if a.len() == 0 || a[0] == "goal" || a[0] == "chat" { return }
+    let what = if a.len() > 1 { a[1].clone() } else { "" }
+    let hits: Vec<u64> = []
+    for i in 0..g.goals.len() {
+        let (verb, want) = split_at(g.goals[i].on, ":")
+        if verb == a[0] && (want.len() == 0 || covers(want, what)) { hits.push(i) }
+    }
+    if hits.len() == 0 { return }
+    let n: u32 = if a[0] == "make" && a.len() > 2 { count_of(a[2]) } else { 1 }
+    let last = a[a.len() - 1].clone()
+    let named = g.seats.find_index({ s => s.name == last })
+    // An event with a place but no player belongs to everyone who was there, so friends share it.
+    let at: Option<V3> = if named.is_some() || a.len() < 4 { .None } else { g.point(a, a.len() - 3) }
+    let was = g.turn
+    for i in 0..g.seats.len() {
+        if named is .Some(k) { if k != i { continue } }
+        g.sit(i.to_i32())
+        if at is .Some(q) { if q.sub(g.p.body.p).len() > 56.0 { continue } }
+        for h in hits { g.advance(h, n) }
+    }
+    g.sit(was)
+}
+
+/// Adds to a goal for the player whose turn it is, and finishes it when that is enough.
+fn Game.advance(mut g: Game, i: u64, n: u32) {
+    if g.p.mode is .Creative { return }
+    let key = g.goals[i].key.clone()
+    if g.p.journal.has(key) { return }
+    let have = g.p.journal.progress(key) + n
+    if have < g.goals[i].n { g.p.journal.count(key, have); return }
+    g.finish_goal(i)
+}
+
+fn Game.finish_goal(mut g: Game, i: u64) {
+    let key = g.goals[i].key.clone()
+    g.p.journal.counts.retain { q => q.0 != key }
+    g.p.journal.done.push(key.clone())
+    g.p.journal.fresh = true
+    let (item, n) = split_at(g.goals[i].gift, ":")
+    if g.r.find_item(item) is .Some(id) {
+        let left = g.give(id, count_of(n))
+        if left > 0 { let e = g.eye(); g.toss(e, Stack { item: id, n: left }) }
+    }
+    g.sound_at("goal", g.eye(), 1.0, 1.0)
+    let who = g.actor()
+    g.events.push("goal $key $who")
+}
+
+/// Things that are true for a while instead of happening once. Returns how many of `n` there are.
+fn Game.state_of(g: Game, verb: str, what: str) -> u32 {
+    let p = g.p.body.p
+    let x = p.x.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    let night = g.daylight() < 0.3
+    let ok = if verb == "have" {
+        let n: u32 = 0
+        for w in what.split(",") { if g.r.find_item(w) is .Some(id) { n += g.count(id) } }
+        return n
+    }
+    else if verb == "warm" { night && g.near_heat() }
+    else if verb == "shelter" { night && g.sheltered() }
+    else if verb == "below" { p.y < (num(what) ?? 0.0) && realm_of(x) == 0 }
+    else if verb == "above" { p.y > (num(what) ?? 999.0) && realm_of(x) == 0 }
+    else if verb == "realm" { realm_of(x) == (num(what) ?? -1.0).to_i32() }
+    else if verb == "region" { if realm_of(x) == 1 { covers(what, organ_name(organ_at(g.w.seed, x, z))[4..]) } else { realm_of(x) == 0 && covers(what, region_name(region_at(g.w.seed, x, z))) } }
+    else if verb == "near" { let q = false; for w in what.split(",") { if g.r.find_block(w) is .Some(b) { q = q || g.near_block(b, 5) } }; q }
+    else { false }
+    if ok { 1 } else { 0 }
+}
+
+/// Walls on every side and a roof, near enough to keep the night out.
+pub fn Game.sheltered(g: Game) -> bool {
+    let e = g.eye()
+    for d in [v3(0.0, 1.0, 0.0), v3(1.0, 0.0, 0.0), v3(-1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 0.0, -1.0)] {
+        if raycast(g.w, g.r, e, d, 7.0) is .None { return false }
+    }
+    true
+}
+
+pub fn region_name(q: Region) -> str { match q { .Moor => "moor", .Goldwood => "goldwood", .Ash => "ash", .Rime => "rime" } }
+
+/// Learns what the player holds and checks goals about how things are. Twice a second is plenty.
+pub fn Game.tend_journal(mut g: Game) {
+    g.tend_graves()
+    for i in 0..g.p.bag.len() {
+        let s = g.p.bag[i]
+        if s.n > 0 && !g.p.journal.seen.contains(s.item) { g.p.journal.seen.push(s.item); g.p.journal.fresh = true }
+    }
+    if g.p.mode is .Creative || !g.rule_on("journal") { return }
+    for i in 0..g.goals.len() {
+        let (verb, what) = split_at(g.goals[i].on, ":")
+        if !STATES.contains(" $verb ") || g.p.journal.has(g.goals[i].key) { continue }
+        let n = g.state_of(verb, what)
+        if n >= g.goals[i].n { g.finish_goal(i) } else if n != g.p.journal.progress(g.goals[i].key) { let k = g.goals[i].key.clone(); g.p.journal.count(k, n) }
+    }
+}
+
+const STATES: str = " have warm shelter below above realm region near "
+
+/// Whether a player has met anything that goes into this.
+pub fn Game.knows(g: Game, c: Recipe) -> bool {
+    if g.p.mode is .Creative { return true }
+    for q in [c.a, c.b, c.c] { if q.n > 0 && g.p.journal.seen.contains(q.item) { return true } }
+    g.p.journal.seen.contains(c.out.item)
+}
+
+pub fn Game.toggle_pin(mut g: Game, item: u32) {
+    if !g.known_item(item) { return }
+    let had = g.p.journal.pins.contains(item)
+    g.p.journal.pins.retain { p => p != item }
+    if !had { g.p.journal.pins.push(item); if g.p.journal.pins.len() > PINS { let _ = g.p.journal.pins.remove(0) ?? 0 } }
+    g.p.journal.fresh = true
+}
+
+/// `journal`, `journal done KEY|all`, `journal reset`
+fn Game.exec_journal(mut g: Game, a: Vec<str>) -> str {
+    if a.len() == 1 {
+        let out = "ok ${g.p.journal.done.len()} of ${g.goals.len()}"
+        for c in g.chapters {
+            out.push("\n${c.title}")
+            for q in g.goals { if q.chapter == c.key { out.push("\n    ${if g.p.journal.has(q.key) { "x" } else { "-" }} ${q.key}: ${q.title}${if q.n > 1 { " (${g.p.journal.progress(q.key)} of ${q.n})" } else { "" }}") } }
+        }
+        return out
+    }
+    if a[1] == "reset" { let seen = std.mem.take(mut g.p.journal.seen); g.p.journal = Journal { seen: move seen }; return "ok" }
+    if a[1] != "done" || a.len() < 3 { return "error: journal [done KEY|all | reset]" }
+    let n: u32 = 0
+    for i in 0..g.goals.len() { if (a[2] == "all" || g.goals[i].key == a[2]) && !g.p.journal.has(g.goals[i].key) { let k = g.goals[i].key.clone(); g.p.journal.done.push(k); n += 1 } }
+    g.p.journal.fresh = true
+    if n == 0 { "error: no goal named ${a[2]} is open" } else { "ok $n" }
+}
+
+/// `defgoal KEY chapter=NAME on=VERB:WHAT count=N gift=ITEM:N Title | Hint`
+fn Game.exec_defgoal(mut g: Game, a: Vec<str>) -> str {
+    let usage = "error: defgoal KEY chapter=NAME on=VERB:WHAT [count=N] [gift=ITEM:N] Title | Hint"
+    if a.len() < 5 || !valid_name(a[1]) { return usage }
+    let chapter = opt(a, "chapter") ?? "more"
+    let on = opt(a, "on") ?? ""
+    if !valid_name(chapter) || on.len() == 0 { return usage }
+    let gift = opt(a, "gift") ?? ""
+    if gift.len() > 0 && g.r.find_item(split_at(gift, ":").0).is_none() { return "error: no item named $gift" }
+    let text = std.text.join([a[k].clone() for k in 2..a.len() if !(a[k].starts_with("chapter=") || a[k].starts_with("on=") || a[k].starts_with("count=") || a[k].starts_with("gift="))], " ")
+    let (title, hint) = split_at(text, "|")
+    if title.trim().len() == 0 { return usage }
+    let q = Goal { key: a[1].clone(), chapter: chapter.clone(), title: title.trim().clone(), hint: hint.trim().clone(), on, n: clampf(optf(a, "count", 1.0), 1.0, 100000.0).to_u32(), gift }
+    if !g.chapters.any({ c => c.key == chapter }) { g.chapters.push(Chapter { key: chapter.clone(), title: label_of(chapter), about: "" }) }
+    if g.goals.find_index({ o => o.key == a[1] }) is .Some(i) { g.goals[i] = move q } else if g.goals.len() >= 600 { return "error: too many goals" } else { g.goals.push(move q) }
+    "ok"
+}
+
+fn Game.exec_defchapter(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 3 || !valid_name(a[1]) { return "error: defchapter NAME Title | What it is about" }
+    let (title, about) = split_at(std.text.join([a[k].clone() for k in 2..a.len()], " "), "|")
+    let q = Chapter { key: a[1].clone(), title: title.trim().clone(), about: about.trim().clone() }
+    if g.chapters.find_index({ c => c.key == a[1] }) is .Some(i) { g.chapters[i] = move q } else if g.chapters.len() >= 60 { return "error: too many chapters" } else { g.chapters.push(move q) }
+    "ok"
+}
+
+fn put_journal(mut b: Vec<u8>, p: Player) {
+    let at = begin(mut b, JOURNAL)
+    b.push_u16_le(p.journal.done.len().to_u16())
+    for k in p.journal.done { put_s(mut b, k) }
+    b.push_u16_le(p.journal.counts.len().to_u16())
+    for (k, n) in p.journal.counts { put_s(mut b, k); b.push_u32_le(n) }
+    b.push_u16_le(p.journal.seen.len().to_u16())
+    for i in p.journal.seen { put_item(mut b, i) }
+    b.push(p.journal.pins.len().to_u8())
+    for i in p.journal.pins { put_item(mut b, i) }
+    b.push(p.graves.len().to_u8())
+    for (x, y, z) in p.graves { put_i(mut b, x); put_i(mut b, y); put_i(mut b, z) }
+    end(mut b, at)
+}
+
+fn Client.take_journal(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let j = Journal {}
+    for _i in 0..r.u16_le()? { j.done.push(get_s(mut r)?) }
+    for _i in 0..r.u16_le()? { let k = get_s(mut r)?; j.counts.push((k, r.u32_le()?)) }
+    for _i in 0..r.u16_le()? { j.seen.push(get_item(mut r)?) }
+    for _i in 0..r.u8()? { let i = get_item(mut r)?; if c.g.known_item(i) { j.pins.push(i) } }
+    c.g.p.graves.clear()
+    for _i in 0..r.u8()? { let x = get_i(mut r)?; let y = get_i(mut r)?; let z = get_i(mut r)?; c.g.p.graves.push((x, y, z)) }
+    // The first one after joining is history, not news.
+    if c.read_journal {
+        for i in 0..c.g.goals.len() {
+            let q = c.g.goals[i].key.clone()
+            if j.has(q) && !c.g.p.journal.has(q) && c.news.len() < 6 { c.news.push(i) }
+        }
+    }
+    c.read_journal = true
+    c.g.p.journal = move j
+    .Some(())
+}
+
+/// Saved per player, with items by name.
+fn save_journal(mut b: Vec<u8>, r: Registry, token: str, p: Player) {
+    put_s(mut b, token)
+    b.push_u16_le(p.journal.done.len().to_u16())
+    for k in p.journal.done { put_s(mut b, k) }
+    b.push_u16_le(p.journal.counts.len().to_u16())
+    for (k, n) in p.journal.counts { put_s(mut b, k); b.push_u32_le(n) }
+    for v in [p.journal.seen.view_of(), p.journal.pins.view_of()] { b.push_u16_le(v.len().to_u16()); for i in v { put_s(mut b, r.item_name(i)) } }
+    b.push(p.graves.len().to_u8())
+    for (x, y, z) in p.graves { put_i(mut b, x); put_i(mut b, y); put_i(mut b, z) }
+}
+
+fn Server.save_journals(s: Server) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let here = [i for i in 0..s.peers.len() if s.peers[i].joined && !s.peers[i].agent && s.seat(s.peers[i].id) >= 0]
+    b.push_u32_le((s.vault.len() + here.len()).to_u32())
+    for v in s.vault { save_journal(mut b, s.g.r, v.token, v.p) }
+    for i in here { save_journal(mut b, s.g.r, s.peers[i].token, s.g.seats[s.seat(s.peers[i].id).to_u64()].p) }
+    b
+}
+
+fn Server.load_journals(mut s: Server, mut r: std.bytes.Reader) -> Option<()> {
+    for _i in 0..r.u32_le()? {
+        let token = get_s(mut r)?
+        let j = Journal {}
+        for _k in 0..r.u16_le()? { j.done.push(get_s(mut r)?) }
+        for _k in 0..r.u16_le()? { let k = get_s(mut r)?; j.counts.push((k, r.u32_le()?)) }
+        for _k in 0..r.u16_le()? { if s.g.r.find_item(get_s(mut r)?) is .Some(i) { j.seen.push(i) } }
+        for _k in 0..r.u16_le()? { if s.g.r.find_item(get_s(mut r)?) is .Some(i) { j.pins.push(i) } }
+        let graves: Vec<(i32, i32, i32)> = []
+        for _k in 0..r.u8()? { let x = get_i(mut r)?; let y = get_i(mut r)?; let z = get_i(mut r)?; graves.push((x, y, z)) }
+        if s.vault.find_index({ v => v.token == token }) is .Some(i) { s.vault[i].p.journal = move j; s.vault[i].p.graves = move graves }
+    }
+    .Some(())
+}

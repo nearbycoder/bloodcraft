@@ -1,0 +1,100 @@
+/// The Sound page of Settings, and which speakers play. The choices are asked for as commands
+/// (`volume`, `music`, `sound device`), so the console and `bcraft` do the same.
+namespace game
+
+/// What the page shows of the sound, taken once a frame.
+pub struct Hearing {
+    pub levels: [f32; 5] = [0.8; 5]
+    pub source: u64 = 0
+    pub often: u64 = 2
+    pub now: Option<NowPlaying> = .None
+    /// Every device sound could come out of, and the one that was asked for: empty for the computer's own choice.
+    pub devices: Vec<str> = []
+    pub device: str = ""
+    look_t: f32 = 0.0
+}
+
+pub fn Hearing.see(mut h: Hearing, s: Sound, dt: f32) needs { Win } {
+    h.levels = s.levels()
+    h.source = s.u.source.to_u64()
+    h.often = s.u.often.to_u64()
+    h.now = s.piece_now()
+    // Headphones come and go.
+    h.look_t -= dt
+    if h.look_t <= 0.0 { h.look_t = 1.5; h.devices = speakers() }
+}
+
+fn speakers() -> Vec<str> needs { Win } {
+    let b: Vec<u8> = Vec.zeroed_u8(8192)
+    let n = Win.audio_list(mut b)
+    let out: Vec<str> = []
+    for l in std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()]).lines() { if l.len() > 0 && !out.any({ q => q == l }) { out.push(l.clone()) } }
+    out
+}
+
+/// `sound device [NAME]`, given the devices there are: by name, by number, or `default`. Answers what to remember, or what is wrong.
+pub fn pick_speakers(a: Vec<str>, all: Vec<str>) -> Result<str, str> {
+    let want = std.text.join([a[i].clone() for i in 2..a.len()], " ")
+    if want == "default" { return .Ok("") }
+    if all.find_index({ q => q == want }) is .Some(_) { return .Ok(want) }
+    let n = whole(want).to_u64()
+    if n >= 1 && n <= all.len() { return .Ok(all[n - 1].clone()) }
+    .Err("no such device; there are: default${std.text.join([", ${i + 1} ${all[i]}" for i in 0..all.len()], "")}")
+}
+
+fn clock_text(secs: f32) -> str { let n = secs.to_i32(); "${n / 60}:${n % 60 / 10}${n % 60 % 10}" }
+
+/// (place in DIALS, what it is called), in the order they are shown.
+const VOLUMES: [(u64, str); 5] = [(0, "Everything"), (2, "Music"), (1, "Effects"), (3, "Surroundings"), (4, "Interface")]
+
+/// True when something changed that belongs in the settings file.
+fn Options.sound(mut o: Options, mut u: Ui, mut d: Desk, mut set: Settings, x: f32, y: f32, w: f32, h: f32) -> bool {
+    if set.tunes.open { set.tunes.draw(mut u, mut d, x, y, w, h); return false }
+    let s = u.s
+    let cw = std.f32.min(w, 560.0 * s)
+    let q = y - u.scroll(mut d, "sound", x - 8.0 * s, y, w + 22.0 * s, h, o.tall) + 6.0 * s
+    let from = q - 6.0 * s
+    let ask: Vec<str> = []
+    let hit = false
+    for (i, name) in VOLUMES {
+        let v = set.dress.ears.levels[i]
+        let was = (v * 100.0).round().to_i32()
+        if u.slider(mut d, "sound/$i", x, q, cw, name, if was == 0 { "Off" } else { "$was%" }, mut v) && (v * 100.0).round().to_i32() != was { ask.push("volume ${DIALS[i]} ${(v * 100.0).round().to_i32()}") }
+        q += 44.0 * s
+    }
+    q += 8.0 * s
+
+    heading(mut u, x, q, "Playing now")
+    let title = "Nothing just now"
+    let note = "The next piece comes when it suits."
+    if set.dress.ears.often == 0 { note = "Music is off." }
+    if set.dress.ears.now is .Some(p) {
+        title = p.title.clone()
+        note = "${clock_text(p.at)} of ${clock_text(p.secs)}, ${if p.live { "written as it plays" } else { "a recording" }}"
+        u.leaf(x, q + 58.0 * s, cw, 3.0 * s, 1.5 * s, 1.5 * s, u.look.words, 0.14)
+        let k = core.clampf(p.at / std.f32.max(p.secs, 1.0), 0.0, 1.0)
+        if k > 0.01 { u.leaf(x, q + 58.0 * s, cw * k, 3.0 * s, 1.5 * s, 1.5 * s, u.look.ring, 1.0) }
+        if u.button(mut d, "sound/skip", x + cw - 96.0 * s, q + 14.0 * s, 96.0 * s, 32.0 * s, "Skip", .Plain) { ask.push("music skip") }
+    }
+    u.text(x, q + 18.0 * s, u.fit(title, 11.0, cw - 110.0 * s), 11.0, u.look.words, 1.0)
+    u.text(x, q + 37.0 * s, note, 9.0, u.look.faint, 1.0)
+    q += 74.0 * s
+    if o.pills(mut u, mut d, "sound/often", x, mut q, cw, "How often music plays", ["Off", "Rarely", "Sometimes", "Often", "Always"], set.dress.ears.often) is .Some(i) { ask.push("music often ${MUSIC_OFTEN[i]}") }
+    if o.pills(mut u, mut d, "sound/from", x, mut q, cw, "Which music", ["Recorded", "Written as it plays", "Both"], set.dress.ears.source) is .Some(i) { ask.push("music from ${MUSIC_FROM[i]}") }
+    set.tunes.door(mut u, mut d, x, q, cw)
+    q += 50.0 * s
+
+    let names: Vec<str> = ["As the computer has it"]
+    for n in set.dress.ears.devices { names.push(n.clone()) }
+    let gone = set.device.len() > 0 && set.dress.ears.devices.find_index({ n => n == set.device }) is .None
+    let shown = if set.device.len() == 0 { names[0].clone() } else if gone { "${set.device} (not here now)" } else { set.device.clone() }
+    let at = if set.device.len() == 0 { Option.Some(0u64) } else { names.find_index({ n => n == set.device }) }
+    if o.pick(mut u, mut d, "sound/device", x, mut q, cw, "Plays through", shown, names, at) is .Some(i) { set.device = if i == 0 { "" } else { names[i].clone() }; hit = true }
+    q += 4.0 * s
+    hit = u.toggle(mut d, "sound/hush", x, q, cw, "Silent while another window is in front", mut set.hush) || hit
+    q += 40.0 * s
+    u.scroll_end(mut d)
+    o.tall = q - from
+    for a in ask { set.dress.asks.push(a.clone()) }
+    hit
+}

@@ -1,0 +1,162 @@
+/// What can be done with a world that isn't open: copy it, keep a backup, put one back, delete it and
+/// change one's mind. Nothing here writes over a save: a copy, a backup put back and a world brought
+/// back all get a name nobody uses. Backups are kept as the dedicated server keeps them, so either
+/// sees the other's.
+namespace game
+
+/// Deleted worlds stay this long before they are gone for good.
+pub const REGRET_DAYS: u64 = 7
+const DAY_SECS: u64 = 86400
+
+/// A backup, or a deleted world.
+pub struct Kept { pub file: str, pub title: str = "", pub at: u64 = 0, pub size: u64 = 0 }
+
+fn deleted_dir(root: str) -> str { "$root/deleted" }
+
+fn stat_of(path: str) -> (u64, u64) needs { std.sys.Fs } { try { let q = std.sys.Fs.stat(path)?; ((q.modified.ns / 1000000000).to_u64(), q.len) } catch { std.sys.IoError { .. } => (0, 0) } }
+
+/// Copies a file whole or not at all.
+fn copy_file(from: str, to: str) -> bool needs { std.sys.Fs } {
+    let raw: Vec<u8> = (try std.sys.Fs.read(from)).ok() ?? []
+    if raw.len() == 0 { return false }
+    try { std.sys.Fs.write(to, raw)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+fn move_file(from: str, to: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.rename(from, to)?; true } catch { std.sys.IoError { .. } => false } }
+
+/// `2026-12-22_15-04-05`, by the clock of the world at large.
+fn stamp_text(secs: u64) -> str {
+    let days = (secs / DAY_SECS).to_i64() + 719468
+    let era = days / 146097
+    let doe = days - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
+    let t = secs % DAY_SECS
+    "$year-${two_digits(month.to_u64())}-${two_digits(day.to_u64())}_${two_digits(t / 3600)}-${two_digits(t / 60 % 60)}-${two_digits(t % 60)}"
+}
+
+fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Makes a second world like `c`, with its picture. Doors and passwords don't come along.
+pub fn copy_world(root: str, c: Card, title: str) -> Result<Card, str> needs { Win, std.sys.Fs } {
+    let k = Card { slug: slug_for(root, title), title: title.clone(), seed: c.seed, creative: c.creative, time: c.time, played: c.played }
+    if !copy_file(world_path(root, c.slug), world_path(root, k.slug)) { return .Err("The copy couldn't be written. The disk may be full.") }
+    let _ = copy_file(view_path(root, c.slug), view_path(root, k.slug))
+    // The password lives in the save, so it did come along. It is taken off when the copy first opens.
+    k.unlock = true
+    let _ = k.save(root)
+    .Ok(move k)
+}
+
+/// The backups of a world, newest first.
+pub fn backups_kept(root: str, slug: str) -> Vec<Kept> needs { std.sys.Fs } {
+    let out: Vec<Kept> = []
+    for e in list_or("$root/backups") {
+        if !e.name.starts_with("$slug-") || !e.name.ends_with(".blood-world") || e.name.len() < slug.len() + 32 { continue }
+        let b: [u8] = e.name
+        // `home-2` has backups too, and they are not `home`'s.
+        if b[slug.len() + 5] != '-' || b[slug.len() + 11] != '_' { continue }
+        let (at, size) = stat_of("$root/backups/${e.name}")
+        out.push(Kept { file: e.name.clone(), at, size })
+    }
+    out.sort_by { a, b => std.text.cmp(b.file, a.file) }
+    out
+}
+
+/// Keeps the save as it is now.
+pub fn back_up(root: str, slug: str, now: u64) -> bool needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.make_dir_all("$root/backups")?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+    let name = "$slug-${stamp_text(now)}"
+    if (try std.sys.Fs.exists("$root/backups/$name.blood-world")).ok() ?? false { return true }
+    copy_file(world_path(root, slug), "$root/backups/$name.blood-world")
+}
+
+/// Opens a backup as a world of its own, beside the one it was made from.
+pub fn from_backup(root: str, c: Card, b: Kept, title: str) -> Result<Card, str> needs { Win, std.sys.Fs } {
+    let k = Card { slug: slug_for(root, title), title: title.clone(), seed: c.seed, creative: c.creative, unlock: true, played: b.at }
+    if !copy_file("$root/backups/${b.file}", world_path(root, k.slug)) { return .Err("That backup couldn't be read, or there is no room for it.") }
+    let _ = k.save(root)
+    .Ok(move k)
+}
+
+/// Puts a world aside. It can be brought back until `forget_old` runs a week later.
+pub fn put_aside(root: str, slug: str, now: u64) -> bool needs { std.sys.Fs } {
+    if !plugin_name_ok(slug) { return false }
+    let dir = deleted_dir(root)
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+    let to = "$dir/$now-$slug"
+    if !move_file(world_path(root, slug), "$to.blood-world") { return false }
+    let _ = move_file(card_path(root, slug), "$to.card")
+    let _ = move_file(view_path(root, slug), "$to.png")
+    // Or the next world of this name would open with this one's map.
+    let _ = move_file("$root/maps/${world_folder(slug, 0)}", "$to.maps")
+    true
+}
+
+/// Worlds put aside, newest first.
+pub fn put_asides(root: str) -> Vec<Kept> needs { std.sys.Fs } {
+    let out: Vec<Kept> = []
+    for e in list_or(deleted_dir(root)) {
+        if !e.name.ends_with(".blood-world") { continue }
+        let base = e.name[0..e.name.len() - 12].clone()
+        let cut = (try base.find("-")).ok() ?? 0
+        let at = std.num.parse_u64(base[0..cut]) ?? 0
+        if at == 0 || !plugin_name_ok(base[cut + 1..base.len()]) { continue }
+        let c = Card { slug: "", title: base[cut + 1..base.len()].clone().replace("_", " ").clone() }
+        c.take(read_or("${deleted_dir(root)}/$base.card"))
+        let (_t, size) = stat_of("${deleted_dir(root)}/${e.name}")
+        out.push(Kept { file: base, title: c.title, at, size })
+    }
+    out.sort_by { a, b => if a.at > b.at { .Less } else if a.at < b.at { .Greater } else { .Equal } }
+    out
+}
+
+/// Brings a deleted world back, under its old name if that is still free.
+pub fn bring_back(root: str, k: Kept) -> bool needs { std.sys.Fs } {
+    let cut = (try k.file.find("-")).ok() ?? 0
+    let old = k.file[cut + 1..k.file.len()].clone()
+    let slug = if (try std.sys.Fs.exists(world_path(root, old))).ok() ?? true { slug_for(root, k.title) } else { old }
+    let from = "${deleted_dir(root)}/${k.file}"
+    if !move_file("$from.blood-world", world_path(root, slug)) { return false }
+    let _ = move_file("$from.card", card_path(root, slug))
+    let _ = move_file("$from.png", view_path(root, slug))
+    let _ = move_file("$from.maps", "$root/maps/${world_folder(slug, 0)}")
+    true
+}
+
+/// Removes one deleted world for good.
+pub fn forget(root: str, k: Kept) -> bool needs { std.sys.Fs } {
+    let from = "${deleted_dir(root)}/${k.file}"
+    let _ = try std.sys.Fs.remove_tree("$from.maps")
+    for end in [".card", ".png"] { let _ = try std.sys.Fs.remove("$from$end") }
+    try { std.sys.Fs.remove("$from.blood-world")?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Clears out what was deleted more than a week ago.
+pub fn forget_old(root: str, now: u64) needs { std.sys.Fs } { for k in put_asides(root) { if now > k.at + REGRET_DAYS * DAY_SECS { let _ = forget(root, k) } } }
+
+/// `4.2 MB`, for people.
+pub fn size_words(n: u64) -> str {
+    if n < 100000 { return "under 0.1 MB" }
+    let tenths = (n + 50000) / 100000
+    if tenths >= 10240 { return "${tenths / 10240}.${tenths % 10240 * 10 / 10240} GB" }
+    if tenths >= 100 { "${tenths / 10} MB" } else { "${tenths / 10}.${tenths % 10} MB" }
+}
+
+/// `3 h 20 min`, or nothing before the first minute.
+pub fn time_words(secs: u64) -> str {
+    let m = secs / 60
+    if m == 0 { return "" }
+    if m < 60 { return "$m min" }
+    if m < 600 && m % 60 > 0 { "${m / 60} h ${m % 60} min" } else { "${m / 60} h" }
+}
+
+test "a date, a size and a time read as people write them" {
+    assert stamp_text(0) == "1970-01-01_00-00-00" && stamp_text(1798000000) == "2026-12-23_04-26-40" && stamp_text(951782400) == "2000-02-29_00-00-00"
+    assert size_words(10) == "under 0.1 MB" && size_words(4234567) == "4.2 MB" && size_words(52000000) == "52 MB" && size_words(2147483648) == "2.0 GB"
+    assert time_words(59) == "" && time_words(61) == "1 min" && time_words(12000) == "3 h 20 min" && time_words(7200) == "2 h" && time_words(90000) == "25 h"
+}

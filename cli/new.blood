@@ -1,0 +1,143 @@
+/// `bcraft new NAME [KIND]`: a working plugin to change, not an empty file.
+namespace cli
+
+const STARTERS: str = "block creature machine spell minigame"
+
+fn name_ok(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 32 || !(b[0] >= 'a' && b[0] <= 'z') { return false }
+    for c in b { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false } }
+    true
+}
+
+const A_BLOCK: str = """
+    /// A block that rings when it breaks. Save this file while the game runs and it is live within a second.
+    namespace NAME
+
+    pub fn on_event(e: sdk.Event) needs { sdk.Game } {
+        if e.is("load") {
+            sdk.run("defblock NAME_block paint=glow base=3060c0 accent=c0f0ff glow=12 hard=0.8")
+            sdk.run("defrecipe NAME_block 4 = bonestone 4 + hemite 1")
+            sdk.run("say NAME is here. Try: give NAME_block 20")
+        }
+        // Blocks of ours sparkle when they break.
+        if e.is("break") && e.arg(0) == "NAME_block" { sdk.run("burst $${e.arg(1)} $${e.arg(2)} $${e.arg(3)} c0f0ff 60") }
+    }
+    """
+
+const A_CREATURE: str = """
+    /// A creature that appears at dusk near everyone and leaves light where it falls.
+    namespace NAME
+
+    pub fn on_event(e: sdk.Event) needs { sdk.Game } {
+        if e.is("load") {
+            // `bcraft help defmob` lists the builds and behaviors.
+            sdk.run("defmob NAME build=strider behavior=graze color=3a5fa0 accent=ffd070 hp=24 speed=3 size=1.1 glow=0.6")
+            sdk.run("say A NAME may come at dusk. Or: spawn NAME ^ ^ ^")
+        }
+        if e.is("dusk") { for p in sdk.everyone() { sdk.run("spawn NAME $${p.at.x + 8.0} $${p.at.y + 2.0} $${p.at.z + 8.0} 2") } }
+        if e.is("kill") && e.arg(0) == "NAME" {
+            sdk.run("burst $${e.arg(1)} $${e.arg(2)} $${e.arg(3)} ffd070 80")
+            sdk.run("give glowcap 1")
+        }
+    }
+    """
+
+const A_MACHINE: str = """
+    /// A machine that turns stone into sand while it has power, with a button that tells how it is doing.
+    namespace NAME
+
+    pub fn on_event(e: sdk.Event) needs { sdk.Game } {
+        if e.is("load") {
+            sdk.run("defblock NAME_mill paint=brick base=5a6a7e accent=70d0ff hard=2")
+            sdk.run("defmachine NAME_mill in=1 out=2 store=1000 makes=40 fuel=burn title=NAME buttons=status")
+            sdk.run("defprocess NAME_mill ashsand 2 = bonestone 1 secs=2 power=10")
+            sdk.run("defrecipe NAME_mill 1 = bonebrick 4 + hemite 2")
+            sdk.run("say Place a NAME_mill, open it, and give it coal and bonestone.")
+        }
+        // A button on its screen. The answer to a question comes back as a `reply`.
+        if e.is("press") && e.arg(0) == "status" { sdk.ask("status", "unit $${e.arg(1)} $${e.arg(2)} $${e.arg(3)}") }
+        if e.is("reply") && e.arg(0) == "status" { sdk.run("say $${e.text}") }
+    }
+    """
+
+const A_SPELL: str = """
+    /// A wand: use it to throw a bolt that bursts on the first thing it meets.
+    namespace NAME
+
+    pub fn on_event(e: sdk.Event) needs { sdk.Game } {
+        if e.is("load") {
+            sdk.run("defitem NAME_wand kind=tool power=1 color=b060ff")
+            sdk.run("defrecipe NAME_wand 1 = splinter 2 + sunshard 1")
+            sdk.run("say Try: give NAME_wand, then use it.")
+        }
+        if e.is("use") && e.arg(0) == "NAME_wand" { cast(e.arg(1)) }
+    }
+
+    fn cast(who: str) needs { sdk.Game } {
+        let .Some(p) = sdk.player(who) else { return }
+        let far: f32 = if sdk.ray(p.eye(), p.look, 40.0) is .Some(h) { h.far } else { 40.0 }
+        // A creature in the way stops the bolt before the wall behind it.
+        if sdk.ray_creature(p.eye(), p.look, far) is .Some(c) { far = c.middle().sub(p.eye()).len() }
+        let k: f32 = 1.0
+        while k < far { sdk.run("burst $${p.eye().add(p.look.mul(k)).text()} b060ff 3"); k += 1.5 }
+        sdk.run("burst $${p.eye().add(p.look.mul(far)).text()} e0c0ff 120")
+        sdk.run("as $$who explode $${p.eye().add(p.look.mul(far)).text()} 2")
+    }
+    """
+
+const A_MINIGAME: str = """
+    /// Target practice: a lamp appears, break it for a point, and it moves. Say `NAME` to begin.
+    namespace NAME
+
+    // Numbers kept across reloads: 0 seconds left, 1 score, 2 to 4 where the target is.
+    pub fn on_event(e: sdk.Event) needs { sdk.Game } {
+        if e.is("load") { sdk.run("defblock NAME_target paint=glow base=ffb020 accent=ffffff glow=14 hard=0.05"); sdk.run("say Say NAME to play.") }
+        if e.is("chat") && e.arg(1) == "NAME" && sdk.load(0) <= 0.0 {
+            sdk.store(0, 45.0)
+            sdk.store(1, 0.0)
+            sdk.run("say Break the lamps! 45 seconds.")
+            move_target()
+        }
+        if sdk.load(0) <= 0.0 { return }
+        if e.is("break") && e.arg(0) == "NAME_target" { sdk.store(1, sdk.load(1) + 1.0); sdk.run("burst $${e.arg(1)} $${e.arg(2)} $${e.arg(3)} ffb020 60"); move_target() }
+        if e.is("tick") {
+            let was = sdk.load(0)
+            let now = was - e.num(0).to_f64()
+            sdk.store(0, now)
+            if now <= 0.0 {
+                sdk.run("set $${sdk.load(2).to_i32()} $${sdk.load(3).to_i32()} $${sdk.load(4).to_i32()} air")
+                sdk.run("hud NAME")
+                sdk.run("say Time! Score: $${sdk.load(1).to_i32()}")
+            } else if was.to_i32() != now.to_i32() { sdk.run("hud NAME 0.5 0.12 ffd080 $${now.to_i32()} s   $${sdk.load(1).to_i32()} hit") }
+        }
+    }
+
+    fn move_target() needs { sdk.Game } {
+        // A walk through a scrambled sequence; good enough to surprise a player.
+        let n = sdk.load(5) + 1.0
+        sdk.store(5, n)
+        let a = (n * 137.5).to_f32() * 0.01745
+        let x = (sdk.px() + a.sin() * 6.0).floor().to_i32()
+        let z = (sdk.pz() + a.cos() * 6.0).floor().to_i32()
+        let y = sdk.py().floor().to_i32() + 1
+        while y < 120 && sdk.block_at(x, y, z) > 0 { y += 1 }
+        sdk.store(2, x.to_f64())
+        sdk.store(3, y.to_f64())
+        sdk.store(4, z.to_f64())
+        sdk.run("set $$x $$y $$z NAME_target")
+    }
+    """
+
+fn starter(kind: str) -> str { if kind == "creature" { A_CREATURE } else if kind == "machine" { A_MACHINE } else if kind == "spell" { A_SPELL } else if kind == "minigame" { A_MINIGAME } else { A_BLOCK } }
+
+fn fresh(a: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
+    let name = if a.len() > 0 { a[0].clone() } else { "" }
+    let kind = if a.len() > 1 { a[1].clone() } else { "block" }
+    if !name_ok(name) { return sorry("new NAME [block|creature|machine|spell|minigame]; a name is lowercase letters, digits and _") }
+    if !spaced(STARTERS).contains(kind) { return sorry("no template called $kind${core.hint(kind, spaced(STARTERS))}. There are $STARTERS") }
+    let path = "${home()}/plugins/$name.blood"
+    if plugin_here(name) { return sorry("a plugin called $name already exists") }
+    let ok = try { std.sys.Fs.make_dir_all("${home()}/plugins")?; std.sys.write_text(path, starter(kind).replace("NAME", name))?; true } catch { std.sys.IoError { .. } => false }
+    if ok { out("$path\n"); 0 } else { sorry("I could not write $path") }
+}

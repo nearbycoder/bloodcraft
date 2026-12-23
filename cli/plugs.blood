@@ -1,0 +1,120 @@
+/// Plugins as files on this side: one `NAME.blood`, or a folder with code, `api/`, pictures and sounds.
+namespace cli
+
+struct PlugFile { path: str, data: Vec<u8> }
+
+fn is_dir(p: str) -> bool needs { std.sys.Host } { let st: Option<std.sys.Stat> = (try std.sys.Fs.stat(p)).ok(); if st is .Some(s) { s.kind is .Dir } else { false } }
+fn listing(p: str) -> Vec<std.sys.DirEntry> needs { std.sys.Host } { (try std.sys.Fs.list(p)).ok() ?? [] }
+
+/// Reads a plugin from a file or folder. The name in its `namespace` line is the one that counts, since
+/// a copy may have been renamed.
+fn pack_of(path: str, mut name: str, mut why: str) -> Vec<PlugFile> needs { std.sys.Host } {
+    let out: Vec<PlugFile> = []
+    if !is_dir(path) {
+        let b_: Option<Vec<u8>> = (try std.sys.Fs.read(path)).ok()
+        let .Some(b) = b_ else { why = "I can't open $path"; return [] }
+        name = namespace_of(b)
+        out.push(PlugFile { path: "$name.blood", data: b.clone() })
+    } else {
+        for d in ["", "api/", "textures/", "sounds/"] {
+            for e in listing("$path/$d") {
+                // Editors leave files of their own around; only what a plugin is made of travels.
+                let fits = if d == "" { e.name.ends_with(".blood") || e.name.ends_with(".md") || e.name.ends_with(".txt") } else if d == "api/" { e.name.ends_with(".blood") } else if d == "textures/" { e.name.ends_with(".png") } else { e.name.ends_with(".wav") }
+                if e.name.starts_with(".") || !fits || is_dir("$path/$d${e.name}") { continue }
+                let b_: Option<Vec<u8>> = (try std.sys.Fs.read("$path/$d${e.name}")).ok()
+                let .Some(b) = b_ else { why = "I can't open $path/$d${e.name}"; return [] }
+                if d == "" && name.len() == 0 && e.name.ends_with(".blood") { name = namespace_of(b) }
+                out.push(PlugFile { path: "$d${e.name}", data: b.clone() })
+            }
+        }
+    }
+    if !name_ok(name) { why = "$path is not a plugin: it has no line `namespace NAME`, with a name of lowercase letters, digits and _"; return [] }
+    out
+}
+
+fn namespace_of(b: [u8]) -> str {
+    for l in std.text.from_utf8_lossy(b).lines() { if l.trim().starts_with("namespace ") { let w = spaced(l.trim()); if w.len() > 1 { return w[1].clone() } } }
+    ""
+}
+
+fn plugin_here(name: str) -> bool needs { std.sys.Host } { there("${home()}/plugins/$name.blood") || is_dir("${home()}/plugins/$name") }
+
+/// Puts a plugin in this game's folder, in place of what was there. The new one is complete before the old one goes.
+fn lay_plugin(name: str, files: Vec<PlugFile>) -> bool needs { std.sys.Host } {
+    let dir = "${home()}/plugins"
+    let one = files.len() == 1 && files[0].path == "$name.blood"
+    let new = "$dir/.new-$name"
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        if there(new) || is_dir(new) { if is_dir(new) { std.sys.Fs.remove_tree(new)? } else { std.sys.Fs.remove(new)? } }
+        if one { std.sys.Fs.write(new, files[0].data)? } else {
+            std.sys.Fs.make_dir_all(new)?
+            for f in files { let k: u64 = f.path.find("/") ?? 0; if k > 0 { std.sys.Fs.make_dir_all("$new/${f.path[0..k]}")? }; std.sys.Fs.write("$new/${f.path}", f.data)? }
+        }
+        if plugin_here(name) && !(one && there("$dir/$name.blood")) { take_out(name)? }
+        std.sys.Fs.rename(new, if one { "$dir/$name.blood" } else { "$dir/$name" })?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn take_out(name: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let p = "${home()}/plugins/$name"
+    if is_dir(p) { std.sys.Fs.remove_tree(p)? }
+    if there("$p.blood") { std.sys.Fs.remove("$p.blood")? }
+}
+
+fn plugin(a: Vec<str>, json: bool) -> u8 needs { std.sys.Host, std.os.Libc } {
+    if a.len() == 0 || a[0] == "list" { return tell(["plugins"], json) }
+    if a[0] == "push" { return plugin_push(a) }
+    if a[0] == "pull" { return plugin_pull(a) }
+    if a[0] == "watch" { return if a.len() > 1 { plugin_watch(a[1]) } else { sorry("plugin watch PATH") } }
+    let live = send("pos\n").is_some()
+    if a[0] == "remove" && a.len() > 1 {
+        if !name_ok(a[1]) { return sorry("a plugin's name is lowercase letters, digits and _") }
+        if live {
+            let r = settled(ask_line("plugin remove ${a[1]}", ""), a[1], "")
+            if !r.ok { return sorry("${r.text}${if r.text.starts_with("error: no plugin") { core.hint(a[1], plugin_files()) } else { "" }}") }
+            out("${r.text}, ${where_now()}\n")
+            return 0
+        }
+        if !plugin_here(a[1]) { return sorry("no plugin called ${a[1]}${core.hint(a[1], plugin_files())}") }
+        let ok = try { take_out(a[1])?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { return sorry("I could not remove ${a[1]}") }
+        out("removed ${a[1]}\n")
+        return 0
+    }
+    // Whatever else the game can do with plugins, such as log and rollback, is its own command.
+    if " enable disable rollback log get outcome help config settings put edit file cut commit abort ".contains(" ${a[0]} ") {
+        if a.len() < 2 || (a[0] != "enable" && a[0] != "rollback") { return tell(["plugin ${std.text.join(a.clone(), " ")}"], json) }
+        let r = settled(ask_line("plugin ${std.text.join(a.clone(), " ")}", ""), a[1], "")
+        if !r.ok { return sorry(r.text) }
+        out("${r.text}, ${where_now()}\n")
+        return 0
+    }
+    if a[0] != "install" { return sorry("plugin ${a[0]}?${core.hint(a[0], spaced(PLUGIN_WORDS))}. There are $PLUGIN_WORDS") }
+    if a.len() < 2 { return sorry("plugin install PATH [--force]") }
+    let name = ""
+    let why = ""
+    let files = pack_of(a[1], mut name, mut why)
+    if why.len() > 0 { return sorry(why) }
+    let old: Option<Held> = if live { held(name, "", mut why) } else { .None }
+    if live && old is .None && !why.starts_with("error: no plugin") { return sorry(why) }
+    if (old.is_some() || (!live && plugin_here(name))) && !a.contains("--force") { return sorry("there is already a plugin called $name; add --force to replace it") }
+    let warn = "A plugin can change your world, so read it if you don't know who wrote it.\n"
+    if !live {
+        if !lay_plugin(name, files) { return sorry("I could not write to ${home()}/plugins") }
+        out("Installed $name in ${home()}/plugins; it starts with the game. $warn")
+        return 0
+    }
+    let r = send_plugin(name, files, if old is .Some(h) { h.rev.clone() } else { "" }, false, "installed", "")
+    if !r.ok { return sorry(r.text) }
+    out("${r.text}, ${where_now()}\n$warn")
+    0
+}
+const PLUGIN_WORDS: str = "install push pull watch remove list enable disable log rollback config settings"
+
+fn plugin_files() -> Vec<str> needs { std.sys.Host } {
+    let out: Vec<str> = []
+    for f in listing("${home()}/plugins") { if f.name.starts_with(".") { continue }; if f.name.ends_with(".blood") { out.push(f.name[0..f.name.len() - 6].clone()) } else if is_dir("${home()}/plugins/${f.name}") { out.push(f.name.clone()) } }
+    out
+}

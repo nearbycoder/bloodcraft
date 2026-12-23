@@ -1,0 +1,128 @@
+namespace core
+
+fn facing_down() -> Game {
+    let g = arena()
+    let _ = g.exec("fill -6 40 -6 6 40 6 loam")
+    g.p.pitch = -0.75
+    g
+}
+
+fn tap(mut g: Game) { g.p.swing = 0.0; g.tick(Input { place: true }, STEP) }
+
+test "soil is tilled, sown, grown by random ticks and picked, leaving the root" {
+    let g = facing_down()
+    let _ = g.give(RIB_TILLER, 1)
+    tap(mut g)
+    let .Some(t) = g.look() else { assert false; return }
+    assert g.w.get(t.x, 40, t.z) == FURROW
+    g.p.bag[0] = Stack { item: SEEDS, n: 3 }
+    tap(mut g)
+    assert g.w.get(t.x, 41, t.z) == CROPS && g.p.bag[0].n == 2
+    assert g.ripen(g.p.body.p, 6, 200) > 0
+    assert g.w.get(t.x, 41, t.z) == CROPS + 3
+    g.p.bag[0] = Stack {}
+    tap(mut g)
+    assert g.w.get(t.x, 41, t.z) == CROPS
+    run(mut g, Input {}, 6.0)
+    let got = 0u32
+    for d in g.drops { got += d.s.n }
+    assert got + g.count(YIELDS) > 0
+}
+
+test "crops need light, water and open ground, each in its own way" {
+    let g = arena()
+    let _ = g.w.set(3, 40, 3, FURROW)
+    assert g.crop_pace(SINEWHEAT.to_u64(), 3, 41, 3) > 0.0
+    assert g.crop_pace(ICHORCANE.to_u64(), 3, 41, 3) == 0.0
+    let dry = g.crop_pace(SINEWHEAT.to_u64(), 3, 41, 3)
+    let _ = g.w.set(5, 40, 3, ICHOR)
+    let _ = g.farm_tick(3, 40, 3, FURROW)
+    assert g.w.get(3, 40, 3) == WET_FURROW
+    assert g.crop_pace(SINEWHEAT.to_u64(), 3, 41, 3) > dry
+    assert g.crop_pace(ICHORCANE.to_u64(), 3, 41, 3) > 0.0
+    g.time = 0.75
+    let _ = g.w.set(5, 40, 3, BONESTONE)
+    assert g.crop_pace(SINEWHEAT.to_u64(), 3, 41, 3) == 0.0
+    assert g.crop_pace(GLOAMCAP.to_u64(), 3, 41, 3) > 0.0
+    let _ = g.w.set(4, 41, 3, EMBERLAMP)
+    assert g.crop_pace(SINEWHEAT.to_u64(), 3, 41, 3) > 0.0
+    assert g.crop_pace(GLOAMCAP.to_u64(), 3, 41, 3) == 0.0
+}
+
+test "a crop takes a day or so to ripen by itself" {
+    let g = arena()
+    for x in 0..12i32 { for z in 0..12i32 { let _ = g.w.set(x, 40, z, RICH_FURROW); let _ = g.w.set(x, 41, z, CROPS) } }
+    // Noon that never ends, so only the rounds are measured.
+    let secs: u32 = 0
+    let ripe: u32 = 0
+    while secs < 1500 && ripe < 72 {
+        for _i in 0..60u32 { g.tick_growth(g.people(), STEP) }
+        secs += 1
+        ripe = 0
+        for x in 0..12i32 { for z in 0..12i32 { if g.w.get(x, 41, z) == CROPS + 3 { ripe += 1 } } }
+    }
+    assert secs > 90 && secs < 500
+}
+
+test "a crop whose furrow is gone withers" {
+    let g = arena()
+    let _ = g.w.set(3, 41, 3, CROPS + 2)
+    let _ = g.farm_tick(3, 41, 3, CROPS + 2)
+    assert g.w.get(3, 41, 3) == AIR
+}
+
+test "defblock can make things grow and turn, naming blocks defined later" {
+    let g = arena()
+    assert g.exec("defblock pip shape=plant grows=pip_tree chance=1").starts_with("ok")
+    assert g.exec("defblock pip_tree").starts_with("ok")
+    assert g.exec("defblock wet_paint turns_into=dry_paint chance=1").starts_with("ok")
+    assert g.exec("defblock dry_paint").starts_with("ok")
+    for l in ["set 3 41 3 pip", "set 5 41 3 wet_paint"] { let _ = g.exec(l) }
+    g.time = 0.75
+    let _ = g.ripen(v3(4.0, 41.0, 3.0), 3, 20)
+    assert g.exec("get 3 41 3") == "ok pip" && g.exec("get 5 41 3") == "ok dry_paint"
+    g.time = 0.25
+    let _ = g.ripen(v3(4.0, 41.0, 3.0), 3, 20)
+    assert g.exec("get 3 41 3") == "ok pip_tree"
+    // Defined again without the option, it stops.
+    let _ = g.exec("defblock pip shape=plant")
+    let _ = g.exec("set 3 41 3 pip")
+    let _ = g.ripen(v3(4.0, 41.0, 3.0), 3, 20)
+    assert g.exec("get 3 41 3") == "ok pip"
+}
+
+test "the rounds stay inside their budget with players spread out" {
+    let g = Game.new(7)
+    let flat: Vec<u32> = Vec.filled<u32>(CELLS, BONESTONE)
+    let all: Vec<Person> = []
+    for k in 0..8i32 {
+        for cz in -5..=5i32 { for cx in -5..=5i32 { let _ = g.w.install(k * 40 + cx, cz, flat) } }
+        all.push(Person { seat: -1, p: v3(k.to_f32() * 640.0, 50.0, 0.0), prey: false })
+    }
+    for _i in 0..60u32 { g.tick_growth(all, STEP) }
+    assert g.rounds.near.len() > 600
+    assert g.rounds.looked == GROW_BUDGET * 8 * 60
+}
+
+test "wild plants turn up in every region's ground and drop seeds" {
+    let n: u32 = 0
+    for cx in 0..14i32 { for cz in 0..14i32 {
+        for b in generate(2026, cx, cz) { if b >= WILD_CROPS && b < WILD_CROPS + CROP_COUNT { n += 1 } }
+    } }
+    assert n > 30
+    let g = arena()
+    let _ = g.w.set(3, 41, 3, WILD_CROPS + BULBROOT)
+    g.break_block(3, 41, 3, 0, true)
+    assert g.drops.len() == 2 && g.drops[1].s.item == SEEDS + 1
+}
+
+test "rain waters a furrow and hurries what grows in it" {
+    let g = arena()
+    let _ = g.w.set(3, 40, 3, FURROW)
+    let _ = g.w.set(3, 41, 3, CROPS)
+    let dry = g.crop_pace(SINEWHEAT.to_u64(), 3, 41, 3)
+    under(mut g, "thunder")
+    let _ = g.farm_tick(3, 40, 3, FURROW)
+    assert g.w.get(3, 40, 3) == WET_FURROW
+    assert g.crop_pace(SINEWHEAT.to_u64(), 3, 41, 3) > dry * 2.0
+}

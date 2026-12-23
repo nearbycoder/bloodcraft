@@ -1,0 +1,284 @@
+/// Setting shaped blocks down, using them, and naming the ways they can stand.
+namespace core
+
+/// Which way someone faces, as a model direction.
+pub fn quarter_of(yaw: f32) -> u32 { (((yaw / 1.5707963).round().to_i32() % 4 + 4) % 4).to_u32() }
+
+@inline fn form_at(g: Game, x: i32, y: i32, z: i32) -> Mould { g.r.blocks[g.w.get(x, y, z).to_u64()].made }
+
+/// The state a block takes when set against what `t` points at.
+fn Game.stance(g: Game, id: u32, t: Hit) -> u32 {
+    let kit = g.r.blocks[id.to_u64()].made.kit
+    let d = quarter_of(g.p.yaw)
+    let at = g.eye().add(look_dir(g.p.yaw, g.p.pitch).mul(t.d))
+    let part = at.y - at.y.floor()
+    let high = t.ny < 0 || (t.ny == 0 && part > 0.5)
+    // The wall a side click was made on.
+    let wall: u32 = if t.nz > 0 { 0 } else if t.nx < 0 { 1 } else if t.nz < 0 { 2 } else { 3 }
+    let side = t.ny == 0
+    match kit {
+        .Fixed => 0
+        .Facing => if side && g.r.blocks[id.to_u64()].climb { wall } else { d }
+        .Half => if g.r.shapes[g.r.blocks[id.to_u64()].made.set.to_u64()].name == "arch" { if side && part < 0.25 { d + 4 } else { d } } else if high { d + 4 } else { d }
+        .Axis => if t.nx != 0 { 1 } else if t.nz != 0 { 2 } else { 0 }
+        .Slab => if high { 1 } else { 0 }
+        .Gate => d
+        .Trap => if high { d + 4 } else { d }
+        .Door => d
+        .Mount => if side { wall } else if t.ny > 0 { 4 } else { 5 }
+        .Sign => if side { wall } else { d + 4 }
+    }
+}
+
+fn Game.free_for(g: Game, x: i32, y: i32, z: i32, cell: u32) -> bool {
+    if y < 1 || y >= CH || !(g.r.blocks[g.w.get(x, y, z).to_u64()].shape is .Air | .Liquid | .Plant) { return false }
+    for q in g.people() {
+        if model_top(g.w, g.r, cell, x, y, z, v3(q.p.x - 0.3, q.p.y + 0.01, q.p.z - 0.3), v3(q.p.x + 0.3, q.p.y + 1.75, q.p.z + 0.3)) > -999.0 { return false }
+    }
+    true
+}
+
+/// Shapes that only stand there, so they work on a ship too. Doors, seats and signs need the world.
+fn Registry.still_shape(r: Registry, id: u32) -> bool { let f = r.blocks[id.to_u64()].made; f.model != 0 && f.act is .None && !(f.kit is .Door) }
+
+/// The cell beside what `t` points at, or that very one when a plant stands there.
+fn Game.spot_by(g: Game, t: Hit) -> (i32, i32, i32) { if g.r.blocks[g.w.get(t.x, t.y, t.z).to_u64()].shape is .Plant { (t.x, t.y, t.z) } else { (t.x + t.nx, t.y + t.ny, t.z + t.nz) } }
+
+/// Where a shaped block of one cell would go, and how it would stand there. Clients run this too, to guess.
+/// Doors take two cells, so nobody guesses at them.
+fn Game.shape_spot(g: Game, t: Hit, id: u32) -> Option<(i32, i32, i32, u32)> {
+    let kit = g.r.blocks[id.to_u64()].made.kit
+    if kit is .Door { return .None }
+    let (x, y, z) = g.spot_by(t)
+    if kit is .Slab {
+        let there = g.w.cell(t.x, t.y, t.z)
+        // A second slab fills the space the first one left.
+        if there == id && t.ny > 0 || there == id | (1 << STATE) && t.ny < 0 { return g.fill_slab(t.x, t.y, t.z, id) }
+        if g.w.get(x, y, z) == id && g.w.cell(x, y, z) >> STATE < 2 { return g.fill_slab(x, y, z, id) }
+    }
+    let cell = id | (g.stance(id, t) << STATE)
+    if g.free_for(x, y, z, cell) { .Some((x, y, z, cell)) } else { .None }
+}
+
+fn Game.fill_slab(g: Game, x: i32, y: i32, z: i32, id: u32) -> Option<(i32, i32, i32, u32)> {
+    for q in g.people() { if body_in(q.p, x, y, z) && q.p.y < y.to_f32() + 0.49 { return .None } }
+    .Some((x, y, z, id | (2 << STATE)))
+}
+
+/// Sets down the shaped block in hand. True when there was one, whether or not it fitted.
+fn Game.place_shape(mut g: Game, t: Hit, item: u32) -> bool {
+    if item >= ITEM_BASE || !(g.r.blocks[item.to_u64()].shape is .Model) { return false }
+    let id = item
+    if !(g.r.blocks[item.to_u64()].made.kit is .Door) {
+        if g.shape_spot(t, id) is .Some((x, y, z, cell)) { g.put_down(x, y, z, cell & ID, cell & ~ID) }
+        return true
+    }
+    let state = g.stance(id, t)
+    let (x, y, z) = g.spot_by(t)
+    let d = state.to_u64()
+    let l = (d + 3) & 3
+    let q = (d + 1) & 3
+    let next = g.w.cell(x + AHEAD[l][0], y, z + AHEAD[l][1])
+    let pair = next & ID == id && (next >> STATE) & 19 == state
+    let wall_left = g.r.blocks[(next & ID).to_u64()].shape is .Cube
+    let wall_right = g.r.blocks[g.w.get(x + AHEAD[q][0], y, z + AHEAD[q][1]).to_u64()].shape is .Cube
+    let hinge: u32 = if pair || (wall_right && !wall_left) { 16 } else { 0 }
+    g.put_down(x, y, z, id, (state | hinge) << STATE)
+    true
+}
+
+/// Whether a cell may be set down where it is meant to go. Asked again when a plugin has let it through.
+fn Game.may_stand(g: Game, x: i32, y: i32, z: i32, cell: u32) -> bool {
+    let id = cell & ID
+    let b = g.r.blocks[id.to_u64()]
+    if !(b.shape is .Model) { return g.fits(x, y, z, id) && g.takes_root(x, y, z, id) }
+    if (cell >> STATE) >= b.made.count { return false }
+    if b.made.kit is .Slab && cell >> STATE == 2 && g.w.get(x, y, z) == id { return g.w.cell(x, y, z) != cell && g.fill_slab(x, y, z, id) is .Some(_) }
+    g.free_for(x, y, z, cell) && (!(b.made.kit is .Door) || g.free_for(x, y + 1, z, cell | (8 << STATE)))
+}
+
+/// Opens, sits on or reads what `t` points at. True when the block had a use.
+fn Game.use_shape(mut g: Game, t: Hit) -> bool {
+    match form_at(g, t.x, t.y, t.z).act {
+        .None => return false
+        .Write => {}
+        .Swing => g.swing_door(t.x, t.y, t.z, true)
+        .Sit => g.sit_on(t.x, t.y, t.z)
+    }
+    true
+}
+
+/// Opens or shuts a door, gate or trapdoor, with its other half and its twin.
+pub fn Game.swing_door(mut g: Game, x: i32, y: i32, z: i32, twin: bool) {
+    let c = g.w.cell(x, y, z)
+    let id = c & ID
+    let f = g.r.blocks[id.to_u64()].made
+    if !(f.act is .Swing) { return }
+    let s = c >> STATE
+    let bit: u32 = if f.kit is .Trap { 8 } else { 4 }
+    let to = s ^ bit
+    // Gates open away from whoever pushes them.
+    if f.kit is .Gate && to & 4 != 0 && quarter_of(g.p.yaw) & 1 == s & 1 { to = 4 | quarter_of(g.p.yaw) }
+    let _ = g.w.set(x, y, z, id | (to << STATE))
+    if f.kit is .Door {
+        let dy: i32 = if s & 8 != 0 { -1 } else { 1 }
+        if g.w.get(x, y + dy, z) == id { let _ = g.w.set(x, y + dy, z, id | ((to ^ 8) << STATE)) }
+        let side = ((s & 3) + (if s & 16 != 0 { 3u32 } else { 1 })) & 3
+        let nx = x + AHEAD[side.to_u64()][0]
+        let nz = z + AHEAD[side.to_u64()][1]
+        if twin && g.w.cell(nx, y, nz) == id | ((s ^ 16) << STATE) { g.swing_door(nx, y, nz, false) }
+    }
+    if twin {
+        let at = v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5)
+        g.act_out(DEED_USE)
+        let heavy = if g.r.material(id) == "metal" { "gate" } else { "hinge" }
+        g.sound_at(if to & bit != 0 { "${heavy}_open" } else { "${heavy}_shut" }, at, 1.0, if f.kit is .Trap { 1.15 } else { 1.0 })
+        let who = g.actor()
+        g.events.push("${if to & bit != 0 { "opened" } else { "shut" }} ${g.r.blocks[id.to_u64()].name} $x $y $z $who")
+    }
+}
+
+const SEAT: f32 = 0.5625
+const LAP: f32 = 0.72
+
+fn Game.sit_on(mut g: Game, x: i32, y: i32, z: i32) {
+    let at = v3(x.to_f32() + 0.5, y.to_f32() + SEAT - LAP, z.to_f32() + 0.5)
+    for q in g.people() { if q.p.sub(at).len() < 0.4 { return } }
+    if collides(g.w, g.r, v3(at.x, y.to_f32() + SEAT + 0.01, at.z), 0.1, 0.9) && g.r.blocks[g.w.get(x, y + 1, z).to_u64()].shape is .Cube { return }
+    g.p.body.p = at
+    g.p.body.v = V3 {}
+    g.p.flying = false
+    g.p.sat = true
+}
+
+/// Holds a seated player still until they get up. True while seated.
+fn Game.stay_seated(mut g: Game, input: Input) -> bool {
+    if !g.p.sat { return false }
+    let p = g.p.body.p
+    let x = p.x.floor().to_i32()
+    let y = (p.y + LAP).floor().to_i32()
+    let z = p.z.floor().to_i32()
+    let gone = !(form_at(g, x, y, z).act is .Sit)
+    if !gone && input.fwd == 0.0 && input.side == 0.0 && !input.jump { g.p.body.v = V3 {}; g.p.body.grounded = true; return true }
+    g.p.sat = false
+    // Up onto the nearest clear floor, or the seat itself.
+    let d = quarter_of(g.p.yaw).to_u64()
+    for k in [d, (d + 1) & 3, (d + 3) & 3, (d + 2) & 3] {
+        let q = v3(x.to_f32() + 0.5 + AHEAD[k][0].to_f32() * 0.85, y.to_f32() + 0.01, z.to_f32() + 0.5 + AHEAD[k][1].to_f32() * 0.85)
+        if !gone && !collides(g.w, g.r, q, g.p.body.half, g.p.body.tall) { g.p.body.p = q; return false }
+    }
+    g.p.body.p.y = y.to_f32() + (if gone { 0.01 } else { SEAT + 0.01 })
+    false
+}
+
+/// Tidies up after a shaped block was removed. Returns how many of it there were.
+fn Game.shape_gone(mut g: Game, cell: u32, x: i32, y: i32, z: i32) -> u32 {
+    let f = g.r.blocks[(cell & ID).to_u64()].made
+    let s = cell >> STATE
+    if f.model == 0 { return 1 }
+    if f.kit is .Slab && s == 2 { return 2 }
+    if f.kit is .Door {
+        let dy: i32 = if s & 8 != 0 { -1 } else { 1 }
+        if g.w.get(x, y + dy, z) == cell & ID { let _ = g.w.set(x, y + dy, z, AIR) }
+    }
+    1
+}
+
+/// Whether using what the player looks at does something once, so a held button shouldn't repeat it.
+pub fn Game.looks_at_use(g: Game) -> bool { if g.look() is .Some(t) { !(form_at(g, t.x, t.y, t.z).act is .None) } else { false } }
+
+const COMPASS: [str; 4] = ["north", "east", "south", "west"]
+
+/// `name` or `name@south_top`: a block and, after the @, how it stands. Those with a front take `name:up`.
+pub fn Registry.find_cell(r: Registry, name: str) -> Option<u32> {
+    if !name.contains("@") { return r.block_facing(name) }
+    let parts = name.split("@")
+    let id = r.find_block(parts[0])?
+    let f = r.blocks[id.to_u64()].made
+    if parts.len() > 2 || f.model == 0 { return .None }
+    let s: u32 = 0
+    let raw: Option<u64> = try std.num.parse_u64(parts[1])
+    if raw is .Some(n) { s = if n < 64 { n.to_u32() } else { 64 } } else {
+        for q in parts[1].split("_") {
+            let d = COMPASS.find_index { c => c == q }
+            if d is .Some(k) { if f.kit is .Axis { s = if k % 2 == 1 { 1 } else { 2 } } else { s += k.to_u32() }; continue }
+            s += match f.kit {
+                .Slab | .Axis => if q == "top" || q == "x" { 1 } else if q == "full" || q == "z" { 2 } else { 99 }
+                .Half | .Sign => if q == "top" || q == "standing" { 4 } else { 99 }
+                .Gate => if q == "open" { 4 } else { 99 }
+                .Trap => if q == "open" { 8 } else if q == "top" { 4 } else { 99 }
+                .Door => if q == "open" { 4 } else if q == "top" { 8 } else if q == "right" { 16 } else { 99 }
+                .Mount => if q == "floor" { 4 } else if q == "ceiling" { 5 } else { 99 }
+                _ => 99
+            }
+        }
+    }
+    if s >= f.count { .None } else { .Some(id | (s << STATE)) }
+}
+
+/// The name `find_cell` turns back into this cell.
+pub fn Registry.cell_name(r: Registry, cell: u32) -> str {
+    let i = (cell & ID).to_u64()
+    let n = r.blocks[i].name.clone()
+    let f = r.blocks[i].made
+    let s = cell >> STATE
+    if f.model == 0 || s == 0 || s >= f.count { return n }
+    let d = COMPASS[(s & 3).to_u64()]
+    let how: str = match f.kit {
+        .Fixed => return n
+        .Facing => d.clone()
+        .Half => if s >= 4 { "${d}_top" } else { d.clone() }
+        .Axis => if s == 1 { "x" } else { "z" }
+        .Slab => if s == 1 { "top" } else { "full" }
+        .Gate => if s >= 4 { "${d}_open" } else { d.clone() }
+        .Trap => "$d${if s & 4 != 0 { "_top" } else { "" }}${if s & 8 != 0 { "_open" } else { "" }}"
+        .Door => "$d${if s & 4 != 0 { "_open" } else { "" }}${if s & 8 != 0 { "_top" } else { "" }}${if s & 16 != 0 { "_right" } else { "" }}"
+        .Mount => if s == 4 { "floor" } else if s == 5 { "ceiling" } else { d.clone() }
+        .Sign => if s >= 4 { "${d}_standing" } else { d.clone() }
+    }
+    "$n@$how"
+}
+
+/// A cell whose block has a front but no shape (signals, machines, belts, shafts), with that front turned
+/// a quarter clockwise, or swapped with its opposite across x or z.
+fn Registry.refaced(r: Registry, cell: u32, how: Reface) -> u32 {
+    let i = (cell & ID).to_u64()
+    let s = cell >> STATE
+    // Signals count up, down, east, west, south, north from 0; the rest east, west, up, down, south, north from 1.
+    let (first, east): (u32, u32) = if r.blocks[i].turns { (0, 2) } else if r.blocks[i].role is .Machine | .Belt | .Shaft { (1, 0) } else { return cell }
+    if s < first || s > first + 5 { return cell }
+    let west = east + 1
+    let d = s - first
+    let to: u32 = match how {
+        .Turn => if d == east { 4 } else if d == 4 { west } else if d == west { 5 } else if d == 5 { east } else { d }
+        .FlipX => if d == east { west } else if d == west { east } else { d }
+        .FlipZ => if d == 4 { 5 } else if d == 5 { 4 } else { d }
+    }
+    (cell & ID) | ((to + first) << STATE)
+}
+@derive(Copy, Eq) enum Reface { Turn, FlipX, FlipZ }
+
+/// The same block after the world around it takes a quarter turn clockwise.
+pub fn Registry.turned_cell(r: Registry, cell: u32) -> u32 {
+    let f = r.blocks[(cell & ID).to_u64()].made
+    let s = cell >> STATE
+    if f.model == 0 { return r.refaced(cell, .Turn) }
+    let to: u32 = match f.kit {
+        .Fixed | .Slab => s
+        .Axis => if s == 1 { 2 } else if s == 2 { 1 } else { s }
+        .Mount => if s < 4 { (s + 1) & 3 } else { s }
+        _ => (s & 60) | ((s + 1) & 3)
+    }
+    (cell & ID) | (to << STATE)
+}
+
+/// The same block seen in a mirror that swaps east and west, or north and south.
+pub fn Registry.mirrored_cell(r: Registry, cell: u32, z: bool) -> u32 {
+    let f = r.blocks[(cell & ID).to_u64()].made
+    let s = cell >> STATE
+    if f.model == 0 { return r.refaced(cell, if z { .FlipZ } else { .FlipX }) }
+    if f.kit is .Fixed | .Slab | .Axis || (f.kit is .Mount && s > 3) { return cell }
+    let to = if (s & 1 == 1) != z { s ^ 2 } else { s }
+    if f.kit is .Door { to = to ^ 16 }
+    (cell & ID) | (to << STATE)
+}

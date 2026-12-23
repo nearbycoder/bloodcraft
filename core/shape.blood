@@ -1,0 +1,139 @@
+/// The shape of the ground: fifteen forms, mixed by the weights climate.blood gives.
+namespace core
+
+/// Noise every form shares at one column: broad land, middling hills and fine bumps, each about -0.5..0.5.
+@derive(Copy) struct Swell { x: f32, z: f32, land: f32, mid: f32, fine: f32 }
+
+@derive(Copy) pub struct Column {
+    /// Its highest ground block.
+    pub h: i32
+    /// The biome it belongs to, and the one its surface is made of. They differ only near borders,
+    /// where the two surfaces mingle.
+    pub b: u64
+    pub skin: u64
+    /// How much of it is `b`.
+    pub w: f32
+    /// Fine noise, reused for hollows.
+    pub fine: f32
+}
+
+/// Ground that breaks into faces and pits too sheer to walk or build across.
+pub fn is_sheer(f: Landform) -> bool { f is .Spires | .Mesa | .Canyon | .Sink | .Isles | .Cliffs | .Cones | .Shelf | .Shards }
+
+/// 0 below `lo`, 1 above `hi` and smooth between.
+@inline priv fn ramp(lo: f32, hi: f32, x: f32) -> f32 {
+    let t = clampf((x - lo) / (hi - lo), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The nearest point of a jittered grid: distance to it, how much further the next is, the offset from it, and its hash.
+@derive(Copy) struct Closest { d: f32, gap: f32, dx: f32, dz: f32, h: u32 }
+
+fn nearest_point(seed: u32, x: f32, z: f32, grid: f32) -> Closest {
+    let gx = (x / grid).floor().to_i32()
+    let gz = (z / grid).floor().to_i32()
+    let n = Closest { d: 1000000.0, gap: 0.0, dx: 0.0, dz: 0.0, h: 0 }
+    let next: f32 = 1000000.0
+    for j in -1..=1i32 { for i in -1..=1i32 {
+        let h = hash3(seed, gx + i, 11, gz + j)
+        let dx = x - ((gx + i).to_f32() + 0.1 + (h & 255).to_f32() / 319.0) * grid
+        let dz = z - ((gz + j).to_f32() + 0.1 + ((h >> 8) & 255).to_f32() / 319.0) * grid
+        let d = dx * dx + dz * dz
+        if d < n.d { next = n.d; n.d = d; n.dx = dx; n.dz = dz; n.h = h } else if d < next { next = d }
+    } }
+    n.d = n.d.sqrt()
+    n.gap = next.sqrt() - n.d
+    n
+}
+
+/// Ground height of one biome at one column.
+fn shape(seed: u32, form: Landform, base: f32, amp: f32, s: Swell) -> f32 {
+    match form {
+        .Rolling => base + s.land * amp * 2.0 + s.mid * amp * 0.5 + s.fine * 4.0
+        .Flat => base + s.land * amp + s.fine * 1.6
+        .Dunes => {
+            // Long crests that bend, steeper on one side.
+            let r = 1.0 - clampf((noise2(seed ^ 0xd1, s.x / 60.0 + s.mid * 0.8, s.z / 140.0)).abs() * 2.0, 0.0, 1.0)
+            base + s.land * 8.0 + r * r * amp + s.fine * 1.5
+        }
+        .Terrace => {
+            let v = clampf(s.land * 1.5 + s.mid * 0.5 + 0.45, 0.0, 1.0) * amp / 5.0
+            let k = v.floor()
+            base + (k + ramp(0.76, 1.0, v - k)) * 5.0
+        }
+        .Spires => {
+            let n = noise2(seed ^ 0xd2, s.x / 17.0, s.z / 17.0)
+            base + s.land * 12.0 + s.fine * 3.0 + ramp(0.16, 0.52, n) * amp * (0.75 + s.mid)
+        }
+        .Mesa => {
+            let m = s.mid + s.land * 0.7
+            base + s.land * 6.0 + s.fine * 1.5 + ramp(0.03, 0.09, m) * amp * 0.5 + ramp(0.20, 0.25, m) * amp * 0.3 + ramp(0.33, 0.37, m) * amp * 0.2
+        }
+        .Canyon => {
+            // Cut in three steps down to a winding floor.
+            let n = (noise2(seed ^ 0xd3, s.x / 118.0, s.z / 118.0)).abs() + s.fine * 0.03
+            base + s.land * 8.0 + s.fine * 1.5 - amp * (0.4 * (1.0 - ramp(0.045, 0.075, n)) + 0.35 * (1.0 - ramp(0.105, 0.13, n)) + 0.25 * (1.0 - ramp(0.17, 0.19, n)))
+        }
+        .Sink => {
+            let p = nearest_point(seed ^ 0xd4, s.x, s.z, 46.0)
+            let r = 6.0 + ((p.h >> 16) & 7).to_f32() * 1.4
+            let deep = if (p.h >> 20) & 3 == 0 { 0.0 } else { amp * (0.5 + ((p.h >> 22) & 3).to_f32() / 6.0) }
+            base + s.land * 14.0 + s.fine * 3.0 - deep * (1.0 - ramp(r - 1.6, r + 0.6, p.d + s.fine * 3.0))
+        }
+        .Isles => base + ramp(-0.04, 0.42, s.mid * 0.8 + s.fine * 0.34 + s.land * 0.35) * amp + s.fine * 2.0
+        .Cliffs => {
+            let m = s.land + s.mid * 0.4
+            base + ramp(-0.030, 0.0, m) * amp * 0.75 + m * amp * 0.5 + s.fine * 2.0
+        }
+        .Ridge => {
+            let p = 1.0 - clampf((noise2(seed ^ 0xd5, s.x / 105.0, s.z / 105.0)).abs() * 2.4, 0.0, 1.0)
+            base + s.land * 16.0 + p * p * amp * (0.8 + s.mid * 0.5) + s.fine * 5.0
+        }
+        .Hummock => base + s.land * 7.0 + (noise2(seed ^ 0xd6, s.x / 11.0, s.z / 11.0)) * amp * 0.8 + s.mid * 2.0
+        .Cones => {
+            let p = nearest_point(seed ^ 0xd7, s.x, s.z, 92.0)
+            let big = 0.45 + ((p.h >> 16) & 7).to_f32() * 0.075
+            let up = clampf(1.0 - p.d / (52.0 * big), 0.0, 1.0)
+            let mouth = 9.0 * big
+            base + s.land * 8.0 + s.fine * 3.0 + up * (0.4 + 0.6 * up) * amp * big * 1.2 - (if p.d < mouth { (mouth - p.d) * 2.2 } else { 0.0 })
+        }
+        .Shelf => {
+            // Slabs at different levels with crevasses between them.
+            let p = nearest_point(seed ^ 0xd8, s.x + s.fine * 6.0, s.z, 34.0)
+            base + s.land * 10.0 + ((p.h >> 16) & 3).to_f32() * amp / 4.0 - (if p.gap < 2.2 { amp * 0.8 } else { 0.0 })
+        }
+        .Shards => {
+            // Tilted plates, as if the ground had been dropped.
+            let p = nearest_point(seed ^ 0xd9, s.x, s.z, 23.0)
+            let ax = ((p.h >> 16) & 15).to_f32() / 8.0 - 0.94
+            let az = ((p.h >> 20) & 15).to_f32() / 8.0 - 0.94
+            base + s.land * 8.0 + ((p.h >> 24) & 7).to_f32() * amp / 14.0 + (p.dx * ax + p.dz * az) * amp / 30.0
+        }
+    }
+}
+
+priv fn Chart.swell(c: Chart, x: i32, z: i32) -> Swell {
+    let fx = x.to_f32()
+    let fz = z.to_f32()
+    Swell { x: fx, z: fz, land: swell2(c.seed, fx / 190.0, fz / 190.0), mid: noise2(c.seed ^ 0xa0, fx / 58.0, fz / 58.0), fine: noise2(c.seed ^ 0xa1, fx / 19.0, fz / 19.0) }
+}
+
+/// The height a column would have if it were all one biome. Tests compare borders with this.
+pub fn Chart.alone(c: Chart, b: u64, x: i32, z: i32) -> f32 { shape(c.seed, BIOMES[b].form, BIOMES[b].base, BIOMES[b].amp, c.swell(x, z)) }
+
+/// The ground at one column.
+pub fn Chart.column(c: Chart, x: i32, z: i32) -> Column {
+    let m = c.blend(x, z)
+    let s = c.swell(x, z)
+    let h: f32 = 0.0
+    for i in 0..m.n { let b = m.b[i]; h += m.w[i] * shape(c.seed, BIOMES[b].form, BIOMES[b].base, BIOMES[b].amp, s) }
+    let skin = m.b[0]
+    if m.n > 1 {
+        let two: u64 = 1
+        for i in 2..m.n { if m.w[i] > m.w[two] { two = i } }
+        if m.w[two] / (m.w[0] + m.w[two]) > 0.36 + 0.28 * unit(hash3(c.seed ^ 0xfade, x, 0, z)) { skin = m.b[two] }
+    }
+    Column { h: clampf(h, 8.0, 116.0).to_i32(), b: m.b[0], skin, w: m.w[0], fine: s.fine }
+}
+
+pub fn height_at(seed: u32, x: i32, z: i32) -> i32 { Chart.new(seed, x, z, x, z).column(x, z).h }

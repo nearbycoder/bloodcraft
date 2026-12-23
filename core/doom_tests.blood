@@ -1,0 +1,295 @@
+namespace core
+
+/// Stands beside a boss, looks at it and swings, staying alive whatever it does.
+fn boss_trial(mut g: Game, secs: f32) -> f32 {
+    let t: f32 = 0.0
+    while t < secs && g.doom.bosses.len() > 0 {
+        let b = g.doom.bosses[0]
+        let hit = false
+        if g.mobs.find_index({ m => m.id == b.mob }) is .Some(i) {
+            let mid = g.mobs[i].body.p.add(v3(0.0, g.mobs[i].body.tall * 0.5, 0.0))
+            g.p.body.p = v3(mid.x + 2.6, g.doom_floor(v3(mid.x + 2.6, mid.y, mid.z)), mid.z)
+            let d = mid.sub(g.eye())
+            g.p.yaw = d.x.atan2(-d.z)
+            g.p.pitch = (d.y / (d.len() + 0.001)).asin()
+            hit = (t * 60.0).to_i32() % 15 == 0
+        }
+        g.p.health = 100.0
+        g.tick(Input { hit }, STEP)
+        t += STEP
+    }
+    t
+}
+
+fn boss_carries(g: Game, item: u32) -> bool { g.count(item) > 0 || g.drops.any { d => d.s.item == item } }
+
+test "each boss falls to a blade, through every phase, and leaves only its trophies" {
+    for (which, prize) in [(TITHEWALKER, VIGIL_EYE), (QUERN, UNDERBELL), (UNBORN_SUN, DAWNHEART)] {
+        let g = arena()
+        let _ = g.give(HEMITE_BLADE, 1)
+        assert g.wake_boss(which, v3(8.5, 41.0, 8.5))
+        let took = boss_trial(mut g, 400.0)
+        assert g.doom.bosses.len() == 0
+        assert took > 20.0
+        assert g.p.deaths == 0
+        for ph in ["phase 2", "phase 3", "slain"] { assert g.events.any { e => e.starts_with("boss ") && e.contains(ph) } }
+        assert g.doom.hazards.len() == 0 || !(g.doom.hazards.any { h => h.from != NO_FOE })
+        assert !(g.mobs.any { m => g.kinds[m.kind.to_u64()].titan > 0 })
+        assert boss_carries(g, prize)
+        assert g.doom.won == 1u32 << (which - 1).to_u32()
+    }
+}
+
+test "a charging Tithewalker never leaves its ground, however it is led on" {
+    let g = arena()
+    let _ = g.give(HEMITE_BLADE, 1)
+    assert g.wake_boss(TITHEWALKER, v3(8.5, 41.0, 8.5))
+    g.doom.bosses[0].hp = g.doom.bosses[0].most * 0.3
+    for _i in 0..40u32 {
+        let _ = boss_trial(mut g, 1.5)
+        if g.doom.bosses.len() == 0 { break }
+        let p = g.doom.bosses[0].p
+        assert p.y > 40.0 && p.x.abs() < 48.0 && p.z.abs() < 48.0
+    }
+}
+
+test "a guarded boss shrugs off what a bare one feels" {
+    let g = arena()
+    assert g.wake_boss(QUERN, v3(8.5, 41.0, 8.5))
+    run(mut g, Input {}, 3.5)
+    let most = g.doom.bosses[0].most
+    g.mobs[0].hp -= 100.0
+    run(mut g, Input {}, 0.02)
+    assert (most - g.doom.bosses[0].hp - 35.0).abs() < 0.5
+    g.doom.bosses[0].begin(ACT_BARE)
+    let had = g.doom.bosses[0].hp
+    g.mobs[0].hp -= 100.0
+    run(mut g, Input {}, 0.02)
+    assert (had - g.doom.bosses[0].hp - 150.0).abs() < 0.5
+}
+
+test "a boss gives up on an empty arena and a killed one takes its dangers with it" {
+    let g = arena()
+    g.p.mode = .Creative
+    assert g.exec("boss unborn_sun 8 41 8") == "ok"
+    run(mut g, Input {}, 36.0)
+    assert g.doom.bosses.len() == 0 && g.mobs.len() == 0 && g.doom.won == 0
+    g.p.mode = .Survival
+    assert g.exec("spawn quern 8 41 8") == "ok 1 spawned"
+    for _i in 0..600u32 { g.p.health = 100.0; g.tick(Input {}, STEP) }
+    assert g.doom.bosses.len() == 1
+    assert g.exec("kill quern") == "ok 1 removed"
+    run(mut g, Input {}, 0.05)
+    assert g.doom.bosses.len() == 0 && g.doom.hazards.len() == 0 && !boss_carries(g, UNDERBELL)
+}
+
+test "more people make a boss harder" {
+    let g = arena()
+    assert g.wake_boss(TITHEWALKER, v3(8.5, 41.0, 8.5))
+    let one = g.doom.bosses[0].most
+    let h = arena()
+    for i in 0..3u32 { let p = Player.new(); p.body.p = v3(0.5 + i.to_f32() * 2.0, 41.0, 0.5); h.seats.push(Seat { id: i + 1, name: "p$i", p: move p }) }
+    assert h.wake_boss(TITHEWALKER, v3(8.5, 41.0, 8.5))
+    assert (h.doom.bosses[0].most / one - 2.2).abs() < 0.01
+}
+
+test "a mark strikes only those who stay, and a jump clears a shockwave" {
+    let g = arena()
+    g.menace(Hazard { kind: HZ_RING, p: v3(0.5, 41.0, 0.5), r: 3.0, span: 0.5, harm: 20.0 })
+    g.menace(Hazard { kind: HZ_RING, p: v3(20.5, 41.0, 0.5), r: 3.0, span: 0.5, harm: 50.0 })
+    run(mut g, Input {}, 0.4)
+    assert g.p.health == 100.0
+    run(mut g, Input {}, 0.2)
+    assert (g.p.health - 80.0).abs() < 1.0
+    for jump in [false, true] {
+        let q = arena()
+        q.p.body.p = v3(8.5, 41.0, 0.5)
+        run(mut q, Input {}, 0.2)
+        q.menace(Hazard { kind: HZ_WAVE, p: v3(0.5, 41.0, 0.5), v: v3(11.0, 0.0, 0.0), r: 1.0, span: 1.7, harm: 20.0 })
+        run(mut q, Input {}, 0.40)
+        run(mut q, Input { jump }, 0.5)
+        assert (q.p.health == 100.0) == jump
+    }
+}
+
+test "every event warns, peaks, ends and gives the daylight back" {
+    for name in ["red_hour", "starfall", "migration", "murk", "eclipse"] {
+        let g = arena()
+        g.p.mode = .Creative
+        assert g.exec("event $name") == "ok"
+        assert g.events.any { e => e == "event $name warning" }
+        assert g.doom.live.len() == 1 && g.doom.live[0].stage == OMEN_WARN
+        let dark: f32 = 1.0
+        let secs: f32 = 0.0
+        while g.doom.live.len() > 0 && secs < 300.0 { g.time = 0.25; g.tick(Input {}, STEP); secs += STEP; if g.daylight() < dark { dark = g.daylight() } }
+        assert g.doom.live.len() == 0
+        for stage in ["peak", "end"] { assert g.events.any { e => e == "event $name $stage" } }
+        assert g.daylight() == 1.0
+        if name == "eclipse" { assert dark < 0.1 && g.mobs.any { m => g.kinds[m.kind.to_u64()].name == "gloam" } }
+        if name == "murk" { assert g.mobs.any { m => g.kinds[m.kind.to_u64()].name == "fogling" || g.kinds[m.kind.to_u64()].name == "pallid" } }
+        if name == "migration" { assert g.events.len() > 0 }
+    }
+}
+
+test "the fifth night is a Red Hour by itself and dawn pays those who lived" {
+    let g = arena()
+    g.day = 4
+    g.time = 0.45
+    g.day_len = 60.0
+    let secs: f32 = 0.0
+    let waves: u32 = 0
+    while g.day < 5 && secs < 120.0 { g.p.health = 100.0; g.p.warmth = 100.0; g.tick(Input {}, STEP); secs += STEP; if g.doom.live.len() > 0 && g.doom.live[0].wave > waves { waves = g.doom.live[0].wave } }
+    assert waves == 4
+    assert !g.red_hour()
+    assert g.p.deaths > 0 || (g.count(BLOOD_LURE) == 1 && g.count(SUNSHARD) >= 2)
+    // Jumping the clock past it is no vigil, and leaves nothing behind.
+    let h = arena()
+    h.day = 4
+    h.time = 0.6
+    run(mut h, Input {}, 1.0)
+    assert h.red_hour()
+    h.time = 0.1
+    h.day = 5
+    run(mut h, Input {}, 9.0)
+    assert h.doom.live.len() == 0 && h.count(BLOOD_LURE) == 0
+    // Called off, it stays off.
+    let k = arena()
+    k.day = 4
+    k.time = 0.6
+    run(mut k, Input {}, 0.5)
+    assert k.exec("event stop") == "ok"
+    run(mut k, Input {}, 2.0)
+    assert k.doom.live.len() == 0 && !k.red_hour()
+}
+
+test "nothing sticks after a save and a load" {
+    for l in ["event red_hour now", "event eclipse now", "event murk", "event migration now", "event starfall now", "boss tithewalker", "boss quern", "boss unborn_sun", "defevent hush warn=1 peak=20 dim=0.9;event hush now"] {
+        let (s, cs, ids) = party(1)
+        for q in l.split(";") { assert s.command(ids[0], q).starts_with("ok") }
+        turns(mut s, mut cs, ids, 90, Input {})
+        let .Some(t) = Server.load(s.save()) else { assert false; return }
+        assert t.g.doom.live.len() == s.g.doom.live.len()
+        assert t.g.doom.bosses.len() == s.g.doom.bosses.len()
+        t.g.time = 0.25
+        // Nobody comes back: it all has to end without help.
+        for _i in 0..20000u32 { t.g.time = 0.25; t.g.tick_world(STEP); if t.g.doom.live.len() == 0 && t.g.doom.bosses.len() == 0 { break } }
+        assert "$l ${t.g.doom.live.len()} ${t.g.doom.bosses.len()} ${t.g.doom.hazards.len()}" == "$l 0 0 0"
+        assert !(t.g.mobs.any { m => { let k = t.g.kinds[m.kind.to_u64()].titan; k > 0 && k <= BOSS_COUNT } })
+    }
+}
+
+test "a client sees the fight, the mark and the event, under a plugin's own name" {
+    let (s, cs, ids) = party(2)
+    assert s.command(0, "defevent hum warn=3 peak=30 dim=0.5 sky=ff8800 mobs=lampling say=A_hum").starts_with("ok")
+    assert s.command(0, "event hum now") == "ok"
+    assert s.command(ids[0], "boss tithewalker").starts_with("ok")
+    for k in 0..2u64 { s.g.seats[k].p.mode = .Survival }
+    turns(mut s, mut cs, ids, 330, Input {})
+    for c in cs {
+        assert c.g.doom.live.len() == 1 && c.g.doom.omens[c.g.doom.live[0].kind.to_u64()].name == "hum"
+        assert (c.g.omen_dim() - 0.5).abs() < 0.05
+        assert c.g.doom.bosses.len() == 1 && c.g.doom.bosses[0].hp == 1.0
+        assert c.g.mobs.any { m => m.id == c.g.doom.bosses[0].mob }
+    }
+    assert s.command(0, "event stop hum") == "ok" && s.command(0, "event nonsense").starts_with("error") && s.command(0, "defevent Bad!").starts_with("error")
+}
+
+test "a lair is whole across chunks and its altar wakes for the eye alone" {
+    for seed in [7u32, 2026, 99] {
+        let .Some(at) = lair_near(seed, 0, 0) else { assert false; return }
+        let g = Game.new(seed)
+        g.time = 0.25
+        g.spawn_t = 100000.0
+        let _ = g.w.stream(g.r, at, 3, 60)
+        let x = at.x.floor().to_i32()
+        let z = at.z.floor().to_i32()
+        assert g.w.get(x, LAIR_FLOOR, z) == HUSHSTONE
+        for a in 0..16i32 {
+            let k = a.to_f32() * 0.3927
+            let q = v3(at.x + k.cos() * 14.0, at.y, at.z + k.sin() * 14.0)
+            assert g.w.get(q.x.floor().to_i32(), LAIR_FLOOR, q.z.floor().to_i32()) == AIR
+            assert solid_at(g.w, g.r, q.x.floor().to_i32(), LAIR_FLOOR - 1, q.z.floor().to_i32())
+        }
+        g.p.body.p = at.add(v3(0.0, 0.0, 3.0))
+        g.p.pitch = -0.38
+        g.tick(Input { place: true }, STEP)
+        assert g.doom.bosses.len() == 0
+        let _ = g.give(VIGIL_EYE, 1)
+        g.tick(Input { place: true }, STEP)
+        assert g.doom.bosses.len() == 1 && g.doom.bosses[0].which == QUERN
+    }
+}
+
+test "a star leaves ore and spares what was built" {
+    let g = arena()
+    g.p.body.p = v3(-25.0, 41.0, -25.0)
+    let _ = g.exec("fill 20 41 6 22 43 8 bonebrick")
+    g.crater(v3(20.5, 41.0, 10.5), 4.0)
+    assert g.exec("get 21 42 7") == "ok bonebrick"
+    let ore: u32 = 0
+    for y in 30..41i32 { for z in 4..18i32 { for x in 14..28i32 { if g.w.get(x, y, z) == STARMETAL_ORE { ore += 1 } } } }
+    assert ore >= 3
+}
+
+test "relics answer only where they should" {
+    let g = arena()
+    for item in [BLOOD_LURE, UNDERBELL, DAWNHEART] {
+        g.p.bag[0] = Stack { item, n: 1 }
+        g.tick(Input { place: true }, STEP)
+        assert g.p.bag[0].n == 1 && g.doom.bosses.len() == 0
+    }
+    g.time = 0.7
+    g.tick(Input { place: true }, STEP)
+    assert g.day == 1 && g.time < 0.01
+    g.time = 0.7
+    g.tick(Input { place: true }, STEP)
+    assert g.day == 1
+    let _ = g.exec("event red_hour now")
+    g.p.bag[0] = Stack { item: BLOOD_LURE, n: 1 }
+    g.tick(Input { place: true }, STEP)
+    assert g.doom.bosses.len() == 1 && g.p.bag[0].n == 0
+}
+
+test "the underbell opens a hall in the underworld and spares what was built" {
+    let g = Game.new(7)
+    let at = v3(realm_x(1).to_f32() + 0.5, 30.0, 0.5)
+    let _ = g.w.stream(g.r, at, 3, 60)
+    at.y = g.w.ground(g.r, realm_x(1), 0).to_f32() + 1.0
+    g.p.body.p = at
+    g.p.mode = .Creative
+    let y = at.y.to_i32()
+    assert g.w.set(realm_x(1) + 5, y, 5, BONEBRICK)
+    g.p.bag[0] = Stack { item: UNDERBELL, n: 1 }
+    g.p.pitch = 1.5
+    g.tick(Input { place: true }, STEP)
+    assert g.doom.bosses.len() == 1
+    run(mut g, Input {}, 5.2)
+    assert g.w.get(realm_x(1) + 5, y, 5) == BONEBRICK
+    for a in 0..12i32 { let k = a.to_f32() * 0.5236; assert g.w.get(realm_x(1) + (k.cos() * 15.0).to_i32(), y, (k.sin() * 15.0).to_i32()) == AIR }
+}
+
+test "a night slept through leaves no event for the morning" {
+    let g = Game.new(5)
+    let _ = g.w.stream(g.r, g.p.body.p, 2, 40)
+    for i in 0..g.doom.omens.len() { if g.doom.omens[i].chance > 0.0 { g.doom.omens[i].chance = 1.0 } }
+    g.day = 1
+    g.time = 0.55
+    g.p.mode = .Creative
+    g.p.abed = 5.0
+    g.tick(Input {}, STEP)
+    assert g.day == 2 && g.time < 0.01
+    assert g.doom.live.len() == 0
+    // An evening lived through still brings its own.
+    g.time = 0.5999
+    for _i in 0..30u32 { g.tick(Input {}, STEP) }
+    assert g.doom.live.len() == 1
+}
+
+test "a boss sent for far away stands on the ground there" {
+    let g = Game.new(7)
+    g.p.mode = .Creative
+    let x = realm_x(1) + 6
+    assert g.exec("boss unborn_sun $x 60 6") == "ok"
+    let floor = g.w.ground(g.r, x, 6).to_f32()
+    assert g.doom.bosses.len() == 1 && g.doom.bosses[0].home.y > 20.0 && g.doom.bosses[0].home.y <= floor + 1.0
+}

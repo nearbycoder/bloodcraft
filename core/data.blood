@@ -1,0 +1,109 @@
+/// What plugins remember: text under a key, belonging to the world, a player, a block, a creature or
+/// a marked item. It is saved with the world. A block's values go when the block does.
+///
+/// An owner is `` for the world, `p:NAME`, `b:X:Y:Z`, `m:ID` or `i:MARK`. Keys start with the plugin's
+/// name and a dot, so plugins can read each other's values but never collide.
+namespace core
+
+pub struct Data { all: Map<str, Map<str, str>>, pub size: u64 = 0, blocks: u64 = 0, pub seen: u64 = 0 }
+
+pub const DATA_MOST: u64 = 64000000
+
+pub fn Data.new() -> Data { Data { all: Map.new() } }
+
+pub fn Data.read(d: Data, owner: str, key: str) -> str {
+    if d.all.get_view(owner) is .Some(m) { return m.lookup(key) ?? "" }
+    ""
+}
+
+/// Every key of an owner that starts with `from`.
+pub fn Data.keys(d: Data, owner: str, from: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if d.all.get_view(owner) is .Some(m) { for k in m.keys_view() { if k.starts_with(from) { out.push(k.clone()) } } }
+    out
+}
+
+/// Sets a value; an empty one is removed. False when there is no room.
+pub fn Data.write(mut d: Data, owner: str, key: str, value: str) -> bool {
+    let old = d.read(owner, key)
+    if old == value { return true }
+    if value.len() == 0 {
+        d.size -= old.len() + key.len()
+        let _ = d.all.modify(owner, |mut m| { let _ = m.shift_remove(key) })
+        let empty = if d.all.get_view(owner) is .Some(m) { m.len() == 0 || (m.len() == 1 && m.contains("")) } else { false }
+        if empty { d.drop_owner(owner) }
+        return true
+    }
+    if key.len() > 200 || owner.len() > 100 || value.len() > 1000000 || d.size + value.len() + key.len() > DATA_MOST { return false }
+    d.size += value.len()
+    if old.len() > 0 { d.size -= old.len() } else { d.size += key.len() }
+    if !d.all.contains(owner) { let m: Map<str, str> = Map.new(); d.all.insert(owner.clone(), move m); if owner.starts_with("b:") { d.blocks += 1 } }
+    let _ = d.all.modify(owner, |mut m| { m.insert(key.clone(), value.clone()) })
+    true
+}
+
+pub fn Data.drop_owner(mut d: Data, owner: str) {
+    let .Some(m) = d.all.shift_remove(owner) else { return }
+    for k in 0..m.len() { d.size -= m.keys_view()[k].len() + m.values_view()[k].len() }
+    if owner.starts_with("b:") { d.blocks -= 1 }
+}
+
+/// Forgets what belonged to blocks that changed, reading only the edits it has not seen: a value given to
+/// a block just after it was placed must outlive that placing.
+pub fn Data.follow(mut d: Data, log: Vec<Edit>) {
+    for i in d.seen..log.len() { d.block_gone(log[i].x, log[i].y, log[i].z, log[i].b) }
+    d.seen = log.len()
+}
+
+/// A block changed: whatever was remembered about it no longer means anything, unless only its state
+/// changed and it is still the kind of block that `of_kind` noted.
+pub fn Data.block_gone(mut d: Data, x: i32, y: i32, z: i32, b: u32) {
+    if d.blocks == 0 { return }
+    let owner = "b:$x:$y:$z"
+    if d.read(owner, "") != "${b & ID}" { d.drop_owner(owner) }
+}
+
+/// Notes which kind of block an owner is, under a key no plugin can have.
+pub fn Data.of_kind(mut d: Data, owner: str, b: u32) { if d.all.contains(owner) { let _ = d.write(owner, "", "${b & ID}") } }
+
+fn put_long(mut b: Vec<u8>, s: str) { b.push_u32_le(s.len().to_u32()); b.push_str(s) }
+fn get_long(mut r: std.bytes.Reader) -> Option<str> { let n = r.u32_le()?; .Some(std.text.from_utf8_lossy(r.take(n.to_u64())?)) }
+
+fn Data.save(d: Data) -> Vec<u8> {
+    let b: Vec<u8> = []
+    for i in 0..d.all.len() {
+        // Creatures get new numbers every time a world is loaded.
+        if d.all.keys_view()[i].starts_with("m:") { continue }
+        for k in 0..d.all.values_view()[i].len() { put_long(mut b, d.all.keys_view()[i]); put_long(mut b, d.all.values_view()[i].keys_view()[k]); put_long(mut b, d.all.values_view()[i].values_view()[k]) }
+    }
+    b
+}
+
+fn Data.load(mut d: Data, mut r: std.bytes.Reader) -> Option<()> {
+    while !r.is_empty() { let o = get_long(mut r)?; let k = get_long(mut r)?; let v = get_long(mut r)?; let _ = d.write(o, k, v) }
+    .Some(())
+}
+
+test "values are kept by owner, counted, and go with their block" {
+    let d = Data.new()
+    assert d.write("", "a.x", "one") && d.write("b:1:2:3", "a.x", "two") && d.write("b:1:2:3", "b.y", "three")
+    assert d.read("", "a.x") == "one" && d.read("b:1:2:3", "b.y") == "three" && d.read("b:0:0:0", "a.x") == ""
+    assert d.keys("b:1:2:3", "a.").len() == 1
+    let raw = d.save()
+    let e = Data.new()
+    let r = std.bytes.Reader.new(raw)
+    assert e.load(mut r).is_some() && e.read("b:1:2:3", "a.x") == "two" && e.size == d.size
+    d.block_gone(1, 2, 3, 7)
+    assert d.read("b:1:2:3", "a.x") == "" && d.size == 6
+    let log: Vec<Edit> = [Edit { x: 1, y: 2, z: 3, b: 9 }]
+    d.follow(log)
+    assert d.write("b:1:2:3", "a.x", "new")
+    d.of_kind("b:1:2:3", 9)
+    log.push(Edit { x: 1, y: 2, z: 3, b: 9 | (1 << STATE) })
+    d.follow(log)
+    assert d.read("b:1:2:3", "a.x") == "new"
+    log.push(Edit { x: 1, y: 2, z: 3, b: 8 })
+    d.follow(log)
+    assert d.read("b:1:2:3", "a.x") == "" && d.size == 6
+    assert d.write("", "a.x", "") && d.size == 0
+}

@@ -1,0 +1,138 @@
+/// The language sounds are written in. A sound is a line of layers, each a source and its settings:
+///
+///     defsound bell vol=0.8 range=40 | metal f=587 d=1.6 | noise bp=4000 d=0.02 v=0.3
+///
+/// The game keeps the text and the synthesizer in `game/synth.blood` renders it when first heard.
+/// docs/SOUND.md describes every setting.
+namespace core
+
+@derive(Copy, Eq) pub enum Src { Sine, Tri, Saw, Square, Fm, Noise, Crackle, Pluck, Voice, Wood, Stone, Metal, Glass, Bone, Skin }
+
+fn patch_duo(a: f32, b: f32) -> (f32, f32) { (a, b) }
+
+/// Up to four values passed through in order over a layer's life: `f=300>200>90`.
+@derive(Copy) pub struct Sweep { pub n: u32 = 0, pub p: [f32; 4] = [0.0; 4] }
+pub fn still(x: f32) -> Sweep { Sweep { n: 1, p: [x, x, x, x] } }
+
+@derive(Copy) pub struct Strand {
+    pub src: Src = .Sine
+    pub f: Sweep = Sweep { n: 1, p: [220.0, 220.0, 220.0, 220.0] }
+    /// Loudness against the other layers, and seconds to wait before starting.
+    pub v: f32 = 1.0
+    pub at: f32 = 0.0
+    /// Attack, hold and decay in seconds.
+    pub a: f32 = 0.002
+    pub h: f32 = 0.0
+    pub d: f32 = 0.2
+    pub lp: Sweep = Sweep {}
+    pub hp: Sweep = Sweep {}
+    pub bp: Sweep = Sweep {}
+    pub q: f32 = 1.2
+    /// Vibrato: times a second, and semitones. Tremolo: times a second, and depth 0 to 1.
+    pub vib: (f32, f32) = patch_duo(0.0, 0.0)
+    pub trem: (f32, f32) = patch_duo(0.0, 0.0)
+    /// FM: the modulator's ratio and strength.
+    pub fm: (f32, f32) = patch_duo(2.0, 2.0)
+    /// Repeats: how many, how far apart, how much of the level each keeps, how much pitch wanders.
+    pub n: u32 = 1
+    pub gap: f32 = 0.1
+    pub fall: f32 = 0.7
+    pub wander: f32 = 0.0
+    /// Voices: vowels a e i o u as 0 to 4, breathiness, roughness and throat size.
+    pub vow: Sweep = Sweep {}
+    pub breath: f32 = 0.1
+    pub rough: f32 = 0.0
+    pub form: f32 = 1.0
+    /// Crackle: pops a second. Bodies: how hard the thing that strikes them is.
+    pub rate: f32 = 20.0
+    pub hard: f32 = 0.5
+    pub drive: f32 = 0.0
+}
+
+pub fn Strand.secs_once(l: Strand) -> f32 { l.a + l.h + l.d }
+pub fn Strand.secs(l: Strand) -> f32 { l.at + (l.n - 1).to_f32() * l.gap + l.a + l.h + l.d }
+
+/// Reads `220`, `300>90` or `a>o`. Every number is held to `lo..hi`.
+fn patch_glide(s: str, lo: f32, hi: f32) -> Option<Sweep> {
+    let g = Sweep {}
+    for w in s.split(">") {
+        if g.n >= 4 { return .None }
+        let v: f32 = if w == "a" { 0.0 } else if w == "e" { 1.0 } else if w == "i" { 2.0 } else if w == "o" { 3.0 } else if w == "u" { 4.0 } else { num(w)? }
+        g.p[g.n.to_u64()] = clampf(v, lo, hi)
+        g.n += 1
+    }
+    for i in g.n.to_u64()..4 { g.p[i] = g.p[i - 1] }
+    .Some(g)
+}
+
+fn patch_two(s: str, hi: f32) -> Option<(f32, f32)> {
+    let w = s.split(",")
+    if w.len() != 2 { return .None }
+    .Some((clampf(num(w[0])?, 0.0, 200.0), clampf(num(w[1])?, 0.0, hi)))
+}
+
+fn src_named(s: str) -> Option<Src> {
+    .Some(if s == "sine" { .Sine } else if s == "tri" { .Tri } else if s == "saw" { .Saw } else if s == "square" { .Square } else if s == "fm" { .Fm }
+        else if s == "noise" { .Noise } else if s == "crackle" { .Crackle } else if s == "pluck" { .Pluck } else if s == "voice" { .Voice }
+        else if s == "wood" { .Wood } else if s == "stone" { .Stone } else if s == "metal" { .Metal } else if s == "glass" { .Glass }
+        else if s == "bone" { .Bone } else if s == "skin" { .Skin } else { return .None })
+}
+
+pub const MOST_LAYERS: u64 = 12
+pub const MOST_SECS: f32 = 14.0
+
+/// Reads everything after a sound's own settings. `.Err` says what is wrong.
+pub fn read_layers(spec: str) -> Result<Vec<Strand>, str> {
+    let out: Vec<Strand> = []
+    for part in spec.split("|") {
+        let w = words(part)
+        if w.len() == 0 { continue }
+        let .Some(src) = src_named(w[0]) else { return .Err("no source called ${w[0]}") }
+        let l = Strand { src }
+        if src is .Voice { l.vow = still(0.0) }
+        for k in 1..w.len() {
+            let cut = (try w[k].find("=")).ok() ?? 0
+            if cut == 0 { return .Err("${w[k]} should look like key=value") }
+            let key = w[k][0..cut].clone()
+            let val = w[k][cut + 1..w[k].len()].clone()
+            if l.put(key, val) is .None { return .Err("${w[k]} makes no sense") }
+        }
+        if l.secs() > MOST_SECS { return .Err("a sound may last $MOST_SECS seconds") }
+        if out.len() >= MOST_LAYERS { return .Err("a sound may have $MOST_LAYERS layers") }
+        out.push(l)
+    }
+    if out.len() == 0 { return .Err("a sound needs a layer, such as | wood f=300 d=0.2") }
+    .Ok(move out)
+}
+
+fn Strand.put(mut l: Strand, key: str, s: str) -> Option<()> {
+    if key == "f" { l.f = patch_glide(s, 8.0, 18000.0)? }
+    else if key == "lp" { l.lp = patch_glide(s, 20.0, 18000.0)? }
+    else if key == "hp" { l.hp = patch_glide(s, 20.0, 18000.0)? }
+    else if key == "bp" { l.bp = patch_glide(s, 20.0, 18000.0)? }
+    else if key == "vow" { l.vow = patch_glide(s, 0.0, 4.0)? }
+    else if key == "vib" { l.vib = patch_two(s, 24.0)? }
+    else if key == "trem" { l.trem = patch_two(s, 1.0)? }
+    else if key == "fm" { l.fm = patch_two(s, 40.0)? }
+    else {
+        let x = num(s)?
+        if key == "v" { l.v = clampf(x, 0.0, 8.0) }
+        else if key == "at" { l.at = clampf(x, 0.0, MOST_SECS) }
+        else if key == "a" { l.a = clampf(x, 0.0005, MOST_SECS) }
+        else if key == "h" { l.h = clampf(x, 0.0, MOST_SECS) }
+        else if key == "d" { l.d = clampf(x, 0.004, MOST_SECS) }
+        else if key == "q" { l.q = clampf(x, 0.4, 60.0) }
+        else if key == "n" { l.n = clampf(x, 1.0, 60.0).to_u32() }
+        else if key == "gap" { l.gap = clampf(x, 0.004, 5.0) }
+        else if key == "fall" { l.fall = clampf(x, 0.0, 1.2) }
+        else if key == "wander" { l.wander = clampf(x, 0.0, 1.0) }
+        else if key == "breath" { l.breath = clampf(x, 0.0, 2.0) }
+        else if key == "rough" { l.rough = clampf(x, 0.0, 1.0) }
+        else if key == "form" { l.form = clampf(x, 0.2, 3.0) }
+        else if key == "rate" { l.rate = clampf(x, 0.1, 2000.0) }
+        else if key == "hard" { l.hard = clampf(x, 0.0, 1.0) }
+        else if key == "drive" { l.drive = clampf(x, 0.0, 20.0) }
+        else { return .None }
+    }
+    .Some(())
+}

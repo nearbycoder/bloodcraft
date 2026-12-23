@@ -1,0 +1,464 @@
+/// The screen behind escape: rest, change who may join, look after players, set rules, leave.
+///
+/// To add an entry, push one in `entries` and draw its page in `Pause.draw` where the others are.
+/// Everything here is a request. The server checks who asks; hiding a button is only manners.
+namespace game
+
+@derive(Copy, Eq) pub enum Wish { None, Resume, Packs, Leave, Quit }
+
+pub struct Entry { pub key: str, pub name: str, pub tone: Tone = .Quiet }
+
+pub struct Pause {
+    /// The open entry's key, or empty.
+    pub page: str = ""
+    pub wish: Wish = .None
+    /// The invite code sheet was asked for. See far_panel.blood.
+    pub far: bool = false
+    /// Seconds played since the world opened, not counting rest.
+    pub spent: f64 = 0.0
+    /// The world as its owner set it. Unused for a guest.
+    pub card: Card
+    draft: Card
+    port: str = ""
+    advanced: bool = false
+    shown: bool = false
+    begun: bool = false
+    note: str = ""
+    /// Someone about to be banned.
+    doom: str = ""
+    book: RuleBook = RuleBook {}
+    /// How tall the open page came out, in units; last frame's will do.
+    need: f32 = 0.0
+    /// Whether the note is about something that went wrong.
+    sour: bool = false
+    guest: str = ""
+    /// Time stands still behind this screen. main.blood says so each frame.
+    pub still: bool = false
+    /// Seconds this screen has been up, for its short way in.
+    since: f32 = 0.0
+    pub options: Options
+    pub screens: Screens
+    /// Whose role is being chosen, and which one is marked.
+    giving: str = ""
+    grant: core.Rank = .Guest
+    claim: Option<Prompt> = .None
+    rack: Rack = Rack {}
+    extra: Gifts = Gifts {}
+    /// What a companion should make a plugin of.
+    wishing: Option<Prompt> = .None
+    /// Questions out to the server, by the number they were asked under.
+    asked: u32 = 0
+    asked_bans: u32 = 0
+    asked_claim: u32 = 0
+    bans_t: f32 = 0.0
+    bans: Vec<str>
+}
+
+pub fn Pause.new(card: Card) -> Pause { Pause { card: card.clone(), draft: card.clone(), port: "${card.port}", advanced: card.port != core.PORT, options: Options.new(), screens: Screens.new(), bans: [] } }
+
+/// Adds this visit to the time the world has been played.
+pub fn Pause.settle_time(mut p: Pause) { p.card.time += p.spent.to_u64(); p.spent = 0.0 }
+
+/// The list on the left, what people need most first. A gap goes before `leave`.
+fn Pause.entries(p: Pause, c: core.Client, h: Hall) -> Vec<Entry> {
+    let _ = p
+    let out: Vec<Entry> = [Entry { key: "resume", name: "Back to the world", tone: .Ember }]
+    if h.live { out.push(Entry { key: "friends", name: "Friends" }) }
+    out.push(Entry { key: "players", name: "Players" })
+    out.push(Entry { key: "rules", name: "World rules" })
+    if h.live { out.push(Entry { key: "plugins", name: "Plugins" }) } else if p.extra.all.len() > 0 { out.push(Entry { key: "gifts", name: "What it adds" }) }
+    for (key, name, _what) in SCREENS { out.push(Entry { key: key.clone(), name: name.clone() }) }
+    out.push(Entry { key: "packs", name: "Texture packs" })
+    out.push(Entry { key: "settings", name: "Settings" })
+    out.push(Entry { key: "help", name: "How to play" })
+    out.push(Entry { key: "leave", name: if h.live { "Save and leave" } else { "Leave" } })
+    out.push(Entry { key: "quit", name: if h.live { "Save and quit" } else { "Quit" } })
+    let _ = c.joined
+    out
+}
+
+/// What stands at the end of an entry's line, when there is something to know before opening it.
+fn Pause.aside(p: Pause, key: str, c: core.Client, h: Hall) -> str {
+    let _ = p
+    match key {
+        "friends" => if h.hosting().is_some() || h.far.live() { "Open" } else { "Closed" },
+        "players" => { let n = if h.live { h.s.guests().len() } else { c.names.len() }; if n > 1 { "$n" } else { "" } }
+        "plugins" => { let bad: u64 = 0; for q in h.host.list { if q.status.starts_with("build error") || q.status.starts_with("not built") { bad += 1 } }; if bad > 0 { "$bad not working" } else if h.host.list.len() > 0 { "${h.host.list.len()}" } else { "" } }
+        "gifts" => "${p.extra.all.len()}",
+        "rules" => { let n = rules_changed(c.g.rules); if n > 0 { "$n changed" } else { "" } }
+        _ => "",
+    }
+}
+
+pub fn Pause.draw(mut p: Pause, mut u: Ui, mut d: Desk, mut c: core.Client, mut h: Hall, mut set: Settings, root: str) needs { Win, Net, std.sys.Fs, std.sys.Clock } {
+    let s = u.s
+    // The world stays in sight: words stand on a pane of their own, and only an open page dims the rest.
+    u.veil(if p.page.len() > 0 { 0.42 } else { 0.12 })
+    let doomed = p.doom.len() > 0
+    let over = doomed || p.giving.len() > 0 || p.claim.is_some() || p.wishing.is_some()
+    d.mute = over
+    // A resting world tells nobody anything until it goes on, so its new rules are read where they are.
+    if p.still && h.s.g.rules_new { c.g.rules = h.s.g.rules.clone() }
+    let small = u.tall() < 600.0
+    let edge = (if small { 16.0 } else { 40.0 }) * s
+    let pad = (if small { 18.0 } else { 24.0 }) * s
+    let lw = 232.0 * s
+    let x = edge + pad + 4.0 * s
+    let name = if p.card.title.len() > 0 { p.card.title.clone() } else if h.live { "Your world" } else { "A friend's world" }
+    let size: f32 = if u.width_in(.Display, name, 24.0) > lw { 15.0 } else { 24.0 }
+    if !h.live { p.extra.keep_up(c.g.r) }
+    let all = p.entries(c, h)
+    let gap: f32 = if small { 8.0 } else { 14.0 }
+    // Rows close up before anything runs out of the window.
+    let head = pad / s + size + 14.0 + 18.0 + 26.0 + 50.0
+    let left = (u.h - edge * 2.0) / s - head - gap - pad / s + 6.0
+    let row = core.clampf(left / (all.len().to_f32() - 1.0), 24.0, 38.0) * s
+    u.sheet(edge, edge, lw + pad * 2.0 + 4.0 * s, (head + gap - 6.0) * s + pad + row * (all.len().to_f32() - 1.0))
+    let y = edge + pad
+    u.text_in(.Display, x, y, if u.width_in(.Display, name, size) > lw { u.fit(name, size, lw * 0.92) } else { name.clone() }, size, 0.0, u.look.words, 1.0)
+    y += (size + 14.0) * s
+    u.text(x, y, "${mode_name(c.g.p.mode is .Creative)}, day ${c.g.day + 1}", 9.0, u.look.faint, 1.0)
+    // A guest sees it only where the world shares it.
+    if h.live || c.g.shows_seed(c.role) { let _ = u.seed_tag(mut d, "pause/seed", x + lw - u.seed_room(c.g.w.seed) + 7.0 * s, y, c.g.w.seed) }
+    y += 18.0 * s
+    // Said plainly, because getting it wrong costs a life.
+    if p.still { u.text(x, y, "The world waits while you rest.", 9.0, u.look.faint, 1.0) } else { u.text(x, y, "The world goes on while you're here.", 9.0, u.look.accent, 1.0) }
+    y += 26.0 * s
+    for e in all {
+        if e.key == "leave" { y += gap * s }
+        let open = p.page == e.key
+        if e.tone is .Ember { if u.press(mut d, "pause/${e.key}", x, y, lw, 42.0 * s, Press { text: e.name.clone(), sign: "play", tone: .Ember, big: true }) { p.wish = .Resume }; y += 50.0 * s; continue }
+        if open { u.wash(x - 8.0 * s, y, lw + 8.0 * s, row - 2.0 * s, 10.0 * s, 1.0) }
+        let hit = line_item(mut u, mut d, "pause/${e.key}", x, y, lw, row, entry_sign(e.key), e.name)
+        let more = p.aside(e.key, c, h)
+        if more.len() > 0 { u.text(x + lw - 10.0 * s - u.text_width(more, 8.5), y + row * 0.5 - 4.25 * s, more, 8.5, u.look.faint, 1.0) }
+        if hit {
+            p.note = ""
+            p.begun = false
+            p.bans_t = 0.0
+            p.book = RuleBook {}
+            p.need = 0.0
+            p.guest = ""
+            if e.key == "leave" { p.wish = .Leave } else if e.key == "quit" { p.wish = .Quit } else if e.key == "packs" { p.wish = .Packs } else { p.page = if open { "" } else { e.key.clone() } }
+        }
+        y += row
+    }
+    if p.asked != 0 { if c.answer_to(p.asked) is .Some(q) { p.asked = 0; p.note = sentence(q.text); p.sour = p.note.len() > 0 } }
+    let busy = p.options.busy()
+    if p.page.len() > 0 {
+        let bx = edge + lw + pad * 2.0 + (if small { 12.0 } else { 20.0 }) * s
+        let w = std.f32.min(760.0 * s, u.w - bx - edge)
+        let most = u.h - edge * 2.0
+        // Pages with little to say take little room.
+        let hh = if (p.page == "friends" || p.page == "players" || p.page == "gifts") && p.need > 0.0 { std.f32.min(most, (std.f32.max(p.need, 120.0) + 106.0) * s) } else { most }
+        u.sheet(bx, edge, w, hh)
+        let side = (if small { 22.0 } else { 32.0 }) * s
+        let r = Body { x: bx + side, y: edge + 78.0 * s, w: w - side * 2.0, h: hh - 100.0 * s, back: false }
+        for e in all { if e.key == p.page { u.title(r.x, edge + 28.0 * s, e.name, 19.0) } }
+        if u.button(mut d, "pause/close", bx + w - side - 72.0 * s, edge + 22.0 * s, 72.0 * s, 32.0 * s, "Close", .Quiet) { p.page = "" }
+        if p.page == "friends" { p.friends(mut u, mut d, mut c, mut h, r, root) }
+        if p.page == "players" { p.players(mut u, mut d, mut c, h, r) }
+        if p.page == "rules" { p.rules(mut u, mut d, mut c, r) }
+        if p.page == "gifts" { p.gifts(mut u, mut d, c.g.r, r) }
+        if p.page == "plugins" { p.plugins(mut u, mut d, mut c, mut h, root, r) }
+        p.screens.draw(p.page.clone(), mut u, mut d, mut set, root, r)
+        if p.page == "help" { p.need = help(mut u, mut d, set, c, r, p.need) }
+        if p.page == "settings" { if p.options.draw(mut u, mut d, mut set, r.x, r.y, r.w, r.h) { let _ = set.save(root) } }
+    }
+    d.mute = false
+    if doomed {
+        if u.confirm(mut d, "Ban ${p.doom}?", "They are sent away and can't come back as themselves. Someone determined could return under a new name, so set a password too if you need to be sure. You can let them back in here at any time.", "Ban", true) is .Some(yes) {
+            if yes { p.asked = c.request("ban ${p.doom}"); p.bans_t = 0.3 }
+            p.doom = ""
+        }
+    } else if p.giving.len() > 0 { p.give_role(mut u, mut d, mut c) }
+    else if p.claim.is_some() { p.claiming(mut u, mut d, mut c) }
+    else if p.wishing.is_some() { p.make_plugin(mut u, mut d, mut c) }
+    else if d.hits[KEY_ESC] == 1 && !busy { if p.page.len() > 0 { p.page = "" } else { p.wish = .Resume } }
+}
+
+fn entry_sign(key: str) -> str {
+    match key {
+        "friends" => "link", "players" => "people", "rules" => "book", "plugins" | "gifts" => "plugin", "packs" => "brush",
+        "settings" => "gear", "help" => "about", "leave" => "door", "quit" => "close", _ => screen_sign(key),
+    }
+}
+
+/// A smaller line of a menu.
+fn line_item(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32, sign: str, name: str) -> bool {
+    let s = u.s
+    let (on, hit) = u.sense(mut d, id, x - 8.0 * s, y, w + 8.0 * s, h - 2.0 * s)
+    let lit = on || (d.keyed && d.focus == id)
+    u.wash(x - 8.0 * s, y, w + 8.0 * s, h - 2.0 * s, 10.0 * s, d.glide(id, 0.0, if lit { 0.8 } else { 0.0 }, 0.10))
+    u.sign(sign, x + 8.0 * s, y + h * 0.5 - 1.0 * s, 15.0, if lit { u.look.words } else { u.look.faint }, 1.0)
+    u.text(x + 26.0 * s, y + h * 0.5 - 6.5 * s, name, 11.0, u.look.words, 1.0)
+    u.focus_mark(d, id, x - 8.0 * s, y, w + 8.0 * s, h - 2.0 * s)
+    hit
+}
+
+/// Opening the world to friends and closing it again, who may come in, and where they find it.
+fn Pause.friends(mut p: Pause, mut u: Ui, mut d: Desk, mut c: core.Client, mut h: Hall, r: Body, root: str) needs { Win, Net, std.sys.Clock } {
+    let s = u.s
+    if !p.begun { p.begun = true; p.draft = p.card.clone(); p.draft.locked = h.s.locked(); p.draft.who = if h.hosting().is_none() { ALONE.clone() } else if p.card.shared() { p.card.who.clone() } else { NETWORK.clone() }; p.port = "${p.card.port}"; p.advanced = p.card.port != core.PORT; p.shown = false }
+    let open = h.hosting().is_some()
+    let off = u.scroll(mut d, "friends", r.x, r.y, r.w + 14.0 * s, r.h, p.need * s)
+    let w = r.w - 14.0 * s
+    let y = r.y - off
+    // Anywhere first: a code works where an address doesn't. The sheet behind the button is far_panel.blood.
+    let state = match h.far.state { .Open => "Open. Copy the code and send it to them.", .Starting => "Getting a code", .Failed(_) => "Something is in the way", _ => "Send a code and they are in, wherever they live." }
+    u.card(r.x, y, w, 70.0 * s)
+    u.text(r.x + 18.0 * s, y + 15.0 * s, "Friends anywhere", 11.5, u.look.words, 1.0)
+    u.text(r.x + 18.0 * s, y + 40.0 * s, u.fit(state, 9.0, w - 170.0 * s), 9.0, match h.far.state { .Open => u.look.good, .Failed(_) => u.look.accent, _ => u.look.faint }, 1.0)
+    if u.button(mut d, "friends/far", r.x + w - 136.0 * s, y + 19.0 * s, 120.0 * s, 32.0 * s, "Invite code", .Plain) { p.far = true }
+    y += 84.0 * s
+    if open {
+        let at = if my_addresses().len() > 0 { h.invitation() } else { "" }
+        u.card(r.x, y, w, 70.0 * s)
+        u.text(r.x + 18.0 * s, y + 15.0 * s, u.fit("Friends on your network join with this address", 9.0, w - 130.0 * s), 9.0, u.look.faint, 1.0)
+        u.text(r.x + 18.0 * s, y + 36.0 * s, u.fit(if at.len() > 0 { at.clone() } else { "This computer isn't on a network." }, 15.0, w - 130.0 * s), 15.0, u.look.words, 1.0)
+        if at.len() > 0 { u.copier(mut d, "friends/copy", r.x + w - 106.0 * s, y + 19.0 * s, 90.0 * s, 32.0 * s, at) }
+        y += 90.0 * s
+    } else { y = u.lines(r.x, y, w, "Friends can play here with you while your game runs. Open the world, and those on your network find it by themselves under Servers.", 9.0, u.look.faint) + 14.0 * s }
+    heading(mut u, r.x, y, "Who can play")
+    let (_c, end) = sharing(mut u, mut d, r.x, y + 16.0 * s, w, mut p.draft, mut p.port, mut p.advanced, mut p.shown)
+    y = end + 4.0 * s
+    let new = p.draft.shared() != open || p.draft.password.len() > 0 || p.draft.unlock || (p.draft.shared() && p.draft.port != (h.hosting() ?? 0))
+    // What a press will do to people who are here already, before it is pressed.
+    if new {
+        if open && !p.draft.shared() { y = u.word_of(r.x, y, w, .Care, "Friends playing now will be sent home.") + 6.0 * s }
+        else if open && (p.draft.password.len() > 0 || p.draft.unlock) { y = u.lines(r.x, y, w, "Friends already here stay. This is for whoever comes next.", 9.0, u.look.faint) + 6.0 * s }
+        if u.button(mut d, "friends/apply", r.x, y, 170.0 * s, 40.0 * s, if !open && p.draft.shared() { "Open the world" } else if open && !p.draft.shared() { "Close the world" } else { "Save changes" }, .Ember) { p.apply_doors(mut h, root) }
+        y += 54.0 * s
+    }
+    if p.note.len() > 0 { y = u.word_of(r.x, y, w, if p.sour { .Bad } else { .Good }, p.note) + 8.0 * s }
+    if open && p.draft.shared() { y = p.guest_list(mut u, mut d, mut c, h, r.x, y + 4.0 * s, w) }
+    u.scroll_end(mut d)
+    p.need = (y - r.y + off) / s
+}
+
+fn Pause.apply_doors(mut p: Pause, mut h: Hall, root: str) needs { Win, Net, std.sys.Clock } {
+    p.sour = true
+    if p.draft.shared() && p.port.trim().len() > 0 && port_from(p.port).is_none() { p.note = "That port isn't a number from 1 to 65535."; return }
+    match h.obey(mut p.draft) {
+        .Err(why) => p.note = "$why Try a different one under Advanced."
+        .Ok(open) => {
+            p.sour = false
+            p.note = if open { "Open. Friends can join now." } else if h.far.live() { "Closed to your network. The invite code still works." } else { "Closed. Only you are here." }
+            p.card = p.draft.clone()
+            p.card.played = now_secs()
+            if p.card.slug.len() > 0 { if !p.card.save(root) { p.sour = true; p.note = "Done, but it couldn't be written down for next time." } }
+        }
+    }
+}
+
+/// Letting in only those who were invited, by the name they play under. Answers where it ends.
+fn Pause.guest_list(mut p: Pause, mut u: Ui, mut d: Desk, mut c: core.Client, h: Hall, x: f32, y0: f32, w: f32) -> f32 {
+    let s = u.s
+    let y = y0
+    u.rule(x, y, w, false)
+    y += 8.0 * s
+    let only = h.s.access.closed
+    u.text(x, y + 9.0 * s, "Only people I invite", 10.5, u.look.words, 1.0)
+    u.text(x, y + 28.0 * s, u.fit("Anyone else is turned away, password or not.", 8.5, w - 100.0 * s), 8.5, u.look.faint, 1.0)
+    if u.switch_line(mut d, "friends/only", x - 6.0 * s, y + 1.0 * s, w + 6.0 * s, 46.0 * s, mut only) { p.asked = c.request("invite ${if only { "only" } else { "everyone" }}") }
+    y += 56.0 * s
+    if !h.s.access.closed { return y }
+    let iw = std.f32.min(260.0 * s, w - 96.0 * s)
+    let go = u.field(mut d, "friends/name", x, y, iw, 36.0 * s, "Name they play under", 24, mut p.guest)
+    if u.button(mut d, "friends/invite", x + iw + 10.0 * s, y, 84.0 * s, 36.0 * s, "Invite", .Plain) || go {
+        let n = p.guest.trim().clone()
+        if n.len() == 0 || n.contains(" ") { p.sour = true; p.note = "Type one name, without spaces, just as they wrote it in their settings." }
+        else { p.asked = c.request("invite $n"); p.guest = ""; p.note = "" }
+    }
+    y += 48.0 * s
+    if h.s.access.invites.len() == 0 { return u.lines(x, y, w, "Nobody is invited yet, so nobody new can come in.", 9.0, u.look.accent) + 6.0 * s }
+    let px = x
+    for q in h.s.access.invites {
+        // A name in a tab, with its own way out.
+        let nw = u.text_width(q.name, 9.5) + 52.0 * s
+        if px + nw > x + w { px = x; y += 38.0 * s }
+        u.card(px, y, nw, 32.0 * s)
+        u.text(px + 14.0 * s, y + 11.0 * s, q.name, 9.5, u.look.words, 1.0)
+        if u.button(mut d, "uninvite/${q.name}", px + nw - 32.0 * s, y + 2.0 * s, 28.0 * s, 28.0 * s, "\u{d7}", .Quiet) { p.asked = c.request("uninvite ${q.name}") }
+        px += nw + 8.0 * s
+    }
+    y + 44.0 * s
+}
+
+/// What each role may do, in one line.
+fn role_line(r: core.Rank) -> str {
+    match r {
+        .Guest => "Plays, builds and talks."
+        .Operator => "Also world commands and rules, and kicking and banning guests."
+        .Admin => "Also plugins, companions, and choosing operators."
+        .Owner => "Also the password, hosting, and choosing admins."
+    }
+}
+
+fn mine_line(r: core.Rank) -> str {
+    match r {
+        .Guest => "You can play, build and talk."
+        .Operator => "You can also use world commands, change rules, and send guests away."
+        .Admin => "You can also manage plugins and companions, and choose operators."
+        .Owner => "Everything is up to you, the password and hosting included."
+    }
+}
+
+fn a_role(r: core.Rank) -> str { match r { .Guest => "a guest", .Operator => "an operator", .Admin => "an admin", .Owner => "the owner" } }
+
+fn Pause.players(mut p: Pause, mut u: Ui, mut d: Desk, mut c: core.Client, h: Hall, r: Body) {
+    let s = u.s
+    let all: Vec<core.Guest> = if h.live { h.s.guests() } else { [] }
+    if !h.live { for i in 0..c.names.len() { let k = c.names.keys_view()[i]; all.push(core.Guest { id: k, name: c.names.values_view()[i].clone(), role: c.roles.get(k) ?? .Guest, host: false, agent: false, ping: c.pings.get(k) ?? 0, from: "" }) } }
+    let rank = c.role.level()
+    let guard = rank >= core.Power.Moderate.needs_role().level()
+    let appoint = rank >= core.Power.Appoint.needs_role().level()
+    // Only the server knows who is banned.
+    p.bans_t -= d.dt
+    if guard && p.bans_t <= 0.0 && p.asked_bans == 0 { p.bans_t = 2.0; p.asked_bans = c.request("bans") }
+    if p.asked_bans != 0 { if c.answer_to(p.asked_bans) is .Some(q) { p.asked_bans = 0; let w = core.words(q.text); p.bans = if q.ok && w.len() > 0 { w.drop_front(1); move w } else { [] } } }
+    if !guard { p.bans.clear() }
+
+    let head = u.lines(r.x, r.y - 6.0 * s, r.w, "You are ${a_role(c.role)} here. ${mine_line(c.role)}", 9.0, u.look.faint)
+    let top = head + 10.0 * s
+    let foot: f32 = if h.live || c.role is .Owner { 0.0 } else { 44.0 * s }
+    if p.note.len() > 0 { u.text(r.x + (if foot > 0.0 { 176.0 } else { 0.0 }) * s, r.y + r.h - 22.0 * s, u.fit(p.note, 9.0, r.w - 180.0 * s), 9.0, u.look.accent, 1.0); foot = 44.0 * s }
+    if !h.live && !(c.role is .Owner) {
+        if u.button(mut d, "players/claim", r.x, r.y + r.h - 34.0 * s, 160.0 * s, 32.0 * s, "I run this server", .Quiet) {
+            p.claim = .Some(Prompt { title: "Claim this server", body: "The server printed a code when it started. Enter it to become the owner here.", text_label: "Code", yes: "Claim" })
+        }
+    }
+    let rh = 52.0 * s
+    let alone = all.len() < 2
+    let room = r.y + r.h - top - foot
+    let full = rh * all.len().to_f32() + (if alone { 104.0 * s } else { 0.0 }) + (if p.bans.len() > 0 { 44.0 * s + rh * p.bans.len().to_f32() } else { 0.0 })
+    p.need = (top - r.y + full + foot) / s + 6.0
+    let off = u.scroll(mut d, "players", r.x, top, r.w + 14.0 * s, room, full)
+    let y = top - off
+    for q in all {
+        let _ = u.over_back(d, r.x, y, r.w, rh - 8.0 * s)
+        let me = q.id == c.id
+        u.disc(r.x + 22.0 * s, y + 22.0 * s, 5.0 * s, if q.agent { u.look.good } else { u.look.ring }, 0.9)
+        u.text(r.x + 40.0 * s, y + 10.0 * s, u.fit(q.name, 11.0, r.w - 330.0 * s), 11.0, u.look.words, 1.0)
+        let what = if q.agent { "companion" } else if q.host { "owner, hosting" } else { q.role.name() }
+        if me { what = "$what, you" } else if q.ping > 0 { what = "$what  \u{2022}  ${q.ping} ms" }
+        u.text(r.x + 40.0 * s, y + 27.0 * s, what, 8.0, u.look.faint, 1.0)
+        // The server checks all of this again. These are only the buttons that would work.
+        if guard && !me && !q.host && !q.agent && q.role.level() < rank {
+            let n = q.name.clone()
+            let bx = r.x + r.w - 82.0 * s
+            if u.button(mut d, "ban/$n", bx, y + 7.0 * s, 72.0 * s, 30.0 * s, "Ban", .Plain) { p.doom = n.clone() }
+            if u.button(mut d, "kick/$n", bx - 80.0 * s, y + 7.0 * s, 72.0 * s, 30.0 * s, "Kick", .Plain) { p.asked = c.request("kick $n") }
+            if appoint { if u.button(mut d, "role/$n", bx - 192.0 * s, y + 7.0 * s, 104.0 * s, 30.0 * s, "Change role", .Plain) { p.giving = n.clone(); p.grant = q.role } }
+        }
+        y += rh
+    }
+    if alone {
+        u.text(r.x, y + 14.0 * s, "Nobody else is here", 11.0, u.look.words, 1.0)
+        if h.live && h.hosting().is_none() {
+            u.text(r.x, y + 35.0 * s, u.fit("Open the world to those on your network, or send a code to anyone.", 9.0, r.w), 9.0, u.look.faint, 1.0)
+            if u.button(mut d, "players/open", r.x, y + 56.0 * s, 150.0 * s, 36.0 * s, "Open to friends", .Plain) { p.page = "friends"; p.begun = false; p.need = 0.0 }
+        } else { u.text(r.x, y + 35.0 * s, u.fit(if h.live { "It is open; friends show up here as they come in." } else { "Others show up here as they come in." }, 9.0, r.w), 9.0, u.look.faint, 1.0) }
+        y += 104.0 * s
+    }
+    if p.bans.len() > 0 {
+        heading(mut u, r.x, y + 18.0 * s, "Banned")
+        y += 40.0 * s
+        for name in p.bans.clone() {
+            let _ = u.over_back(d, r.x, y, r.w, rh - 8.0 * s)
+            u.text(r.x + 20.0 * s, y + 17.0 * s, name, 11.0, u.look.words, 0.8)
+            if u.button(mut d, "unban/$name", r.x + r.w - 112.0 * s, y + 7.0 * s, 102.0 * s, 30.0 * s, "Let back in", .Plain) { p.asked = c.request("unban $name"); p.bans_t = 0.2 }
+            y += rh
+        }
+    }
+    u.scroll_end(mut d)
+}
+
+/// A server's answer to a line, for people: nothing when it simply worked.
+fn sentence(said: str) -> str {
+    if !said.starts_with("error: ") { return "" }
+    let t = capital(said[7..said.len()].clone())
+    if t.ends_with(".") { t } else { "$t." }
+}
+
+/// The roles this player may give, each with what it allows.
+fn Pause.give_role(mut p: Pause, mut u: Ui, mut d: Desk, mut c: core.Client) {
+    let s = u.s
+    let can: Vec<core.Rank> = []
+    for r in core.RANKS { if r.level() < c.role.level() { can.push(r) } }
+    let warn = p.grant is .Admin
+    let w = 460.0 * s
+    let h = (154.0 + can.len().to_f32() * 54.0 + (if warn { 22.0 } else { 0.0 })) * s
+    let x = (u.w - w) * 0.5
+    let y = (u.h - h) * 0.45
+    u.veil(0.55)
+    u.sheet(x, y, w, h)
+    u.title(x + 28.0 * s, y + 28.0 * s, "What may ${p.giving} do?", 15.0)
+    let q = y + 64.0 * s
+    for r in can {
+        if u.row(mut d, "give/${r.name()}", x + 24.0 * s, q, w - 48.0 * s, 48.0 * s, p.grant == r) { p.grant = r }
+        u.text(x + 42.0 * s, q + 11.0 * s, capital(r.name()), 10.5, u.look.words, 1.0)
+        u.text(x + 42.0 * s, q + 28.0 * s, role_line(r), 8.5, u.look.faint, 1.0)
+        q += 54.0 * s
+    }
+    if warn { u.text(x + 28.0 * s, q + 6.0 * s, "Admins can add plugins and change anything in this world.", 9.0, u.look.accent, 1.0) }
+    let by = y + h - 56.0 * s
+    let no = u.button(mut d, "give/no", x + w - 276.0 * s, by, 116.0 * s, 34.0 * s, "Cancel", .Plain)
+    let ok = u.button(mut d, "give/yes", x + w - 152.0 * s, by, 124.0 * s, 34.0 * s, "Give this role", .Ember)
+    if ok { p.asked = c.request("role ${p.giving} ${p.grant.name()}") }
+    if ok || no || can.len() == 0 || d.hits[KEY_ESC] == 1 { p.giving = "" }
+}
+
+/// The code a server prints makes whoever enters it owner.
+fn Pause.claiming(mut p: Pause, mut u: Ui, mut d: Desk, mut c: core.Client) {
+    let .Some(q) = std.mem.take(mut p.claim) else { return }
+    // Asked already: wait for the answer with the question still up, so a wrong code can be mended.
+    if p.asked_claim != 0 {
+        if c.answer_to(p.asked_claim) is .Some(a) {
+            p.asked_claim = 0
+            if a.ok { p.note = "This server is yours now."; return }
+            q.trouble = sentence(a.text)
+        }
+    }
+    let r = u.prompt(mut d, mut q)
+    if r is .Some(yes) {
+        if !yes { return }
+        if q.text.trim().len() > 0 && p.asked_claim == 0 { p.asked_claim = c.request("claim ${q.text.trim()}"); q.trouble = "" }
+    }
+    p.claim = .Some(move q)
+}
+
+fn Pause.plugins(mut p: Pause, mut u: Ui, mut d: Desk, mut c: core.Client, mut h: Hall, root: str, r: Body) needs { Win, std.sys.Fs } {
+    let live = [(q.name.clone(), q.status.clone(), q.pid != 0 || q.queued != 0) for q in h.host.list]
+    match u.plugin_list(mut d, mut p.rack, root, .Some(live), c.g.r, r) {
+        .Again => { p.asked = c.request("reload") }
+        .Make => p.wishing = .Some(Prompt { title: "What should it do?", body: "Say it as you would to a person. A companion writes the plugin while you play, and it starts by itself when it is ready.", text_label: "A plugin that\u{2026}", yes: "Ask for it" })
+        .Nothing => {}
+    }
+}
+
+/// Hands the wish to a companion, and goes back to the world where it can be watched.
+fn Pause.make_plugin(mut p: Pause, mut u: Ui, mut d: Desk, mut c: core.Client) {
+    let .Some(q) = std.mem.take(mut p.wishing) else { return }
+    let r = u.prompt(mut d, mut q)
+    if r is .Some(yes) {
+        let what = tidy(q.text, 400)
+        if !yes { return }
+        if what.len() > 0 { let _ = c.ask("@ivo Write a plugin that $what. Tell me in one short sentence when it works."); p.wish = .Resume; return }
+        q.trouble = "Say what it should do first."
+    }
+    p.wishing = .Some(move q)
+}
+
+/// A round number near `v`.
+fn neat(v: f32) -> f32 { if v >= 200.0 { (v / 10.0).round() * 10.0 } else if v >= 10.0 { v.round() } else { (v * 10.0).round() / 10.0 } }
+
+/// A number without a needless ".0".
+fn round_number(v: f32) -> str { if v == v.round() { "${v.to_i64()}" } else { "$v" } }
+
+pub fn capital(s: str) -> str {
+    let b: [u8] = s
+    if b.len() == 0 || b[0] < 'a' || b[0] > 'z' { return s.clone() }
+    let v: Vec<u8> = [b[0] - 32]
+    "${std.text.from_utf8_lossy(v)}${s[1..s.len()]}"
+}

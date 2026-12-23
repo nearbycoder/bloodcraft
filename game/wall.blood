@@ -1,0 +1,122 @@
+/// Photographs in the menus: where each world was left, and maps of land nobody has walked yet. A dozen
+/// places hold them; the one looked at longest ago makes room for the next.
+namespace game
+
+pub extern service Wall {
+    fn hang(at: i32, w: i32, h: i32, px: [u8]) -> i32 = "hk_hang"
+    fn strip() = "hk_strip"
+    fn scene(k: i32, mut out: [u8]) -> i32 = "hk_scene"
+    fn snap(mut px: [u8]) -> i32 = "hk_snap"
+}
+
+const WALL_W: u64 = 960
+const WALL_H: u64 = 540
+const WALL_PLACES: u64 = 12
+
+/// `name` is a world's slug, or `#` and a seed for a map.
+struct Frame2 { name: str = "", seen: u64 = 0, up: f32 = 0.0, bad: bool = false }
+
+pub struct Gable {
+    places: Vec<Frame2> = []
+    turn: u64 = 0
+    /// Something was read from disk this frame, so the next one waits.
+    busy: bool = false
+    maps: Vec<Prospect> = []
+}
+
+pub fn Gable.begin(mut g: Gable) { g.turn += 1; g.busy = false }
+
+/// Lets go of every picture, as when a world opens.
+pub fn Gable.clear(mut g: Gable) needs { Wall } { g.places.clear(); g.maps.clear(); Wall.strip() }
+
+/// Forgets one picture, because its file changed.
+pub fn Gable.drop(mut g: Gable, name: str) { for i in 0..g.places.len() { if g.places[i].name == name { g.places[i].name = "" } } }
+
+fn Gable.place(mut g: Gable, name: str) -> (u64, bool) {
+    if g.places.find_index({ q => q.name == name }) is .Some(i) { g.places[i].seen = g.turn; return (i, false) }
+    let at = g.places.len()
+    if at < WALL_PLACES { g.places.push(Frame2 {}) } else { at = 0; for i in 1..g.places.len() { if g.places[i].seen < g.places[at].seen { at = i } } }
+    g.places[at] = Frame2 { name: name.clone(), seen: g.turn }
+    (at, true)
+}
+
+/// The place of a world's own picture, or `.None` while it is being read or when there is none.
+fn Gable.view_of(mut g: Gable, root: str, slug: str) -> Option<u64> needs { Wall, std.sys.Fs } {
+    if slug.len() == 0 { return .None }
+    let at = g.places.find_index { q => q.name == slug }
+    if at is .None && g.busy { return .None }
+    let (i, new) = g.place(slug)
+    if new {
+        g.busy = true
+        g.places[i].bad = true
+        let raw: Vec<u8> = (try std.sys.Fs.read(view_path(root, slug))).ok() ?? []
+        if raw.len() > 0 && raw.len() < 8000000 {
+            if (try image.decode(raw, image.Caps.default())).ok() is .Some(img) {
+                if img.w.to_u64() == WALL_W && img.h.to_u64() == WALL_H { g.places[i].bad = Wall.hang(i.to_i32(), img.w.to_i32(), img.h.to_i32(), img.pixels) == 0 }
+            }
+        }
+    }
+    if g.places[i].bad { .None } else { .Some(i) }
+}
+
+/// The place of a map of a seed's land. It paints itself from the middle out over a few frames.
+fn Gable.map_of(mut g: Gable, seed: u32) -> u64 needs { Wall } {
+    let name = "#$seed"
+    let (i, new) = g.place(name)
+    if new { g.maps.retain { m => m.seed != seed }; if g.maps.len() > 11 { let _ = g.maps.remove(0) ?? Prospect.new(0) }; g.maps.push(Prospect.new(seed)) }
+    if g.maps.find_index({ m => m.seed == seed }) is .Some(k) {
+        // One map at a time gets the frame's share of work.
+        if !g.maps[k].done() && !g.busy { g.busy = true; g.maps[k].paint(3000000); if Wall.hang(i.to_i32(), PROSPECT_W.to_i32(), PROSPECT_H.to_i32(), g.maps[k].px) == 0 { g.places[i].bad = true } }
+    }
+    i
+}
+
+/// Draws a place on the wall as a leaf. The picture fills the shape and is cut above and below if that is wider.
+fn Ui.hung(mut u: Ui, at: u64, x: f32, y: f32, w: f32, h: f32, r: f32, q: f32, light: f32, a: f32) {
+    let part = core.clampf(h / w * 16.0 / 9.0, 0.05, 1.0)
+    let top = (1.0 - part) * 0.42
+    let e: [f32; 4] = [w * 0.5, h * 0.5, r, q]
+    for (px, py, s, t) in [(x, y, 0.0f32, 0.0f32), (x + w, y, 1.0, 0.0), (x + w, y + h, 1.0, 1.0), (x, y + h, 0.0, 1.0)] {
+        for v in [px, py, s, t, light, part, top, a, P_PHOTOS + at.to_f32(), e[0], e[1], e[2], e[3]] { u.v.push(v) }
+    }
+}
+
+/// A world as it looks in the menus: where it was left, or a map of its land until it has been played.
+pub fn Ui.world_view(mut u: Ui, mut g: Gable, root: str, c: Card, x: f32, y: f32, w: f32, h: f32, r: f32, q: f32, light: f32) needs { Wall, std.sys.Fs } {
+    u.well(x, y, w, h, r, true)
+    let at = g.view_of(root, c.slug)
+    let i = if at is .Some(k) { k } else { g.map_of(c.seed) }
+    // A map still being painted would show bands of nothing at this size.
+    let ready = at is .Some(_) || !g.maps.any({ m => m.seed == c.seed && !m.done() })
+    if ready && !g.places[i].bad { u.hung(i, x, y, w, h, r, q, light, 1.0) } else { u.sign("world", x + w * 0.5, y + h * 0.5, std.f32.min(h / u.s * 0.45, 40.0), u.look.on_faint, 0.6) }
+}
+
+pub fn view_path(root: str, slug: str) -> str { "$root/worlds/$slug.png" }
+
+/// The view as it is now, small, for whoever keeps it. Empty if it couldn't be read.
+pub fn glimpse() -> Vec<u8> needs { Wall } { let px: Vec<u8> = Vec.zeroed_u8(WALL_W * WALL_H * 4); if Wall.snap(mut px) == 0 { [] } else { px } }
+
+/// Keeps a picture of where a world was left. One too dark to make anything out is not worth more than the last.
+pub fn keep_view(root: str, slug: str, move px: Vec<u8>) -> bool needs { std.sys.Fs } {
+    if px.len() != WALL_W * WALL_H * 4 || slug.len() == 0 { return false }
+    let sum: u64 = 0
+    let i: u64 = 0
+    while i < px.len() { sum += px[i].to_u64() + px[i + 1].to_u64() + px[i + 2].to_u64(); i += 388 }
+    let old = (try std.sys.Fs.exists(view_path(root, slug))).ok() ?? false
+    if old && sum / (px.len() / 388 * 3) < 7 { return false }
+    let png: Vec<u8> = (try image.png_encode(image.Image { w: WALL_W.to_u32(), h: WALL_H.to_u32(), pixels: move px })).ok() ?? []
+    if png.len() == 0 { return false }
+    try { put_loose(view_path(root, slug), png)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// The two ways to play, as pictures taken in the game: 0 is survival, 1 creative.
+fn Gable.scene_of(mut g: Gable, k: i32) -> Option<u64> needs { Wall } {
+    let (i, new) = g.place("!$k")
+    if new {
+        g.places[i].bad = true
+        let b: Vec<u8> = Vec.zeroed_u8(400000)
+        let n = Wall.scene(k, mut b)
+        if n > 0 { if (try image.decode(b.view_of()[0..n.to_u64()], image.Caps.default())).ok() is .Some(img) { g.places[i].bad = Wall.hang(i.to_i32(), img.w.to_i32(), img.h.to_i32(), img.pixels) == 0 } }
+    }
+    if g.places[i].bad { .None } else { .Some(i) }
+}

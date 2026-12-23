@@ -1,0 +1,99 @@
+/// Talking: everyone's chat, private words between two players, and the color each name wears. A
+/// player's color comes from their key, so it is theirs on every visit whatever they call themselves.
+///
+///     say TEXT          to everyone
+///     msg NAME TEXT     to one player; nobody else sees it, plugins included
+///     r TEXT            to whoever you last spoke with privately
+namespace core
+
+/// Private words for one player, waiting for the next frame out.
+struct Word { kind: u8, name: str, tint: u32, text: str }
+
+const SAID: u8 = 0
+const HEARD: u8 = 1
+const TOLD: u8 = 2
+
+/// Lines someone may say in one breath, and how many more a second.
+const BREATH: f32 = 6.0
+const TALK: f32 = 0.7
+/// Letters in one line of chat.
+const LINE_MOST: u64 = 400
+
+/// A readable color for a key: always light, never one of the interface's own reds.
+pub fn tint_of(token: str) -> u32 {
+    let h: u32 = 2166136261
+    let b: [u8] = token
+    for c in b { h = (h ^ c.to_u32()).wrapping_mul(16777619) }
+    let t = ((h >> 8) % 300).to_f32() / 60.0 + 0.5
+    let up = (t % 1.0) * 95.0
+    let (r, g, b2) = match t.floor().to_i32() { 0 => (240.0f32, 145.0 + up, 145.0f32), 1 => (240.0 - up, 240.0f32, 145.0f32), 2 => (145.0f32, 240.0f32, 145.0 + up), 3 => (145.0f32, 240.0 - up, 240.0f32), _ => (145.0 + up, 160.0f32, 245.0f32) }
+    (r.to_u32() << 16) | (g.to_u32() << 8) | b2.to_u32()
+}
+
+fn Server.tint(s: Server, id: u32) -> u32 {
+    let .Some(i) = s.peer(id) else { return 0xffd9b8 }
+    if s.peers[i].agent { 0x8ff5e6 } else { tint_of(s.peers[i].token) }
+}
+
+fn put_word(mut b: Vec<u8>, w: Word) { let at = begin(mut b, CHAT); b.push(w.kind); b.push_u32_le(w.tint); put_s(mut b, w.name); put_s(mut b, w.text); end(mut b, at) }
+
+/// Whether they may speak now. Someone who floods is told to slow down, and nobody else hears it.
+fn Server.breath(mut s: Server, id: u32) -> bool {
+    let .Some(i) = s.peer(id) else { return true }
+    if s.peers[i].agent || s.at_home(id) { return true }
+    if s.peers[i].breath < 1.0 { return false }
+    s.peers[i].breath -= 1.0
+    true
+}
+
+/// `.None` when the line is about something else.
+fn Server.exec_chat(mut s: Server, by: Speaker, id: u32, a: Vec<str>, line: str) -> Option<str> {
+    let c = a[0].clone()
+    if c != "say" && c != "msg" && c != "r" && c != "reply" { return .None }
+    let skip: u64 = if c == "msg" { 2 } else { 1 }
+    if a.len() <= skip { return .Some(if c == "say" { "ok" } else if c == "msg" { "error: msg NAME TEXT" } else { "error: r TEXT" }) }
+    let rest = line[c.len()..line.len()].trim().clone()
+    if c == "msg" { rest = rest[a[1].len()..rest.len()].trim().clone() }
+    let text = plain(rest, LINE_MOST)
+    if text.trim().len() == 0 { return .Some("ok") }
+    if by.voice is .Player && !s.breath(id) { return .Some("error: slow down a little") }
+    let who = s.name_of(id)
+    if c == "say" {
+        if id != 0 { s.g.sit(s.seat(id)); let wait = s.g.gated("before_chat", [who.clone(), text.clone()]); s.g.sit(-1); if wait { return .Some("ok") } }
+        s.speak(id, text)
+        return .Some("ok")
+    }
+    let name = if c == "msg" { a[1].clone() } else if s.peer(id) is .Some(i) { s.peers[i].friend.clone() } else { "" }
+    if name.len() == 0 { return .Some("error: nobody has written to you yet; msg NAME TEXT") }
+    let .Some(k) = s.named(name) else { return .Some("error: $name isn't here") }
+    if s.peers[k].agent { return .Some("error: $name is a companion; talk to it with @$name") }
+    s.peers[k].words.push(Word { kind: HEARD, name: who.clone(), tint: s.tint(id), text: text.clone() })
+    if id != 0 { s.peers[k].friend = who }
+    if s.peer(id) is .Some(i) {
+        s.peers[i].friend = name.clone()
+        let tint = s.tint(s.peers[k].id)
+        s.peers[i].words.push(Word { kind: TOLD, name, tint, text })
+    }
+    .Some("ok")
+}
+
+/// Says something for everyone to hear, once nobody objects.
+fn Server.speak(mut s: Server, id: u32, said: str) {
+    let text = plain(said, LINE_MOST)
+    let who = s.name_of(id)
+    s.said.push(Word { kind: SAID, name: if id == 0 { "" } else { who.clone() }, tint: s.tint(id), text: text.clone() })
+    s.g.events.push("chat $who $text")
+    s.g.overhear("say ${if id == 0 { "" } else { "$who: " }}$text")
+}
+
+fn Client.take_word(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let kind = r.u8()?
+    let tint = r.u32_le()? & 0xffffff
+    let name = plain(get_s(mut r)?, 24)
+    let text = plain(get_s(mut r)?, LINE_MOST)
+    let lead = if kind == HEARD { "$name to you:" } else if kind == TOLD { "you to $name:" } else if name.len() > 0 { "$name:" } else { "" }
+    c.g.say(if lead.len() > 0 { "$lead $text" } else { text })
+    if c.g.msgs.len() > 0 { let k = c.g.msgs.len() - 1; c.g.msgs[k].lead = lead.len(); c.g.msgs[k].tint = tint; c.g.msgs[k].secret = kind != SAID }
+    if kind == HEARD && c.g.notes.len() < 40 { if c.g.sounds.find("chime") is .Some(id) { c.g.notes.push(Note { kind: id, vol: 0.8, placed: false }) } }
+    .Some(())
+}

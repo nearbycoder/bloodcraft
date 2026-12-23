@@ -1,0 +1,261 @@
+/// Pictures and sounds that plugins bring. The server lists them by name and hash; a client keeps what
+/// it has seen and asks only for what it lacks, so joining a second time costs nothing.
+///
+///     list      server: how many, then name, kind, hash and size of each
+///     need      client: a hash it wants
+///     piece     server: a hash, where this piece starts, how long the whole is, and the bytes
+///
+/// Neither side believes the other: names, sizes and counts are capped, and a client checks the hash of
+/// what arrived and the size of a picture before it decodes one.
+namespace core
+
+const ASSET_LIST: u8 = 160
+const ASSET_PIECE: u8 = 161
+const ASSET_NEED: u8 = 162
+
+pub const ASSET_MOST: u64 = 1000000
+pub const ASSETS_MOST: u64 = 48000000
+const ASSET_COUNT: u64 = 1024
+/// A picture's widest side, in pixels.
+pub const PICTURE_MOST: u32 = 512
+const ASSET_BYTES: u64 = 30000
+
+@derive(Copy, Eq) pub enum AssetKind { Picture, Sound, Song }
+
+/// A song may be this big, about four minutes, and all of them together no more than half of what a server may hand out.
+pub const SONG_MOST: u64 = 3000000
+pub const SONGS_MOST: u64 = 24000000
+pub fn AssetKind.most(k: AssetKind) -> u64 { if k is .Song { SONG_MOST } else { ASSET_MOST } }
+fn AssetKind.code(k: AssetKind) -> u8 { match k { .Picture => 0, .Sound => 1, .Song => 2 } }
+
+pub struct Asset { pub name: str, pub kind: AssetKind, pub hash: str, pub data: Vec<u8> = [], pub size: u64 = 0 }
+
+/// What a server hands out.
+pub struct Shelf { pub list: Vec<Asset> = [], pub rev: u32 = 1, pub size: u64 = 0 }
+
+/// What one peer has been told and still waits for.
+pub struct Wants { rev: u32 = 0, queue: Vec<(str, u64)> = [] }
+
+/// A client's side: what the server listed, what is still missing, and which hashes have just arrived for
+/// the program around it to keep on disk. The bytes themselves lie once, in `Registry.prints`.
+pub struct Trunk { pub list: Vec<Asset> = [], pub lacks: Vec<str> = [], coming: Vec<Asset> = [], pub fresh: Vec<str> = [] }
+
+pub fn asset_hash(data: [u8]) -> str { let h = std.crypto.sha256(data); hex_of(h[0..16]) }
+fn put_hash(mut b: Vec<u8>, h: str) { b.push_str(h) }
+fn get_hash(mut r: std.bytes.Reader) -> Option<str> {
+    let h = std.text.from_utf8_lossy(r.take(32)?)
+    let b: [u8] = h
+    if b.len() != 32 { return .None }
+    for c in b { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return .None } }
+    .Some(h)
+}
+
+/// `PLUGIN/NAME`, both plain words.
+fn asset_name_ok(s: str) -> bool { let p = s.split("/"); p.len() == 2 && valid_name(p[0]) && valid_name(p[1]) }
+
+/// A PNG's width and height, read without decoding it.
+pub fn png_size(b: [u8]) -> Option<(u32, u32)> {
+    let sign: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10]
+    if b.len() < 33 { return .None }
+    for i in 0..8u64 { if b[i] != sign[i] { return .None } }
+    if b[12] != 'I' || b[13] != 'H' || b[14] != 'D' || b[15] != 'R' { return .None }
+    .Some((be32(b, 16), be32(b, 20)))
+}
+fn be32(b: [u8], i: u64) -> u32 { (b[i].to_u32() << 24) | (b[i + 1].to_u32() << 16) | (b[i + 2].to_u32() << 8) | b[i + 3].to_u32() }
+
+/// What is wrong with a picture, or nothing.
+pub fn picture_fault(b: [u8]) -> str {
+    if b.len() > ASSET_MOST { return "it is over ${ASSET_MOST / 1000000} MB" }
+    let .Some((w, h)) = png_size(b) else { return "it is not a PNG" }
+    if w < 1 || h < 1 || w > PICTURE_MOST || h > PICTURE_MOST { return "it is $w by $h pixels, and $PICTURE_MOST by $PICTURE_MOST is the most" }
+    if h % w != 0 { return "it is $w by $h pixels; make it square" }
+    ""
+}
+
+/// What is wrong with a sound, or nothing. The rules look only at how it begins; whoever plays it doubts the rest.
+pub fn sound_fault(b: [u8]) -> str {
+    if b.len() > ASSET_MOST { return "it is over ${ASSET_MOST / 1000000} MB" }
+    if b.len() > 3 && b[0] == 'O' { return ogg_fault(b) }
+    if b.len() < 44 || b[0] != 'R' || b[1] != 'I' || b[2] != 'F' || b[3] != 'F' || b[8] != 'W' || b[9] != 'A' || b[10] != 'V' || b[11] != 'E' { return "it is neither Ogg Vorbis nor WAV" }
+    ""
+}
+
+/// The same for a song, which has to be Ogg Vorbis.
+pub fn song_fault(b: [u8]) -> str { if b.len() > SONG_MOST { "it is over ${SONG_MOST / 1000000} MB" } else { ogg_fault(b) } }
+
+/// Whether the first page of a file promises Vorbis in one or two channels.
+fn ogg_fault(b: [u8]) -> str {
+    let v = Ogg.new()
+    v.feed(b[0..(if b.len() < 400 { b.len() } else { 400 })])
+    let none: Vec<f32> = []
+    let _ = v.step(mut none)
+    if v.fault.len() > 0 { v.fault.clone() } else if v.channels == 0 { "it is not Ogg Vorbis" } else { "" }
+}
+
+/// What is wrong with a file for what it claims to be.
+pub fn asset_fault(k: AssetKind, b: [u8]) -> str { match k { .Picture => picture_fault(b), .Sound => sound_fault(b), .Song => song_fault(b) } }
+
+/// Replaces everything one plugin brings. Players hear of it with the next frame. Returns what was
+/// left out, and why.
+pub fn Server.shelve(mut s: Server, owner: str, all: Vec<Asset>) -> str {
+    let mine = "$owner/"
+    let same = true
+    let n: u64 = 0
+    for a in s.shelf.list { if a.name.starts_with(mine) { n += 1; if !all.any({ q => q.name == a.name && q.hash == a.hash }) { same = false } } }
+    if same && n == all.len() { return "" }
+    s.shelf.list.retain { a => !a.name.starts_with(mine) }
+    s.shelf.size = 0
+    for a in s.shelf.list { s.shelf.size += a.data.len() }
+    let bad = ""
+    for a in all {
+        let why = if !asset_name_ok(a.name) { "its name must be lowercase letters, digits and _" } else { asset_fault(a.kind, a.data) }
+        if why.len() == 0 && a.kind is .Song { let sum = a.data.len(); for q in s.shelf.list { if q.kind is .Song { sum += q.size } }; if sum > SONGS_MOST { why = "there is no room for more songs; ${SONGS_MOST / 1000000} MB is the most" } }
+        if why.len() == 0 && (s.shelf.size + a.data.len() > ASSETS_MOST || s.shelf.list.len() >= ASSET_COUNT) { why = "there is no room for more pictures and sounds" }
+        if why.len() > 0 { if bad.len() == 0 { bad = "${a.name}: $why" }; continue }
+        s.shelf.size += a.data.len()
+        s.shelf.list.push(Asset { name: a.name.clone(), kind: a.kind, hash: a.hash.clone(), data: a.data.clone(), size: a.data.len() })
+    }
+    s.shelf.rev += 1
+    bad
+}
+
+/// Tells a peer what there is, and sends the next pieces it asked for.
+fn Server.put_shelf(mut s: Server, mut b: Vec<u8>, i: u64) {
+    if s.peers[i].art.rev != s.shelf.rev {
+        s.peers[i].art.rev = s.shelf.rev
+        let at = begin(mut b, ASSET_LIST)
+        b.push_u16_le(s.shelf.list.len().to_u16())
+        for a in s.shelf.list { put_s(mut b, a.name); b.push(a.kind.code()); put_hash(mut b, a.hash); b.push_u32_le(a.size.to_u32()) }
+        end(mut b, at)
+    }
+    // Two pieces a frame is near two megabytes a second, and leaves room for the game itself.
+    for _k in 0..2u32 {
+        if s.peers[i].art.queue.len() == 0 || b.len() > 200000 { return }
+        let (hash, from) = s.peers[i].art.queue[0].clone()
+        let k = s.shelf.list.find_index { a => a.hash == hash }
+        let size = if k is .Some(q) { s.shelf.list[q].size } else { 0 }
+        let to = if from + ASSET_BYTES < size { from + ASSET_BYTES } else { size }
+        if k is .Some(q) && from < size {
+            let at = begin(mut b, ASSET_PIECE)
+            put_hash(mut b, hash)
+            b.push_u32_le(from.to_u32())
+            b.push_u32_le(size.to_u32())
+            b.push_bytes(s.shelf.list[q].data.view_of()[from..to])
+            end(mut b, at)
+        }
+        if to >= size { let _ = s.peers[i].art.queue.remove(0) ?? ("", 0) } else { s.peers[i].art.queue[0] = (hash, to) }
+    }
+}
+
+fn Server.take_need(mut s: Server, i: u64, mut r: std.bytes.Reader) -> Option<()> {
+    let h = get_hash(mut r)?
+    // Asking again starts again.
+    let q = std.mem.take(mut s.peers[i].art.queue)
+    q.retain { x => x.0 != h }
+    s.peers[i].art.queue = move q
+    if s.peers[i].art.queue.len() < 64 { s.peers[i].art.queue.push((h, 0)) }
+    .Some(())
+}
+
+fn Client.take_list(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let n = r.u16_le()?.to_u64()
+    if n > ASSET_COUNT { return .None }
+    let all: u64 = 0
+    c.trunk.lacks.clear()
+    c.trunk.list.clear()
+    c.g.r.pics.clear()
+    let named: Map<str, u8> = Map.new()
+    for _i in 0..n {
+        let a = Asset { name: get_s(mut r)?, kind: match r.u8()? { 0 => .Picture, 1 => .Sound, 2 => .Song, _ => return .None }, hash: get_hash(mut r)?, size: r.u32_le()?.to_u64() }
+        all += a.size
+        if !asset_name_ok(a.name) || a.size > a.kind.most() || all > ASSETS_MOST { return .None }
+        if a.kind is .Picture { c.g.r.pics.push(Pic { name: a.name.clone(), hash: a.hash.clone() }) }
+        if !named.contains(a.hash) { named.insert(a.hash.clone(), 1); if !c.g.r.prints.contains(a.hash) { c.trunk.lacks.push(a.hash.clone()) } }
+        c.trunk.list.push(move a)
+    }
+    c.trunk.coming.retain { a => named.contains(a.hash) }
+    let gone: Vec<str> = [h.clone() for h in c.g.r.prints.keys_view() if !named.contains(h)]
+    for h in gone { let _ = c.g.r.prints.remove(h) }
+    c.g.art_dirty = true
+    .Some(())
+}
+
+/// Songs are read from the cache as they play, so once there they needn't lie in memory too. Not while one waits to be written.
+pub fn Client.shed_songs(mut c: Client) {
+    for a in c.trunk.list { if a.kind is .Song && !c.trunk.fresh.contains(a.hash) && c.g.r.prints.contains(a.hash) { c.g.r.prints.insert(a.hash.clone(), []) } }
+}
+
+/// Something still missing that nobody has asked for yet.
+pub fn Trunk.next_lack(t: Trunk) -> Option<str> { for h in t.lacks { if !t.coming.any({ a => a.hash == h }) { return .Some(h.clone()) } }; .None }
+
+/// Asks the server for something that isn't on this computer.
+pub fn Client.need(mut c: Client, hash: str) {
+    let .Some(k) = c.trunk.list.find_index({ a => a.hash == hash }) else { return }
+    if c.trunk.coming.any({ a => a.hash == hash }) { return }
+    c.trunk.coming.push(Asset { name: c.trunk.list[k].name.clone(), kind: c.trunk.list[k].kind, hash: hash.clone(), size: c.trunk.list[k].size })
+    let at = begin(mut c.out, ASSET_NEED)
+    put_hash(mut c.out, hash)
+    end(mut c.out, at)
+}
+
+fn Client.take_piece(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let h = get_hash(mut r)?
+    let from = r.u32_le()?.to_u64()
+    let size = r.u32_le()?.to_u64()
+    // What was asked for before the list changed no longer matters.
+    let .Some(k) = c.trunk.coming.find_index({ a => a.hash == h }) else { return .Some(()) }
+    let n = r.remaining()
+    if from == 0 { c.trunk.coming[k].data.clear() }
+    if size != c.trunk.coming[k].size { return .None }
+    if from != c.trunk.coming[k].data.len() { return .Some(()) }
+    if from + n > size || n == 0 { return .None }
+    c.trunk.coming[k].data.push_bytes(r.take(n)?)
+    if c.trunk.coming[k].data.len() < size { return .Some(()) }
+    let done = c.trunk.coming.swap_remove(k) ?? Asset { name: "", kind: .Picture, hash: "" }
+    if c.supply(h, move done.data) { c.trunk.fresh.push(h) }
+    .Some(())
+}
+
+/// Gives the client bytes for a hash, from the server or from disk. False when they are not what the
+/// hash promises, or not something this game would draw.
+pub fn Client.supply(mut c: Client, hash: str, move data: Vec<u8>) -> bool {
+    if asset_hash(data) != hash { return false }
+    c.trunk.lacks.retain { h => h != hash }
+    let .Some(k) = c.trunk.list.find_index({ a => a.hash == hash }) else { return true }
+    let picture = c.trunk.list[k].kind is .Picture
+    if asset_fault(c.trunk.list[k].kind, data).len() > 0 { return true }
+    c.g.r.prints.insert(hash.clone(), data)
+    if picture { c.g.art_dirty = true }
+    true
+}
+
+/// Gives a block or item its pictures: `texture=` for every side, or `top=`, `side=` and `bottom=`.
+fn Registry.face_options(mut r: Registry, id: u32, a: Vec<str>) -> str {
+    let i = id.to_u64()
+    if optb(a, "clear") { r.blocks[i].opaque = false }
+    let all = opt(a, "texture")
+    let keys: [str; 3] = ["top", "side", "bottom"]
+    for k in 0..3u64 {
+        let one = opt(a, keys[k])
+        let .Some(name) = if one.is_some() { one } else { all } else { continue }
+        let .Some(t) = r.picture_layer(name, r.blocks[i].glow > 0, r.blocks[i].top) else { return r.no_picture() }
+        if k == 0 { r.blocks[i].top = t } else if k == 1 { r.blocks[i].side = t } else { r.blocks[i].bottom = t }
+    }
+    ""
+}
+
+/// Why `picture_layer` gave none.
+fn Registry.no_picture(r: Registry) -> str { if r.texs.len() >= PIC_OWN { "error: there are no more block pictures: a game has room for $PIC_OWN of them" } else { "error: a texture is PLUGIN/NAME, for plugins/PLUGIN/textures/NAME.png" } }
+
+/// The number of a named picture, made on first use. Until it arrives the block shows its paint.
+fn Registry.picture_layer(mut r: Registry, name: str, glows: bool, like: u32) -> Option<u32> {
+    if !asset_name_ok(name) { return .None }
+    for i in 0..r.texs.len() { if r.texs[i].picture == name { return .Some(i.to_u32()) } }
+    if r.texs.len() >= PIC_OWN { return .None }
+    let l = r.texs[like.to_u64()].clone()
+    r.texs.push(Tex { paint: if glows { .Glow } else { .Stone }, base: l.base, accent: l.accent, picture: name.clone() })
+    .Some((r.texs.len() - 1).to_u32())
+}
+
+/// Makes room for a picture that only a screen shows. This computer alone needs it.
+pub fn Game.need_picture(mut g: Game, name: str) { if g.r.texs.any({ t => t.picture == name }) { return }; if g.r.picture_layer(name, false, 0).is_some() { g.art_dirty = true } }

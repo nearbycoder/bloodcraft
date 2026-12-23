@@ -1,0 +1,329 @@
+/// Fighting: strikes, guarding, dodging, and what happens when a blow lands on someone.
+namespace core
+
+/// Seconds after a dodge starts in which nothing can hit you.
+const SLIP: f32 = 0.32
+const DODGE_REST: f32 = 0.95
+/// A guard raised this recently turns a blow back on whoever threw it.
+const PARRY: f32 = 0.24
+/// A strike held at least this long lands heavy, and is at its heaviest at twice that.
+pub const HEAVY: f32 = 0.45
+
+@derive(Copy) pub struct Fight {
+    /// Seconds until the next strike.
+    pub cool: f32 = 0.0
+    /// Seconds a strike has been held.
+    pub charge: f32 = 0.0
+    /// Seconds the guard has been up; 0 when it is down.
+    pub guard: f32 = 0.0
+    /// Seconds until the next dodge.
+    pub dodge: f32 = 0.0
+    /// How far a bow or a throwing arm is drawn, 0 to 1.
+    pub draw: f32 = 0.0
+    /// Counts blows that landed, heavy ones twice, so the client can make them felt.
+    pub landed: u8 = 0
+    /// Where a grapple holds, and for how long it has.
+    pub hooked: bool = false
+    pub hook: V3 = V3 {}
+    pub hook_t: f32 = 0.0
+    /// A draw that was just let go.
+    loose: f32 = 0.0
+    /// A click made a moment too early still counts.
+    want: f32 = 0.0
+    /// A moment's mercy after being hit, so a crowd can't kill in one breath.
+    mercy: f32 = 0.0
+    // For looks alone; see poise.blood.
+    strike: Strike = .None
+    step: u8 = 0
+    strike_t: f32 = 0.0
+    gap: f32 = 0.0
+    dash: f32 = 0.0
+    reel: f32 = 0.0
+    jolt: f32 = 0.0
+}
+
+@inline pub fn V3.dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn V3.unit(a: V3) -> V3 { let n = a.len(); if n > 0.0001 { a.mul(1.0 / n) } else { V3 {} } }
+
+fn Game.hand_kind(g: Game) -> Use { let h = g.held(); if h.n > 0 && g.r.item(h.item) is .Some(it) { it.kind } else { .Material } }
+
+/// Guarding, drawing, dodging and hanging from a rope all change how a player moves, so this half
+/// runs on the client too. Returns how fast the player may walk.
+fn Game.brace(mut g: Game, mut b: Body, input: Input, wx: f32, wz: f32, dt: f32) -> f32 {
+    let creative = g.p.mode is .Creative
+    let fly = g.p.flying && g.may_fly()
+    g.p.fight.cool = clampf(g.p.fight.cool - dt, 0.0, 10.0)
+    g.p.fight.dodge = clampf(g.p.fight.dodge - dt, 0.0, 10.0)
+    if g.replica { g.p.fight.settle(dt) }
+    let kind = g.hand_kind()
+    let busy = !input.hold || g.p.open.is_some()
+    g.p.fight.guard = if kind is .Blade && !busy { g.p.fight.guard + dt } else { 0.0 }
+    if kind is .Bow | .Throw {
+        if !busy { g.p.fight.draw = clampf(g.p.fight.draw + dt / g.pull(), 0.0, 1.0) }
+        else if g.p.fight.draw > 0.0 { g.p.fight.loose = g.p.fight.draw; g.p.fight.draw = 0.0 }
+    } else { g.p.fight.draw = 0.0; g.p.fight.loose = 0.0 }
+    if input.dodge && b.grounded && !fly && g.p.fight.dodge <= 0.0 && (creative || g.p.stamina >= 18.0) {
+        let n = (wx * wx + wz * wz).sqrt()
+        if n > 0.1 {
+            b.v = v3(wx / n * 12.0, 3.4, wz / n * 12.0)
+            b.grounded = false
+            g.p.fight.dodge = DODGE_REST
+            g.p.fight.dash = wx.atan2(-wz)
+            g.act_out(DEED_ROLL)
+            g.p.fight.guard = 0.0
+            if !creative { g.p.stamina -= 18.0 }
+            g.sound_at("dodge", b.p, 1.0, 1.0)
+        }
+    }
+    g.swing_rope(mut b, input, dt)
+    let slow: f32 = if g.p.fight.guard > 0.0 { 0.5 } else if g.p.fight.draw > 0.0 { 0.62 } else { 1.0 }
+    slow * g.p.ails.pace()
+}
+
+/// Seconds to draw what is in hand all the way.
+fn Game.pull(g: Game) -> f32 { let h = g.held(); let t = if g.r.item(h.item) is .Some(it) { it.pace } else { 0.0 }; if t > 0.05 { t } else { 0.8 } }
+
+fn Game.swing_rope(mut g: Game, mut b: Body, input: Input, dt: f32) {
+    if !g.p.fight.hooked { return }
+    g.p.fight.hook_t += dt
+    let to = g.p.fight.hook.sub(b.p.add(v3(0.0, 1.2, 0.0)))
+    let far = to.len()
+    if far < 1.5 || far > 60.0 || g.p.fight.hook_t > 8.0 || (input.jump && g.p.fight.hook_t > 0.2) {
+        g.p.fight.hooked = false
+        b.v.y = clampf(b.v.y + 4.0, 0.0, 11.0)
+        return
+    }
+    // The rope carries most of the weight.
+    b.v = b.v.add(to.mul(56.0 * dt / far)).add(v3(0.0, 17.0 * dt, 0.0))
+    let v = b.v.len()
+    if v > 17.0 { b.v = b.v.mul(17.0 / v) }
+}
+
+/// Whoever a strike could reach: distance, and a creature's index or a player's seat.
+fn Game.ahead(g: Game, reach: f32, wide: f32) -> Vec<(f32, bool, u64)> {
+    let out: Vec<(f32, bool, u64)> = []
+    let eye = g.eye()
+    let d = look_dir(g.p.yaw, g.p.pitch)
+    // Grass is no shield.
+    let wall: f32 = if g.look() is .Some(h) && solid_at(g.w, g.r, h.x, h.y, h.z) { h.d } else { REACH }
+    let far = if wall + 0.6 < reach { wall + 0.6 } else { reach }
+    for i in 0..g.mobs.len() { if !g.spared(g.mobs[i].id) && g.mobs[i].body.crossed(eye, d, far, wide) is .Some(t) { out.push((t, true, i)) } }
+    if g.rule_on("pvp") {
+        for i in 0..g.seats.len() {
+            if g.turn == i.to_i32() || g.seats[i].p.mode is .Creative { continue }
+            if g.seats[i].p.body.crossed(eye, d, far, wide) is .Some(t) { out.push((t, false, i)) }
+        }
+    }
+    out
+}
+
+/// Where a line from `o` along `d` enters a body grown by `wide`.
+pub fn Body.crossed(b: Body, o: V3, d: V3, far: f32, wide: f32) -> Option<f32> {
+    let lo = [b.p.x - b.half - wide, b.p.y - wide, b.p.z - b.half - wide]
+    let hi = [b.p.x + b.half + wide, b.p.y + b.tall + wide, b.p.z + b.half + wide]
+    let from = [o.x, o.y, o.z]
+    let dir = [d.x, d.y, d.z]
+    let near: f32 = 0.0
+    let end = far
+    for k in 0..3u64 {
+        if dir[k].abs() < 0.000001 { if from[k] < lo[k] || from[k] > hi[k] { return .None }; continue }
+        let a = (lo[k] - from[k]) / dir[k]
+        let z = (hi[k] - from[k]) / dir[k]
+        let (t0, t1) = if a < z { (a, z) } else { (z, a) }
+        if t0 > near { near = t0 }
+        if t1 < end { end = t1 }
+        if near > end { return .None }
+    }
+    .Some(near)
+}
+
+/// One tick of a player's fighting hands. True when they were too busy to mine.
+fn Game.fight(mut g: Game, input: Input, dt: f32) -> bool {
+    g.p.fight.mercy = clampf(g.p.fight.mercy - dt, 0.0, 1.0)
+    g.p.fight.settle(dt)
+    g.p.fight.want = if input.hit { 0.2 } else { clampf(g.p.fight.want - dt, 0.0, 1.0) }
+    if g.p.fight.loose > 0.0 { let k = g.p.fight.loose; g.p.fight.loose = 0.0; g.let_go(k) }
+    let h = g.held()
+    let kind = g.hand_kind()
+    let armed = kind is .Blade | .Throw
+    let power: f32 = 5.0
+    let pace: f32 = 0.36
+    let boon = Boon {}
+    if h.n > 0 && g.r.item(h.item) is .Some(it) {
+        if armed { power = it.power; pace = if it.pace > 0.05 && kind is .Blade { it.pace } else { 0.42 }; boon = it.boon } else if kind is .Tool { power = 5.0 + it.tier.to_f32() * 2.0; pace = 0.5 }
+        power *= g.r.brand_power(h)
+    }
+    let creative = g.p.mode is .Creative
+    let tired: f32 = if creative || g.p.stamina >= 5.0 { 1.0 } else { 0.5 }
+    if g.p.fight.want > 0.0 && g.p.fight.cool <= 0.0 && g.p.fight.guard <= 0.0 && g.p.fight.draw <= 0.0 {
+        g.p.fight.want = 0.0
+        g.p.fight.cool = pace
+        g.p.fight.gap = pace + 0.5
+        g.p.fight.begin(.Light)
+        g.act_out(DEED_STRIKE)
+        let hits = g.ahead(4.2, 0.2)
+        let best: Option<(f32, bool, u64)> = .None
+        for q in hits { if best is .Some(b) { if q.0 < b.0 { best = .Some(q) } } else { best = .Some(q) } }
+        if armed { g.sound_at("swing", g.eye(), 1.0, 1.0) }
+        if best is .Some((_t, mob, i)) {
+            if !creative { g.p.stamina = clampf(g.p.stamina - 4.0, 0.0, 100.0) }
+            g.land(mob, i, power * tired, 6.5, boon, false)
+            g.wear_held(1)
+            g.p.mine_t = 0.0
+            return true
+        }
+    }
+    if !armed { g.p.fight.charge = 0.0; return false }
+    if input.mine && g.p.fight.guard <= 0.0 && g.p.fight.draw <= 0.0 {
+        // Holding still mines, unless there is someone to hit or nothing to mine.
+        if g.p.fight.charge > 0.1 || g.look().is_none() || g.ahead(6.5, 0.6).len() > 0 { g.p.fight.charge += dt; return g.p.fight.charge > 0.1 }
+        return false
+    }
+    let c = g.p.fight.charge
+    g.p.fight.charge = 0.0
+    if c < HEAVY || input.mine { return false }
+    // A heavy strike sweeps: everything in front feels it.
+    let k = clampf((c - HEAVY) / HEAVY, 0.0, 1.0)
+    g.p.fight.cool = pace * 1.5
+    g.p.fight.begin(.Heavy)
+    g.act_out(DEED_HEAVY)
+    g.sound_at("swing", g.eye(), 1.8, 0.75)
+    if !creative { g.p.stamina = clampf(g.p.stamina - 14.0, 0.0, 100.0) }
+    let hits = g.ahead(4.6, 0.55)
+    // Later indexes first: a seat never moves, but the order keeps results the same either way.
+    for j in 0..hits.len() { let q = hits[hits.len() - 1 - j]; g.land(q.1, q.2, power * tired * (1.6 + 0.8 * k), 10.0 + 4.0 * k, boon, true) }
+    if hits.len() > 0 { g.wear_held(2) }
+    true
+}
+
+/// A blow from the player whose turn it is.
+fn Game.land(mut g: Game, mob: bool, i: u64, power: f32, push: f32, boon: Boon, heavy: bool) {
+    let d = look_dir(g.p.yaw, g.p.pitch)
+    let shove = v3(d.x * push, 3.4 + push * 0.12, d.z * push)
+    g.p.fight.landed = g.p.fight.landed.wrapping_add(if heavy { 2 } else { 1 })
+    let why = g.actor()
+    if mob {
+        let with = if g.held().n > 0 { g.r.stack_name(g.held()) } else { "-" }
+        g.events.push("strike $why ${g.mobs[i].id} $with")
+        g.mobs[i].by = g.actor_id()
+        g.hit_mob(i, g.silvered(i, power), shove, boon, if heavy { 0.55 } else { 0.22 })
+        return
+    }
+    let from = g.p.body.p
+    let _ = g.hit_seat(i.to_i32(), power, shove, from, boon, why)
+}
+
+/// Hurts a creature. Long enough a stagger breaks off whatever it was winding up to do.
+pub fn Game.hit_mob(mut g: Game, i: u64, power: f32, shove: V3, boon: Boon, stagger: f32) {
+    if i >= g.mobs.len() { return }
+    let m = g.mobs[i]
+    if g.minds("before_strike") {
+        let who = if g.turn >= 0 { g.actor() } else { "-" }
+        let with = if g.held().n > 0 { g.r.stack_name(g.held()) } else { "-" }
+        let n = g.gates.asks.len()
+        if g.gated("before_strike", [who, "${m.id}", with, tell_num(power)]) { if g.gates.asks.len() > n { g.gates.asks[n].blow = .Some(Blunt { shove, boon, stagger }) }; return }
+    }
+    // A shut shell or a body under the soil turns most of a blow.
+    let guarded = m.pose is .Curl | .Buried
+    if guarded { g.sound_at("block", m.body.p, 0.7, 1.0) }
+    m.hp -= if guarded { power * 0.2 } else { power }
+    m.hurt = 1.0
+    m.rouse(if g.turn >= 0 || !g.serving { g.p.body.p } else { m.body.p.sub(shove) })
+    if g.kinds[m.kind.to_u64()].body > 0 { own_hurt(mut g, mut m, m.last) }
+    m.ails.add(boon)
+    // Large creatures are hard to push and harder to interrupt.
+    let heft = clampf(1.2 / (m.size + 0.2), 0.12, 1.3)
+    m.body.v = v3(shove.x * heft, shove.y * heft, shove.z * heft)
+    if stagger * heft >= 0.4 { m.wind = 0.0 }
+    if m.wind <= 0.0 && stagger * heft > m.stun { m.stun = stagger * heft }
+    let at = m.body.p.add(v3(0.0, m.body.tall * 0.6, 0.0))
+    g.mobs[i] = m
+    g.burst(at, g.kinds[m.kind.to_u64()].color, if stagger > 0.4 { 22 } else { 10 }, if stagger > 0.4 { 3.6 } else { 2.4 }, 0.3)
+    g.sound_at(if stagger > 0.4 { "hit_heavy" } else { "hit" }, at, 1.0, 1.0)
+    if m.hp > 0.0 { g.voice(m, HURT, 1.0) }
+}
+
+@derive(Copy, Eq) pub enum Blow { Missed, Parried, Guarded, Landed }
+
+/// Strikes a player in a seat (-1 for a lone player) with everything they can do about it: slip
+/// away, guard, or trust their armor.
+pub fn Game.hit_seat(mut g: Game, seat: i32, power: f32, shove: V3, from: V3, boon: Boon, why: str) -> Blow {
+    let was = g.turn
+    g.sit(seat)
+    let b = g.wound(power, shove, from, boon, why)
+    g.sit(was)
+    b
+}
+
+fn Game.wound(mut g: Game, power: f32, shove: V3, from: V3, boon: Boon, why: str) -> Blow {
+    if g.p.mode is .Creative || g.p.fight.dodge > DODGE_REST - SLIP { return .Missed }
+    let to = from.sub(g.p.body.p)
+    let flat = v3(to.x, 0.0, to.z)
+    let facing = if flat.len() < 0.4 { 1.0 } else { flat.unit().dot(look_dir(g.p.yaw, 0.0)) }
+    let d = power
+    let blow: Blow = .Landed
+    if g.p.fight.guard > 0.0 && facing > 0.2 {
+        let e = g.eye().add(look_dir(g.p.yaw, g.p.pitch).mul(0.8))
+        g.wear_held(1)
+        g.p.fight.jolt = 1.0
+        if g.p.fight.guard < PARRY { g.burst(e, 0xffe9b0, 18, 3.0, 1.0); g.sound_at("parry", e, 1.0, 1.0); return .Parried }
+        g.burst(e, 0xffd090, 6, 2.0, 0.8)
+        g.sound_at("block", e, 1.0, 1.0)
+        g.p.stamina -= d * 1.1
+        if g.p.stamina > 0.0 { d *= 0.25; blow = .Guarded } else { g.p.stamina = 0.0; g.p.fight.guard = 0.0; g.p.fight.reel = 1.0 }
+    }
+    if g.p.fight.mercy > 0.0 { d *= 0.4 }
+    g.p.fight.mercy = 0.35
+    let (guard, _warm) = g.r.cover(g.p.worn)
+    if blow is .Landed { let reel = clampf(0.3 + d / 30.0, 0.0, 1.0); if reel > g.p.fight.reel { g.p.fight.reel = reel }; g.wear_armor(d); g.p.ails.add(boon); g.p.fight.charge = 0.0; g.p.fight.hooked = false }
+    g.p.body.v = g.p.body.v.add(if blow is .Guarded { shove.mul(0.4) } else { shove })
+    g.hurt_player(d * through(guard), why)
+    if flat.len() > 0.4 { g.p.struck = flat.x.atan2(-flat.z) }
+    blow
+}
+
+/// A creature's side of a fight. It shows what it is about to do, then does it to whoever is still
+/// there. Runs while the creature `m` is out of the list.
+fn Game.mob_fight(mut g: Game, mut m: Mob, who: Person, hunt: bool, dt: f32) {
+    let k = m.kind.to_u64()
+    m.bite -= dt
+    if m.stun > 0.0 { m.stun -= dt; m.wind = 0.0; if m.pose is .Strike { m.hold(.Alert) }; return }
+    let mid = m.body.p.add(v3(0.0, m.body.tall * 0.5, 0.0))
+    let to = who.p.add(v3(0.0, 0.9, 0.0)).sub(mid)
+    let far = to.len()
+    let reach = m.arm() + (if g.kinds[k].build is .Wader { 0.8 } else { 0.0 })
+    if hunt {
+        // Bodies don't pass through each other: one that did would strike from behind a raised guard.
+        let flat = v3(to.x, 0.0, to.z)
+        let room = m.body.half + 0.45
+        if to.y.abs() < m.body.tall * 0.5 + 0.9 && flat.len() < room { let away = if flat.len() > 0.05 { flat.unit() } else { v3(1.0, 0.0, 0.0) }; m.body.v.x = -away.x * 3.0; m.body.v.z = -away.z * 3.0 }
+        else if m.wind > 0.0 { let k = clampf(1.0 - dt * 9.0, 0.0, 1.0); m.body.v.x *= k; m.body.v.z *= k }
+    }
+    if m.wind > 0.0 {
+        m.wind -= dt
+        if m.wind > 0.0 { return }
+        m.wind = 0.0
+        m.bite = 1.0 + g.rng.f() * 0.5
+        if m.aims { g.mob_shoot(m, mid, to); return }
+        if far > reach + 0.75 || !hunt { return }
+        let away = v3(to.x, 0.0, to.z).unit()
+        let why = "a ${g.kinds[k].name}"
+        let blow = g.hit_seat(who.seat, g.kinds[k].damage * g.peril() * clampf(m.size / g.kinds[k].size, 0.5, 2.5), v3(away.x * 5.5, if g.kinds[k].habit is .Ambush { 9.0 } else { 3.0 }, away.z * 5.5), m.body.p, g.kinds[k].boon, why)
+        if blow is .Parried { m.stun = 1.5; m.body.v = v3(-away.x * 7.0, 4.0, -away.z * 7.0) }
+        // Some feed on the warmth of what they touch.
+        if g.kinds[k].habit is .Drain && blow is .Landed {
+            m.hp += 4.0
+            let was = g.turn
+            g.sit(who.seat)
+            g.p.warmth = clampf(g.p.warmth - 12.0, 0.0, 100.0)
+            g.sit(was)
+        }
+        return
+    }
+    if !hunt || m.bite > 0.0 { return }
+    if far < reach { m.wind = g.kinds[k].wind; m.aims = false }
+    else if g.kinds[k].shoots.len() > 0 && far > 4.5 && far < 20.0 && raycast(g.w, g.r, mid, to.unit(), far - 0.8).is_none() { m.wind = g.kinds[k].wind * 1.5; m.aims = true }
+}
+
+/// How far into its wind-up a creature is, 0 to 1.
+pub fn Game.tell_of(g: Game, m: Mob) -> f32 { if m.wind <= 0.0 { return 0.0 }; clampf(1.0 - m.wind / (g.kinds[m.kind.to_u64()].wind * (if m.aims { 1.5 } else { 1.0 }) + 0.001), 0.02, 1.0) }

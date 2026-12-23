@@ -1,0 +1,59 @@
+# Where the recordings come from
+
+Every recording in `audio/` was made for this game on one computer, with two open models. No recording, sample or song by anyone else went in.
+
+They add 9.9 MB to the game: 9 pieces of music, 9.9 MB. There are no recorded effects yet; those are all synthesized.
+
+| | Music | Effects |
+| --- | --- | --- |
+| Model | [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5), `acestep-v15-turbo`, 8 steps | [MOSS-SoundEffect 2.0](https://huggingface.co/OpenMOSS-Team/MOSS-SoundEffect-v2.0), 24 steps |
+| Code licence | MIT | Apache-2.0 |
+| Weights licence | MIT | Apache-2.0 |
+
+Both licences were read on the models' own pages on 22 December 2026. Neither model's code or weights are part of the game.
+
+"From a sketch" means the melody, chords and form were written for this game as notes, played by a small synthesizer, and then arranged by the model. "From words" means the model wrote the piece from the description alone. Afterwards each was trimmed, given an ending or a loop, brought to -18 LUFS and packed as Ogg Vorbis. Takes were picked by measurement; where someone has since listened and chosen, it says so.
+
+## Music
+
+| File | Model and licence | Title | Made | Seed | Date | Picked by | Words |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `title.ogg` | ACE-Step 1.5, MIT | Bloodcraft | from a sketch, strength 0.75, 104 s, 76 bpm, D minor | 4101 | 2026-12-22 | measurement | main theme of a strange and beautiful wild world, solo bowed cello melody over plucked harp, low warm strings, soft hand drums entering late, distant wordless choir pad, glass bells, wonder and quiet danger, cinematic, instrumental, no vocals, high quality studio recording, wide natural reverb, quiet and spacious, long pauses between phrases, gentle dynamics |
+| `day1.ogg` | ACE-Step 1.5, MIT | First light | from a sketch, strength 0.75, 92 s, 80 bpm, D major | 4211 | 2026-12-22 | measurement | calm morning exploration, kalimba melody, plucked harp, breathy wooden flute, warm string pad, peaceful and curious ambient, instrumental, no vocals, high quality studio recording, wide natural reverb, quiet and spacious, long pauses between phrases, gentle dynamics |
+| `day2.ogg` | ACE-Step 1.5, MIT | Under crimson leaves | from a sketch, strength 0.75, 92 s, 72 bpm, F major | 4221 | 2026-12-22 | measurement | sunlit crimson forest, harp and felt piano, soft cello answering, glass bells far away, tender and open ambient, instrumental, no vocals, high quality studio recording, wide natural reverb, quiet and spacious, long pauses between phrases, gentle dynamics |
+| `night1.ogg` | ACE-Step 1.5, MIT | Bone lullaby | from a sketch, strength 0.75, 104 s, 58 bpm, B minor | 4411 | 2026-12-22 | measurement | night lullaby, slow glass bells and music box over a deep soft choir pad, sparse harp, starlight, lonely and tender ambient, instrumental, no vocals, high quality studio recording, wide natural reverb, quiet and spacious, long pauses between phrases, gentle dynamics |
+| `night2.ogg` | ACE-Step 1.5, MIT | Nobody else awake | from a sketch, strength 0.75, 104 s, 60 bpm, A minor | 4421 | 2026-12-22 | measurement | deep night, felt piano single notes, breathy flute far away, dark warm drone, very sparse, still and watchful ambient, instrumental, no vocals, high quality studio recording, wide natural reverb, quiet and spacious, long pauses between phrases, gentle dynamics |
+| `cave1.ogg` | ACE-Step 1.5, MIT | Far below | from a sketch, strength 0.75, 104 s, 54 bpm, A minor | 4511 | 2026-12-22 | measurement | deep caves, water drops, dark drone, sparse marimba made of bone, glass tones echoing in a huge space, dark ambient, instrumental, no vocals, high quality studio recording, wide natural reverb, quiet and spacious, long pauses between phrases, gentle dynamics |
+| `under1.ogg` | ACE-Step 1.5, MIT | The red sea | from a sketch, strength 0.75, 104 s, 58 bpm, G minor | 4611 | 2026-12-22 | measurement | underworld ocean of ichor, low wordless choir, bowed bass, slow heavy heart-like drum, bone percussion, majestic and dark ambient, instrumental, no vocals, high quality studio recording, wide natural reverb, quiet and spacious, long pauses between phrases, gentle dynamics |
+| `danger1.ogg` | ACE-Step 1.5, MIT | Teeth | from a sketch, strength 0.75, 64 s, 120 bpm, D minor | 4711 | 2026-12-22 | measurement | being hunted, urgent low string ostinato, taiko and frame drums, bone clicks, dark cello stabs, tense action, driving rhythm, instrumental, no vocals, high quality studio recording, wide natural reverb, steady seamless loop |
+| `danger2.ogg` | ACE-Step 1.5, MIT | Closer | from a sketch, strength 0.75, 61 s, 126 bpm, D minor | 4721 | 2026-12-22 | measurement | close fight, pounding hand drums, plucked bass ostinato, short brass swells, scraping bowed metal, relentless action, instrumental, no vocals, high quality studio recording, wide natural reverb, steady seamless loop |
+
+## Notices
+
+ACE-Step 1.5:
+
+```
+MIT License
+
+Copyright (c) 2026 ACEStep
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+MOSS-SoundEffect 2.0 is by the OpenMOSS team, under the Apache License 2.0: <http://www.apache.org/licenses/LICENSE-2.0>.

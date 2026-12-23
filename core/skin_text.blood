@@ -1,0 +1,411 @@
+/// Skins as text: one small file a person or a language model can write in one go. docs/SKINS.md is
+/// the description to give either. The same text always paints the same picture.
+///
+/// `paint_skin` reads a file whole and reports every mistake it finds, each with its line, so whoever
+/// wrote it can mend them all at once. What the orders paint is in skin_brush.blood.
+namespace core
+
+pub struct Mistake { pub line: u32, pub text: str }
+
+/// What a file says: the skin, and its own name and description.
+pub struct Painted { pub skin: Skin, pub name: str, pub about: str }
+
+/// Limits, so a file from anywhere costs little to read and to paint.
+pub const SKIN_TEXT_MOST: u64 = 32768
+const LINES_MOST: u64 = 800
+const COLORS_MOST: u64 = 96
+const MISTAKES_MOST: u64 = 12
+
+/// A color as it goes into the picture.
+@derive(Copy, Eq) struct Dye { color: u32 = 0, alpha: u8 = 255 }
+struct Named { name: str, dye: Dye }
+/// A small picture for extras to wear, kept in the spare room.
+struct Art { name: str, rect: Rect }
+
+/// Rows of letters being read, and where they go.
+struct Rows { on: bool = false, spots: Vec<Spot> = [], x: i32 = 0, y: i32 = 0, art: str = "", rows: Vec<str> = [], line: u32 = 0 }
+
+struct Easel {
+    s: Skin
+    line: u32 = 0
+    colors: Vec<Named> = []
+    arts: Vec<Art> = []
+    /// The name of each extra, in the order of `s.extras`.
+    boxes: Vec<str> = []
+    wrong: Vec<Mistake> = []
+    /// How much of each spare rectangle is taken, from its left.
+    spare: [i32; 4] = [0; 4]
+    rows: Rows = Rows {}
+    name: str = ""
+    about: str = ""
+    /// Whether it paints over a picture.
+    based: bool = false
+}
+
+const ORDERS: [str; 21] = ["picture", "skin", "about", "color", "build", "fill", "gradient", "stripes", "noise", "shade", "trim", "stitch", "patch", "spots", "dot", "clear", "grid", "art", "mirror", "box", "end"]
+const KEYS: [str; 26] = ["rows", "cols", "every", "wide", "amount", "size", "at", "count", "seed", "edge", "row", "col", "border", "grain", "on", "from", "turn", "grow", "glow", "sway", "taper", "color", "art", "mirror", "across", "slant"]
+const GROUPS: [str; 14] = ["all", "torso", "arms", "legs", "limbs", "arm", "forearm", "hand", "thigh", "shin", "foot", "sleeves", "feet", "hands"]
+const SIDE_WORDS: [str; 9] = ["front", "back", "left", "right", "top", "bottom", "walls", "outer", "inner"]
+
+fn Easel.oops(mut e: Easel, move text: str) { if e.wrong.len() < MISTAKES_MOST { e.wrong.push(Mistake { line: e.line, text }) } }
+
+fn among(v: [str], w: str) -> bool { for q in v { if q == w { return true } }; false }
+
+fn listed(v: [str]) -> str { std.text.join([w.clone() for w in v], ", ") }
+
+/// The word someone probably meant.
+fn meant(word: str, from: Vec<str>) -> str {
+    if word.len() > 24 { return "" }
+    let best: u64 = 2 + word.len() / 4
+    let out = ""
+    for w in from { if std.text.damerau_levenshtein(word, w, 6) is .Some(d) { if d < best { best = d; out = w.clone() } } }
+    if out.len() > 0 { " Did you mean `$out`?" } else { "" }
+}
+
+fn hexy(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') }
+fn wordy(c: u8) -> bool { (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+/// Splits a line into words. A remark starts at `#`, unless that begins a color such as `#8a5a3c`.
+fn skin_words(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = line
+    let from: u64 = 0
+    let i: u64 = 0
+    while i <= b.len() {
+        let c: u8 = if i < b.len() { b[i] } else { ' ' }
+        let remark = false
+        if c == '#' {
+            let n: u64 = 0
+            while i + 1 + n < b.len() && hexy(b[i + 1 + n]) { n += 1 }
+            remark = n != 6 || (i + 7 < b.len() && wordy(b[i + 7]))
+        }
+        if c == ' ' || c == '\t' || c == '\r' || remark {
+            if i > from { out.push(line[from..i].clone()) }
+            from = i + 1
+            if remark { break }
+        }
+        i += 1
+    }
+    out
+}
+
+/// What follows an order: plain words, and `key=value` pairs. `key value` is taken too, since that is
+/// what people write.
+struct Said { plain: Vec<str>, keys: Vec<(str, str)> }
+
+fn say_out(w: Vec<str>) -> Said {
+    let s = Said { plain: [], keys: [] }
+    let i: u64 = 1
+    while i < w.len() {
+        let t = w[i].clone()
+        i += 1
+        if (try t.find("=")).ok() is .Some(k) {
+            let v = t[k + 1..t.len()].clone()
+            if v.len() == 0 && i < w.len() { v = w[i].clone(); i += 1 }
+            s.keys.push((t[0..k].clone(), v))
+        } else if t == "across" || t == "slant" { s.keys.push((t.clone(), "yes")) }
+        else if among(KEYS, t) && i < w.len() {
+            if w[i] == "=" && i + 1 < w.len() { i += 1 }
+            let v = w[i].clone()
+            if v.starts_with("=") && v.len() > 1 { v = v[1..v.len()].clone() }
+            s.keys.push((t.clone(), v))
+            i += 1
+        } else { s.plain.push(t.clone()) }
+    }
+    s
+}
+
+fn Said.get(s: Said, key: str) -> Option<str> { for (k, v) in s.keys { if k == key { return .Some(v.clone()) } }; .None }
+fn Said.yes(s: Said, key: str) -> bool { if s.get(key) is .Some(v) { v != "no" && v != "0" && v != "false" } else { false } }
+
+/// Complains about keys an order has no use for.
+fn Easel.only(mut e: Easel, s: Said, verb: str, keys: [str]) {
+    for (k, _) in s.keys { if !among(keys, k) { e.oops("`$verb` has no `$k`; it takes ${if keys.len() == 0 { "nothing with =" } else { listed(keys) }}.${meant(k, [w.clone() for w in keys])}") } }
+}
+
+fn number(s: str) -> Option<f32> { let v: Option<f32> = (try std.num.parse_f32(s)).ok(); if v is .Some(x) { if x.is_finite() && x.abs() < 100000.0 { return .Some(x) } }; .None }
+
+fn Easel.num(mut e: Easel, s: Said, key: str, lo: f32, hi: f32, or: f32) -> f32 {
+    let .Some(t) = s.get(key) else { return or }
+    if number(t) is .Some(x) { if x >= lo && x <= hi { return x } }
+    e.oops("$key=$t should be a number from ${say_num(lo)} to ${say_num(hi)}.")
+    or
+}
+
+fn say_num(x: f32) -> str { if x == x.round() { "${x.to_i32()}" } else { "$x" } }
+
+/// Numbers parted by commas, or by x in a size.
+fn numbers(t: str) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for p in t.replace("x", ",").split(",") { if number(p.trim()) is .Some(v) { out.push(v) } else { return [] } }
+    out
+}
+
+fn Easel.three(mut e: Easel, s: Said, key: str, lo: f32, hi: f32, or: V3) -> V3 {
+    let .Some(t) = s.get(key) else { return or }
+    let v = numbers(t)
+    if v.len() == 3 && !v.any({ x => x < lo || x > hi }) { return v3(v[0], v[1], v[2]) }
+    e.oops("$key=$t should be three numbers with commas and no spaces, each from ${say_num(lo)} to ${say_num(hi)}, as in $key=2,0,-3.")
+    or
+}
+
+fn Easel.pair(mut e: Easel, s: Said, key: str, lo: f32, or: (i32, i32)) -> (i32, i32) {
+    let .Some(t) = s.get(key) else { return or }
+    let v = numbers(t)
+    if v.len() == 2 && !v.any({ x => x < lo || x > 128.0 }) { return (v[0].to_i32(), v[1].to_i32()) }
+    e.oops("$key=$t should be two whole numbers, as in ${if key == "size" { "size=3x2" } else { "$key=4,2" }}.")
+    or
+}
+
+/// `rows=2-5`, `rows=3`, `rows=top2` or `rows=bottom2`; `cols` has left and right. Counted from 0.
+/// Kept as from and to, where negative numbers count from the far end.
+fn Easel.span(mut e: Easel, s: Said, key: str) -> (i32, i32) {
+    let .Some(t) = s.get(key) else { return (0, 999) }
+    let (near, far) = if key == "rows" { ("top", "bottom") } else { ("left", "right") }
+    for (word, sign) in [(near.clone(), 1i32), (far.clone(), -1)] {
+        if t.starts_with(word) { let tail = t.replace(word, "").replace("=", ""); if number(tail) is .Some(n) { if n >= 1.0 && n <= 32.0 { return if sign > 0 { (0, n.to_i32() - 1) } else { (-(n.to_i32()), 999) } } } }
+    }
+    let p = t.replace("..", "-").split("-")
+    if p.len() == 1 { if number(p[0]) is .Some(a) { if a >= 0.0 && a < 128.0 { return (a.to_i32(), a.to_i32()) } } }
+    if p.len() == 2 { if number(p[0]) is .Some(a) { if number(p[1]) is .Some(b) { if a >= 0.0 && b >= a && b < 999.0 { return (a.to_i32(), b.to_i32()) } } } }
+    e.oops("$key=$t should be a range counted from 0, as in $key=0-3, $key=2, $key=${near}2 or $key=${far}2.")
+    (0, 999)
+}
+
+/// A color by its name in this file, or six hex digits.
+fn Easel.dye(mut e: Easel, t: str) -> Dye {
+    for c in e.colors { if c.name == t { return c.dye } }
+    if hex(if t.starts_with("#") { t[1..t.len()] } else { t }) is .Some(v) { return Dye { color: v } }
+    if t == "none" || t == "." { return Dye { alpha: 0 } }
+    let names = [c.name.clone() for c in e.colors]
+    e.oops("`$t` isn't a color. Use six hex digits such as 8a5a3c, or a name made earlier with `color NAME RRGGBB`.${meant(t, names)}")
+    Dye { color: 0xff00ff }
+}
+
+/// Reads targets such as `chest`, `arm.outer`, `head.front,head.left`: a part or group, then sides.
+fn Easel.spots(mut e: Easel, t: str, layer: u64) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    let last: Vec<u64> = []
+    for one in t.split(",") {
+        if one.len() == 0 { continue }
+        let p = one.split(".")
+        let sides = [q.clone() for q in p[1..p.len()]]
+        // `head.front,left` means two sides of the head.
+        let parts = if p.len() == 1 && last.len() > 0 && among(SIDE_WORDS, one) { sides = [one.clone()]; last.clone() } else { parts_of(p[0]) }
+        if parts.len() == 0 { e.oops("`${p[0]}` isn't a part of the body. Parts are ${listed(PART_NAMES)}; groups are ${listed(GROUPS)}.${meant(p[0], [n.clone() for n in PART_NAMES])}"); return [] }
+        last = parts.clone()
+        for s in sides { if !among(SIDE_WORDS, s) { e.oops("`$s` isn't a side. Sides are ${listed(SIDE_WORDS)}.${meant(s, [n.clone() for n in SIDE_WORDS])}"); return [] } }
+        let both = parts.len() > 1
+        for part in parts {
+            let lefty = PART_NAMES[part].ends_with("_l")
+            let righty = PART_NAMES[part].ends_with("_r")
+            for side in 0..6u64 {
+                let outer = (lefty && side == SIDE_LEFT) || (righty && side == SIDE_RIGHT)
+                let inner = (lefty && side == SIDE_RIGHT) || (righty && side == SIDE_LEFT)
+                let on = sides.len() == 0 || sides.contains(SKIN_SIDES[side]) || (side < 4 && sides.contains("walls")) || (outer && sides.contains("outer")) || (inner && sides.contains("inner"))
+                if on && out.len() < 200 { out.push(Spot { part, side, layer, flip: both && righty }) }
+            }
+        }
+    }
+    if out.len() == 0 && e.wrong.len() == 0 { e.oops("`$t` names nothing to paint; `outer` and `inner` are for arms and legs.") }
+    out
+}
+
+fn parts_of(name: str) -> Vec<u64> {
+    if part_named(name) is .Some(i) { return [i] }
+    if name == "all" { return [i for i in 0..16u64] }
+    if name == "torso" || name == "body" { return [PART_CHEST, PART_HIPS] }
+    if name == "arms" { return [i for i in 4..10u64] }
+    if name == "sleeves" { return [PART_ARM_L, PART_FOREARM_L, PART_ARM_R, PART_FOREARM_R] }
+    if name == "legs" { return [i for i in 10..16u64] }
+    if name == "limbs" { return [i for i in 4..16u64] }
+    let one = if name == "feet" { "foot" } else if name.ends_with("s") { name[0..name.len() - 1].clone() } else { name.clone() }
+    [i for i in 4..16u64 if PART_NAMES[i] == "${one}_l" || PART_NAMES[i] == "${one}_r"]
+}
+
+/// Reads a whole file and paints it, or says everything that is wrong with it.
+pub fn paint_skin(text: str) -> Result<Painted, Vec<Mistake>> { paint_over(text, .None) }
+
+/// The picture a file starts from: `picture NAME.png`, in the same folder. Whoever reads the file
+/// hands that picture to `paint_over`.
+pub fn picture_of(text: str) -> Option<str> {
+    for l in text.lines() {
+        let w = skin_words(l)
+        if w.len() == 2 && w[0] == "picture" && w[1].ends_with(".png") && file_word(w[1][0..w[1].len() - 4]) { return .Some(w[1].clone()) }
+    }
+    .None
+}
+
+/// A plain name for a file, which can't lead anywhere else.
+pub fn file_word(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 40 { return false }
+    for c in b { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return false } }
+    b[0] != '-'
+}
+
+/// Paints a file over a picture, 128x128 and four bytes to a pixel.
+pub fn paint_over(text: str, base: Option<Vec<u8>>) -> Result<Painted, Vec<Mistake>> {
+    let e = Easel { s: Skin.blank() }
+    if text.len() > SKIN_TEXT_MOST { return .Err([Mistake { line: 1, text: "This file is longer than $SKIN_TEXT_MOST bytes." }]) }
+    e.s.prime()
+    e.based = base.is_some()
+    if base is .Some(px) { if px.len() == SKIN_BYTES { e.s.px = px.clone(); e.s.seal() } }
+    let lines = text.lines()
+    if lines.len() > LINES_MOST { return .Err([Mistake { line: LINES_MOST.to_u32(), text: "This file has more than $LINES_MOST lines." }]) }
+    for i in 0..lines.len() {
+        e.line = (i + 1).to_u32()
+        let w = skin_words(lines[i])
+        if e.rows.on { if e.row(w) { continue } }
+        if w.len() == 0 { continue }
+        e.obey(w, lines[i])
+    }
+    if e.rows.on { e.lay() }
+    if e.wrong.len() == 0 { for i in 0..e.s.extras.len() { if !e.s.reaches(i) { e.oops("The box `${e.boxes[i]}` reaches too far from the body. Everything must stay within $REACH_SIDE pixels of the middle and below $REACH_TOP pixels.") } } }
+    if e.wrong.len() > 0 { return .Err(std.mem.take(mut e.wrong)) }
+    .Ok(Painted { skin: move e.s, name: e.name.clone(), about: e.about.clone() })
+}
+
+/// The mistakes as text for a person or for whoever wrote the file.
+pub fn say_mistakes(v: Vec<Mistake>) -> str { std.text.join(["line ${m.line}: ${m.text}" for m in v], "\n") }
+
+fn Easel.obey(mut e: Easel, w: Vec<str>, line: str) {
+    let verb = w[0].replace(":", "")
+    let s = say_out(w)
+    if verb == "skin" { e.name = if w.len() > 1 { w[1].clone() } else { "" }; return }
+    if verb == "about" { let t = line.trim(); e.about = shorten(if t.len() > 6 { t[6..t.len()].trim() } else { "" }, 120); return }
+    if verb == "picture" { if !e.based { e.oops("`picture` needs the name of a 128x128 PNG beside this file, such as `picture mine.png`; `/skin import` makes one.") }; return }
+    if verb == "end" || verb.starts_with("```") { return }
+    if verb == "color" { e.add_color(s); return }
+    if verb == "build" { e.set_build(s); return }
+    if verb == "box" { e.add_box(s); return }
+    if verb == "art" {
+        e.only(s, verb, ["size"])
+        if s.plain.len() != 1 { e.oops("`art` needs a name, then rows of color letters on the lines below, then `end`."); return }
+        e.rows = Rows { on: true, art: s.plain[0].clone(), line: e.line }
+        return
+    }
+    if !among(ORDERS, verb) { e.oops("`$verb` isn't an order. Orders are ${listed(ORDERS)}.${meant(verb, [o.clone() for o in ORDERS])}"); return }
+    let p = s.plain.clone()
+    let layer: u64 = 0
+    if p.len() > 0 && p[0] == "over" { layer = 1; p = [p[k].clone() for k in 1..p.len()] }
+    if p.len() == 0 { e.oops("`$verb` needs to know where, as in `$verb chest.front`."); return }
+    let spots = e.spots(p[0], layer)
+    if spots.len() == 0 { return }
+    if verb == "grid" {
+        e.only(s, verb, ["at"])
+        let (x, y) = e.pair(s, "at", 0.0, (0, 0))
+        e.rows = Rows { on: true, spots, x, y, line: e.line }
+        return
+    }
+    if verb == "mirror" { e.only(s, verb, []); e.s.mirror(spots); return }
+    e.paint(verb, s, [p[k].clone() for k in 1..p.len()], spots)
+}
+
+fn shorten(t: str, n: u64) -> str { if t.len() <= n { t.clone() } else { t[0..t.floor_char_boundary(n)].clone() } }
+
+fn Easel.add_color(mut e: Easel, s: Said) {
+    e.only(s, "color", ["glow"])
+    let p = s.plain
+    if p.len() != 2 { e.oops("`color` needs a name and six hex digits, as in `color r 8a4a2c` or `color eye ffe060 glow=0.8`."); return }
+    let n = p[0].clone()
+    if n == "over" || n == "none" || among(KEYS, n) { e.oops("`$n` can't be a color's name; it means something else here."); return }
+    let b: [u8] = n
+    for c in b { if !wordy(c) { e.oops("A color's name is letters, digits and _; for grids, a single letter."); return } }
+    let d = e.dye(p[1])
+    let glow = e.num(s, "glow", 0.0, 1.0, 0.0)
+    if glow > 0.0 { d.alpha = alpha_of(glow) }
+    if e.colors.find_index({ c => c.name == n }) is .Some(i) { e.colors[i].dye = d; return }
+    if e.colors.len() >= COLORS_MOST { e.oops("$COLORS_MOST colors is the most."); return }
+    e.colors.push(Named { name: n, dye: d })
+}
+
+fn Easel.set_build(mut e: Easel, s: Said) {
+    // "height" and the rest are not keys anywhere else, so `height 95` arrives as plain words.
+    let all = s.keys.clone()
+    let i: u64 = 0
+    while i + 1 < s.plain.len() { all.push((s.plain[i].clone(), s.plain[i + 1].clone())); i += 2 }
+    let v = e.s.build.list()
+    for (k, t) in all {
+        let .Some(at) = FIGURE_NAMES.find_index({ n => n == k }) else { e.oops("`build` takes ${listed(FIGURE_NAMES)}, in hundredths, as in `build height=95 limbs=120`.${meant(k, [n.clone() for n in FIGURE_NAMES])}"); continue }
+        let x = number(t) ?? -1.0
+        if x >= FIGURE_LOW[at].to_f32() && x <= FIGURE_HIGH[at].to_f32() { v[at] = x.to_u8() } else { e.oops("$k=$t should be from ${FIGURE_LOW[at]} to ${FIGURE_HIGH[at]}; 100 is ordinary.") }
+    }
+    e.s.build = figure_of(v)
+}
+
+/// Takes one line of a grid. False when the grid was over and the line is an order.
+fn Easel.row(mut e: Easel, w: Vec<str>) -> bool {
+    if w.len() == 1 && w[0] == "end" { e.lay(); return true }
+    // A forgotten `end` is forgiven where the next order makes it plain.
+    if w.len() == 0 { if e.rows.rows.len() > 0 { e.lay() }; return true }
+    if w.len() > 1 { e.lay(); return false }
+    if e.rows.rows.len() >= 32 { e.oops("A grid has at most 32 rows."); e.rows.on = false; return true }
+    e.rows.rows.push(w[0].clone())
+    true
+}
+
+/// Paints a finished grid, or keeps it as art.
+fn Easel.lay(mut e: Easel) {
+    let g = std.mem.replace(mut e.rows, Rows {})
+    let cells: Vec<Vec<Dye>> = []
+    let wide: u64 = 0
+    let now = e.line
+    for i in 0..g.rows.len() {
+        let row: Vec<Dye> = []
+        e.line = g.line + 1 + i.to_u32()
+        for c in g.rows[i].chars() { let k = std.text.from_scalar(c); if row.len() < 64 { row.push(if k == "." { Dye { alpha: 0 } } else if e.colors.any({ q => q.name == k }) { e.dye(k) } else { e.oops("`$k` in this row isn't a color; every letter in a grid needs a `color $k RRGGBB` above it, and `.` leaves what is there."); Dye { alpha: 0 } }) } }
+        if row.len() > wide { wide = row.len() }
+        cells.push(row)
+    }
+    e.line = g.line
+    let (w, h) = (wide.to_i32(), cells.len().to_i32())
+    if h == 0 { e.oops("This grid has no rows. Write them on the lines below, then `end`."); e.line = now; return }
+    if g.art.len() > 0 { e.keep_art(g.art, cells, w, h); e.line = now; return }
+    for q in g.spots {
+        let r = q.rect()
+        if g.x + w > r.w || g.y + h > r.h { e.oops("This grid is $w wide and $h high at ${g.x},${g.y}, but ${PART_NAMES[q.part]}.${SKIN_SIDES[q.side]} is ${r.w} wide and ${r.h} high."); break }
+        for y in 0..h { let row = cells[y.to_u64()]; for x in 0..row.len() { let d = row[x]; if d.alpha > 0 { e.s.daub(q, g.x + x.to_i32(), g.y + y, d) } } }
+    }
+    e.line = now
+}
+
+fn Easel.keep_art(mut e: Easel, name: str, cells: Vec<Vec<Dye>>, w: i32, h: i32) {
+    for i in 0..4u64 {
+        let r = SPARE[i % 2]
+        if e.spare[i] + w > r.w || h > r.h { continue }
+        let at = Rect { x: r.x + e.spare[i], y: r.y + (if i < 2 { 0 } else { LAYER }), w, h }
+        e.spare[i] += w
+        for y in 0..h { let row = cells[y.to_u64()]; for x in 0..w { let d = if x.to_u64() < row.len() { row[x.to_u64()] } else { Dye { alpha: 0 } }; e.s.dot(at, x, y, d.color, d.alpha) } }
+        e.arts.push(Art { name: name.clone(), rect: at })
+        return
+    }
+    e.oops("There is no room left for this art. Pieces are at most 14 wide and 18 high, or 108 wide and 7 high, and there is room for a few.")
+}
+
+fn Easel.add_box(mut e: Easel, s: Said) {
+    e.only(s, "box", ["on", "from", "at", "size", "turn", "grow", "color", "art", "glow", "sway", "taper", "mirror"])
+    if s.plain.len() != 1 { e.oops("`box` needs a name, then what it is, as in `box horn on=head at=4,6,0 size=2,6,2 color=e8dcc0`."); return }
+    let name = s.plain[0].clone()
+    let x = Extra { at: e.three(s, "at", -48.0, 48.0, V3 {}), size: e.three(s, "size", 0.25, 48.0, v3(2.0, 2.0, 2.0)), turn: e.three(s, "turn", -180.0, 180.0, V3 {}) }
+    if s.get("size").is_none() { e.oops("`box $name` needs a size: width, height and depth in pixels, as in size=2,6,2.") }
+    if s.get("on") is .Some(p) { if part_named(p) is .Some(i) { x.part = i.to_u8() } else { e.oops("on=$p isn't one part. A box goes on one of ${listed(PART_NAMES)}; `mirror=yes` adds its twin on the other side.${meant(p, [n.clone() for n in PART_NAMES])}") } }
+    let twin_on: u8 = 0
+    if s.get("from") is .Some(f) {
+        let .Some(i) = e.boxes.find_index({ b => b == f }) else { e.oops("from=$f should be the name of a box made earlier in this file.${meant(f, e.boxes.clone())}"); return }
+        x.on = (i + 1).to_u8()
+        x.part = e.s.extras[i].part
+        twin_on = (e.boxes.find_index({ b => b == "$f'" }) ?? i).to_u8() + 1
+    } else if s.get("on").is_none() { e.oops("`box $name` needs on=PART, such as on=head, or from=BOX to grow from the end of another box.") }
+    if s.get("grow") is .Some(g) { if GROWS.find_index({ k => k == g }) is .Some(i) { x.grow = i.to_u8() } else { e.oops("grow=$g should be one of ${listed(GROWS)}: the way the box goes from where it is fixed.") } }
+    if s.get("color") is .Some(c) { let d = e.dye(c); x.color = d.color; x.glow = glow_of(d.alpha) } else if s.get("art").is_none() { e.oops("`box $name` needs color=NAME or color=RRGGBB, or art=NAME.") }
+    if s.get("art") is .Some(a) { if e.arts.find_index({ q => q.name == a }) is .Some(i) { x.rect = e.arts[i].rect; if s.get("color").is_none() { x.color = e.s.mean(x.rect) } } else { e.oops("art=$a should be the name of an `art` made earlier in this file.") } }
+    x.glow = e.num(s, "glow", 0.0, 1.0, x.glow)
+    x.sway = e.num(s, "sway", 0.0, 1.0, 0.0)
+    x.taper = e.num(s, "taper", 0.0, 1.0, 0.0)
+    let two = s.yes("mirror")
+    if e.s.extras.len() + (if two { 2 } else { 1 }) > MOST_EXTRAS { e.oops("$MOST_EXTRAS boxes is the most, and a mirrored one counts twice."); return }
+    e.s.extras.push(x)
+    e.boxes.push(name.clone())
+    if two { e.s.extras.push(Extra { on: twin_on, ..x.reflected() }); e.boxes.push("$name'") }
+}

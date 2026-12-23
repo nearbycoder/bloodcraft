@@ -1,0 +1,92 @@
+/// Files that travel once: a player's skin, a plugin being installed. A file is known by its SHA-256,
+/// so whoever has it never needs it again and nobody can pass off one for another. They go over the
+/// question channel (asking.blood), in pieces, behind the game.
+///
+///     let id = c.send_file("skin", bytes)         then c.answer_to(id): ok, or why not
+///     let id = c.fetch_file(hash)                 then c.answer_to(id): .data, already checked
+///     for f in std.mem.take(mut s.bundles.fresh) { ... f.id sent s.bundles.get(f.hash) ... }
+///
+/// To carry something new, add a row to `cargo_kinds`. The server says yes only to a kind that is
+/// switched on, from someone with the power it needs, within its size, a few times a minute. What the
+/// bytes mean is yours to check: treat them as hostile.
+namespace core
+
+/// A sort of file: the longest it may be, what it takes to send one, and how many bytes of them the
+/// server keeps, oldest out first.
+pub struct Sort { pub name: str, pub most: u64, pub needs: Power, pub keep: u64 }
+
+pub fn cargo_kinds() -> Vec<Sort> {
+    [
+        Sort { name: "skin", most: 40000, needs: .Look, keep: 8000000 },
+        Sort { name: "plugin", most: 250000, needs: .Extend, keep: 4000000 },
+    ]
+}
+
+/// One file. `from` is the key of whoever sent it, for blaming and for resets.
+pub struct Bundle { pub hash: str, pub sort: str, pub data: Vec<u8>, pub from: str }
+/// A file that has just arrived, from peer `id`.
+pub struct Fresh { pub id: u32, pub hash: str, pub sort: str }
+pub struct Bundles { pub all: Vec<Bundle> = [], pub fresh: Vec<Fresh> = [], pub off: Vec<str> = [] }
+
+/// How many files someone may send at once, and how many a minute after that.
+const FILES_BURST: f32 = 4.0
+const FILES_A_MINUTE: f32 = 6.0
+
+pub fn hash_of(data: [u8]) -> str { hex_of(std.crypto.sha256(data)) }
+
+pub fn Bundles.get(b: Bundles, hash: str) -> Option<Vec<u8>> { for q in b.all { if q.hash == hash { return .Some(q.data.clone()) } }; .None }
+/// Forgets one file, or everything one player sent.
+pub fn Bundles.drop(mut b: Bundles, hash: str) { b.all.retain { q => q.hash != hash } }
+pub fn Bundles.drop_from(mut b: Bundles, key: str) { b.all.retain { q => q.from != key } }
+/// Switches a sort on or off. Off, nobody can send or fetch one.
+pub fn Bundles.allow(mut b: Bundles, sort: str, on: bool) { b.off.retain { q => q != sort }; if !on { b.off.push(sort.clone()); b.all.retain { q => q.sort != sort } } }
+
+/// Sends a file. The answer says `ok HASH`, or why not. The server may have it already, which is fine.
+pub fn Client.send_file(mut c: Client, sort: str, data: [u8]) -> u32 {
+    let b: Vec<u8> = [0]
+    put_s(mut b, sort)
+    b.push_bytes(data)
+    c.put_ask_bytes(ASK_BUNDLE, move b)
+}
+
+/// Asks for a file by its hash. An answer whose bytes don't match it is turned into a failure.
+pub fn Client.fetch_file(mut c: Client, hash: str) -> u32 {
+    let b: Vec<u8> = [1]
+    put_s(mut b, hash)
+    let id = c.put_ask_bytes(ASK_BUNDLE, move b)
+    if c.asks.find_index({ q => q.id == id }) is .Some(k) { c.asks[k].hash = hash.clone() }
+    id
+}
+
+fn Server.take_bundle(mut s: Server, i: u64, ask: u32, body: Vec<u8>) -> Option<()> {
+    let id = s.peers[i].id
+    let r = std.bytes.Reader.new(body)
+    let sending = r.u8()? == 0
+    let name = get_s(mut r)?
+    if !sending {
+        if s.bundles.get(name) is .Some(data) { s.reply_bytes(id, ask, true, move data) } else { s.reply(id, ask, false, "error: no such file") }
+        return .Some(())
+    }
+    let data = bytes_of(r.take(r.remaining())?)
+    let kinds = cargo_kinds()
+    let .Some(k) = kinds.find_index({ q => q.name == name }) else { s.reply(id, ask, false, "error: this server doesn't take $name files"); return .Some(()) }
+    if s.bundles.off.contains(name) { s.reply(id, ask, false, "error: $name files are switched off here"); return .Some(()) }
+    if !s.may(id, kinds[k].needs) { s.reply(id, ask, false, "error: only ${kinds[k].needs.needs_role().name()}s can send $name files here"); return .Some(()) }
+    if data.len() == 0 || data.len() > kinds[k].most { s.reply(id, ask, false, "error: a $name file is up to ${kinds[k].most} bytes"); return .Some(()) }
+    if s.peers[i].files_left < 1.0 { s.reply(id, ask, false, "error: too many files; wait a while"); return .Some(()) }
+    s.peers[i].files_left -= 1.0
+    let hash = hash_of(data)
+    if !s.bundles.all.any({ q => q.hash == hash }) {
+        let held: u64 = data.len()
+        for q in s.bundles.all { if q.sort == name { held += q.data.len() } }
+        while held > kinds[k].keep {
+            let .Some(o) = s.bundles.all.find_index({ q => q.sort == name }) else { break }
+            held -= s.bundles.all[o].data.len()
+            let _ = (try s.bundles.all.remove(o)).ok()
+        }
+        s.bundles.all.push(Bundle { hash: hash.clone(), sort: name.clone(), data: move data, from: s.peers[i].token.clone() })
+    }
+    if s.bundles.fresh.len() < 100 { s.bundles.fresh.push(Fresh { id, hash: hash.clone(), sort: name.clone() }) }
+    s.reply(id, ask, true, "ok $hash")
+    .Some(())
+}

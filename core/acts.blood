@@ -1,0 +1,125 @@
+/// Commands that act on one creature or one player's things: the verbs a plugin's magic, traps and
+/// machines are made of.
+namespace core
+
+/// `.None` when the command isn't one of these.
+fn Game.exec_act(mut g: Game, c: str, a: Vec<str>) -> Option<str> {
+    if c == "defbrand" { return .Some(g.exec_defbrand(a)) }
+    if c == "brand" { return .Some(g.exec_brand(a)) }
+    if c == "mob" { return .Some(g.exec_mob(a)) }
+    if c == "drop" { return .Some(g.exec_drop(a)) }
+    if c == "spend" { return .Some(g.exec_spend(a)) }
+    if c == "dig" { return .Some(g.exec_dig(a)) }
+    if c == "pull" { return .Some(g.exec_pull(a)) }
+    if c == "mend" {
+        if a.len() < 2 { return .Some("error: mend HEALTH [FOOD] [WARMTH]") }
+        let n = [if i < a.len() { num(a[i]) ?? 0.0 } else { 0.0 } for i in 1..4u64]
+        g.p.health = clampf(g.p.health + n[0], 1.0, 100.0)
+        g.p.food = clampf(g.p.food + n[1], 0.0, 100.0)
+        g.p.warmth = clampf(g.p.warmth + n[2], 0.0, 100.0)
+        return .Some("ok")
+    }
+    if c == "shield" {
+        g.p.shield = clampf(if a.len() > 1 { num(a[1]) ?? 0.0 } else { 0.0 }, 0.0, 1000.0)
+        return .Some("ok")
+    }
+    .None
+}
+
+/// What a shield leaves of some damage. The shield loses what it stops.
+fn Game.soak(mut g: Game, d: f32) -> f32 {
+    if g.p.shield <= 0.0 { return d }
+    let k = if g.p.shield < d { g.p.shield } else { d }
+    g.p.shield -= k
+    let at = g.p.body.p.add(v3(0.0, 0.9, 0.0))
+    g.show(Show { shine: .Orb, a: at, color: 0x8ff5e6, size: 1.1, secs: 0.35 })
+    d - k
+}
+
+/// spend ITEM N   Takes all of it or, with an error, none. `held` is whatever is in hand.
+fn Game.exec_spend(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 { return "error: spend ITEM|held [COUNT]" }
+    let n = if a.len() > 2 { count_of(a[2]) } else { 1 }
+    if a[1] == "held" {
+        let s = g.held()
+        if s.n < n { return "error: only ${s.n} in hand" }
+        let s2 = s
+        let _ = split(mut s2, n)
+        g.p.bag[g.p.held] = s2
+        return "ok"
+    }
+    let .Some(want) = g.r.find_stack(a[1]) else { return "error: no item named ${a[1]}" }
+    let have: u32 = 0
+    for s in g.p.bag { if s.n > 0 && s.item == want.item && s.brand == want.brand { have += s.n } }
+    if have < n { return "error: only $have ${a[1]}" }
+    let left = n
+    for i in 0..g.p.bag.len() {
+        let s = g.p.bag[i]
+        if left == 0 || s.n == 0 || s.item != want.item || s.brand != want.brand { continue }
+        let got = split(mut s, left)
+        left -= got.n
+        g.p.bag[i] = s
+    }
+    "ok"
+}
+
+/// dig X Y Z [TIER]   Breaks a block the way a player's tool would, with its drop.
+fn Game.exec_dig(mut g: Game, a: Vec<str>) -> str {
+    let .Some(p) = g.point(a, 1) else { return "error: dig X Y Z [TIER]" }
+    let tier = clampf(if a.len() > 4 { num(a[4]) ?? 1.0 } else { 1.0 }, 0.0, 9.0).to_u8()
+    let seen = g.events.len()
+    let b = g.w.get(fi(p.x), fi(p.y), fi(p.z))
+    if b == AIR || b == ROOTBED || g.r.blocks[b.to_u64()].tier > tier || g.r.blocks[b.to_u64()].shape is .Liquid { return "error: ${g.r.blocks[b.to_u64()].name} does not give way" }
+    g.break_block(fi(p.x), fi(p.y), fi(p.z), tier, true)
+    // Marked, so a plugin that digs when something breaks doesn't answer itself for ever.
+    for i in seen..g.events.len() { if g.events[i].starts_with("break ") { g.events[i] = "${g.events[i]} dig" } }
+    "ok"
+}
+
+/// drop X Y Z ITEM [N]
+fn Game.exec_drop(mut g: Game, a: Vec<str>) -> str {
+    let .Some(p) = g.point(a, 1) else { return "error: drop X Y Z ITEM [N]" }
+    if a.len() < 5 { return "error: drop X Y Z ITEM [N]" }
+    let .Some(q) = g.r.find_stack(a[4]) else { return g.no_item(a[4]) }
+    q.n = if a.len() > 5 { count_of(a[5]) } else { 1 }
+    if q.n > 999 { q.n = 999 }
+    while q.n > 0 { g.toss(p, split(mut q, 99)) }
+    "ok"
+}
+
+/// pull X Y Z RADIUS   Draws dropped items toward a point.
+fn Game.exec_pull(mut g: Game, a: Vec<str>) -> str {
+    let .Some(p) = g.point(a, 1) else { return "error: pull X Y Z RADIUS" }
+    let r = clampf(if a.len() > 4 { num(a[4]) ?? 6.0 } else { 6.0 }, 0.0, 40.0)
+    let n: u32 = 0
+    for i in 0..g.drops.len() {
+        let to = p.sub(g.drops[i].body.p)
+        let d = to.len()
+        if d > r || d < 0.4 { continue }
+        g.drops[i].body.v = to.mul((3.0 + d * 0.9) / d).add(v3(0.0, 2.0, 0.0))
+        n += 1
+    }
+    "ok $n"
+}
+
+/// mob ID VERB   One creature, by the id `mobs`, `spawn` and the plugin SDK give.
+fn Game.exec_mob(mut g: Game, a: Vec<str>) -> str {
+    let usage = "error: mob ID hurt N | mend N | push X Y Z | go X Y Z [SECS] | slow SECS | tame | wild | tp X Y Z | gone"
+    if a.len() < 3 { return usage }
+    let id = clampf(num(a[1]) ?? 0.0, 0.0, 8000000.0).to_u32()
+    let .Some(i) = g.mobs.find_index({ m => m.id == id }) else { return "error: no creature $id" }
+    let v = a[2].clone()
+    let n = if a.len() > 3 { num(a[3]) ?? 0.0 } else { 0.0 }
+    let most = g.kinds[g.mobs[i].kind.to_u64()].hp * 4.0
+    if v == "hurt" { g.mobs[i].by = g.actor_id(); g.mobs[i].hp -= clampf(n, 0.0, 100000.0); g.mobs[i].hurt = 1.0; g.mobs[i].angry = true; return "ok ${fi(g.mobs[i].hp)}" }
+    if v == "mend" { g.mobs[i].hp = clampf(g.mobs[i].hp + n, 0.1, most); return "ok ${fi(g.mobs[i].hp)}" }
+    if v == "slow" { g.mobs[i].slow = clampf(n, 0.0, 600.0); return "ok" }
+    if v == "tame" || v == "wild" { g.mobs[i].tame = v == "tame"; g.mobs[i].angry = false; return "ok" }
+    if v == "gone" { g.mobs.retain { m => m.id != id }; return "ok" }
+    if a.len() < 6 { return usage }
+    if v == "push" { g.mobs[i].body.v = v3(clampf(n, -60.0, 60.0), clampf(num(a[4]) ?? 0.0, -60.0, 60.0), clampf(num(a[5]) ?? 0.0, -60.0, 60.0)); g.mobs[i].body.grounded = false; return "ok" }
+    let .Some(p) = g.point(a, 3) else { return usage }
+    if v == "tp" { g.mobs[i].body.p = p; g.mobs[i].body.v = V3 {}; return "ok" }
+    if v == "go" { g.mobs[i].goal = p; g.mobs[i].led = clampf(if a.len() > 6 { num(a[6]) ?? 2.0 } else { 2.0 }, 0.0, 60.0); return "ok" }
+    usage
+}

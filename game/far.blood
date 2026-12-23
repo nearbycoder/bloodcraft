@@ -1,0 +1,101 @@
+/// Hosting for friends anywhere, as the menu and the `far` command use it. The tunnel is tunnel.blood.
+///
+///     h.far_on()  h.far_off()  h.far_new()     open, close, or replace the invite code
+///     h.far.state                              .Off, .Starting, .Open or .Failed(why); why.text() says it
+///     h.far.code                               the invite code, a secret: for the host's eyes only
+///     h.far.path_of(peer)                      how a guest is connected, for the list of players
+///     h.far.set_keep(on)  h.far.set_relay(r)   see tunnel.blood
+///     get_tailcat()                            downloads the helper; only ever from a click that says so
+namespace game
+
+fn world_of(save_path: str) -> str {
+    let p = save_path.split("/")
+    let n = p[p.len() - 1].replace(".blood-world", "")
+    // It names a file, so nothing in it may lead elsewhere.
+    let v: Vec<u8> = []
+    let b: [u8] = n
+    for c in b { v.push(if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' { c } else { '_' }) }
+    if v.len() == 0 || v.len() > 100 { "world" } else { std.text.from_utf8_lossy(v) }
+}
+
+pub fn Hall.far_on(mut h: Hall) needs { Net, std.sys.Fs } { h.far.open() }
+
+/// Closes this way in, telling those who came by it.
+pub fn Hall.far_off(mut h: Hall) needs { Net } {
+    if h.far.visits.len() > 0 {
+        h.s.dismiss_some([v.peer for v in h.far.visits], .Closed)
+        h.s.sweep()
+        h.flush()
+        h.far.visits.clear()
+    }
+    h.far.close()
+}
+
+/// A new code. The old one lets nobody else in; friends who are here stay.
+pub fn Hall.far_new(mut h: Hall) needs { Net, std.sys.Fs } { h.far.renew() }
+
+/// Whether what peer `i` gets goes through a relay somebody else pays for.
+fn Hall.in_relay(h: Hall, i: u64) -> bool { let id = h.s.peers[i].id; h.far.visits.any { v => v.peer == id && !v.direct } }
+
+fn Hall.far_tick(mut h: Hall, dt: f32) needs { Net, std.sys.Fs } { h.far.poll(mut h.s, dt) }
+
+/// `far`, for the console and for servers without a window.
+fn Hall.exec_far(mut h: Hall, a: Vec<str>) -> str needs { Net, std.sys.Fs } {
+    let c = if a.len() > 1 { a[1].clone() } else { "" }
+    let v = if a.len() > 2 { a[2].clone() } else { "" }
+    if c == "" {
+        return match h.far.state {
+            .Off => "ok nobody can join by invite code", .Starting => "ok starting"
+            .Open => "ok open; `far code` shows the invite code${if h.far.keep { ", which this world keeps" } else { "" }}${if h.far.spilled { ". The kept code had been readable by others, so this is a new one" } else { "" }}"
+            .Failed(w) => "error: ${w.text()}"
+        }
+    }
+    if c == "on" { h.far_on(); return if h.far.state is .Failed(w) { "error: ${w.text()}" } else { "ok starting; `far code` shows the invite code once there is one" } }
+    if c == "off" { h.far_off(); return "ok" }
+    if c == "new" { if !h.far.live() { return "error: `far on` first" }; h.far_new(); return "ok the old code lets nobody in any more; `far code` shows the new one" }
+    if c == "code" { return if h.far.state is .Open { "ok ${h.far.code}" } else { "error: there is no code now" } }
+    if c == "who" { let out = "ok"; for g in h.s.guests() { let p = h.far.path_of(g.id); if p.len() > 0 { out.push("\n${g.name} $p") } }; return out }
+    if c == "keep" && (v == "on" || v == "off") { return if h.far.set_keep(v == "on") { if v == "on" { "ok this world keeps its code: whoever ever had it can come back, until `far new`" } else { "ok the next code will be a new one" } } else { "error: could not write to ${h.root}/far" } }
+    if c == "relay" {
+        if v == "" { return "ok ${if h.far.relay.len() > 0 { h.far.relay.clone() } else { "Tailscale's free relays" }}" }
+        return if h.far.set_relay(if v == "default" { "" } else { v }) { "ok" } else { "error: a relay is a name like relay.example.com, or the https address of a relay list" }
+    }
+    if c == "rate" {
+        if v == "" { return "ok ${h.out.relay_rate / 1000} KB a second for everyone on a relay" }
+        let k = if v == "off" { 0 } else { std.num.parse_u64(v) ?? 0 }
+        if v != "off" && (k < 20 || k > 100000) { return "error: far rate KB, from 20, or off" }
+        h.out.relay_rate = k.to_u32() * 1000
+        return "ok"
+    }
+    "error: far on | off | new | code | who | keep on/off | relay NAME/default | rate KB/off"
+}
+
+/// Fetching the helper. `line` is its last word; `done` is 0 while it works, 1 when it is here, -1 if not.
+pub struct Fetching { p: Pipe = Pipe {}, pub line: str = "", pub done: i32 = 0, room: str = "" }
+
+/// Whether the game can fetch the helper itself, or the player must.
+pub fn can_fetch() -> bool needs { Net } { let b: Vec<u8> = Vec.zeroed_u8(4096); Net.tube_fetcher(mut b) > 0 }
+
+/// Downloads tailcat from github.com. Call this only from a button that says it will.
+pub fn get_tailcat() -> Fetching needs { Net } {
+    let b: Vec<u8> = Vec.zeroed_u8(4096)
+    let n = Net.tube_fetcher(mut b)
+    let prog = tube_text(n, b)
+    let f = Fetching { line: "Downloading from github.com" }
+    let r = Net.tube_room(mut b)
+    f.room = tube_text(r, b)
+    if n > 0 && r > 0 { f.p = Pipe.start(prog, f.room, []) }
+    if f.p.h == 0 { f.done = -1; f.line = "This needs tools/fetch-tailcat, which isn't beside the game." }
+    f
+}
+
+pub fn Fetching.poll(mut f: Fetching) -> i32 needs { Net } {
+    if f.done != 0 { return f.done }
+    let over = Net.tube_over(f.p.h)
+    for l in f.p.lines() { if l.trim().len() > 0 && !l.contains("https://") { f.line = l.trim().clone() } }
+    if over == -1 { return 0 }
+    f.p.stop(0)
+    Net.tube_unroom(f.room)
+    f.done = if over == 0 { 1 } else { -1 }
+    f.done
+}

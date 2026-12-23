@@ -1,0 +1,160 @@
+/// The world's rules, for people: in groups, found by a word, each said in its own units, with a mark
+/// on whatever isn't as worlds usually are. The rules themselves are in core/rules.blood; one that is
+/// missing here still shows, under its own name.
+namespace game
+
+/// (rule, group, what it is called, what it does)
+const RULE_WORDS: [(str, str, str, str); 19] = [
+    ("difficulty", "Living", "Difficulty", "How much creatures, hunger and cold hurt."),
+    ("keep_satchel", "Living", "Keep your things when you die", "If off, they stay where you fell."),
+    ("cairn", "Living", "A cairn holds what the dead carried", "If off, their things lie scattered."),
+    ("pvp", "Living", "Players can hurt each other", ""),
+    ("day_length", "The world", "Length of a day", "From one dawn to the next."),
+    ("weather", "The world", "Weather changes by itself", "If off, only a command brings new weather."),
+    ("fire", "The world", "Fire burns and spreads", "Turning this off puts every flame out."),
+    ("liquids", "The world", "Liquids run and drain", "If off, they stay where they are."),
+    ("events", "The world", "Events happen by themselves", ""),
+    ("guests_build", "Guests", "Guests can change the world", "If off, only on plots they own or are trusted in."),
+    ("plots", "Guests", "Plots for each guest", "How much protected ground a guest may claim."),
+    ("plot_size", "Guests", "Reach of a plot", "From its middle, each way."),
+    ("skins", "Guests", "Players can wear their own skins", "If off, everyone looks ordinary."),
+    ("serveragent", "Guests", "Admins can use the server's agent", "On its owner's account. Only the owner can change this."),
+    ("view_distance", "Guests", "How far players can see", ""),
+    ("share_seed", "Guests", "Guests can see the seed", "It gives away where everything lies."),
+    ("journal", "Finding the way", "Journal", "Goals, and what they give."),
+    ("map", "Finding the way", "Map", "Also the small one. The compass always works."),
+    ("map_players", "Finding the way", "Players on the map", "Near is within 96 blocks."),
+]
+const RULE_GROUPS: [str; 6] = ["Living", "The world", "Guests", "Finding the way", "More", "From plugins"]
+
+pub struct RuleBook { find: str = "", odd: bool = false, drag: str = "", drag_v: f32 = 0.0 }
+
+fn rule_words(q: core.Rule) -> (str, str, str) {
+    for (n, group, name, about) in RULE_WORDS { if n == q.name { return (group.clone(), name.clone(), about.clone()) } }
+    // A new rule reads well enough until it gets words of its own above.
+    (if core.standard_rules().any({ k => k.name == q.name }) { "More" } else { "From plugins" }, capital(q.name.replace("_", " ")), sentence_of(q.about))
+}
+
+fn sentence_of(t: str) -> str { if t.len() == 0 { return "" }; let q = capital(t); if q.ends_with(".") { q } else { "$q." } }
+
+/// A rule's value with its unit.
+fn rule_value(name: str, v: str) -> str {
+    let n = std.num.parse_f64(v) ?? -1.0
+    match name {
+        "day_length" => { if n < 0.0 { return v.clone() }; let q = (n / 60.0).to_f32(); if n < 120.0 { "${n.round().to_i64()} seconds" } else { "${round_number((q * 10.0).round() / 10.0)} minutes" } }
+        "plot_size" => if n == 1.0 { "1 block" } else { "$v blocks" },
+        "plots" => if n == 0.0 { "None" } else { v.clone() },
+        _ => capital(v),
+    }
+}
+
+fn Pause.rules(mut p: Pause, mut u: Ui, mut d: Desk, mut c: core.Client, r: Body) {
+    let s = u.s
+    let mine = c.role.level() >= core.Power.World.needs_role().level()
+    let usual = core.standard_rules()
+    let odd = rules_changed(c.g.rules)
+    let top = r.y
+    if !mine { u.text(r.x, top, "Only operators and above can change these.", 9.0, u.look.faint, 1.0); top += 26.0 * s }
+    let t = if odd == 0 { "All as usual" } else { "Changed ($odd)" }
+    let tw = u.text_width(t, 9.5) + 28.0 * s
+    let _ = u.field(mut d, "rules/find", r.x, top, r.w - (if odd > 0 { tw + 10.0 * s } else { 0.0 }), 36.0 * s, "Search rules", 40, mut p.book.find)
+    if odd > 0 { if u.button(mut d, "rules/odd", r.x + r.w - tw, top, tw, 36.0 * s, t, if p.book.odd { .Ember } else { .Plain }) { p.book.odd = !p.book.odd; d.rewind("rules") } } else { p.book.odd = false }
+    top += 48.0 * s
+    let room = r.h - (top - r.y)
+    let want = p.book.find.trim().lower()
+    // What to show, with a heading where a group begins.
+    let rows: Vec<(u64, str)> = []
+    for g in RULE_GROUPS {
+        let first = true
+        for i in 0..c.g.rules.len() {
+            let (group, name, about) = rule_words(c.g.rules[i])
+            if group != g { continue }
+            if want.len() > 0 && !name.lower().contains(want) && !about.lower().contains(want) && !c.g.rules[i].name.contains(want) && !g.lower().contains(want) { continue }
+            if p.book.odd && !usual.any({ k => k.name == c.g.rules[i].name && k.value != c.g.rules[i].value }) { continue }
+            rows.push((i, if first { g.clone() } else { "" }))
+            first = false
+        }
+    }
+    if rows.len() == 0 { let _ = u.nothing_here(r.x, top, r.w, "search", "No rule like that", "Try another word, or clear the search to see all of them."); return }
+    let rh = 54.0 * s
+    let hh = 34.0 * s
+    let full: f32 = 0.0
+    for q in rows { full += rh + (if q.1.len() > 0 { hh } else { 0.0 }) }
+    let off = u.scroll(mut d, "rules", r.x, top, r.w + 14.0 * s, room, full)
+    let y = top - off
+    let ask: Option<str> = .None
+    let w = r.w - 14.0 * s
+    let cw = std.f32.min(210.0 * s, w * 0.42)
+    for (i, group) in rows {
+        if group.len() > 0 { u.text(r.x, y + 14.0 * s, group, 9.0, u.look.accent, 1.0); u.rule(r.x + u.text_width(group, 9.0) + 12.0 * s, y + 18.0 * s, w - u.text_width(group, 9.0) - 12.0 * s, false); y += hh }
+        if y > top + room || y + rh < top { y += rh; continue }
+        let rule = c.g.rules[i].clone()
+        let q = rule.name.clone()
+        let (_g, name, about) = rule_words(rule)
+        let norm = usual.find_index({ k => k.name == q })
+        let strange = if norm is .Some(k) { usual[k].value != rule.value } else { false }
+        let x = r.x + w - cw
+        // A switch leaves the words more room than a slider does.
+        let tr = w - (if rule.choices == "on|off" { 100.0 * s } else { cw + 24.0 * s })
+        let lone = about.len() == 0 && !strange
+        if strange { u.leaf(r.x - 12.0 * s, y + 8.0 * s, 3.0 * s, 30.0 * s, 1.5 * s, 1.5 * s, u.look.ring, 1.0) }
+        u.text(r.x, y + (if lone { 19.0 } else { 9.0 }) * s, u.fit(name, 10.5, tr), 10.5, u.look.words, 1.0)
+        let note = if strange { "Usually ${rule_value(q, usual[norm ?? 0].value).lower()}." } else { "" }
+        let nw = if note.len() > 0 { u.text_width(note, 8.5) + 8.0 * s } else { 0.0 }
+        if note.len() > 0 { u.text(r.x, y + 28.0 * s, note, 8.5, u.look.accent, 1.0) }
+        if about.len() > 0 { u.text(r.x + nw, y + 28.0 * s, u.fit(about, 8.5, tr - nw), 8.5, u.look.faint, 1.0) }
+        if !mine { let v = rule_value(q, rule.value); u.text(r.x + w - u.text_width(v, 10.0), y + 14.0 * s, v, 10.0, u.look.words, 1.0); y += rh; continue }
+        let pick = rule.choices.split("|")
+        let ends = rule.choices.split("..")
+        if ends.len() == 2 {
+            let lo = (std.num.parse_f64(ends[0]) ?? 0.0).to_f32()
+            let hi = (std.num.parse_f64(ends[1]) ?? 1.0).to_f32()
+            let at = (std.num.parse_f64(rule.value) ?? 0.0).to_f32()
+            // Small numbers matter as much as large ones, so the slider is squared.
+            let v = if p.book.drag == q { p.book.drag_v } else { core.clampf((at - lo) / (hi - lo + 0.0001), 0.0, 1.0).sqrt() }
+            let n = neat(lo + (hi - lo) * v * v)
+            if u.slider(mut d, "rule/$q", x, y + 1.0 * s, cw, "", rule_value(q, round_number(if p.book.drag == q { n } else { at })), mut v) { p.book.drag = q.clone(); p.book.drag_v = v }
+            // Sent once, when the button comes up.
+            if p.book.drag == q && !d.down { ask = .Some("rule $q ${neat(lo + (hi - lo) * p.book.drag_v * p.book.drag_v)}"); p.book.drag = "" }
+        } else if rule.choices == "on|off" {
+            let on = rule.value == "on"
+            if u.switch_line(mut d, "rule/$q", r.x - 6.0 * s, y + 2.0 * s, w + 6.0 * s, rh - 6.0 * s, mut on) { ask = .Some("rule $q ${if on { "on" } else { "off" }}") }
+        } else if pick.len() > 1 {
+            let at = pick.find_index({ k => k == rule.value }) ?? 0
+            let names = [capital(k) for k in pick]
+            if u.choice(mut d, "rule/$q", x, y + 7.0 * s, cw, 32.0 * s, names, mut at) { ask = .Some("rule $q ${pick[at]}") }
+        } else { let v = u.fit(rule.value, 10.0, cw); u.text(r.x + w - u.text_width(v, 10.0), y + 14.0 * s, v, 10.0, u.look.words, 1.0) }
+        y += rh
+    }
+    u.scroll_end(mut d)
+    if ask is .Some(l) { let _ = c.ask(l) }
+}
+
+/// How many rules aren't as worlds usually are.
+fn rules_changed(all: [core.Rule]) -> u64 {
+    let usual = core.standard_rules()
+    let n: u64 = 0
+    for q in all { if usual.any({ k => k.name == q.name && k.value != q.value }) { n += 1 } }
+    n
+}
+
+/// A switch at the end of a line that is all of it to press, with its state in words beside it.
+fn Ui.switch_line(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32, mut v: bool) -> bool {
+    let s = u.s
+    let (on, hit) = u.sense(mut d, id, x, y, w, h)
+    if hit { v = !v; d.cue(.Turn) }
+    if on { u.wash(x, y, w, h, 9.0 * s, 0.6) }
+    let kx = x + w - 44.0 * s
+    let ky = y + h * 0.5 - 10.0 * s
+    let t = if v { "On" } else { "Off" }
+    u.text(kx - 10.0 * s - u.text_width(t, 9.0), y + h * 0.5 - 4.5 * s, t, 9.0, if v { u.look.words } else { u.look.faint }, 1.0)
+    u.switch(mut d, id, kx, ky, v)
+    u.focus_mark(d, id, x, y, w, h)
+    hit
+}
+
+test "every rule has its own words, and values read as people say them" {
+    for q in core.standard_rules() { let (group, name, _a) = rule_words(q); assert group != "From plugins" && name.len() > 0 && RULE_GROUPS.any({ k => k == group }) }
+    assert rule_value("day_length", "600") == "10 minutes" && rule_value("day_length", "90") == "90 seconds" && rule_value("day_length", "150") == "2.5 minutes"
+    assert rule_value("plots", "0") == "None" && rule_value("plot_size", "16") == "16 blocks" && rule_value("difficulty", "fair") == "Fair"
+}

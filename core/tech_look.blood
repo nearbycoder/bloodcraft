@@ -1,0 +1,116 @@
+/// How working machines look to whoever is near. Each machine, and each piece of shaft, packs what
+/// can be seen of it into one number; only changes are sent.
+namespace core
+
+/// What a client knows about one place in a factory.
+@derive(Copy, Eq) pub struct Look {
+    pub busy: bool = false
+    /// Fluid in its first tank, 0 to 15, and which.
+    pub level: u32 = 0
+    pub fluid: u32 = 0
+    /// What an arm holds or a sorter looks for, and where the arm is in its swing.
+    pub item: u32 = 0
+    pub stage: u32 = 0
+    pub spin: f32 = 0.0
+    /// Pieces of shaft also say how far round they are, so gears stay in mesh.
+    pub shaft: bool = false
+    pub phase: f32 = 0.0
+}
+
+pub fn Look.pack(l: Look) -> u64 {
+    (if l.busy { 1u64 } else { 0 }) | (l.level.to_u64() << 1) | ((l.fluid.to_u64() & 255) << 5) | (((if l.shaft { ((l.phase - l.phase.floor()) * 65535.0).to_u32() } else { l.item }).to_u64() & 0xffff) << 13) | (if l.shaft { 1u64 << 31 } else { 0 }) | (l.stage.to_u64() << 29) | ((clampf(l.spin * 16.0 + 32768.0, 0.0, 65535.0)).to_u64() << 32) | (if l.shaft { 0 } else { (l.item.to_u64() >> 16) << 48 })
+}
+pub fn Look.unpack(k: u64) -> Look {
+    let shaft = k & (1u64 << 31) != 0
+    let word = ((k >> 13) & 0xffff).to_u32()
+    Look { shaft, phase: if shaft { word.to_f32() / 65536.0 } else { 0.0 }, busy: k & 1 != 0, level: ((k >> 1) & 15).to_u32(), fluid: ((k >> 5) & 255).to_u32(), item: if shaft { 0 } else { word | (((k >> 48) & 1).to_u32() << 16) }, stage: ((k >> 29) & 3).to_u32(), spin: (((k >> 32) & 0xffff).to_f32() - 32768.0) / 16.0 }
+}
+
+fn Game.unit_look(g: Game, i: u64) -> u64 {
+    let m = g.f.units[i].m.to_u64()
+    let l = Look { busy: g.f.units[i].warm > 0.0, spin: g.f.units[i].spin }
+    if g.f.units[i].tanks.len() > 0 && g.f.units[i].tanks[0].n > 0 {
+        l.fluid = g.f.units[i].tanks[0].fluid
+        l.level = 1 + (g.f.units[i].tanks[0].n.to_u64() * 14 / g.f.machines[m].vats[0].cap.to_u64()).to_u32()
+        if l.level > 15 { l.level = 15 }
+    }
+    if g.f.machines[m].arm > 0.0 { l.stage = g.f.units[i].stage & 3; if g.f.units[i].slots.len() > 0 && g.f.units[i].slots[0].n > 0 { l.item = g.f.units[i].slots[0].item } }
+    l.pack()
+}
+
+fn Game.tell_look(mut g: Game, i: u64) {
+    if !g.serving { return }
+    let k = g.unit_look(i)
+    if k == g.f.units[i].seen { return }
+    g.f.units[i].seen = k
+    g.f.news.push((spot(g.f.units[i].x, g.f.units[i].y, g.f.units[i].z), k))
+}
+
+fn Game.tell_shafts(mut g: Game, n: u64) {
+    if !g.serving { return }
+    for i in 0..g.f.nets[n].cells.len() { g.f.news.push((g.f.nets[n].cells[i], Look { spin: g.f.nets[n].speed * g.f.nets[n].gears[i], shaft: true, phase: g.f.nets[n].phase * g.f.nets[n].gears[i] }.pack())) }
+}
+
+/// A tube shows the fluid that last ran through it.
+fn Game.tell_tubes(mut g: Game, n: u64) { if g.serving { for k in g.f.nets[n].cells { g.f.news.push((k, Look { fluid: g.f.nets[n].fluid, level: 15 }.pack())) } } }
+
+/// Everything worth seeing in some chunks, for a client that has just been sent them.
+pub fn Game.looks_in(g: Game, chunks: Vec<u64>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..g.f.units.len() { if chunks.contains(chunk_key(g.f.units[i].x >> 4, g.f.units[i].z >> 4)) { out.push((spot(g.f.units[i].x, g.f.units[i].y, g.f.units[i].z), g.unit_look(i))) } }
+    for q in g.f.nets {
+        if q.role is .Tube && q.fluid != 0 { for k in q.cells { let (x, _y, z) = unspot(k); if chunks.contains(chunk_key(x >> 4, z >> 4)) { out.push((k, Look { fluid: q.fluid, level: 15 }.pack())) } }; continue }
+        if !(q.role is .Shaft) || q.speed == 0.0 { continue }
+        for i in 0..q.cells.len() { let (x, _y, z) = unspot(q.cells[i]); if chunks.contains(chunk_key(x >> 4, z >> 4)) { out.push((q.cells[i], Look { spin: q.speed * q.gears[i], shaft: true, phase: q.phase * q.gears[i] }.pack())) } }
+    }
+    for b in g.f.belts { if b.want != 0 { let (x, _y, z) = unspot(b.k); if chunks.contains(chunk_key(x >> 4, z >> 4)) { out.push((b.k, Look { item: b.want }.pack())) } } }
+    out
+}
+
+/// The blocks in chunk slot `i` that the game draws itself, in whole or in part.
+pub fn rigs_in(w: World, r: Registry, i: u64) -> Vec<(i32, i32, i32)> {
+    let out: Vec<(i32, i32, i32)> = []
+    let mine: Vec<bool> = Vec.filled<bool>(IDS, false)
+    let any = false
+    for k in 0..r.blocks.len() { if r.blocks[k].shape is .Rig || r.blocks[k].role is .Machine | .Shaft { mine[k] = true; any = true } }
+    if !any { return out }
+    let s = w.slots[i]
+    let at = w.base(i)
+    for y in 0..=s.top { for z in 0..16i32 { for x in 0..16i32 { if mine[(w.cells[at + cell_at(x, y, z)] & ID).to_u64()] { out.push((s.cx * 16 + x, y, s.cz * 16 + z)) } } } }
+    out
+}
+
+// ---- hands ----
+
+/// The state bits for a block just put down: belts and arms run the way the builder looks, machines
+/// face the builder, and shafts lie along the face they were put on.
+fn Game.facing_for(g: Game, b: u32, t: Hit) -> u32 {
+    if is_rail(b) { return g.rail_facing(b, t) }
+    let k = b.to_u64()
+    if !(g.r.blocks[k].role is .Machine | .Belt | .Shaft) { return 0 }
+    if g.r.blocks[k].role is .Shaft { return facing_state(if t.nx > 0 { 0 } else if t.nx < 0 { 1 } else if t.ny > 0 { 2 } else if t.ny < 0 { 3 } else if t.nz > 0 { 4 } else { 5 }) }
+    let l = look_dir(g.p.yaw, 0.0)
+    let d: u8 = if l.x.abs() > l.z.abs() { if l.x > 0.0 { 0 } else { 1 } } else if l.z > 0.0 { 4 } else { 5 }
+    if g.r.blocks[k].role is .Belt { return facing_state(if g.p.pitch > 1.0 { 2 } else if g.p.pitch < -1.35 { 3 } else { d }) }
+    let arm = if g.machine_of(b) is .Some(m) { g.f.machines[m].arm > 0.0 } else { false }
+    facing_state(if arm { d } else { d ^ 1 })
+}
+
+/// A click on part of a factory that does something other than open a screen.
+fn Game.use_works(mut g: Game, t: Hit) -> bool {
+    let k = spot(t.x, t.y, t.z)
+    if g.f.at.lookup(k) is .Some(i) { if g.crank(i.to_u64()) { g.act_out(DEED_USE); g.sound_at("lever_off", g.eye(), 0.7, 0.8); return true }; return false }
+    let .Some(c) = g.f.cells.lookup(k) else { return false }
+    if !(c.role is .Belt) || c.form != SORTER { return false }
+    let h = g.held()
+    // Putting a belt down beside a sorter shouldn't change what it sorts.
+    if h.n > 0 && h.item < ITEM_BASE && !(g.r.blocks[h.item.to_u64()].role is .Plain) { return false }
+    g.set_want(c.slot.to_u64(), if h.n > 0 { h.item } else { 0 })
+    g.tell(if h.n > 0 { "Sorts out ${g.r.item_name(h.item)}." } else { "Sorts out nothing." })
+    true
+}
+
+fn Game.set_want(mut g: Game, i: u64, item: u32) {
+    g.f.belts[i].want = item
+    if g.serving { g.f.news.push((g.f.belts[i].k, Look { item }.pack())) }
+}

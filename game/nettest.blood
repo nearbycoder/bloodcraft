@@ -1,0 +1,176 @@
+/// `bloodcraft --nettest`: the network against itself, over real sockets on 127.0.0.1 and nowhere
+/// else. Opens and closes worlds, joins them every way that can go wrong, hops between two, and
+/// counts what is left open afterwards.
+namespace game
+
+struct Trial { bad: u32 = 0 }
+fn Trial.see(mut t: Trial, ok: bool, what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("${if ok { "ok  " } else { "FAIL" }} $what"); if !ok { t.bad += 1 } }
+
+fn open_files() -> u64 needs { std.sys.Fs } { let l: Vec<std.sys.DirEntry> = (try std.sys.Fs.list("/proc/self/fd")).ok() ?? []; l.len() }
+fn threads() -> u64 needs { std.sys.Fs } { let l: Vec<std.sys.DirEntry> = (try std.sys.Fs.list("/proc/self/task")).ok() ?? []; l.len() }
+
+fn someone(name: str, key: u8) -> Me { Me { secret: Vec.filled<u8>(16, key), name: name.clone() } }
+
+/// Runs both halls and a join until the join is over, one way or the other.
+fn see_through(mut a: Hall, mut b: Hall, mut j: Join) -> Joining needs { Net, Plug, std.sys.Fs, std.sys.Clock } {
+    for _k in 0..900u32 {
+        a.run(core.STEP, false)
+        b.run(core.STEP, false)
+        let q = j.poll(core.STEP)
+        if q is .Ready | .Refused(_) { return q }
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    j.state
+}
+
+fn play(mut a: Hall, mut b: Hall, mut c: core.Client, mut l: Line, n: u32) needs { Net, Plug, std.sys.Fs, std.sys.Clock } {
+    for _k in 0..n {
+        c.step(core.Input {})
+        l.give(mut c, mut a)
+        a.run(core.STEP, false)
+        b.run(core.STEP, false)
+        std.sys.Clock.sleep(std.time.millis(1))
+        l.take(mut c, mut a)
+    }
+}
+
+fn quiet_hall(root: str, title: str, mode: core.Mode) -> Hall needs { std.sys.Fs, std.sys.Stdio } {
+    let h = Hall.new(root, "$root/worlds/$title.blood-world", "$root/s", 7, true, mode)
+    h.s.title = title.clone()
+    h.s.g.spawn_t = 1000000.0
+    h.out.at = "127.0.0.1"
+    h.out.call_to = "127.0.0.1"
+    h
+}
+
+pub fn nettest(root: str) -> u8 needs { Net, Plug, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let t = Trial {}
+    let here = "127.0.0.1"
+    let a = quiet_hall(root, "alder", .Survival)
+    let b = quiet_hall(root, "birch", .Creative)
+    let files = open_files()
+    let ear = Ear.open(here)
+    let (c, l) = enter(mut a, someone("host", 1))
+    play(mut a, mut b, mut c, mut l, 60)
+    t.see(c.joined && a.hosting() is .None, "a world runs with its door shut")
+    let pa = match a.host(0) { .Ok(p) => p, .Err(_) => 0 }
+    let pb = match b.host(0) { .Ok(p) => p, .Err(_) => 0 }
+    t.see(pa > 0 && pb > 0 && pa != pb, "two worlds open while running, on ports $pa and $pb")
+    t.see(b.host(pa) is .Err(_) && b.hosting() == .Some(pb), "a taken port is refused and the old one kept")
+
+    let j = Join.start(.At(here.clone(), pa), someone("ruth", 2), "")
+    t.see(see_through(mut a, mut b, mut j) is .Ready && a.s.crowd() == 2, "a guest joins over a socket")
+    let (rc, rl) = j.take()
+    a.s.lock("tin whistle")
+    for (word, want) in [("", core.Refusal.PasswordNeeded), ("drum", core.Refusal.PasswordWrong)] {
+        let k = Join.start(.At(here.clone(), pa), someone("anna", 3), word)
+        let q = see_through(mut a, mut b, mut k)
+        t.see(q == .Refused(want) && k.greeting().locked && k.greeting().title == "alder", "a locked world answers `$word` with: ${k.why()}")
+    }
+    let k = Join.start(.At(here.clone(), pa), someone("anna", 3), "tin whistle")
+    t.see(see_through(mut a, mut b, mut k) is .Ready && a.s.crowd() == 3, "the password opens it, and the first guest stayed")
+    k.cancel()
+    play(mut a, mut b, mut c, mut l, 10)
+    t.see(a.s.crowd() == 2, "giving up on a finished join leaves politely")
+
+    // A port nothing listens on.
+    let spare = Net.listen(here, 0)
+    let shut = Net.port(spare)
+    Net.close(spare)
+    let n = Join.start(.At(here.clone(), shut), someone("anna", 3), "")
+    t.see(see_through(mut a, mut b, mut n) == .Refused(.Unreachable), "an empty port is unreachable")
+    let hung: Vec<Join> = []
+    for _i in 0..20u32 { hung.push(Join.start(.At(here.clone(), pa), someone("anna", 3), "tin whistle")) }
+    for i in 0..hung.len() { hung[i].cancel() }
+
+    // Whole invite codes are tools/far-check's business. Half of one goes no further than here.
+    let coded = Join.start(parse_place("tcpGFwWCBrJVLHpeRYxi4qNF8nEv8KuKrwFAVJiIxKR4BnLz0uZmFrWCDO508oQNED"), someone("anna", 3), "tin whistle")
+    t.see(coded.place is .Code(_) && coded.poll(core.STEP) == .Refused(.Unreachable) && coded.way().snag() == .Some(.BadCode), "half an invite code is known for one")
+    t.see(match coded.place { .Code(c) => !coded.place.label().contains(c), _ => false }, "and no screen names a world by its code")
+    coded.cancel()
+    play(mut a, mut b, mut c, mut l, 10)
+
+    // The host steps into the other world while guests go on in this one.
+    let hop = Join.start(.At(here.clone(), pb), someone("host", 1), "")
+    let still = c.joined
+    let q = see_through(mut a, mut b, mut hop)
+    t.see(q is .Ready && still && hop.greeting().creative && a.s.crowd() == 2, "a join finishes while its player is still elsewhere")
+    l.leave(mut c, mut a)
+    let (c2, l2) = hop.take()
+    c = move c2
+    l = move l2
+    play(mut a, mut b, mut c, mut l, 60)
+    t.see(a.s.crowd() == 1 && b.s.crowd() == 1 && c.refusal is .None, "the host is in the other world and their own runs on")
+    rl.pull(mut rc)
+    t.see(rc.refusal is .None, "their guest never noticed")
+
+    for _i in 0..150u32 { a.run(core.STEP, false); b.run(core.STEP, false); ear.poll(core.STEP); std.sys.Clock.sleep(std.time.millis(1)) }
+    t.see(ear.lan.worlds.any({ w => w.title == "alder" && w.port == pa && w.host == here && !w.creative }) && ear.lan.worlds.any({ w => w.title == "birch" && w.creative }), "both worlds are found on the network")
+
+    a.unhost()
+    for _i in 0..20u32 { std.sys.Clock.sleep(std.time.millis(1)); rl.pull(mut rc) }
+    t.see(rc.refusal == .Some(.Closed) && a.hosting() is .None && a.s.crowd() == 0, "closing the door says so: ${rc.ended}")
+    t.see(a.host(pa) == .Ok(pa), "the same port opens again")
+
+    // A line that drops, and a player who is let back in without doing anything.
+    let who = someone("ruth", 2)
+    let place: Place = .At(here.clone(), pa)
+    let first = Join.start(place, who, "tin whistle")
+    let _ = see_through(mut a, mut b, mut first)
+    let (dc, dl) = first.take()
+    let back = Again.to(place, "tin whistle")
+    if a.s.g.seats.len() > 0 { a.s.g.seats[0].p.body.p.x += 3.0 }
+    for _i in 0..60u32 { dc.step(core.Input {}); dl.send(mut dc); a.run(core.STEP, false); std.sys.Clock.sleep(std.time.millis(1)); dl.pull(mut dc) }
+    let stood = dc.g.p.body.p
+    // What listens to the game on screen goes on in the new session, which has counted fewer lines than the old one.
+    let (con, moments) = (Console.new(), Moments {})
+    for i in 0..12u32 { dc.g.say("line $i") }
+    con.hear(dc.g, core.STEP)
+    moments.follow(dc, "ruth", false, core.STEP)
+    for i in 0..a.s.peers.len() { a.s.peers[i].gone = true }
+    let shown = false
+    let calm: u32 = 0
+    for _i in 0..1500u32 {
+        dc.step(core.Input {})
+        dl.send(mut dc)
+        a.run(core.STEP, false)
+        std.sys.Clock.sleep(std.time.millis(1))
+        dl.pull(mut dc)
+        let said = back.tend(who, mut dc, mut dl, mut a, core.STEP)
+        con.hear(dc.g, core.STEP)
+        moments.follow(dc, "ruth", said.len() > 0, core.STEP)
+        if said.len() > 0 { shown = true; calm = 0 } else if shown { calm += 1; if calm > 30 { break } }
+    }
+    t.see(shown && dc.joined && dc.refusal is .None && a.s.crowd() == 1, "a dropped player is told, and let back in by themselves")
+    t.see(dc.g.p.body.p.sub(stood).len() < 1.0 && a.s.g.seats[0].name == "ruth", "to the same place, under the same name")
+    dc.g.say("You were undone by a scarp.")
+    con.hear(dc.g, core.STEP)
+    moments.follow(dc, "ruth", false, core.STEP)
+    let told = con.log.count({ s => s.text == "line 11" })
+    t.see(told == 1 && con.log.any({ s => s.text == "Found the world again." }) && con.log[con.log.len() - 1].text == "You were undone by a scarp." && moments.why == "a scarp", "the console and what tells of dying go on, and nothing is told twice")
+    a.s.lock("drum")
+    for i in 0..a.s.peers.len() { a.s.peers[i].gone = true }
+    let end = ""
+    for _i in 0..600u32 {
+        a.run(core.STEP, false)
+        std.sys.Clock.sleep(std.time.millis(1))
+        dl.pull(mut dc)
+        end = back.tend(who, mut dc, mut dl, mut a, core.STEP)
+        if dc.refusal == .Some(.PasswordWrong) { break }
+    }
+    t.see(dc.refusal == .Some(.PasswordWrong) && !back.busy() && end.len() == 0, "and not forever, if the answer is no: ${dc.ended}")
+    back.stop()
+    dl.leave(mut dc, mut a)
+
+    // Everything goes back where it came from.
+    l.leave(mut c, mut a)
+    rl.leave(mut rc, mut a)
+    a.unhost()
+    b.unhost()
+    ear.close()
+    for _i in 0..200u32 { if Net.busy() == 0 { break }; std.sys.Clock.sleep(std.time.millis(5)) }
+    for _i in 0..5u32 { a.run(core.STEP, false); b.run(core.STEP, false) }
+    let left = open_files()
+    t.see(left == files && Net.busy() == 0, "no socket or thread is left behind ($files files before, $left after, ${threads()} threads)")
+    if t.bad == 0 { 0 } else { 1 }
+}

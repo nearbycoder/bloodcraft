@@ -1,0 +1,135 @@
+/// What the rails along a line do to what runs on them. Their shape is in rail_path.blood, the running
+/// in train.blood.
+namespace core
+
+/// Trains standing at loading and dropping rails trade with the machines around them, one cart at each
+/// rail at a time, and then go on the way they were going.
+fn Game.serve_docks(mut g: Game, dt: f32) {
+    let trade = g.fleet.t % 15 == 0
+    for k in 0..g.fleet.trains.len() {
+        let busy = false
+        let done = false
+        for c in 0..g.fleet.trains[k].cars.len() {
+            let .Some(i) = g.fleet.car_at(k, c) else { continue }
+            if !g.has_business(i, LOADRAIL) { continue }
+            let (q, t) = g.fleet.trains[k].spot(c)
+            let at = g.fleet.trains[k].path[q].at
+            let cell = g.w.rail_cell(at.x, at.y, at.z)
+            let here = cell & ID
+            let s = spot(at.x, at.y, at.z)
+            if here != LOADRAIL && here != DROPRAIL { if g.fleet.list[i].served != 0 { g.fleet.list[i].served = 0 }; continue }
+            if cell & LIVE != 0 || g.fleet.list[i].served == s || g.fleet.trains[k].v != 0.0 || (t - 0.5).abs() > 0.3 { if g.fleet.list[i].dock > 0.0 { done = true; g.fleet.list[i].dock = 0.0 }; continue }
+            if g.fleet.list[i].dock <= 0.0 { g.fleet.list[i].dock = 1.2 }
+            busy = true
+            g.fleet.list[i].dock -= dt
+            if trade {
+                let moved = g.trade_tank(i, at, here == LOADRAIL)
+                for (dx, dy, dz) in TRACKSIDE {
+                    let .Some(u) = g.unit_at(at.x + dx, at.y + dy, at.z + dz) else { continue }
+                    if if here == LOADRAIL { g.load_cart(i, u, 8) } else { g.empty_cart(i, u, 8) } { moved = true }
+                }
+                g.dock_works(i, s, here == LOADRAIL)
+                if moved { g.rouse_near(at); g.fleet.list[i].dock = 1.2 }
+            }
+            let v = g.cart_level(i)
+            let whole = if here == LOADRAIL { v == 15 && g.is_full(i) } else { v == 0 }
+            // Told to see the job through, it stays however long nothing comes.
+            // At a station the timetable says when to go.
+            if g.fleet.trains[k].duty.rest >= 0.0 { if g.fleet.list[i].dock <= 0.0 { g.fleet.list[i].dock = 0.25 } }
+            else if whole || (g.fleet.list[i].dock <= 0.0 && mode_of(cell) != 1) { g.fleet.list[i].served = s; g.fleet.list[i].dock = 0.0; done = true }
+            else if g.fleet.list[i].dock <= 0.0 { g.fleet.list[i].dock = 0.25 }
+        }
+        if busy != g.fleet.trains[k].duty.busy || done {
+            g.fleet.trains[k].duty.busy = busy && !done
+            g.fleet.trains[k].calm = 0
+            if done && g.fleet.trains[k].duty.rest < 0.0 { let v = 3.0 * g.fleet.trains[k].way; g.fleet.trains[k].send(v) } else { g.fleet.trains[k].rev += 1 }
+        }
+    }
+}
+
+fn Game.is_full(g: Game, i: u64) -> bool {
+    for s in g.fleet.list[i].hold { if s.n == 0 || s.n < g.r.most(s.item) { return false } }
+    g.fleet.list[i].tank.n >= g.fleet.craft_of(i).tank
+}
+
+/// Pumps between a liquid cart and the vats around it. A bucket's worth a second is 1000.
+fn Game.trade_tank(mut g: Game, i: u64, at: Rung, fill: bool) -> bool {
+    let cap = g.fleet.craft_of(i).tank
+    if cap == 0 { return false }
+    let moved = false
+    for (dx, dy, dz) in TRACKSIDE {
+        let .Some(u) = g.unit_at(at.x + dx, at.y + dy, at.z + dz) else { continue }
+        let have = g.fleet.list[i].tank
+        if !fill {
+            if have.n == 0 { return moved }
+            let k = if have.n < 1000 { have.n } else { 1000 }
+            let went = g.pour_in(u, Sip { fluid: have.fluid, n: k }, 1)
+            if went > 0 { moved = true; have.n -= went; g.fleet.list[i].tank = if have.n == 0 { Sip {} } else { have } }
+            continue
+        }
+        for t in 0..g.f.units[u].tanks.len() {
+            let q = g.f.units[u].tanks[t]
+            let now = g.fleet.list[i].tank
+            if q.n == 0 || (now.n > 0 && now.fluid != q.fluid) || now.n >= cap { continue }
+            let k = if q.n < 1000 { q.n } else { 1000 }
+            if k > cap - now.n { k = cap - now.n }
+            q.n -= k
+            g.f.units[u].tanks[t] = if q.n == 0 { Sip {} } else { q }
+            g.fleet.list[i].tank = Sip { fluid: q.fluid, n: now.n + k }
+            moved = true
+        }
+    }
+    moved
+}
+
+/// Where a rail's helpers may stand: beside it, under it, and up to two above.
+const TRACKSIDE: [(i32, i32, i32); 7] = [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, -1, 0), (0, 1, 0), (0, 2, 0)]
+
+/// Machines that were waiting for room or for items look again.
+fn Game.rouse_near(mut g: Game, k: Rung) {
+    for (dx, dy, dz) in TRACKSIDE { if g.unit_at(k.x + dx, k.y + dy, k.z + dz) is .Some(u) { g.rouse(u) } }
+}
+
+fn Game.load_cart(mut g: Game, i: u64, u: u64, most: u32) -> bool {
+    let chest = g.is_chest(g.f.units[u].block)
+    let first = if chest { 0 } else { g.f.units[u].slots.len() - g.outs_of(u) }
+    let left = most
+    for s in first..g.f.units[u].slots.len() {
+        let st = g.f.units[u].slots[s]
+        if st.n == 0 || left == 0 { continue }
+        let part = split(mut st, left)
+        let n = part.n
+        stow_in(g.r, mut g.fleet.list[i].hold, mut part)
+        left -= n - part.n
+        if part.n > 0 { if st.n == 0 { st = part } else { st.n += part.n; st.wear = part.wear } }
+        g.f.units[u].slots[s] = st
+    }
+    left < most
+}
+
+fn Game.empty_cart(mut g: Game, i: u64, u: u64, most: u32) -> bool {
+    let left = most
+    for s in 0..g.fleet.list[i].hold.len() {
+        let st = g.fleet.list[i].hold[s]
+        if st.n == 0 || left == 0 || st.wear > 0 || !g.accepts(u, st.item) { continue }
+        let k = if st.n < left { st.n } else { left }
+        let back = g.unit_put(u, st.item, k, if g.is_chest(g.f.units[u].block) { 99 } else { 16 })
+        let _ = split(mut st, k - back)
+        left -= k - back
+        g.fleet.list[i].hold[s] = st
+    }
+    left < most
+}
+
+/// Pours a stack into slots: onto its own kind first, then into empty ones.
+pub fn stow_in(r: Registry, mut slots: Vec<Stack>, mut s: Stack) {
+    for fresh in [false, true] {
+        for i in 0..slots.len() {
+            if s.n == 0 { return }
+            if fresh == (slots[i].n > 0) { continue }
+            let q = slots[i]
+            r.pour(mut q, mut s, 99)
+            slots[i] = q
+        }
+    }
+}

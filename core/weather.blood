@@ -1,0 +1,411 @@
+/// Weather. Fronts are round bodies of air that are born upwind of someone, drift with the wind,
+/// pass over and die. Where fronts overlap their weather adds up, so everything here is asked of a
+/// place, never of the whole world. The server decides which fronts exist and sends them; both ends
+/// move them the same way, so a client always knows what is over its head.
+///
+/// Other systems should ask: `air_at` (everything at once), `wind_at`, `rain_on`, `sun_at`,
+/// `grow_rate`, `fire_risk`, `chill_at`, `gloom_at` and `roofless`.
+namespace core
+
+pub struct WeatherKind {
+    pub name: str
+    /// The particle that falls, by name, and how thickly from 0 to 1.
+    pub falls: str = ""
+    pub thick: f32 = 0.0
+    /// How much it soaks: puts out fire, waters crops.
+    pub wet: f32 = 0.0
+    /// Warmth lost per second in the open. Below zero it warms.
+    pub chill: f32 = 0.0
+    pub cloud: f32 = 0.0
+    pub fog: f32 = 0.0
+    /// Air that shimmers and dries things out.
+    pub heat: f32 = 0.0
+    pub thunder: f32 = 0.0
+    /// Wind it brings with it, from 0 to 1.
+    pub gale: f32 = 0.0
+    /// The color it lends the air.
+    pub tint: u32 = 0xb8bcc8
+    /// What it turns into over cold ground.
+    pub cold_as: str = ""
+    /// Where it forms: words from moor, goldwood, ash, rime, or any.
+    pub land: str = "any"
+    pub weight: f32 = 1.0
+    pub reach: f32 = 170.0
+}
+
+pub fn standard_weather() -> Vec<WeatherKind> {
+    [
+        WeatherKind { name: "rain", falls: "rain", thick: 0.7, wet: 0.8, chill: 0.35, cloud: 0.8, fog: 0.22, gale: 0.25, tint: 0x8f9bb0, cold_as: "snow", land: "moor,goldwood", weight: 3.0, reach: 190.0 },
+        WeatherKind { name: "thunder", falls: "rain", thick: 1.0, wet: 1.0, chill: 0.5, cloud: 1.0, fog: 0.32, thunder: 1.0, gale: 0.6, tint: 0x6a6f8c, cold_as: "blizzard", land: "moor,goldwood,ash", weight: 1.4, reach: 210.0 },
+        WeatherKind { name: "petals", falls: "petal", thick: 0.75, cloud: 0.12, fog: 0.05, gale: 0.45, tint: 0xf0a8b8, land: "moor,goldwood", weight: 2.4, reach: 150.0 },
+        WeatherKind { name: "ashfall", falls: "ash", thick: 0.7, chill: 0.1, cloud: 0.7, fog: 0.36, gale: 0.2, tint: 0x8a7a78, land: "ash", weight: 2.6, reach: 190.0 },
+        WeatherKind { name: "snow", falls: "snow", thick: 0.7, wet: 0.15, chill: 1.1, cloud: 0.65, fog: 0.25, gale: 0.15, tint: 0xd4deea, land: "rime", weight: 3.0, reach: 200.0 },
+        WeatherKind { name: "blizzard", falls: "snow", thick: 1.0, wet: 0.2, chill: 2.2, cloud: 1.0, fog: 0.62, gale: 0.9, tint: 0xc6d4e4, land: "rime", weight: 0.8, reach: 170.0 },
+        WeatherKind { name: "shimmer", chill: -1.2, heat: 1.0, fog: 0.08, tint: 0xf4c890, cold_as: "fog", land: "ash", weight: 2.0, reach: 200.0 },
+        WeatherKind { name: "fog", chill: 0.2, wet: 0.1, cloud: 0.35, fog: 0.85, tint: 0xc4c0cc, land: "any", weight: 1.3, reach: 130.0 },
+        WeatherKind { name: "gale", falls: "leaf", thick: 0.3, chill: 0.3, cloud: 0.3, gale: 1.0, tint: 0xc8b8a8, land: "any", weight: 1.0, reach: 220.0 },
+    ]
+}
+
+@derive(Copy) pub struct Front {
+    pub kind: u32
+    pub x: f32
+    pub z: f32
+    pub reach: f32
+    pub age: f32 = 0.0
+    pub life: f32 = 240.0
+    /// Called up by a command: stays where it is.
+    pub still: bool = false
+}
+
+/// The state of the air. `t` counts seconds of weather and is what the wind is worked out from.
+pub struct Sky {
+    pub kinds: Vec<WeatherKind> = []
+    pub fronts: Vec<Front> = []
+    pub t: f32 = 0.0
+    /// Set by `wind`; while `held` lasts, the wind does what it was told.
+    pub held: f32 = 0.0
+    pub held_dir: f32 = 0.0
+    pub held_force: f32 = 0.0
+    next: f32 = 45.0
+    bolt: f32 = 5.0
+    changed: bool = true
+    beat: f32 = 0.0
+}
+
+/// Everything the weather is doing at one place, each from 0 to 1 except `chill`.
+@derive(Copy) pub struct Air {
+    pub thick: f32 = 0.0
+    pub wet: f32 = 0.0
+    pub chill: f32 = 0.0
+    pub cloud: f32 = 0.0
+    pub fog: f32 = 0.0
+    pub heat: f32 = 0.0
+    pub thunder: f32 = 0.0
+    pub gale: f32 = 0.0
+    pub tint: V3 = V3 { x: 0.72, y: 0.74, z: 0.78 }
+}
+
+fn ease(x: f32) -> f32 { let t = clampf(x, 0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+
+/// How strongly a front is felt at a place, from 0 to 1.
+pub fn Front.at(f: Front, x: f32, z: f32) -> f32 {
+    // Nothing blows in under a roof the size of a world.
+    if realm_of(x.floor().to_i32()) == 1 { return 0.0 }
+    let dx = x - f.x
+    let dz = z - f.z
+    let d = (dx * dx + dz * dz).sqrt() / f.reach
+    if d >= 1.0 { return 0.0 }
+    ease((1.0 - d) * 3.0) * ease(f.age * (if f.still { 0.5 } else { 0.1 })) * ease((f.life - f.age) * 0.12)
+}
+
+pub fn Sky.find(s: Sky, name: str) -> Option<u32> { for i in 0..s.kinds.len() { if s.kinds[i].name == name { return .Some(i.to_u32()) } }; .None }
+
+pub fn is_cold(seed: u32, x: f32, z: f32) -> bool { region_at(seed, x.floor().to_i32(), z.floor().to_i32()) is .Rime }
+
+/// The kinds of weather at a place and how strong each is.
+pub fn Game.weather_at(g: Game, x: f32, z: f32) -> Vec<(u32, f32)> {
+    let out: Vec<(u32, f32)> = []
+    for f in g.sky.fronts {
+        let k = f.at(x, z)
+        if k <= 0.0 { continue }
+        let kind = f.kind
+        if g.sky.kinds[kind.to_u64()].cold_as.len() > 0 && is_cold(g.w.seed, x, z) { kind = g.sky.find(g.sky.kinds[kind.to_u64()].cold_as) ?? kind }
+        out.push((kind, k))
+    }
+    out
+}
+
+pub fn Game.air_at(g: Game, p: V3) -> Air {
+    let a = Air {}
+    let sum: f32 = 0.0
+    let tint = V3 {}
+    for (i, k) in g.weather_at(p.x, p.z) {
+        let q = i.to_u64()
+        a.thick += g.sky.kinds[q].thick * k
+        a.wet += g.sky.kinds[q].wet * k
+        a.chill += g.sky.kinds[q].chill * k
+        // Two half-covered skies are not one covered one.
+        a.cloud = 1.0 - (1.0 - a.cloud) * (1.0 - g.sky.kinds[q].cloud * k)
+        a.fog = 1.0 - (1.0 - a.fog) * (1.0 - g.sky.kinds[q].fog * k)
+        a.heat += g.sky.kinds[q].heat * k
+        a.thunder += g.sky.kinds[q].thunder * k
+        a.gale += g.sky.kinds[q].gale * k
+        let c = g.sky.kinds[q].tint
+        tint = tint.add(v3(((c >> 16) & 255).to_f32(), ((c >> 8) & 255).to_f32(), (c & 255).to_f32()).mul(k / 255.0))
+        sum += k
+    }
+    if sum > 0.0 { a.tint = tint.mul(1.0 / sum) }
+    a.thick = clampf(a.thick, 0.0, 1.0)
+    a.wet = clampf(a.wet, 0.0, 1.0)
+    a.heat = clampf(a.heat, 0.0, 1.0)
+    a.thunder = clampf(a.thunder, 0.0, 1.0)
+    a.gale = clampf(a.gale, 0.0, 1.0)
+    a
+}
+
+// ---- wind ----
+
+/// Where the wind is blowing, as a unit vector, and how hard from 0 to 1 before any front adds to it.
+pub fn Sky.breeze(s: Sky, seed: u32) -> (V3, f32) {
+    let a = noise3(seed ^ 0x31d, s.t / 420.0, 0.5, 0.5) * 7.0
+    let k = clampf(0.30 + noise3(seed ^ 0x32d, s.t / 160.0, 0.5, 0.5) * 0.45, 0.06, 0.75)
+    if s.held > 0.0 {
+        let hold = ease(s.held * 0.3)
+        a = mix(a, s.held_dir, hold)
+        k = mix(k, s.held_force, hold)
+    }
+    (v3(a.sin(), 0.0, -(a.cos())), k)
+}
+
+/// The wind at a place in blocks a second, gusts included: about 1 is a breath, 5 is fresh, 14 a gale.
+/// Buildings, sails, seeds, smoke and grass should all use this one.
+pub fn Game.wind_at(g: Game, p: V3) -> V3 {
+    let (dir, k) = g.sky.breeze(g.w.seed)
+    let gale: f32 = 0.0
+    for f in g.sky.fronts { gale += f.at(p.x, p.z) * g.sky.kinds[f.kind.to_u64()].gale }
+    let force = clampf(k + gale, 0.0, 1.5) * 9.0
+    dir.mul(force * (1.0 + gust(dir, p, g.sky.t) * 0.45))
+}
+
+/// Bands of stronger air rolling downwind, from about -1 to 1. The grass shader has the same formula.
+pub fn gust(dir: V3, p: V3, t: f32) -> f32 {
+    let along = p.x * dir.x + p.z * dir.z
+    let across = p.x * dir.z - p.z * dir.x
+    ((along * 0.11 - t * 1.3 + (across * 0.07).sin() * 1.4).sin() + (along * 0.31 - t * 2.9 + across * 0.05).sin() * 0.5) / 1.5
+}
+
+// ---- what other systems ask ----
+
+/// Whether nothing solid stands between a cell and the sky. Glass keeps rain out too.
+pub fn Game.roofless(g: Game, x: i32, y: i32, z: i32) -> bool {
+    for k in (y + 1)..CH { if !(g.r.blocks[g.w.get(x, k, z).to_u64()].shape is .Air | .Plant) { return false } }
+    true
+}
+
+/// How hard it is raining on a cell, from 0 to 1. Under a roof it is 0.
+pub fn Game.rain_on(g: Game, x: i32, y: i32, z: i32) -> f32 {
+    if g.sky.fronts.len() == 0 { return 0.0 }
+    let k = g.air_at(v3(x.to_f32(), 0.0, z.to_f32())).wet
+    if k > 0.0 && g.roofless(x, y, z) { k } else { 0.0 }
+}
+
+/// The share of sunlight the weather over a column lets through: clouds, fog and ash dim it.
+pub fn Game.sun_share(g: Game, x: i32, z: i32) -> f32 {
+    if g.sky.fronts.len() == 0 { return 1.0 }
+    let a = g.air_at(v3(x.to_f32(), 0.0, z.to_f32()))
+    (1.0 - a.cloud * 0.7) * (1.0 - a.fog * 0.3) * (1.0 + a.heat * 0.2)
+}
+
+/// Sunlight reaching the top of a cell, from 0 to 1: for solar machines and anything that needs sun.
+/// Glass lets it through.
+pub fn Game.sun_at(g: Game, x: i32, y: i32, z: i32) -> f32 {
+    let day = g.daylight()
+    if day <= 0.0 || !g.open_sky(x, y, z) { 0.0 } else { day * g.sun_share(x, z) }
+}
+
+/// How fast a crop grows compared with a plain day: rain helps, dry heat and hard cold hold it back.
+pub fn Game.grow_rate(g: Game, x: i32, y: i32, z: i32) -> f32 {
+    let a = g.air_at(v3(x.to_f32(), 0.0, z.to_f32()))
+    if a.wet + a.heat + a.chill <= 0.0 { return 1.0 }
+    if !g.roofless(x, y, z) { return 1.0 }
+    clampf(1.0 + a.wet * 0.8 - a.heat * 0.4 - clampf(a.chill - 0.6, 0.0, 2.0) * 0.4, 0.1, 2.0)
+}
+
+/// How eagerly fire spreads from a cell: 0 where rain falls on it, 1 on a plain day, more when dry and windy.
+pub fn Game.fire_risk(g: Game, x: i32, y: i32, z: i32) -> f32 {
+    if g.rain_on(x, y, z) > 0.25 { return 0.0 }
+    let a = g.air_at(v3(x.to_f32(), 0.0, z.to_f32()))
+    1.0 + a.heat * 0.8 + a.gale * 0.8
+}
+
+/// Warmth a body loses each second to the weather. Shelter stops the weather, not the season.
+pub fn Game.chill_at(g: Game, p: V3) -> f32 {
+    let a = g.air_at(p)
+    if a.chill == 0.0 { return 0.0 }
+    if g.roofless(p.x.floor().to_i32(), (p.y + 1.7).floor().to_i32(), p.z.floor().to_i32()) { a.chill } else if a.chill < 0.0 { a.chill * 0.4 } else { 0.0 }
+}
+
+/// How dark the weather makes the day, from 0 to 1. Things that hunt at night come out in this too.
+pub fn Game.gloom_at(g: Game, p: V3) -> f32 { let a = g.air_at(p); clampf(a.cloud * 0.35 + a.thunder * 0.45 + a.fog * 0.25, 0.0, 1.0) }
+
+/// Daylight after the weather has had its share.
+pub fn Game.light_out(g: Game, p: V3) -> f32 { g.daylight_at(p.x) * (1.0 - g.gloom_at(p) * 0.8) }
+
+// ---- time passing ----
+
+/// Moves the fronts. Client and server both run this.
+pub fn Game.drift_sky(mut g: Game, dt: f32) {
+    g.sky.t += dt
+    if g.sky.t > 86400.0 { g.sky.t = 0.0 }
+    g.sky.held = clampf(g.sky.held - dt, 0.0, 100000.0)
+    if g.sky.fronts.len() == 0 { return }
+    let (dir, k) = g.sky.breeze(g.w.seed)
+    let step = dir.mul((1.2 + k * 6.0) * dt)
+    for i in 0..g.sky.fronts.len() {
+        g.sky.fronts[i].age += dt
+        if !g.sky.fronts[i].still { g.sky.fronts[i].x += step.x; g.sky.fronts[i].z += step.z }
+    }
+    g.sky.fronts.retain { f => f.age < f.life }
+}
+
+/// The server's half: births, deaths and lightning.
+fn Game.tick_sky(mut g: Game, all: Vec<Person>, dt: f32) {
+    let n = g.sky.fronts.len()
+    g.drift_sky(dt)
+    g.sky.beat += dt
+    if g.sky.fronts.len() != n || g.sky.beat > 3.0 { g.sky.changed = true; g.sky.beat = 0.0 }
+    if all.len() == 0 { return }
+    g.sky.next -= dt
+    if g.sky.next <= 0.0 {
+        g.sky.next = g.rng.range(50.0, 170.0)
+        if g.rule_on("weather") { g.brew(all[g.rng.next().to_u64() % all.len()].p) }
+    }
+    g.sky.bolt -= dt
+    if g.sky.bolt <= 0.0 {
+        g.sky.bolt = g.rng.range(2.5, 9.0)
+        let p = all[g.rng.next().to_u64() % all.len()].p
+        if g.air_at(p).thunder > g.rng.f() { g.strike_near(p) }
+    }
+}
+
+/// Starts a front upwind of someone, so they see it come.
+fn Game.brew(mut g: Game, p: V3) {
+    if g.sky.fronts.len() >= 8 || realm_of(p.x.floor().to_i32()) != 0 { return }
+    let land = match region_at(g.w.seed, p.x.floor().to_i32(), p.z.floor().to_i32()) { .Goldwood => "goldwood", .Ash => "ash", .Rime => "rime", _ => "moor" }
+    let sum: f32 = 0.0
+    for k in g.sky.kinds { if k.land.contains(land) || k.land.contains("any") { sum += k.weight } }
+    let roll = g.rng.f() * sum
+    let pick: Option<u32> = .None
+    for i in 0..g.sky.kinds.len() {
+        let k = g.sky.kinds[i].land.contains(land) || g.sky.kinds[i].land.contains("any")
+        if !k || pick.is_some() { continue }
+        roll -= g.sky.kinds[i].weight
+        if roll <= 0.0 { pick = .Some(i.to_u32()) }
+    }
+    let .Some(kind) = pick else { return }
+    let (dir, k) = g.sky.breeze(g.w.seed)
+    let reach = g.sky.kinds[kind.to_u64()].reach * g.rng.range(0.7, 1.3)
+    let side = g.rng.range(-0.5, 0.5) * reach
+    let far = reach + 50.0
+    let speed = 1.2 + k * 6.0
+    g.sky.fronts.push(Front { kind, x: p.x - dir.x * far + dir.z * side, z: p.z - dir.z * far - dir.x * side, reach, life: clampf((far + reach * 1.6) / speed, 90.0, 600.0) })
+    g.sky.changed = true
+}
+
+/// Height a bolt sees: metal and machines call to it.
+fn Game.tallness(g: Game, x: i32, z: i32) -> (i32, i32) {
+    let y = g.w.ground(g.r, x, z)
+    let b = g.w.get(x, y, z)
+    let pull: i32 = if b == HEMITE_BLOCK { 40 } else if g.r.blocks[b.to_u64()].role is .Machine { 16 } else { 0 }
+    (y, y + pull)
+}
+
+/// Finds the highest thing among many spots around a place and strikes it.
+fn Game.strike_near(mut g: Game, p: V3) {
+    let best: (i32, i32, i32) = (0, 0, 0)
+    let top: i32 = -1
+    for _i in 0..40u32 {
+        let a = g.rng.range(0.0, 6.283)
+        let d = g.rng.range(4.0, 80.0)
+        let x = (p.x + a.cos() * d).floor().to_i32()
+        let z = (p.z + a.sin() * d).floor().to_i32()
+        if !g.w.has(x >> 4, z >> 4) { continue }
+        let (y, k) = g.tallness(x, z)
+        if k > top { top = k; best = (x, y, z) }
+    }
+    // Someone standing in the open is a high point too.
+    let hx = p.x.floor().to_i32()
+    let hz = p.z.floor().to_i32()
+    if g.w.has(hx >> 4, hz >> 4) && g.roofless(hx, (p.y + 1.8).floor().to_i32(), hz) && p.y.to_i32() + 2 > top { best = (hx, p.y.floor().to_i32() - 1, hz); top = 0 }
+    if top >= 0 { let (x, y, z) = best; g.lightning(x, y, z) }
+}
+
+/// Strikes the top of a block. Fire, plugins and anything else can act on the `lightning X Y Z` event.
+pub fn Game.lightning(mut g: Game, x: i32, y: i32, z: i32) {
+    let at = v3(x.to_f32() + 0.5, y.to_f32() + 1.0, z.to_f32() + 0.5)
+    g.puff(Puff { kind: P_BOLT, at, to: at.add(v3(0.0, 90.0, 0.0)), color: 0xcfd8ff, n: 1, glow: 1.0 })
+    g.puff(Puff { kind: P_EMBER, at, color: 0xffd890, n: 40, speed: 5.0 })
+    g.puff(Puff { kind: P_SMOKE, at, color: 0x3a3238, n: 8 })
+    g.puff(Puff { kind: P_RING, at, color: 0xcfd8ff, n: 1, size: 3.0 })
+    g.note_at(NOTE_THUNDER, 1.0, at)
+    g.events.push("lightning $x $y $z")
+    let b = g.w.get(x, y, z)
+    // Sand fuses where it lands. A machine that stores power drinks the bolt.
+    if b == ASHSAND { let _ = g.w.set(x, y, z, BLACKGLASS) }
+    if g.unit_at(x, y, z) is .Some(i) { if g.machine_of(g.f.units[i].block) is .Some(m) { let room = g.f.machines[m].store; g.f.units[i].power = clampf(g.f.units[i].power + 400.0, 0.0, if room > g.f.units[i].power { room } else { g.f.units[i].power }) } }
+    let was = g.turn
+    for q in g.people() { let far = q.p.sub(at).len(); if far < 4.0 { g.sit(q.seat); g.hurt_player(38.0 * (1.0 - far / 5.0), "lightning") } }
+    g.sit(was)
+    for i in 0..g.mobs.len() { let far = g.mobs[i].body.p.sub(at).len(); if far < 4.0 { g.mobs[i].hp -= 30.0 * (1.0 - far / 5.0); g.mobs[i].hurt = 1.0; g.mobs[i].angry = true } }
+}
+
+// ---- commands ----
+
+fn Game.exec_weather(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 {
+        let p = g.p.body.p
+        let here = std.text.join(["${g.sky.kinds[i.to_u64()].name} ${pct(k)}%" for (i, k) in g.weather_at(p.x, p.z)], ", ")
+        let w = g.wind_at(p)
+        return "ok here: ${if here.len() > 0 { here } else { "clear" }}. wind ${w.len().round().to_i32()} blocks a second toward x=${pct(w.x / (w.len() + 0.001))}% z=${pct(w.z / (w.len() + 0.001))}%. ${g.sky.fronts.len()} fronts. kinds: ${std.text.join([k.name.clone() for k in g.sky.kinds], " ")}"
+    }
+    let secs = if a.len() > 2 { clampf(num(a[2]) ?? 240.0, 5.0, 100000.0) } else { 240.0 }
+    let kind: Option<u32> = if a[1] == "clear" { .None } else { g.sky.find(a[1]) }
+    if a[1] != "clear" && kind.is_none() { return "error: no weather named ${a[1]}; try `weather`" }
+    // What was there thins out over a few seconds instead of vanishing.
+    for i in 0..g.sky.fronts.len() { let f = g.sky.fronts[i]; if f.life > f.age + 6.0 { g.sky.fronts[i].life = f.age + 6.0 } }
+    if kind is .Some(k) { let p = g.p.body.p; if g.sky.fronts.len() < 16 { g.sky.fronts.push(Front { kind: k, x: p.x, z: p.z, reach: 420.0, life: secs, still: true }) } }
+    g.sky.next = if a[1] == "clear" { secs } else { secs + 30.0 }
+    g.sky.changed = true
+    "ok"
+}
+
+fn Game.exec_wind(mut g: Game, a: Vec<str>) -> str {
+    let usage = "error: wind DEGREES FORCE [SECONDS], force from 0 to 1.5; 0 degrees blows toward -z, 90 toward +x"
+    if a.len() < 3 { return usage }
+    let .Some(d) = num(a[1]) else { return usage }
+    let .Some(k) = num(a[2]) else { return usage }
+    g.sky.held_dir = clampf(d, -720.0, 720.0) * 0.0174533
+    g.sky.held_force = clampf(k, 0.0, 1.5)
+    g.sky.held = if a.len() > 3 { clampf(num(a[3]) ?? 300.0, 1.0, 100000.0) } else { 300.0 }
+    g.sky.changed = true
+    "ok"
+}
+
+fn share(a: Vec<str>, key: str) -> f32 { clampf(optf(a, key, 0.0), 0.0, 1.0) }
+
+fn Game.exec_defweather(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 || !valid_name(a[1]) || a[1] == "clear" { return "error: defweather NAME falls=PARTICLE thick= wet= chill= cloud= fog= heat= thunder= gale= tint=RRGGBB land=moor,ash weight= reach= cold_as=" }
+    let k = WeatherKind {
+        name: a[1].clone(), falls: opt(a, "falls") ?? "", thick: clampf(optf(a, "thick", 0.6), 0.0, 1.0), wet: share(a, "wet"), chill: clampf(optf(a, "chill", 0.0), -5.0, 10.0),
+        cloud: share(a, "cloud"), fog: share(a, "fog"), heat: share(a, "heat"), thunder: share(a, "thunder"), gale: share(a, "gale"), tint: optc(a, "tint", 0xb8bcc8),
+        cold_as: opt(a, "cold_as") ?? "", land: opt(a, "land") ?? "any", weight: clampf(optf(a, "weight", 1.0), 0.0, 100.0), reach: clampf(optf(a, "reach", 170.0), 20.0, 800.0),
+    }
+    if g.sky.find(a[1]) is .Some(i) { g.sky.kinds[i.to_u64()] = move k; return "ok updated" }
+    if g.sky.kinds.len() >= 200 { return "error: the weather table is full" }
+    g.sky.kinds.push(move k)
+    "ok added"
+}
+
+// ---- the wire and the save ----
+
+fn put_sky(mut b: Vec<u8>, s: Sky) {
+    for x in [s.t, s.held, s.held_dir, s.held_force] { put_f(mut b, x) }
+    b.push(s.fronts.len().to_u8())
+    for f in s.fronts { b.push_u16_le(f.kind.to_u16()); for x in [f.x, f.z, f.reach, f.age, f.life] { put_f(mut b, x) }; b.push(if f.still { 1 } else { 0 }) }
+}
+
+fn Sky.get(mut s: Sky, mut r: std.bytes.Reader) -> Option<()> {
+    s.t = clampf(get_f(mut r)?, 0.0, 100000.0)
+    s.held = clampf(get_f(mut r)?, 0.0, 100000.0)
+    s.held_dir = get_f(mut r)?
+    s.held_force = get_f(mut r)?
+    s.fronts.clear()
+    for _i in 0..r.u8()? {
+        let kind = r.u16_le()?.to_u32()
+        let f = Front { kind, x: get_f(mut r)?, z: get_f(mut r)?, reach: clampf(get_f(mut r)?, 1.0, 100000.0), age: get_f(mut r)?, life: get_f(mut r)?, still: r.u8()? != 0 }
+        // A save can name weather from a plugin that is gone.
+        if kind.to_u64() < s.kinds.len() { s.fronts.push(f) }
+    }
+    .Some(())
+}

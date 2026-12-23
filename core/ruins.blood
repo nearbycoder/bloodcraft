@@ -1,0 +1,221 @@
+/// Structures too big for one chunk. The world is cut into lots 192 blocks square and each lot holds
+/// at most one building, wholly inside it. Where, which and how it is turned follow from the seed
+/// alone, so a chunk only asks which building its lot holds and draws the part that falls in it.
+/// To add one: a row in PLANS, a line in `raise`, and a builder that draws through the brush.
+namespace core
+
+pub const LOT: i32 = 192
+
+/// What the ground under a plan must be like. `y` says where its floor goes.
+@derive(Copy, Eq) enum Seating { Ground, Bed, Deep, Hung, Pit }
+
+pub struct Plan {
+    pub name: str
+    pub about: str
+    pub realm: i32 = 0
+    /// How far it reaches from its middle, at most 95.
+    pub half: i32
+    /// How often it is chosen against the others of its realm.
+    weight: u32
+    seat: Seating = .Ground
+    /// Ground heights it accepts, and how uneven they may be.
+    low: i32 = 45
+    high: i32 = 88
+    slope: i32 = 12
+}
+
+pub const PLANS: [Plan; 11] = [
+    Plan { name: "rib_cathedral", about: "a hall of worship built inside, or out of, a chest of bones", half: 44, weight: 10 },
+    Plan { name: "sunken_observatory", about: "a dome in the ichor with its orrery still pointing at something", half: 30, weight: 14, seat: .Bed, low: 12, high: SEA + 16, slope: 48 },
+    Plan { name: "quiet_village", about: "walls, houses, tables laid, and nobody", half: 44, weight: 11, high: 84, slope: 16 },
+    Plan { name: "watch_chain", about: "five towers joined by hanging bridges", half: 94, weight: 10, high: 84, slope: 40 },
+    Plan { name: "buried_vault", about: "rooms and corridors under a ring of leaning stones", half: 34, weight: 12, seat: .Deep, low: SEA + 4, high: 100, slope: 40 },
+    Plan { name: "titan_fossil", about: "something enormous that died walking; climb it by the tail", half: 58, weight: 11, slope: 20 },
+    Plan { name: "broken_aqueduct", about: "it still carries ichor, as far as the gap", half: 80, weight: 10, high: 80, slope: 34 },
+    Plan { name: "lamp_shrine", about: "horns around a light that was never put out", half: 16, weight: 16, high: 100, slope: 7 },
+    Plan { name: "moored_chain", about: "an anchor, and a chain that goes up", half: 48, weight: 8, high: 80, slope: 16 },
+    Plan { name: "hanging_choir", about: "a stage of bells on chains, over nothing", realm: 1, half: 30, weight: 10, seat: .Hung, low: 30, high: 58, slope: 24 },
+    Plan { name: "heart_pit", about: "terraces going down to something that beats", realm: 1, half: 34, weight: 10, seat: .Pit, low: 33, high: 62, slope: 18 },
+]
+
+pub const RIB_CATHEDRAL: u32 = 0
+pub const SUNKEN_OBSERVATORY: u32 = 1
+pub const QUIET_VILLAGE: u32 = 2
+pub const WATCH_CHAIN: u32 = 3
+pub const BURIED_VAULT: u32 = 4
+pub const TITAN_FOSSIL: u32 = 5
+pub const BROKEN_AQUEDUCT: u32 = 6
+pub const LAMP_SHRINE: u32 = 7
+pub const MOORED_CHAIN: u32 = 8
+pub const HANGING_CHOIR: u32 = 9
+pub const HEART_PIT: u32 = 10
+
+pub fn plan_named(name: str) -> Option<u32> { for i in 0..PLANS.len() { if PLANS[i].name == name { return .Some(i.to_u32()) } }; .None }
+
+pub fn lot_of(x: i32) -> i32 { (x - (((x % LOT) + LOT) % LOT)) / LOT }
+
+/// The building in a lot, if it has one. A few plans are tried, so difficult ground still gets
+/// something that suits it.
+pub fn ruin_in(seed: u32, lx: i32, lz: i32) -> Option<Ruin> {
+    // Newcomers appear in the first lot, on whatever is highest there.
+    if lx == 0 && lz == 0 { return .None }
+    let realm = realm_of(lx * LOT + LOT / 2)
+    let total: u32 = 0
+    for p in PLANS { if p.realm == realm { total += p.weight } }
+    if total == 0 { return .None }
+    for k in 0..5i32 {
+        let h = hash3(seed ^ 0x9d3f, lx, k, lz)
+        if k == 0 && h % 100 < 12 { return .None }
+        let pick = (h >> 8) % total
+        let kind: u32 = 0
+        for i in 0..PLANS.len() {
+            if PLANS[i].realm != realm { continue }
+            if pick < PLANS[i].weight { kind = i.to_u32(); break }
+            pick -= PLANS[i].weight
+        }
+        // Deep ichor is rare enough that every lot is first asked whether it has some.
+        if k == 0 && realm == 0 { kind = SUNKEN_OBSERVATORY }
+        let g = hash3(seed ^ 0x51c7, lx, k, lz)
+        let room = (LOT / 2 - PLANS[kind.to_u64()].half - 1).to_u32() * 2 + 1
+        let x = lx * LOT + LOT / 2 + (g % room).to_i32() - (room / 2).to_i32()
+        let z = lz * LOT + LOT / 2 + ((g >> 11) % room).to_i32() - (room / 2).to_i32()
+        if stand_on(seed, kind, x, z, g) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+/// The land's height by its shape alone, before caves and ragged edges, in either realm.
+pub fn ground_at(seed: u32, x: i32, z: i32) -> i32 { if realm_of(x) == 1 { under_lie(seed, (x - REALM_WIDTH).to_f32(), z.to_f32()).floor.to_i32() } else { height_at(seed, x, z) } }
+
+/// Checks the ground for a plan and finds the height of its floor.
+fn stand_on(seed: u32, kind: u32, x: i32, z: i32, h: u32) -> Option<Ruin> {
+    let p = PLANS[kind.to_u64()]
+    let s = Ruin { kind, x, y: 0, z, turn: (h >> 24) & 3, seed: h ^ 0x2b7e, half: p.half }
+    if p.seat is .Hung | .Pit {
+        // Under a roof there must be room above the floor as well.
+        let sum: f32 = 0.0
+        let low: f32 = 999.0
+        let high: f32 = -999.0
+        let roof: f32 = 999.0
+        for (i, j) in [(0i32, 0i32), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+            let l = under_lie(seed, (x - REALM_WIDTH + i * 15).to_f32(), (z + j * 15).to_f32())
+            sum += l.floor
+            low = minf(low, l.floor)
+            high = maxf(high, l.floor)
+            roof = minf(roof, l.roof)
+        }
+        let room = if p.seat is .Hung { 52.0 } else { 27.0 }
+        if high - low > p.slope.to_f32() || low < p.low.to_f32() || high > p.high.to_f32() || roof - sum / 5.0 < room { return .None }
+        s.y = (sum / 5.0).to_i32() + (if p.seat is .Hung { 24 + ((h >> 5) % 5).to_i32() } else { 0 })
+        return .Some(s)
+    }
+    if p.seat is .Bed {
+        // A bed needs ichor over its middle; the shore may be close.
+        s.y = height_at(seed, x, z)
+        return if s.y >= p.low && s.y <= SEA - 8 { .Some(s) } else { .None }
+    }
+    let sum: i32 = 0
+    let low: i32 = 999
+    let high: i32 = -999
+    let reach = p.half * 2 / 3
+    let chart = Chart.new(seed, x - reach, z - reach, x + reach, z + reach)
+    // Nine heights say little about ground full of pits and cliffs, so what people walk into stays off it.
+    let level = p.seat is .Ground && p.half > 20
+    for i in -1..=1i32 { for j in -1..=1i32 {
+        let q = chart.column(x + i * reach, z + j * reach)
+        let y = q.h
+        if level && is_sheer(BIOMES[q.b].form) { return .None }
+        sum += y
+        if y < low { low = y }
+        if y > high { high = y }
+        // Most ground is refused early, which is what keeps asking cheap.
+        if high - low > p.slope || low < p.low || high > p.high { return .None }
+    } }
+    s.y = if p.seat is .Deep { 14 } else { sum / 9 }
+    .Some(s)
+}
+
+/// Every building whose bounds touch a rectangle of the world.
+pub fn ruins_touching(seed: u32, x0: i32, z0: i32, x1: i32, z1: i32) -> Vec<Ruin> {
+    let out: Vec<Ruin> = []
+    for lz in lot_of(z0)..=lot_of(z1) { for lx in lot_of(x0)..=lot_of(x1) {
+        if ruin_in(seed, lx, lz) is .Some(s) {
+            if s.x + s.half >= x0 && s.x - s.half <= x1 && s.z + s.half >= z0 && s.z - s.half <= z1 { out.push(s) }
+        }
+    } }
+    out
+}
+
+/// The building a point belongs to.
+pub fn ruin_at(seed: u32, x: i32, z: i32) -> Option<Ruin> { let all = ruins_touching(seed, x, z, x, z); if all.len() > 0 { .Some(all[0]) } else { .None } }
+
+/// Draws every building that reaches into a chunk. `c` is the chunk's finished terrain.
+pub fn add_ruins(move c: Vec<u32>, seed: u32, cx: i32, cz: i32) -> Vec<u32> {
+    let all = ruins_touching(seed, cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15)
+    if all.len() == 0 { return c }
+    draw_ruins(move c, seed, all, cx * 16, cz * 16, 16)
+}
+
+fn draw_ruins(move c: Vec<u32>, seed: u32, all: Vec<Ruin>, x0: i32, z0: i32, wide: i32) -> Vec<u32> {
+    let b = Brush { c: move c, x0, z0, wide, world: seed, s: all[0] }
+    for s in all { b.s = s; b.raise() }
+    b.c
+}
+
+fn Brush.raise(mut b: Brush) {
+    match b.s.kind {
+        0 => b.rib_cathedral()
+        1 => b.sunken_observatory()
+        2 => b.quiet_village()
+        3 => b.watch_chain()
+        4 => b.buried_vault()
+        5 => b.titan_fossil()
+        6 => b.broken_aqueduct()
+        7 => b.lamp_shrine()
+        8 => b.moored_chain()
+        9 => b.hanging_choir()
+        _ => b.heart_pit()
+    }
+}
+
+/// The nearest building of a kind, or of any kind, within about 8000 blocks. Looks in its own realm.
+pub fn find_ruin(seed: u32, kind: Option<u32>, x: i32, z: i32) -> Option<Ruin> {
+    let from = x
+    if kind is .Some(k) { let r = PLANS[k.to_u64()].realm; if realm_of(x) != r { from = realm_x(r) + x - realm_x(realm_of(x)) } }
+    let lx = lot_of(from)
+    let lz = lot_of(z)
+    let best: Option<Ruin> = .None
+    let near: f32 = 1000000000.0
+    for q in 0..=42i32 {
+        // Anything in a further ring is at least this far away.
+        if best.is_some() && ((q - 1) * LOT).to_f32() > near { break }
+        for dz in -q..=q { for dx in -q..=q {
+            if dx.abs() != q && dz.abs() != q { continue }
+            let .Some(s) = ruin_in(seed, lx + dx, lz + dz) else { continue }
+            if kind is .Some(k) { if s.kind != k { continue } }
+            let d = v3((s.x - from).to_f32(), 0.0, (s.z - z).to_f32()).len()
+            if d < near { near = d; best = .Some(s) }
+        } }
+    }
+    best
+}
+
+/// `ruin` lists the kinds; `ruin KIND` or `ruin near` finds the closest; `ruin go KIND` travels there.
+fn Game.exec_ruin(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 { let m = "ok"; for p in PLANS { m.push("\n${p.name}  ${p.about}") }; return m }
+    let go = a[1] == "go" && a.len() > 2
+    let name = if go { a[2].clone() } else { a[1].clone() }
+    let kind = plan_named(name)
+    if kind.is_none() && name != "near" { return "error: no ruin named $name; try ruin" }
+    let p = g.p.body.p
+    let .Some(s) = find_ruin(g.w.seed, kind, fi(p.x), fi(p.z)) else { return "error: none within reach" }
+    if go {
+        // Just south of it, facing it.
+        let x = s.x
+        let z = s.z + s.half + 3
+        g.p.body.p = v3(x.to_f32() + 0.5, (upper(ground_at(g.w.seed, x, z), s.y) + 4).to_f32(), z.to_f32() + 0.5)
+        g.p.body.v = V3 {}
+        g.p.yaw = 0.0
+    }
+    "ok ${PLANS[s.kind.to_u64()].name} ${s.x} ${s.y} ${s.z} distance=${fi(p.sub(v3(s.x.to_f32(), p.y, s.z.to_f32())).len())}"
+}

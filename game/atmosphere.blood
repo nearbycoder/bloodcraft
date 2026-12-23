@@ -1,0 +1,121 @@
+/// The color of light at this hour, worked out by scattering sunlight through air. The same sums
+/// as `AIR_FN` in sky_shaders.blood, for a handful of directions instead of a whole sky.
+namespace game
+
+@derive(Copy) pub struct Rgb { pub r: f32 = 0.0, pub g: f32 = 0.0, pub b: f32 = 0.0 }
+@inline fn hue(r: f32, g: f32, b: f32) -> Rgb { Rgb { r, g, b } }
+@inline fn Rgb.add(a: Rgb, b: Rgb) -> Rgb { hue(a.r + b.r, a.g + b.g, a.b + b.b) }
+@inline fn Rgb.mul(a: Rgb, k: f32) -> Rgb { hue(a.r * k, a.g * k, a.b * k) }
+@inline fn Rgb.by(a: Rgb, b: Rgb) -> Rgb { hue(a.r * b.r, a.g * b.g, a.b * b.b) }
+@inline fn Rgb.lum(a: Rgb) -> f32 { a.r * 0.2126 + a.g * 0.7152 + a.b * 0.0722 }
+fn Rgb.toward(a: Rgb, b: Rgb, t: f32) -> Rgb { a.mul(1.0 - t).add(b.mul(t)) }
+/// A texture color as light sees it.
+fn hue_of(c: u32) -> Rgb { let a = channel(c, 0) / 255.0; let b = channel(c, 1) / 255.0; let d = channel(c, 2) / 255.0; hue(a * a, b * b, d * d) }
+fn step_up(a: f32, b: f32, x: f32) -> f32 { let t = core.clampf((x - a) / (b - a), 0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+
+const BR: [f32; 3] = [0.0058, 0.0170, 0.0330]
+const BA: [f32; 3] = [0.0006, 0.0034, 0.0002]
+const BM: f32 = 0.0021
+
+fn column(big: f32, h: f32, c: f32) -> f32 {
+    let s = (big + h).sqrt()
+    if c >= 0.0 { return s / (s * c + 1.0) * (-h).exp() }
+    let x0 = (1.0 - c * c).sqrt() * (big + h)
+    2.0 * x0.sqrt() * core.clampf(big - x0, -60.0, 40.0).exp() - s / (1.0 - s * c) * (-h).exp()
+}
+
+/// What is left of light that comes in at height `h` km with its source at angle cosine `c`.
+fn through(h: f32, c: f32) -> Rgb {
+    let a = 8.0 * core.clampf(column(795.0, h / 8.0, c), 0.0, 100000.0)
+    let m = BM * 1.1 * 1.2 * core.clampf(column(5300.0, h / 1.2, c), 0.0, 100000.0)
+    hue((-(BR[0] + BA[0]) * a - m).exp(), (-(BR[1] + BA[1]) * a - m).exp(), (-(BR[2] + BA[2]) * a - m).exp())
+}
+
+/// Light arriving from direction `d` when `e` shines from `s`.
+fn scatter(d: core.V3, s: core.V3, e: Rgb) -> Rgb {
+    let up = 6360.05f32
+    let far = -up * d.y + (up * up * d.y * d.y + 6420.0 * 6420.0 - up * up).sqrt()
+    let c = dot(d, s)
+    let pr = 0.0597 * (1.0 + c * c)
+    let pm = 0.0597 * 2.0 * 0.42 * (1.0 + c * c) / (2.58 * (1.58 - 1.523 * c).pow(1.5))
+    let sum: [f32; 3] = [0.0; 3]
+    let od: [f32; 3] = [0.0; 3]
+    let t0: f32 = 0.0
+    for i in 1..=8u32 {
+        let q = i.to_f32() / 8.0
+        let t1 = far * q * q
+        let t = (t0 + t1) * 0.5
+        let dt = t1 - t0
+        t0 = t1
+        let p = core.v3(d.x * t, up + d.y * t, d.z * t)
+        let r = p.len()
+        let h = core.clampf(r - 6360.0, 0.0, 100.0)
+        let rr = (-h / 8.0).exp()
+        let rm = (-h / 1.2).exp()
+        let mu = dot(p, s) / r
+        let lit = through(h, mu)
+        let l = [lit.r, lit.g, lit.b]
+        let ms = 0.042 * step_up(-0.16, 0.22, mu)
+        for k in 0..3u64 {
+            let x = (BR[k] + BA[k]) * rr + BM * 1.1 * rm
+            sum[k] += (-(od[k] + x * dt * 0.5)).exp() * dt * (l[k] * (BR[k] * rr * pr + BM * rm * pm) + l[k].pow(0.45) * (BR[k] * rr + BM * rm) * ms)
+            od[k] += x * dt
+        }
+    }
+    hue(sum[0] * e.r, sum[1] * e.g, sum[2] * e.b)
+}
+
+/// Everything the shaders need to know about the light outside.
+@derive(Copy) pub struct Daylight {
+    /// Toward the sun, even at night.
+    pub star: core.V3
+    /// Toward whatever casts shadows.
+    pub sun: core.V3
+    pub by_day: f32
+    pub night: f32
+    pub star_c: Rgb
+    pub moon_c: Rgb
+    pub key: Rgb
+    pub up: Rgb
+    pub side: Rgb
+    pub down: Rgb
+    pub glow: Rgb
+}
+
+/// `red` is how far into a red hour it is, `cover` how much cloud there is, `ground` the land's color.
+pub fn daylight_at(time: f32, red: f32, cover: f32, ground: Rgb) -> Daylight {
+    let a = time * 6.2831853
+    let star = norm(core.v3(a.cos(), a.sin(), 0.42))
+    let moon = star.mul(-1.0)
+    let night = step_up(0.10, -0.12, star.y)
+    let star_c = hue(8.2, 7.8, 7.2)
+    let moon_c = hue(0.105, 0.135, 0.175).toward(hue(0.37, 0.066, 0.056), red)
+    let by_day = star.y > -0.035
+    let sun = if by_day { star } else { moon }
+    let gloom = step_up(0.62, 1.0, cover)
+    // A low light fades out, so nothing jumps when the sun hands over to the moon.
+    let key = through(0.0, sun.y).by(if by_day { star_c } else { moon_c }).mul((if by_day { 0.31f32 } else { 0.95 }) * step_up(-0.035, 0.05, sun.y) * (1.0 - gloom * 0.88))
+    let flat = norm(core.v3(star.x, 0.0, star.z))
+    let up = Rgb {}
+    let near = Rgb {}
+    let far = Rgb {}
+    for i in 0..3u32 {
+        let y = [0.12f32, 0.45, 0.88][i.to_u64()]
+        let r = (1.0 - y * y).sqrt()
+        for j in 0..4u32 {
+            let t = (j.to_f32() + 0.5) * 0.7853982
+            let d = core.v3((flat.x * t.cos() - flat.z * t.sin()) * r, y, (flat.z * t.cos() + flat.x * t.sin()) * r)
+            let l = scatter(d, star, star_c.mul(2.6)).add(scatter(d, moon, moon_c.mul(2.6)))
+            up = up.add(l.mul([0.05f32, 0.09, 0.11][i.to_u64()]))
+            let w = [0.14f32, 0.08, 0.03][i.to_u64()]
+            if j < 2 { near = near.add(l.mul(w)) } else { far = far.add(l.mul(w)) }
+        }
+    }
+    let air = hue(0.0016, 0.0030, 0.0062).toward(hue(0.030, 0.0016, 0.0030), red).mul(night)
+    let gray = hue(0.86, 0.95, 1.05).mul(up.lum() * 0.85)
+    up = up.toward(gray, gloom * 0.8).add(air)
+    let bounce = ground.by(key.mul(core.clampf(sun.y, 0.0, 1.0)).add(up)).mul(0.62)
+    let side = far.add(air.mul(0.6)).add(bounce.mul(0.85))
+    let glow = hue(core.clampf(near.r - far.r, 0.0, 9.0), core.clampf(near.g - far.g, 0.0, 9.0), core.clampf(near.b - far.b, 0.0, 9.0)).mul(1.0 - gloom)
+    Daylight { star, sun, by_day: if by_day { 1.0 } else { 0.0 }, night, star_c, moon_c, key, up: up.mul(1.15), side, down: bounce, glow }
+}

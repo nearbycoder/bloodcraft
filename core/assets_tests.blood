@@ -1,0 +1,97 @@
+namespace core
+
+fn fake_png(w: u32, h: u32, n: u64) -> Vec<u8> {
+    let b: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 'I', 'H', 'D', 'R']
+    for x in [w, h] { for k in 0..4u32 { b.push((x >> (24 - k * 8)).to_u8() & 255) } }
+    while b.len() < n { b.push((b.len() * 7 % 251).to_u8()) }
+    b
+}
+fn a_picture(name: str, data: Vec<u8>) -> Asset { Asset { name: name.clone(), kind: .Picture, hash: asset_hash(data), size: data.len(), data: data.clone() } }
+
+test "pictures reach everyone once, in pieces, and a changed one replaces the old" {
+    let (s, cs, ids) = party(2)
+    let one = fake_png(64, 64, 70001)
+    assert s.shelve("ember", [a_picture("ember/ore", one)]) == ""
+    assert s.command(0, "defblock ember_ore texture=ember/ore top=ember/top").starts_with("ok")
+    let b = s.g.r.find_block("ember_ore") ?? 0
+    assert s.g.r.texs[s.g.r.blocks[b.to_u64()].side.to_u64()].picture == "ember/ore" && s.g.r.texs[s.g.r.blocks[b.to_u64()].top.to_u64()].picture == "ember/top"
+    for _i in 0..20u32 { turns(mut s, mut cs, ids, 1, Input {}); for k in 0..2u64 { if cs[k].trunk.next_lack() is .Some(h) { cs[k].need(h) } } }
+    for k in 0..2u64 {
+        assert cs[k].trunk.lacks.len() == 0 && cs[k].trunk.fresh.len() == 1 && (cs[k].g.r.prints.lookup(asset_hash(one)) ?? []) == one
+        assert cs[k].g.r.blocks[b.to_u64()].side == s.g.r.blocks[b.to_u64()].side
+    }
+    // The same again is no news; something else is, and what a client has already it does not ask for.
+    let rev = s.shelf.rev
+    assert s.shelve("ember", [a_picture("ember/ore", one)]) == "" && s.shelf.rev == rev
+    let two = fake_png(32, 32, 900)
+    assert s.shelve("ember", [a_picture("ember/ore", two), a_picture("ember/old", one)]) == ""
+    turns(mut s, mut cs, ids, 4, Input {})
+    assert cs[1].trunk.lacks == [asset_hash(two)] && cs[1].g.r.pics.len() == 2 && cs[1].g.r.prints.len() == 1
+    assert !cs[1].supply(asset_hash(two), one.clone()) && cs[1].supply(asset_hash(two), two.clone()) && cs[1].g.r.prints.len() == 2
+}
+
+test "what does not belong is left out before anyone decodes it" {
+    let s = Server.new(3)
+    assert s.shelve("a", [a_picture("a/big", fake_png(4096, 4096, 200))]).contains("4096 by 4096")
+    assert s.shelve("a", [a_picture("a/not", [1, 2, 3])]).contains("not a PNG")
+    assert s.shelve("a", [a_picture("a/../b", fake_png(16, 16, 200))]).contains("name")
+    assert s.shelf.list.len() == 0
+    assert s.command(0, "defblock x texture=../../etc/passwd").starts_with("error")
+    // A server that lies about a size, or lists too much, is not believed.
+    let c = Client.new()
+    c.joined = true
+    let at = begin(mut c.inb, ASSET_LIST)
+    c.inb.push_u16_le(1); put_s(mut c.inb, "a/b"); c.inb.push(0); put_hash(mut c.inb, asset_hash([1])); c.inb.push_u32_le(4000000000)
+    end(mut c.inb, at)
+    assert !c.receive()
+}
+
+test "a song is Ogg Vorbis and nothing else, and has a limit of its own" {
+    let tone = tone_ogg()
+    assert sound_fault(tone) == "" && song_fault(tone) == ""
+    assert picture_fault(tone).len() > 0
+    let big = tone.clone()
+    while big.len() <= ASSET_MOST { big.append_move(tone.clone()) }
+    assert sound_fault(big).len() > 0 && song_fault(big) == ""
+    while big.len() <= SONG_MOST { big.append_move(tone.clone()) }
+    assert song_fault(big).len() > 0
+    let wav: Vec<u8> = Vec.zeroed_u8(44)
+    let head: [u8] = "RIFF    WAVE"
+    for i in 0..12u64 { wav[i] = head[i] }
+    assert sound_fault(wav) == "" && song_fault(wav).len() > 0
+    let ogg: [u8] = "OggS"
+    let short: Vec<u8> = [c for c in ogg]
+    assert sound_fault(short).len() > 0 && sound_fault([]).len() > 0 && song_fault([]).len() > 0
+}
+
+test "songs reach a player, leave memory once kept, and stop at their share of the room" {
+    let s = Server.new(3)
+    let tone = tone_ogg()
+    let one = Asset { name: "tide/song", kind: .Song, hash: asset_hash(tone), size: tone.len(), data: tone.clone() }
+    assert s.shelve("tide", [one.clone()]) == ""
+    // Eight and no more fit, at close to the most each.
+    let all: Vec<Asset> = []
+    for i in 0..9u32 { let d = tone.clone(); while d.len() + tone.len() <= SONG_MOST { d.append_move(tone.clone()) }; d.push(i.to_u8()); all.push(Asset { name: "big/s$i", kind: .Song, hash: asset_hash(d), size: d.len(), data: move d }) }
+    assert s.shelve("big", all).contains("no room for more songs")
+    let c = Client.new()
+    c.trunk.list.push(one.clone())
+    c.trunk.lacks.push(one.hash.clone())
+    assert c.supply(one.hash, tone.clone()) && c.trunk.lacks.len() == 0
+    c.trunk.fresh.push(one.hash.clone())
+    c.shed_songs()
+    assert (c.g.r.prints.lookup(one.hash) ?? []).len() == tone.len()
+    c.trunk.fresh.clear()
+    c.shed_songs()
+    assert c.g.r.prints.contains(one.hash) && (c.g.r.prints.lookup(one.hash) ?? []).len() == 0
+}
+
+test "defmusic says what plays for everyone, and off ends it" {
+    let g = Game.new(1)
+    assert g.exec("defmusic tide/song for=night,storm title=The_tide loop=yes") == "ok"
+    assert g.sounds.tunes.len() == 1 && g.sounds.tunes[0].title == "The tide" && g.sounds.tunes[0].loops && g.sounds.tunes[0].moods.len() == 2
+    assert g.exec("defmusic tide/song for=day") == "ok" && g.sounds.tunes.len() == 1 && !g.sounds.tunes[0].loops
+    for bad in ["defmusic", "defmusic tide", "defmusic ../x for=day", "defmusic tide/Song for=day"] { assert g.exec(bad).starts_with("error") }
+    assert g.exec("defmusic tide/song off") == "ok" && g.sounds.tunes.len() == 0
+    assert g.exec("defsound gong range=70 file=tide/gong") == "ok"
+    assert g.exec("defsound gong range=70 file=../gong").starts_with("error")
+}

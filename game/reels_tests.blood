@@ -1,0 +1,214 @@
+/// Recordings: read a second at a time, mixed without a click, and none of it upset by a bad file.
+namespace game
+
+const TONE_FILE: str = "tests/audio/tone.ogg"
+
+/// Plays `secs` of music for a moment, with a reader that answers at once. `rounds` makes a short file go round that often. Returns the left channel.
+fn hear_moment(mut s: Sound, g: core.Game, mut open: Vec<Spool>, want: u8, secs: f32, rounds: u32) -> Vec<f32> needs { std.sys.Fs } {
+    let out: Vec<f32> = []
+    let left: Vec<f32> = []
+    for _i in 0..(secs * SND_RATE / 512.0).to_u64() {
+        for q in s.reel_orders(g) { let o = q.clone(); if rounds > 0 { o.rounds = rounds }; if reel_work(move o, mut open) is .Some(x) { s.receive(move x) } }
+        s.conduct(g, want, 512)
+        out.clear()
+        s.m.pull(s.e.ear, 512, mut out)
+        for k in 0..512u64 { left.push(out[k * 2]) }
+    }
+    left
+}
+fn biggest_step(x: [f32]) -> f32 { let b: f32 = 0.0; for i in 1..x.len() { b = b.max((x[i] - x[i - 1]).abs()) }; b }
+fn a_player(lines: [str]) -> Sound {
+    let s = Sound.new()
+    s.m.levels = MixLevels { all: 1.0, effects: 1.0, music: 1.0, ambience: 1.0 }
+    let all: Vec<Tune> = []
+    for l in lines { if read_piece(l, "tests/audio", "game") is .Some(p) { all.push(p) } }
+    s.set_tunes("game", move all)
+    s
+}
+
+test "a loop goes round without a gap, a little at a time" { provide { std.sys.Host } { reel_case1() } }
+fn reel_case1() needs { std.sys.Fs } {
+    let open: Vec<Spool> = []
+    let s = (reel_work(ReelOrder { ask: .Open, id: 5, path: TONE_FILE, rounds: 9 }, mut open)) ?? ReelSlab { id: 0, x: [] }
+    assert s.fault == "" && !s.end && s.id == 5
+    // A quarter second, in two channels at 44100, and no more than one page over.
+    assert s.x.len() >= 22050 && s.x.len() < 22050 + 40000
+    assert open.len() == 1
+    // Nine rounds of 0.35 seconds are 3.15, all of them there.
+    let all = s.x.len()
+    let end = false
+    for _i in 0..30u32 {
+        if end { break }
+        let q = (reel_work(ReelOrder { ask: .More, id: 5 }, mut open)) ?? ReelSlab { id: 0, x: [] }
+        assert q.end || q.x.len() >= 22050
+        all += q.x.len()
+        end = q.end
+    }
+    assert end && all > 270000 && all < 285000
+    let _ = reel_work(ReelOrder { ask: .Shut, id: 5 }, mut open)
+    assert open.len() == 0
+    assert (reel_work(ReelOrder { ask: .More, id: 5 }, mut open)).is_none()
+}
+
+test "a song that isn't there, or isn't one, ends at once and says why" { provide { std.sys.Host } { reel_case2() } }
+fn reel_case2() needs { std.sys.Fs } {
+    let open: Vec<Spool> = []
+    for path in ["tests/audio/none.ogg", "tests/audio", "blood.toml", "tools/x"] {
+        let s = (reel_work(ReelOrder { ask: .Open, id: 1, path: path.clone(), rounds: 9 }, mut open)) ?? ReelSlab { id: 0, x: [] }
+        assert s.end && s.fault.len() > 0 && s.x.len() == 0
+        assert open.len() == 0
+    }
+}
+
+test "a clip is one channel at 44100, and rubbish is none" { provide { std.sys.Host } { reel_case3() } }
+fn reel_case3() needs { std.sys.Fs } {
+    let f = ""
+    let b = (try std.sys.Fs.read(TONE_FILE)).ok() ?? []
+    let x = decode_clip(b, mut f)
+    assert f == ""
+    // 7718 samples at 22050.
+    assert x.len() > 15430 && x.len() < 15440
+    let r = core.Rng { s: 5 }
+    for i in 0..300u32 { let n = r.next().to_u64() % 5000; let junk: Vec<u8> = [(r.next() & 255).to_u8() for _k in 0..n]; if i % 3 == 0 && n > 4 { junk[0] = 'O'; junk[1] = 'g'; junk[2] = 'g'; junk[3] = 'S' } else if i % 3 == 1 && n > 4 { junk[0] = 'R'; junk[1] = 'I'; junk[2] = 'F'; junk[3] = 'F' }; let w = ""; let y = decode_clip(junk, mut w); assert y.len() <= CLIP_SECS * 44100 }
+}
+
+test "a list can't reach outside its folder" {
+    assert read_piece("a.ogg | A | day night | loop lufs=-20 secs=90", "d", "game") is .Some(p) && p.path == "d/a.ogg" && p.loops && p.loud == -20.0 && p.secs == 90.0 && p.moods.len() == 2
+    // `any` is every quiet moment.
+    assert read_piece("a.ogg | A | any", "d", "you") is .Some(p) && p.moods.contains(MUSE_TRAIN) && !p.moods.contains(MUSE_DANGER) && !p.moods.contains(MUSE_TITLE)
+    for bad in ["../a.ogg | A | day", "/a.ogg | A | day", ".a.ogg | A | day", "a.wav | A | day", "a.ogg | A", "a.ogg | A | noon", "# a.ogg | A | day", "a b.ogg | A | day", "", "|||"] { assert read_piece(bad, "d", "game").is_none() }
+}
+
+test "a fight holds the tune and gives it back" { provide { std.sys.Host } { reel_fight() } }
+fn reel_fight() needs { std.sys.Fs } {
+    let g = core.Game.new(1)
+    let s = a_player(["tone.ogg | Calm | day | loop", "tone.ogg | Fight | danger | loop"])
+    // Two files of one tone would be one name.
+    s.tunes[1].name = "game/fight"
+    for i in 0..2u64 { s.tunes[i].path = TONE_FILE }
+    s.u.rest = 0.0
+    s.e.hunter = 8.0
+    let open: Vec<Spool> = []
+    let _ = hear_moment(mut s, g, mut open, MUSE_DAY, 7.0, 400)
+    assert !s.u.playing
+    let x = hear_moment(mut s, g, mut open, MUSE_DAY, 1.2, 400)
+    assert s.now_playing() == "Calm" && s.u.playing
+    let calm = s.m.tune.serial
+    x.append_move(hear_moment(mut s, g, mut open, MUSE_DAY, 3.0, 400))
+    assert s.now_playing() == "Calm"
+    x.append_move(hear_moment(mut s, g, mut open, MUSE_DANGER, 6.0, 400))
+    assert s.now_playing() == "Fight" && s.u.held.is_some() && open.len() == 2
+    x.append_move(hear_moment(mut s, g, mut open, MUSE_DAY, 26.0, 400))
+    // The same stream, further on: it was never opened again.
+    assert s.now_playing() == "Calm" && s.m.tune.serial == calm && s.u.held.is_none() && open.len() == 1
+    // A 1000 Hz tone, at the level this one is played, moves at most 0.03 a sample. A click would be more.
+    let most: f32 = 0.0
+    for v in x { most = most.max(v.abs()) }
+    assert most > 0.05 && biggest_step(x) < most * 0.16
+}
+
+test "a file that can't be read is replaced by something written, at once" { provide { std.sys.Host } { reel_gone() } }
+fn reel_gone() needs { std.sys.Fs } {
+    let g = core.Game.new(1)
+    let s = a_player(["none.ogg | Gone | day"])
+    s.u.rest = 0.0
+    let open: Vec<Spool> = []
+    let _ = hear_moment(mut s, g, mut open, MUSE_DAY, 9.5, 0)
+    assert s.u.tune.is_none() && s.u.piece.cues.len() > 0 && open.len() == 0
+}
+
+test "what a server asks for goes first, and a list can change under a playing piece" {
+    let s = a_player(["a.ogg | A | day", "b.ogg | B | day", "c.ogg | C | night"])
+    s.set_tunes("server", [Tune { name: "own/x", title: "X", moods: [MUSE_DAY], secs: 0.0, by: "server" }])
+    for _i in 0..9u32 { assert s.pick_tune(MUSE_DAY) is .Some(i) && s.tunes[i].title == "X" }
+    assert s.pick_tune(MUSE_NIGHT) is .Some(i) && s.tunes[i].title == "C"
+    s.open_tune(2)
+    s.set_tunes("server", [])
+    assert s.u.tune is .Some(i) && s.tunes[i].title == "C"
+    s.set_tunes("you", [Tune { name: "you/z", title: "Z", moods: [MUSE_DAY], secs: 0.0, by: "you" }])
+    assert s.u.tune is .Some(i) && s.tunes[i].title == "C"
+    s.set_tunes("game", [])
+    assert s.u.tune.is_none() && s.tunes.len() == 1
+}
+
+test "a new piece plays for whoever asked for it, whatever the moment" { provide { std.sys.Host } { reel_try() } }
+fn reel_try() needs { std.sys.Fs } {
+    let g = core.Game.new(1)
+    let s = a_player(["tone.ogg | Calm | day"])
+    s.preview(TONE_FILE, true, "slow harp")
+    let open: Vec<Spool> = []
+    let _ = hear_moment(mut s, g, mut open, MUSE_NIGHT, 9.0, 0)
+    assert s.tunes.any({ t => t.name == "new" && t.plays == 1 })
+    assert !s.u.trying && s.u.forced == ""
+}
+
+test "effects are read when missed, and a missing one leaves the synthesizer alone" { provide { std.sys.Host } { reel_effects() } }
+fn reel_effects() needs { std.sys.Fs } {
+    let g = core.Game.new(1)
+    let s = Sound.new()
+    let open: Vec<Spool> = []
+    s.set_takes("server", false, [TakeFile { name: "eat", path: TONE_FILE, takes: 1, by: "you" }, TakeFile { name: "drink", path: "tests/none-", takes: 2, by: "game" }])
+    let eat = g.sounds.list[(g.sounds.find("eat") ?? 0).to_u64()].clone()
+    let drink = g.sounds.list[(g.sounds.find("drink") ?? 0).to_u64()].clone()
+    assert s.m.recorded(eat, 0).is_none() && s.m.recorded(drink, 0).is_none()
+    for _i in 0..3u32 { for o in s.reel_orders(g) { if reel_work(o.clone(), mut open) is .Some(x) { s.receive(move x) } } }
+    assert s.m.recorded(eat, 0) is .Some(c) && s.m.clips[c].len() > 10000
+    assert s.m.recorded(drink, 0).is_none() && s.desk.asked.len() == 0
+    // A plugin's own version wins over the game's recording, but not over what the player made.
+    eat.rev = 1
+    assert s.m.recorded(eat, 0).is_none()
+    s.m.shelf.own.insert("eat", true)
+    assert s.m.recorded(eat, 0).is_some()
+    // And a sound can name a file that a plugin brings.
+    s.set_takes("server", true, [TakeFile { name: "tide/gong", path: TONE_FILE, takes: 1, by: "server" }])
+    let gong = core.Sound { name: "gong", spec: "", file: "tide/gong", rev: 3 }
+    assert s.m.recorded(gong, 0).is_none()
+    for _i in 0..2u32 { for o in s.reel_orders(g) { if reel_work(o.clone(), mut open) is .Some(x) { s.receive(move x) } } }
+    assert s.m.recorded(gong, 0).is_some()
+    s.set_takes("server", true, [])
+    assert s.m.recorded(gong, 0).is_none() && s.m.recorded(eat, 0).is_some()
+}
+
+test "what a player asks for is only ever inside the request" {
+    let w = read_wanted(true, core.words("mood=night seconds=9999 loop=yes slow \"; rm -rf / $(id) `id` 'x' \\ harp"))
+    assert w.mood == "night" && w.secs == 240 && w.loops
+    let m = Maker.new("/r", "")
+    assert m.want(w).starts_with("error: Nothing on this computer")
+    m.command = "make"
+    assert m.want(w).starts_with("ok")
+    let q = m.request()
+    assert q.contains("\"mood\":\"night\"") && q.contains("\\\"; rm -rf / $$(id) `id`") && q.contains("\\\\ harp")
+    assert !m.command.contains("rm")
+    assert m.want(w).starts_with("error: still making")
+}
+
+test "a damaged effect is not played, not even the part that can be read" { provide { std.sys.Host } { reel_hurt() } }
+fn reel_hurt() needs { std.sys.Fs } {
+    let whole: Vec<u8> = (try std.sys.Fs.read(TONE_FILE)).ok() ?? []
+    let g = core.Game.new(1)
+    let s = Sound.new()
+    let open: Vec<Spool> = []
+    let eat = g.sounds.list[(g.sounds.find("eat") ?? 0).to_u64()].clone()
+    let n = whole.len()
+    let tried: u64 = 0
+    for k in 0..60u64 {
+        let b = whole.clone()
+        // Cut off, with a byte changed, with a hole in it, or something else entirely.
+        if k % 4 == 0 { b.truncate(n * k / 60) } else if k % 4 == 1 { b[n * k / 60] = b[n * k / 60] ^ 64 } else if k % 4 == 2 { for i in 0..40u64 { b[(n - 41) * k / 60 + i] = 0 } } else { b = [((i * 31 + k) % 251).to_u8() for i in 0..5000u64] }
+        // A new name each time: one that failed isn't asked for twice.
+        s.set_takes("server", false, [TakeFile { name: "eat", path: "tests/none-$k-", takes: 1, by: "game" }])
+        assert s.m.recorded(eat, 0).is_none()
+        for q in s.reel_orders(g) {
+            let o = q.clone()
+            // An empty one would be looked for on the disk instead, and isn't there.
+            o.data = b.clone()
+            if reel_work(move o, mut open) is .Some(x) { tried += 1; assert x.x.len() == 0 && x.fault.len() > 0; s.receive(move x) }
+        }
+        assert tried == k + 1 && s.m.recorded(eat, 0).is_none() && s.desk.asked.len() == 0
+    }
+    // And the same file whole is.
+    s.set_takes("server", false, [TakeFile { name: "eat", path: "tests/none-", takes: 1, by: "game" }])
+    let _ = s.m.recorded(eat, 0)
+    for q in s.reel_orders(g) { let o = q.clone(); o.data = whole.clone(); if reel_work(move o, mut open) is .Some(x) { s.receive(move x) } }
+    assert s.m.recorded(eat, 0).is_some()
+}

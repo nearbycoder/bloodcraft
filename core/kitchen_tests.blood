@@ -1,0 +1,139 @@
+namespace core
+
+fn kitchen() -> (Game, u64) {
+    let g = arena()
+    let _ = g.w.set(3, 41, 3, COOK_POT)
+    g.tick_world(STEP)
+    let i = g.unit_at(3, 41, 3) ?? 999
+    (move g, i)
+}
+
+fn in_pot(mut g: Game, i: u64, items: [(u32, u32)]) {
+    for s in 0..g.f.units[i].slots.len() { g.f.units[i].slots[s] = Stack {} }
+    for k in 0..items.len() { let (item, n) = items[k]; g.f.units[i].slots[k] = Stack { item, n } }
+    g.rouse(i)
+}
+
+fn cook(mut g: Game, secs: f32) { for _i in 0..(secs * 60.0).to_u32() { g.tick_factory(STEP) } }
+
+test "a pot with fuel cooks what is in it, and without fuel does nothing" {
+    let (g, i) = kitchen()
+    in_pot(mut g, i, [(YIELDS, 3)])
+    cook(mut g, 12.0)
+    assert g.f.units[i].slots[4].n == 0
+    assert g.pot_note(i).contains("marrowbread") && g.pot_note(i).contains("burns")
+    in_pot(mut g, i, [(YIELDS, 3), (COAL, 1)])
+    cook(mut g, 12.0)
+    assert g.f.units[i].slots[4] == Stack { item: DISHES, n: 2 }
+    assert g.f.units[i].slots[0].n == 0
+}
+
+test "every dish in the book can be cooked, and only it comes out" {
+    let (g, i) = kitchen()
+    let made: Vec<u32> = []
+    for (d, n, a, b, c) in cookbook() {
+        g.f.units[i].fuel = 40.0
+        g.f.units[i].done = 0.0
+        let put: Vec<(u32, u32)> = []
+        for q in [a, b, c] { if q.n > 0 { put.push((q.item, q.n)) } }
+        in_pot(mut g, i, put)
+        cook(mut g, 7.0)
+        assert g.f.units[i].slots[4] == Stack { item: DISHES + d, n }
+        for s in 0..4u64 { assert g.f.units[i].slots[s].n == 0 }
+        made.push(d)
+    }
+    for d in 0..DISH_COUNT { assert made.contains(d) }
+    // No two dishes do the same thing.
+    for a in 0..21u64 { for b in 0..a { assert g.r.dish_note(DISHES + a.to_u32()) != g.r.dish_note(DISHES + b.to_u32()) } }
+}
+
+test "the pot says what is missing" {
+    let (g, i) = kitchen()
+    in_pot(mut g, i, [(RAW_HAUNCH, 1), (YIELDS + GLOAMCAP, 1)])
+    assert g.pot_note(i).contains("hunters hash") && g.pot_note(i).contains("amber egg")
+    in_pot(mut g, i, [(YIELDS + GLOAMCAP, 1), (YIELDS + SINEWHEAT, 1)])
+    assert g.pot_note(i).starts_with("Nothing")
+    assert g.exec("dishes").contains("redfeast")
+}
+
+fn bite(mut g: Game, item: u32) { g.p.bag[0] = Stack { item, n: 1 }; g.p.food = 40.0; g.p.swing = 0.0; g.p.pitch = 1.2; g.tick(Input { place: true }, STEP) }
+
+test "dishes warm, mend and quicken" {
+    let g = arena()
+    g.p.warmth = 20.0
+    bite(mut g, DISHES + 3)
+    assert g.p.bag[0].n == 0 && g.p.food > 55.0 && g.p.warmth > 60.0
+    bite(mut g, DISHES + 5)
+    assert g.p.ails.of(SWIFT) > 0.0
+    g.p.health = 30.0
+    bite(mut g, DISHES + 20)
+    assert g.p.health >= 69.0
+    bite(mut g, DISHES + 7)
+    assert g.p.ails.of(GLOW) > 0.0
+}
+
+test "eating different things slows hunger and speeds healing, and the table is remembered" {
+    let g = arena()
+    for _i in 0..5u32 { bite(mut g, DISHES) }
+    assert g.p.fare() == 1 && g.p.thrift() == 1.0
+    for d in 1..9u32 { bite(mut g, DISHES + d) }
+    assert g.p.fare() == 9 && g.p.meals.len() == 10
+    assert g.p.thrift() < 0.6 && g.p.zest() > 1.8
+    let b: Vec<u8> = []
+    save_player(mut b, g.r, g.p)
+    let r = std.bytes.Reader.new(b)
+    let q = Player.new()
+    for (name, body) in player_parts(g.r, g.p) { let br = std.bytes.Reader.new(body); assert q.read_part(g.r, name, mut br).is_some() }
+    assert q.meals == g.p.meals
+}
+
+/// Looks down at a mat and uses it.
+fn retire(mut g: Game) {
+    let _ = g.w.set(0, 40, -1, SLEEP_MAT)
+    g.p.yaw = 0.0
+    g.p.pitch = -1.1
+    g.p.swing = 0.0
+    g.tick(Input { place: true }, STEP)
+}
+
+test "sleeping sets the spawn and passes the night" {
+    let g = arena()
+    g.time = 0.2
+    retire(mut g)
+    assert g.p.abed == 0.0 && g.p.spawn.sub(v3(0.5, 41.02, -0.5)).len() < 0.1
+    g.time = 0.7
+    let day = g.day
+    retire(mut g)
+    assert g.p.abed > 0.0
+    run(mut g, Input {}, 1.0)
+    assert g.time > 0.69
+    run(mut g, Input { fwd: 1.0 }, 0.2)
+    assert g.p.abed == 0.0
+    g.p.body.p = v3(0.5, 41.0, 0.5)
+    retire(mut g)
+    run(mut g, Input {}, 3.5)
+    assert g.time < 0.1 && g.day == day + 1 && g.p.abed == 0.0
+}
+
+test "no one sleeps through the Red Hour" {
+    let g = arena()
+    g.day = 4
+    g.time = 0.7
+    retire(mut g)
+    assert g.p.abed == 0.0
+}
+
+test "the night waits for the last one awake, and companions don't count" {
+    let (s, cs, ids) = party(2)
+    let _ = s.summon("ivo", s.g.seats[0].p.body.p)
+    s.g.time = 0.7
+    s.g.seats[0].p.abed = 0.1
+    turns(mut s, mut cs, ids, 260, Input {})
+    assert s.g.time > 0.69 && s.g.seats[0].p.abed > 3.0
+    assert cs[0].g.p.abed > 0.0 && cs[1].g.p.abed == 0.0
+    assert cs[1].g.resting == [1u32, 2]
+    s.g.seats[1].p.abed = 0.1
+    turns(mut s, mut cs, ids, 200, Input {})
+    assert s.g.time < 0.1 && cs[0].g.time < 0.1
+    assert cs[0].g.p.abed == 0.0 && s.g.seats[1].p.abed == 0.0
+}

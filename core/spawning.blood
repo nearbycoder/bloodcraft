@@ -1,0 +1,123 @@
+/// Who turns up where. This picks a spot, then one of the cast of the place it lies in: see casts.blood.
+namespace core
+
+/// How many creatures there may be at once: gentle ones, hunters, swimmers.
+fn room_for(g: Game, people: u64) -> (u32, u32, u32) {
+    let more = (people - 1).to_u32()
+    (20 + more * 8, (if g.red_hour() { 30u32 } else { 11 }) + more * 6, 8 + more * 4)
+}
+
+/// What a spot is like, or `.Nowhere` if nothing could stand there.
+fn haunt_at(w: World, r: Registry, x: i32, y: i32, z: i32) -> Haunt {
+    let on = w.get(x, y - 1, z)
+    if r.blocks[on.to_u64()].shape is .Liquid { return .Ichor }
+    if !(r.blocks[on.to_u64()].shape is .Cube) || solid_at(w, r, x, y, z) || solid_at(w, r, x, y + 1, z) { return .Nowhere }
+    for k in 2..30i32 { if solid_at(w, r, x, y + k, z) && r.blocks[w.get(x, y + k, z).to_u64()].opaque { return .Cave } }
+    if on == FROSTLOAM || on == DEEPICE { return .Frost }
+    match r.texs[r.blocks[on.to_u64()].top.to_u64()].paint { .Moss | .Soil => .Meadow, .Sand => .Sand, _ => .Land }
+}
+
+fn suits(want: Haunt, here: Haunt) -> bool { want == here || want is .Land && here is .Meadow | .Sand | .Frost | .Cave }
+
+/// Everyone who might come to a spot: the cast of its place, and what plugins said lives on such ground.
+fn Game.candidates(g: Game, place: u64, here: Haunt) -> Vec<Casting> {
+    let out = cast_of(g.kinds, place, here is .Ichor)
+    for i in 0..g.kinds.len() { if !g.kinds[i].home.any() && g.kinds[i].fits(here, place) { out.push(Casting { kind: i.to_u32(), share: g.kinds[i].weight * 4.0 }) } }
+    out
+}
+
+/// Lamps keep hunters from appearing close by.
+fn lamplit(w: World, r: Registry, x: i32, y: i32, z: i32) -> bool {
+    for dy in -2..=3i32 { for dz in -5..=5i32 { for dx in -5..=5i32 {
+        let b = w.get(x + dx, y + dy, z + dz)
+        if b != AIR && r.blocks[b.to_u64()].glow >= 9 && !(r.blocks[b.to_u64()].shape is .Plant) { return true }
+    } } }
+    false
+}
+
+/// A crown of leaves is no pasture: grass eaters with legs keep to the ground beneath it.
+fn Kind.stuck_on_leaves(k: Kind, under: u32) -> bool { k.habit is .Graze && k.body / 100 != 2 && !(k.build is .Kite || k.build is .Bell || k.build is .Bird) && is_leaf(under) }
+
+/// Gentle life all around, at once and close by, for a view nobody has walked into: the one behind the main menu.
+pub fn Game.enliven(mut g: Game) {
+    let all = g.people()
+    let fierce: Vec<bool> = [k.hostile for k in g.kinds]
+    for _i in 0..90u32 {
+        spawn_around(mut g, all, 5.0, 30.0)
+        g.mobs.retain { m => m.tame || !fierce[m.kind.to_u64()] }
+        if g.mobs.len() >= 12 { return }
+    }
+}
+
+fn natural_spawn(mut g: Game, all: Vec<Person>) { spawn_around(mut g, all, 24.0, 52.0) }
+
+/// Somebody turns up between `near` and `far` blocks from one of these people, or nobody does.
+fn spawn_around(mut g: Game, all: Vec<Person>, near: f32, far: f32) {
+    if all.len() == 0 { return }
+    let calm: u32 = 0
+    let fierce: u32 = 0
+    let wet: u32 = 0
+    for m in g.mobs { if m.tame { continue }; let k = m.kind.to_u64(); if g.kinds[k].build is .Swimmer { wet += 1 } else if g.kinds[k].hostile { fierce += 1 } else { calm += 1 } }
+    let (most_calm, most_fierce, most_wet) = room_for(g, all.len())
+    let by = all[g.rng.next().to_u64() % all.len()].p
+    if realm_of(by.x.floor().to_i32()) == 1 { if g.mobs.len() < 26 + (all.len() - 1) * 12 { g.under_spawn(by) }; return }
+    let a = g.rng.range(0.0, 6.283)
+    let d = g.rng.range(near, far)
+    let x = (by.x + a.cos() * d).floor().to_i32()
+    let z = (by.z + a.sin() * d).floor().to_i32()
+    if !g.w.has(x >> 4, z >> 4) { return }
+    // Someone under a roof finds what lives under roofs; everyone else gets the open ground.
+    let y = g.w.ground(g.r, x, z) + 1
+    let deep = g.w.ground(g.r, by.x.floor().to_i32(), by.z.floor().to_i32()).to_f32() > by.y + 2.0
+    if deep {
+        y = by.y.floor().to_i32() + 8
+        while y > 2 && !(solid_at(g.w, g.r, x, y - 1, z) && !solid_at(g.w, g.r, x, y, z)) { y -= 1 }
+    }
+    // The surface of a pool, if the ground is under one.
+    while y < CH - 2 && g.r.blocks[g.w.get(x, y, z).to_u64()].shape is .Liquid { y += 1 }
+    if y < 3 || y > CH - 4 { return }
+    let here = haunt_at(g.w, g.r, x, y, z)
+    if here is .Nowhere { return }
+    let place = land_of(g.w.seed, x, y, z, here is .Cave || deep)
+    // Under a roof it is always night.
+    let light = if place >= SURFACE_LANDS { 0.0 } else { g.light_out(v3(x.to_f32(), 0.0, z.to_f32())) }
+    let sum: f32 = 0.0
+    let odds: Vec<f32> = []
+    let who: Vec<u32> = []
+    for q in g.candidates(place, here) {
+        let i = q.kind.to_u64()
+        let swims = g.kinds[i].build is .Swimmer
+        let full = if swims { wet >= most_wet } else if g.kinds[i].hostile { fierce >= most_fierce } else { calm >= most_calm }
+        let w = if full || !in_lands(g.kinds[i].lands, g.w.seed, x, z) { 0.0 } else { q.share * about(g.kinds[i].hours, light) }
+        // The Red Hour belongs to hunters.
+        if g.red_hour() && !g.kinds[i].hostile { w *= 0.1 }
+        sum += w
+        odds.push(sum)
+        who.push(q.kind)
+    }
+    if sum <= 0.0 { return }
+    let roll = g.rng.f() * sum
+    let at: u64 = 0
+    while at + 1 < odds.len() && odds[at] <= roll { at += 1 }
+    let kind = who[at].to_u64()
+    if g.kinds[kind].hostile && lamplit(g.w, g.r, x, y, z) { return }
+    if g.kinds[kind].body > 0 && !g.own_spot(kind, x, y, z) { return }
+    if g.kinds[kind].stuck_on_leaves(g.w.get(x, y - 1, z) & ID) { return }
+    let n = if g.kinds[kind].herd > 1 { 1 + g.rng.next() % g.kinds[kind].herd } else { 1u32 }
+    let build = g.kinds[kind].build
+    let lift: f32 = if build is .Kite { 8.0 } else if build is .Bell { 4.0 } else if build is .Swimmer { -1.2 } else { 0.1 }
+    let made: u32 = 0
+    for i in 0..(n * 3) {
+        if made >= n { break }
+        let t = i.to_f32() * 2.4
+        let far = i.to_f32().sqrt() * g.kinds[kind].size * 1.4
+        let px = x + (t.cos() * far).round().to_i32()
+        let pz = z + (t.sin() * far).round().to_i32()
+        let py = y
+        while py > y - 4 && !solid_at(g.w, g.r, px, py - 1, pz) && !(g.r.blocks[g.w.get(px, py - 1, pz).to_u64()].shape is .Liquid) { py -= 1 }
+        if solid_at(g.w, g.r, px, py, pz) || !g.kinds[kind].fits(haunt_at(g.w, g.r, px, py, pz), place) { continue }
+        if g.kinds[kind].stuck_on_leaves(g.w.get(px, py - 1, pz) & ID) { continue }
+        let baby = made > 0 && !g.kinds[kind].hostile && g.rng.f() < 0.3
+        if g.arrive(kind.to_u32(), v3(px.to_f32() + 0.5, py.to_f32() + lift, pz.to_f32() + 0.5), if baby { 0.5 } else { g.rng.range(0.92, 1.08) }) != 0 { made += 1 }
+    }
+}

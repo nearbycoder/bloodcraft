@@ -1,0 +1,318 @@
+/// Items on the move. A duct carries parcels from cell to cell; nothing jumps from box to box, so
+/// a parcel can be watched, blocked, spilled or caught by a save half way.
+namespace core
+
+/// Items inside a duct, between two cells or between a cell and a machine.
+@derive(Copy) pub struct Parcel {
+    pub id: u32
+    pub s: Stack
+    /// The cell (or machine) it is leaving, the side it leaves by, and how far along it is.
+    pub at: u64
+    pub d: u8 = 0
+    pub t: f32 = 0.0
+    /// The machine it is meant for; 0 while it has nowhere to go.
+    pub to: u64 = 0
+}
+
+/// A box with no job of its own: it gives to machines and takes what they make.
+fn Game.is_chest(g: Game, b: u32) -> bool { if g.machine_of(b) is .Some(m) { g.f.machines[m].is_box() } else { false } }
+@inline fn Machine.is_box(m: Machine) -> bool { m.box }
+
+/// Whether a machine has any use for an item.
+pub fn Game.accepts(g: Game, i: u64, item: u32) -> bool {
+    let p = g.f.units[i].pin
+    if p >= 0 {
+        let q = g.f.processes[p.to_u64()]
+        for part in [q.a, q.b, q.c] { if part.n > 0 && part.item == item { return true } }
+        let m = g.f.units[i].m.to_u64()
+        return g.f.machines[m].burns && g.fuel_of(item) > 0.0
+    }
+    if g.f.units[i].sieve.len() > 0 && !g.f.units[i].sieve.contains(item) { return false }
+    g.kind_accepts(g.f.units[i].m.to_u64(), item)
+}
+
+fn Game.kind_accepts(g: Game, m: u64, item: u32) -> bool {
+    if g.f.machines[m].block == FORGE { return g.forge_burns_or_uses(item) }
+    if g.f.machines[m].is_box() || g.f.machines[m].post is .Send || g.f.machines[m].takes.contains(item) { return true }
+    g.f.machines[m].burns && g.fuel_of(item) > 0.0
+}
+
+/// How many more of an item a machine has room for.
+fn Game.room_for(g: Game, i: u64, item: u32) -> u32 {
+    if g.f.units[i].block == FORGE { return g.forge_room(i, item) }
+    let m = g.f.units[i].m.to_u64()
+    let box = g.f.machines[m].is_box()
+    let most = g.r.most(item)
+    let cap = if box || most < 16 { most } else { 16 }
+    let room: u32 = 0
+    let fresh = false
+    for s in 0..g.f.machines[m].ins.to_u64() {
+        let st = g.f.units[i].slots[s]
+        if st.n == 0 { if box { room += cap } else { fresh = true } }
+        else if st.item == item { if !box { return if st.n < cap { cap - st.n } else { 0 } }; if st.wear == 0 && st.n < cap { room += cap - st.n } }
+    }
+    if box { room } else if fresh { cap } else { 0 }
+}
+
+/// Adds items to a machine's input side. Returns what didn't fit.
+pub fn Game.unit_put(mut g: Game, i: u64, item: u32, n: u32, per_slot: u32) -> u32 { let s = Stack { item, n }; g.unit_stash(i, mut s, per_slot); s.n }
+
+/// The same for a stack that may be worn; what didn't fit stays in `s`.
+pub fn Game.unit_stash(mut g: Game, i: u64, mut s: Stack, per_slot: u32) {
+    let m = g.f.units[i].m.to_u64()
+    let ins = g.f.machines[m].ins.to_u64()
+    let box = g.f.machines[m].is_box()
+    g.rouse(i)
+    if g.f.units[i].block == FORGE { s.n = g.forge_put(i, s.item, s.n, per_slot); return }
+    for fresh in [false, true] {
+        for k in 0..ins {
+            if s.n == 0 { return }
+            let st = g.f.units[i].slots[k]
+            if fresh == (st.n > 0) { continue }
+            let was = s.n
+            g.r.pour(mut st, mut s, per_slot)
+            if s.n == was { continue }
+            g.f.units[i].slots[k] = st
+            // One slot per kind of item, or a machine's second ingredient could never get in.
+            if fresh && !box { return }
+        }
+    }
+}
+
+/// Groups the machines on a duct network by kind.
+fn Game.crowd(g: Game, mut net: Net) {
+    let of: Map<u32, u32> = Map.new()
+    for t in 0..net.taps.len() {
+        let m = g.f.units[net.taps[t].u.to_u64()].m
+        if g.f.machines[m.to_u64()].ins == 0 || net.taps[t].takes == 0 { continue }
+        let c = of.lookup(m) ?? net.crowds.len().to_u32()
+        if c.to_u64() == net.crowds.len() { of.insert(m, c); net.crowds.push(Crowd { m, taps: [] }) }
+        net.crowds[c.to_u64()].taps.push(t.to_u32())
+    }
+}
+
+/// Sends off what machines on this network have made, and what boxes hold that a machine wants. A
+/// fifth of the network goes each beat.
+fn Game.share_items(mut g: Game, n: u64, beat: u32) {
+    let budget = clampf(g.f.nets[n].rate * 0.5, 1.0, 99.0).to_u32()
+    let t = (beat % 5).to_u64()
+    while t < g.f.nets[n].taps.len() {
+        let u = g.f.nets[n].taps[t].u.to_u64()
+        let m = g.f.units[u].m.to_u64()
+        let box = g.f.machines[m].is_box()
+        let first = if box { 0 } else { g.f.machines[m].ins.to_u64() }
+        let left = if g.f.nets[n].taps[t].gives == 0 || g.f.machines[m].arm > 0.0 { 0 } else { budget }
+        for s in first..g.f.units[u].slots.len() {
+            let st = g.f.units[u].slots[s]
+            if st.n == 0 || left == 0 { continue }
+            while st.n > 0 && left > 0 {
+                let .Some((to, room)) = g.find_taker(n, st.item, u, box) else { break }
+                let k = if room < left { room } else { left }
+                let go = split(mut st, k)
+                left -= go.n
+                g.f.units[u].slots[s] = st
+                g.rouse(u)
+                g.send(n, t, to, go)
+            }
+        }
+        t += 5
+    }
+}
+
+/// Someone on network `n` with room for an item: machines first, then boxes, each kind in turn.
+fn Game.find_taker(mut g: Game, n: u64, item: u32, from: u64, box: bool) -> Option<(u64, u32)> {
+    for pass in 0..(if box { 1u32 } else { 2 }) {
+        for c in 0..g.f.nets[n].crowds.len() {
+            let m = g.f.nets[n].crowds[c].m.to_u64()
+            if g.f.machines[m].is_box() != (pass == 1) || !g.kind_accepts(m, item) { continue }
+            let many = g.f.nets[n].crowds[c].taps.len().to_u32()
+            // Only a few are asked each time; the turn moves on, so everyone is asked in the end.
+            for _k in 0..(if many < 24 { many } else { 24 }) {
+                let turn = g.f.nets[n].crowds[c].turn % many
+                g.f.nets[n].crowds[c].turn = turn + 1
+                let t = g.f.nets[n].crowds[c].taps[turn.to_u64()].to_u64()
+                let u = g.f.nets[n].taps[t].u.to_u64()
+                if u == from || !g.accepts(u, item) { continue }
+                let room = g.room_for(u, item)
+                let due = g.due_at(u, item)
+                if room > due { return .Some((u, room - due)) }
+            }
+        }
+    }
+    .None
+}
+
+fn Game.due_at(g: Game, u: u64, item: u32) -> u32 {
+    // Boxes promise space, not items, so everything on its way counts against them.
+    let box = g.f.machines[g.f.units[u].m.to_u64()].is_box()
+    let n: u32 = 0
+    for d in g.f.units[u].due { if box || d.item == item { n += d.n } }
+    n
+}
+
+fn Game.owe(mut g: Game, u: u64, s: Stack) {
+    for i in 0..g.f.units[u].due.len() { if g.f.units[u].due[i].item == s.item { g.f.units[u].due[i].n += s.n; return } }
+    g.f.units[u].due.push(Stack { item: s.item, n: s.n })
+}
+
+fn Game.settle_due(mut g: Game, u: u64, s: Stack) {
+    for i in 0..g.f.units[u].due.len() {
+        if g.f.units[u].due[i].item != s.item { continue }
+        let n = g.f.units[u].due[i].n
+        if n > s.n { g.f.units[u].due[i].n = n - s.n } else { let _ = g.f.units[u].due.swap_remove(i) ?? s }
+        return
+    }
+}
+
+/// Puts a parcel in the duct beside machine tap `from`, bound for machine `to`.
+fn Game.send(mut g: Game, n: u64, from: u64, to: u64, s: Stack) {
+    let u = g.f.nets[n].taps[from].u.to_u64()
+    let at = spot(g.f.units[u].x, g.f.units[u].y, g.f.units[u].z)
+    let goal = spot(g.f.units[to].x, g.f.units[to].y, g.f.units[to].z)
+    g.owe(to, s)
+    // Leave by whichever side is nearest the goal.
+    let side: u64 = 0
+    let best: u32 = NO_NET
+    let _ = g.way_to(n, goal)
+    for d in 0..6u64 {
+        if g.f.nets[n].taps[from].gives & bit(d) == 0 { continue }
+        let far = g.steps_to(n, goal, beside(at, d))
+        if far < best { best = far; side = d }
+    }
+    g.f.parcels.push(Parcel { id: g.f.next_parcel, s, at, d: side.to_u8(), to: goal })
+    g.f.next_parcel = if g.f.next_parcel >= 0x7fffffff { 1 } else { g.f.next_parcel + 1 }
+}
+
+/// Makes sure the network knows the way to a machine: for each cell, the side to leave by. Every
+/// parcel bound there shares it. False when it isn't on this network.
+fn Game.way_to(mut g: Game, n: u64, goal: u64) -> bool {
+    let tap = g.f.nets[n].taps_at.lookup(goal)
+    let .Some(t) = (if tap.is_some() { tap } else { g.dock_key(n, goal) }) else { return false }
+    if g.f.nets[n].ways.contains(t) { return true }
+    let open: u8 = if tap.is_some() { g.f.nets[n].taps[t.to_u64()].takes } else { 63 }
+    let way = Vec.filled<u8>(g.f.nets[n].cells.len(), 255)
+    let todo: Vec<u32> = []
+    for d in 0..6u64 {
+        if g.f.cells.lookup(beside(goal, d)) is .Some(c) {
+            if c.net.to_u64() != n || way[c.slot.to_u64()] != 255 || open & bit(d) == 0 { continue }
+            way[c.slot.to_u64()] = (d ^ 1).to_u8()
+            todo.push(c.slot)
+        }
+    }
+    let i: u64 = 0
+    while i < todo.len() {
+        let c = todo[i].to_u64()
+        i += 1
+        for d in 0..6u64 {
+            let q = g.f.nets[n].links[c][d]
+            if q == NO_NET || way[q.to_u64()] != 255 { continue }
+            way[q.to_u64()] = (d ^ 1).to_u8()
+            todo.push(q)
+        }
+    }
+    g.f.nets[n].ways.insert(t, move way)
+    true
+}
+
+fn Game.way_from(g: Game, n: u64, goal: u64, slot: u32) -> u8 {
+    let tap = g.f.nets[n].taps_at.lookup(goal)
+    let .Some(t) = (if tap.is_some() { tap } else { g.dock_key(n, goal) }) else { return 255 }
+    if g.f.nets[n].ways.get_view(t) is .Some(w) { w[slot.to_u64()] } else { 255 }
+}
+
+/// How many cells a parcel would cross from `k` to its goal.
+fn Game.steps_to(g: Game, n: u64, goal: u64, from: u64) -> u32 {
+    let k = from
+    let steps: u32 = 0
+    while k != goal && steps < 4000 {
+        let .Some(c) = g.f.cells.lookup(k) else { return NO_NET }
+        if c.net.to_u64() != n { return NO_NET }
+        let d = g.way_from(n, goal, c.slot)
+        if d == 255 { return NO_NET }
+        k = beside(k, d.to_u64())
+        steps += 1
+    }
+    steps
+}
+
+/// Moves every parcel along.
+fn Game.move_parcels(mut g: Game, h: f32) {
+    let i: u64 = 0
+    while i < g.f.parcels.len() {
+        let p = g.f.parcels[i]
+        if p.t < 1.0 { p.t += 4.0 * h }
+        let keep = true
+        if p.t >= 1.0 { keep = if p.to == 0 { g.retry_parcel(mut p) } else { g.step_parcel(mut p, beside(p.at, p.d.to_u64())) } }
+        if keep { g.f.parcels[i] = p; i += 1 } else { let _ = g.f.parcels.swap_remove(i) ?? p }
+    }
+}
+
+/// A parcel with nowhere to go asks again. False when its duct is gone and it fell out.
+fn Game.retry_parcel(mut g: Game, mut p: Parcel) -> bool {
+    if g.f.cells.lookup(p.at) is .Some(c) { if c.role is .Pipe { g.route(mut p, c); return true } }
+    g.spill(middle(p.at), p.s)
+    false
+}
+
+/// A parcel reached the end of its step. False when it is gone: delivered, or spilled.
+fn Game.step_parcel(mut g: Game, mut p: Parcel, next: u64) -> bool {
+    let (x, _y, z) = unspot(next)
+    if !g.w.has(x >> 4, z >> 4) { p.t = 1.0; return true }
+    if next == p.to {
+        if g.f.at.lookup(next) is .Some(u) {
+            g.settle_due(u.to_u64(), p.s)
+            g.unit_stash(u.to_u64(), mut p.s, if g.f.machines[g.f.units[u.to_u64()].m.to_u64()].is_box() { 99 } else { 16 })
+            if p.s.n == 0 { return false }
+        } else if g.cart_at(next, true) is .Some(i) { g.into_cart(i, mut p.s); if p.s.n == 0 { return false } }
+        // No room after all, or the machine is gone: turn round in the duct and try elsewhere.
+        p.to = 0
+        return g.retry_parcel(mut p)
+    }
+    let .Some(c) = g.f.cells.lookup(next) else { g.drop_parcel(p, p.at); return false }
+    if !(c.role is .Pipe) { g.drop_parcel(p, p.at); return false }
+    if c.net == NO_NET { p.t = 1.0; return true }
+    let d = if p.to != 0 && g.way_to(c.net.to_u64(), p.to) { g.way_from(c.net.to_u64(), p.to, c.slot) } else { 255 }
+    p.at = next
+    p.t = 0.0
+    if d == 255 { if p.to != 0 { if g.f.at.lookup(p.to) is .Some(u) { g.settle_due(u.to_u64(), p.s) }; p.to = 0 }; g.route(mut p, c); return true }
+    p.d = d
+    true
+}
+
+/// Finds a parcel that is sitting in duct cell `c` somewhere to go; it waits there when there is none.
+fn Game.route(mut g: Game, mut p: Parcel, c: Cell) {
+    // Looking is not free, so a stuck parcel asks about twice a second.
+    p.t = -1.0
+    p.d = 0
+    if c.net == NO_NET { return }
+    let n = c.net.to_u64()
+    let .Some((u, _room)) = g.find_taker(n, p.s.item, NO_NET.to_u64(), false) else { return }
+    let goal = spot(g.f.units[u].x, g.f.units[u].y, g.f.units[u].z)
+    if !g.way_to(n, goal) { return }
+    let d = g.way_from(n, goal, c.slot)
+    if d == 255 { return }
+    g.owe(u, p.s)
+    p.to = goal
+    p.d = d
+    p.t = 0.0
+}
+
+fn Game.drop_parcel(mut g: Game, p: Parcel, at: u64) {
+    if p.to != 0 && g.f.at.lookup(p.to) is .Some(u) { g.settle_due(u.to_u64(), p.s) }
+    g.spill(middle(at), p.s)
+}
+
+/// A click on a machine's slot, with the same rules as the satchel.
+pub fn Game.unit_click(mut g: Game, i: u64, s: u64, half: bool) {
+    if i >= g.f.units.len() || s >= g.f.units[i].slots.len() { return }
+    let ins = g.f.machines[g.f.units[i].m.to_u64()].ins.to_u64()
+    let c = g.p.carried
+    let st = g.f.units[i].slots[s]
+    if s >= ins && !(half && c.n == 0) {
+        // Output slots only give.
+        g.r.pour(mut c, mut st, 99)
+    } else { g.r.click(mut st, mut c, half) }
+    g.f.units[i].slots[s] = st
+    g.p.carried = c
+    g.rouse(i)
+}

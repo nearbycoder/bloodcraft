@@ -1,0 +1,330 @@
+/// Other threads. Generating and meshing a chunk read nothing but what they are given, so a crew of
+/// workers does both while the main thread keeps drawing. The main thread hands out chores, nearest
+/// first, and installs what comes back. Server and client share one process and one crew, so a
+/// chunk both need is generated once.
+namespace core
+
+/// A side that wants terrain.
+pub const FOR_CLIENT: u8 = 1
+pub const FOR_SERVER: u8 = 2
+
+@derive(Copy, Eq) pub enum Work { Ground, Mesh, Far }
+
+pub struct Chore {
+    pub work: Work
+    pub cx: i32
+    pub cz: i32
+    pub seed: u32 = 0
+    /// Which registry to use, and how new it has to be.
+    pub shelf: u64 = 0
+    pub lore: u32 = 0
+    /// Which world it is for. See `Desk.renew`.
+    pub era: u32 = 0
+    pub nine: Nine
+    /// For a far chunk: blocks to a column, what was changed in it (cell << 16 | block), and which
+    /// neighbours were changed. See far.blood.
+    pub step: i32 = 1
+    pub changes: Vec<u64> = []
+    pub beside: [bool; 4] = [false; 4]
+}
+
+pub struct Made {
+    pub work: Work
+    pub cx: i32
+    pub cz: i32
+    pub cells: Vec<u32>
+    pub mesh: Mesh
+    /// Light in a near chunk's cells, for whatever moves there. See lightvol.blood.
+    pub light: Vec<u16> = []
+    /// Handed back so its memory can be used again.
+    pub nine: Nine
+    pub took: u64 = 0
+    pub era: u32 = 0
+    pub step: i32 = 1
+}
+
+/// Registries the crew copies from: the client's, then the server's.
+pub struct Book { pub lore: Vec<u32>, pub r: Vec<Registry> }
+
+/// The main thread's ends of the lines to the workers. `rush` is for edits, which have workers of
+/// their own and never queue behind the view.
+pub linear struct Crew { pub chores: std.sync.Sink<Chore>, pub rush: std.sync.Sink<Chore>, pub made: std.sync.Channel<Made>, pub book: std.sync.Shared<std.sync.Mutex<Book>> }
+
+pub fn blank_book() -> Book { Book { lore: [0, 0], r: [Registry.standard(), Registry.standard()] } }
+
+pub fn Crew.new(chores: std.sync.Channel<Chore>, rush: std.sync.Channel<Chore>, move made: std.sync.Channel<Made>, book: std.sync.Shared<std.sync.Mutex<Book>>) -> Crew {
+    Crew { chores: chores.sink(), rush: rush.sink(), made: move made, book: book.share() }
+}
+
+/// Sends everyone home once they finish what is waiting.
+pub fn Crew.dismiss(w: Crew) { w.chores.close(); w.rush.close() }
+
+pub fn Crew.close(move w: Crew) {
+    let Crew { chores, rush, made, book } = move w
+    std.sync.Sink.release(move chores)
+    std.sync.Sink.release(move rush)
+    std.sync.Channel.release(move made)
+    std.sync.Shared.release_mutex(move book)
+}
+
+/// One worker, until the crew is dismissed.
+pub fn toil(chores: std.sync.Channel<Chore>, made: std.sync.Sink<Made>, book: std.sync.Shared<std.sync.Mutex<Book>>) {
+    let s = Scratch.new()
+    let mine = blank_book()
+    loop {
+        let c = chores.recv() catch { std.sync.ChannelClosed { .. } => break }
+        let k = c.shelf
+        if mine.lore[k] < c.lore {
+            let (lore, r) = book.with_mutex({ mut b => (b.lore[k], b.r[k].clone()) })
+            mine.lore[k] = lore
+            mine.r[k] = move r
+        }
+        let _ = made.send(do_chore(move c, mine.r[k], mut s))
+    }
+}
+
+pub fn do_chore(move c: Chore, r: Registry, mut s: Scratch) -> Made {
+    let t = std.perf.now_ns()
+    let m = Made { work: c.work, cx: c.cx, cz: c.cz, cells: [], mesh: Mesh { solid: [], liquid: [] }, nine: Nine { cells: [] }, step: c.step, era: c.era }
+    match c.work {
+        .Ground => { m.cells = generate_with(c.seed, c.cx, c.cz, r) }
+        .Mesh => { m.mesh = mesh_nine(c.nine, r, mut s); m.light = s.light(c.nine.tall, r); m.nine = move c.nine }
+        .Far => {
+            let cells = generate_with(c.seed, c.cx, c.cz, r)
+            for e in c.changes { cells[e >> 32] = (e & 0xffffffff).to_u32() }
+            m.mesh = mesh_far(cells, r, c.step, far_edges(c.seed, c.cx, c.cz, c.step, c.beside, c.changes.len() > 0))
+        }
+    }
+    m.took = std.perf.now_ns() - t
+    m
+}
+
+/// The main thread's list of what is being made and for whom.
+pub struct Desk {
+    /// How many workers there are. Without any, callers do the work themselves.
+    pub hands: u64 = 0
+    /// Chunks being generated: who for, and the terrain epochs they belong to.
+    ground: Map<u64, Order>
+    meshing: Map<u64, u32>
+    /// The registries' own counts when last handed over, and how often that was.
+    seen: [u32; 2] = [0, 0]
+    lore: [u32; 2] = [0, 0]
+    era: u32 = 1
+    spare: Vec<Nine>
+    /// Meshes ready for the screen.
+    pub fresh: Vec<Made>
+    pub urgent: u32 = 0
+    /// Chunks that were not generated a second time because the other side had them.
+    pub shared: u64 = 0
+    pub made: u64 = 0
+    pub mesh_ns: u64 = 0
+    pub ground_ns: u64 = 0
+    pub meshed: u64 = 0
+    pub far_ns: u64 = 0
+    pub fars: u64 = 0
+}
+
+@derive(Copy) struct Order { sides: u8, client: u32, server: u32 }
+@derive(Copy) struct Near { d: i32, i: u32 }
+
+pub fn Desk.new(hands: u64) -> Desk { Desk { hands, ground: Map.new(), meshing: Map.new(), spare: [], fresh: [] } }
+
+/// Call when the client or the server is replaced by another: what is still being made was for the
+/// old one, and is thrown away as it comes in.
+pub fn Desk.renew(mut d: Desk) {
+    d.era += 1
+    d.ground = Map.new()
+    d.meshing = Map.new()
+    d.urgent = 0
+    d.fresh.clear()
+    for k in 0..2u64 { d.seen[k] = 0xffffffff }
+}
+
+/// Whether two games generate the same ground from the same seed.
+fn same_ground(a: Game, b: Game) -> bool {
+    if a.w.seed != b.w.seed || a.r.blocks.len() != b.r.blocks.len() || a.r.veins.len() != b.r.veins.len() || a.r.breeds.len() != b.r.breeds.len() { return false }
+    for i in 0..a.r.breeds.len() { let p = a.r.breeds[i]; let q = b.r.breeds[i]; if p.block != q.block || p.home != q.home || p.wild != q.wild || p.tall != q.tall || p.stages != q.stages { return false } }
+    for i in 0..a.r.veins.len() {
+        let p = a.r.veins[i]
+        let q = b.r.veins[i]
+        if p.block != q.block || p.count != q.count || p.low != q.low || p.high != q.high || p.size != q.size { return false }
+    }
+    true
+}
+
+fn Desk.publish(mut d: Desk, w: Crew, k: u64, g: Game) {
+    if d.lore[k] > 0 && d.seen[k] == g.lore { return }
+    d.seen[k] = g.lore
+    d.lore[k] += 1
+    let n = d.lore[k]
+    w.book.with_mutex({ mut b => { b.lore[k] = n; b.r[k] = g.r.clone() } })
+}
+
+fn Desk.order(mut d: Desk, w: Crew, g: Game, k: u64, side: u8, cx: i32, cz: i32, o: Order) {
+    let key = chunk_key(cx, cz)
+    if d.ground.lookup(key) is .Some(had) {
+        d.ground.insert(key, Order { sides: had.sides | side, client: if side == FOR_CLIENT { o.client } else { had.client }, server: if side == FOR_SERVER { o.server } else { had.server } })
+        return
+    }
+    d.ground.insert(key, Order { sides: side, ..o })
+    let _ = w.chores.send(Chore { work: .Ground, cx, cz, seed: g.w.seed, shelf: k, lore: d.lore[k], era: d.era, nine: Nine { cells: [] } })
+}
+
+/// One frame of handing out and taking in. `until` is when this frame's share of time is up.
+pub fn Desk.turn(mut d: Desk, w: Crew, mut c: Client, mut s: Server, live: bool, radius: i32, until: u64) {
+    d.publish(w, 0, c.g)
+    if live { d.publish(w, 1, s.g) }
+    let same = live && c.joined && same_ground(c.g, s.g)
+    d.take(w, mut c, mut s, until)
+    let at = c.g.p.body.p
+    let o = Order { sides: 0, client: c.g.w.epoch, server: s.g.w.epoch }
+    let room = d.hands * 24
+    // What is underfoot matters most, so each side's nearest gap goes first.
+    if live {
+        let all = s.g.people()
+        let ring = reach_for(all.len())
+        for p in all {
+            let px = p.p.x.floor().to_i32() >> 4
+            let pz = p.p.z.floor().to_i32() >> 4
+            for q in 0..=ring { for dz in -q..=q { for dx in -q..=q {
+                if (dx.abs() != q && dz.abs() != q) || dx * dx + dz * dz > ring * ring + 2 || s.g.w.has(px + dx, pz + dz) { continue }
+                let key = chunk_key(px + dx, pz + dz)
+                if d.ground.lookup(key) is .Some(had) { if had.sides & FOR_SERVER != 0 { continue } }
+                if same && s.g.w.adopt(c.g.w, px + dx, pz + dz) { d.shared += 1; continue }
+                if d.ground.len() < room { d.order(w, s.g, 1, FOR_SERVER, px + dx, pz + dz, o) }
+            } } }
+        }
+    }
+    let k: u64 = 0
+    while k < c.ripe.len() && d.ground.len() < room {
+        let (x, z) = c.ripe[k]
+        k += 1
+        let key = chunk_key(x, z)
+        if c.g.w.has(x, z) || (same && c.g.w.adopt(s.g.w, x, z)) { let _ = c.asked.remove(key); d.shared += 1; continue }
+        // Answers that took long may be for somewhere the player has left.
+        if far(at, x, z) > (radius + 3) * (radius + 3) * 2 { let _ = c.asked.remove(key); continue }
+        d.order(w, c.g, 0, FOR_CLIENT, x, z, o)
+    }
+    if k > 0 { c.ripe = [c.ripe[i] for i in k..c.ripe.len()] }
+    d.hand_out_meshes(w, mut c, radius, until)
+}
+
+fn far(at: V3, cx: i32, cz: i32) -> i32 {
+    let x = cx - (at.x.floor().to_i32() >> 4)
+    let z = cz - (at.z.floor().to_i32() >> 4)
+    x * x + z * z
+}
+
+fn Desk.take(mut d: Desk, w: Crew, mut c: Client, mut s: Server, until: u64) {
+    loop {
+        match w.made.try_recv() {
+            .Ok(m) => {
+                if m.era != d.era { continue }
+                if !(m.work is .Ground) { d.keep_mesh(move m); continue }
+                d.place(move m, mut c, mut s)
+                if std.perf.now_ns() > until { break }
+            }
+            .Err(_) => break
+        }
+    }
+}
+
+fn Desk.keep_mesh(mut d: Desk, move m: Made) {
+    if m.work is .Far { d.far_ns += m.took; d.fars += 1; d.fresh.push(move m); return }
+    d.meshed += 1
+    d.mesh_ns += m.took
+    let key = chunk_key(m.cx, m.cz)
+    if d.meshing.remove(key) is .Some(u) { if u == 1 { d.urgent -= 1 } }
+    if d.spare.len() < 64 { d.spare.push(std.mem.replace(mut m.nine, Nine { cells: [] })) }
+    d.fresh.push(move m)
+}
+
+fn Desk.place(mut d: Desk, move m: Made, mut c: Client, mut s: Server) {
+    d.made += 1
+    d.ground_ns += m.took
+    let key = chunk_key(m.cx, m.cz)
+    let o = d.ground.remove(key) ?? Order { sides: 0, client: 0, server: 0 }
+    if o.sides & FOR_CLIENT != 0 {
+        if o.client == c.g.w.epoch && !c.g.w.has(m.cx, m.cz) { let _ = c.g.w.install(m.cx, m.cz, m.cells) }
+        // Ground from before the terrain changed is asked for again.
+        let _ = c.asked.remove(key)
+    }
+    if o.sides & FOR_SERVER != 0 && o.server == s.g.w.epoch && !s.g.w.has(m.cx, m.cz) { let _ = s.g.w.install(m.cx, m.cz, m.cells) }
+}
+
+/// Sends chunks that need a new mesh, edits first and then the nearest.
+fn Desk.hand_out_meshes(mut d: Desk, w: Crew, mut c: Client, radius: i32, until: u64) {
+    let list: Vec<Near> = []
+    let at = c.g.p.body.p
+    let px = at.x.floor().to_i32() >> 4
+    let pz = at.z.floor().to_i32() >> 4
+    for i in 0..c.g.w.slots.len() {
+        let q = c.g.w.slots[i]
+        if !q.ready || !q.dirty { continue }
+        let x = q.cx - px
+        let z = q.cz - pz
+        list.push(Near { d: x * x + z * z - (if q.urgent { 100000 } else { 0 }), i: i.to_u32() })
+    }
+    if list.len() == 0 { return }
+    list.sort_by({ a, b => if a.d < b.d { .Less } else if a.d > b.d { .Greater } else { .Equal } })
+    let room = d.hands * 12
+    for n in list {
+        if d.meshing.len() >= room { return }
+        let i = n.i.to_u64()
+        let q = c.g.w.slots[i]
+        let key = chunk_key(q.cx, q.cz)
+        if d.meshing.contains(key) { continue }
+        if !q.urgent && !c.g.w.ringed(q.cx, q.cz, px, pz, radius) { continue }
+        let nine = d.spare.pop() ?? Nine { cells: [] }
+        c.g.w.nine(q.cx, q.cz, mut nine)
+        d.meshing.insert(key, if q.urgent { 1 } else { 0 })
+        if q.urgent { d.urgent += 1 }
+        c.g.w.slots[i].dirty = false
+        c.g.w.slots[i].urgent = false
+        let job = Chore { work: .Mesh, cx: q.cx, cz: q.cz, lore: d.lore[0], era: d.era, nine: move nine }
+        let _ = if q.urgent { w.rush.send(move job) } else { w.chores.send(move job) }
+        if !q.urgent && std.perf.now_ns() > until { return }
+    }
+}
+
+/// Whether a chunk's neighbours are here. The diagonal ones only have to be if they are on their way,
+/// so that a chunk is meshed once and not again for each that arrives.
+fn World.ringed(w: World, cx: i32, cz: i32, px: i32, pz: i32, radius: i32) -> bool {
+    for dz in -1..=1i32 { for dx in -1..=1i32 {
+        if w.has(cx + dx, cz + dz) { continue }
+        let x = cx + dx - px
+        let z = cz + dz - pz
+        if dx == 0 || dz == 0 || x * x + z * z <= radius * radius + 2 { return false }
+    } }
+    true
+}
+
+/// Waits briefly for edits already handed out, so a broken block is gone in the same frame.
+pub fn Desk.wait_for_edits(mut d: Desk, w: Crew, mut c: Client, mut s: Server, until: u64) {
+    while d.urgent > 0 {
+        let now = std.perf.now_ns()
+        if now >= until { return }
+        match w.made.recv_timeout(until - now) {
+            .Ok(m) => { if m.era != d.era { continue }; if !(m.work is .Ground) { d.keep_mesh(move m) } else { d.place(move m, mut c, mut s) } }
+            .Err(_) => return
+        }
+    }
+}
+
+/// Whether nothing is being made and nothing waits to be shown.
+pub fn Desk.idle(d: Desk) -> bool { d.ground.len() == 0 && d.meshing.len() == 0 && d.fresh.len() == 0 }
+
+/// What a worker needs to make a far chunk as the client knows it.
+pub fn Client.far_chore(c: Client, cx: i32, cz: i32, step: i32) -> Chore {
+    let e = c.g.w.edits
+    let out: Vec<u64> = []
+    if e.get_view(chunk_key(cx, cz)) is .Some(m) { for k in 0..m.len() { out.push((m.keys_view()[k].to_u64() << 32) | m.values_view()[k].to_u64()) } }
+    let beside = [e.contains(chunk_key(cx + 1, cz)), e.contains(chunk_key(cx - 1, cz)), e.contains(chunk_key(cx, cz + 1)), e.contains(chunk_key(cx, cz - 1))]
+    Chore { work: .Far, cx, cz, seed: c.g.w.seed, nine: Nine { cells: [] }, step, changes: move out, beside }
+}
+
+/// Hands out one far chunk.
+pub fn Desk.send_far(mut d: Desk, w: Crew, c: Client, cx: i32, cz: i32, step: i32) {
+    d.publish(w, 0, c.g)
+    let _ = w.chores.send(Chore { lore: d.lore[0], era: d.era, ..c.far_chore(cx, cz, step) })
+}

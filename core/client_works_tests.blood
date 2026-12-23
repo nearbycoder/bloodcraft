@@ -1,0 +1,90 @@
+namespace core
+
+/// A player beside a small works: a crate, an arm, a belt and a mill with a side to shut.
+fn works_visit() -> (Server, Vec<Client>, Vec<u32>, i32, i32, i32) {
+    let (s, cs, ids) = party(1)
+    let p = s.g.seats[0].p.body.p
+    let (x, y, z) = (p.x.floor().to_i32() + 2, p.y.floor().to_i32() + 4, p.z.floor().to_i32())
+    for l in [
+        "defblock box", "defmachine box in=9", "defblock belt shape=rig", "defbelt belt rate=4", "defblock arm shape=rig", "defmachine arm in=1 arm=0.3",
+        "defblock mill", "defmachine mill in=1 out=1 store=5000 plugs=2", "defitem dust", "defprocess mill dust 2 = hemite_ore 1 secs=1 power=20", "defitem haste", "defupgrade haste speed=2 power=1.5",
+        "defblock crank", "defmachine crank mover=hand turns=16 force=10", "defblock rod shape=rig", "defshaft rod",
+        "defblock link", "deflink link", "defblock heart", "defmachine heart post=heart store=5000 draw=1", "defblock drive", "defmachine drive drive=1000", "defblock desk", "defmachine desk post=desk", "defblock send", "defmachine send in=1 post=send grip=8",
+        "set $x $y $z box", "set ${x + 1} $y $z arm", "turn ${x + 1} $y $z east", "set ${x + 2} $y $z belt", "turn ${x + 2} $y $z east", "set ${x + 3} $y $z belt", "turn ${x + 3} $y $z east", "set ${x + 4} $y $z box",
+        "set $x $y ${z + 2} mill", "set ${x + 2} $y ${z + 2} crank", "turn ${x + 2} $y ${z + 2} east", "set ${x + 3} $y ${z + 2} rod", "turn ${x + 3} $y ${z + 2} east",
+        "set $x $y ${z + 4} heart", "set ${x + 1} $y ${z + 4} drive", "set ${x + 2} $y ${z + 4} desk", "fill $x ${y + 1} ${z + 4} ${x + 2} ${y + 1} ${z + 4} link",
+    ] { let r = s.command(0, l); if !r.starts_with("ok") { dbg("$l: $r") }; assert r.starts_with("ok") }
+    turns(mut s, mut cs, ids, 4, Input {})
+    for l in ["put $x $y $z coal 30", "power $x $y ${z + 2} 5000", "put $x $y ${z + 2} hemite_ore 20", "power $x $y ${z + 4} 5000", "crank ${x + 2} $y ${z + 2}"] {
+        let r = s.command(0, l); if !r.starts_with("ok") { dbg("$l: $r") }; assert r.starts_with("ok")
+    }
+    (move s, move cs, move ids, x, y, z)
+}
+
+fn Client.sees(c: Client, x: i32, y: i32, z: i32) -> Look { if c.g.f.view_at.lookup(spot(x, y, z)) is .Some(i) { c.g.f.views[i.to_u64()].look } else { Look {} } }
+
+test "a client sees a works run, and what stops when it is torn down" {
+    let (s, cs, ids, x, y, z) = works_visit()
+    let glided = false
+    let turned = false
+    for _k in 0..40u32 {
+        turns(mut s, mut cs, ids, 3, Input {})
+        glided = glided || cs[0].g.f.glides.any({ q => q.item == COAL })
+        turned = turned || cs[0].sees(x + 3, y, z + 2).spin != 0.0
+    }
+    assert glided && turned
+    assert cs[0].sees(x, y, z + 2).busy
+    assert s.command(0, "fill $x $y $z ${x + 4} $y ${z + 2} air").starts_with("ok")
+    turns(mut s, mut cs, ids, 12, Input {})
+    assert !cs[0].sees(x, y, z + 2).busy && cs[0].sees(x + 3, y, z + 2).spin == 0.0
+    assert cs[0].g.f.glides.len() == 0
+}
+
+test "someone who joins later learns what already runs" {
+    let (s, cs, ids, x, y, z) = works_visit()
+    turns(mut s, mut cs, ids, 30, Input {})
+    ids.push(s.open(1))
+    let c = Client.new()
+    c.hello([9u8; 16], "Late", "")
+    cs.push(move c)
+    for _i in 0..60u32 { exchange(mut s, mut cs, ids); s.step(); let _ = cs[1].stream(3, 8) }
+    exchange(mut s, mut cs, ids)
+    assert cs[1].joined && cs[1].sees(x, y, z + 2).busy
+}
+
+test "clicks on a machine's screen reach the machine and its answer comes back" {
+    let (s, cs, ids, x, y, z) = works_visit()
+    s.g.seats[0].p.open = .Some((x, y, z + 2))
+    turns(mut s, mut cs, ids, 4, Input {})
+    assert cs[0].works.plugs.len() == 2 && cs[0].works.makes.len() == 1 && cs[0].works.gate == 0 && cs[0].works.sides == 0
+    cs[0].act(ACT_SIDE, 2, false)
+    cs[0].act(ACT_GATE, 0, false)
+    let haste = s.g.r.find_item("haste") ?? 0
+    s.g.seats[0].p.carried = Stack { item: haste, n: 1 }
+    cs[0].act(ACT_PLUG, 0, false)
+    turns(mut s, mut cs, ids, 4, Input {})
+    let i = s.g.unit_at(x, y, z + 2) ?? 0
+    assert s.g.f.units[i].side(2) == 1 && s.g.f.units[i].gate == 1
+    assert cs[0].works.gate == 1 && cs[0].works.sides == s.g.f.units[i].sides && cs[0].works.sides != 0
+    assert cs[0].works.plugs[0].item == haste && cs[0].works.speed == 2.0
+    assert s.g.seats[0].p.carried.n == 0
+    // And out again, into the hand it came from.
+    cs[0].act(ACT_PLUG, 0, false)
+    turns(mut s, mut cs, ids, 4, Input {})
+    assert s.g.seats[0].p.carried.item == haste && s.g.seats[0].p.carried.n == 1 && cs[0].works.speed == 1.0
+}
+
+test "a desk takes what is carried, shows it and gives it back" {
+    let (s, cs, ids, x, y, z) = works_visit()
+    s.g.seats[0].p.open = .Some((x + 2, y, z + 4))
+    s.g.seats[0].p.carried = Stack { item: COAL, n: 40 }
+    turns(mut s, mut cs, ids, 14, Input {})
+    assert cs[0].works.live && cs[0].works.shelf.len() == 0
+    cs[0].act(ACT_SHELF, 0, false)
+    turns(mut s, mut cs, ids, 14, Input {})
+    assert s.g.seats[0].p.carried.n == 0 && cs[0].works.shelf.len() == 1 && cs[0].works.shelf[0].n == 40 && cs[0].works.have == 40
+    cs[0].act(ACT_SHELF, shelf_code(cs[0].works.shelf[0]), true)
+    turns(mut s, mut cs, ids, 14, Input {})
+    let took = s.g.seats[0].p.carried.n
+    assert took > 0 && took < 40 && cs[0].works.shelf[0].n == 40 - took
+}

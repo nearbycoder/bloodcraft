@@ -1,0 +1,127 @@
+/// What a camera can see, worked out before anything is drawn: which 16-high sections of the chunks
+/// around it some straight line through open space can reach, and which boxes lie inside its view.
+namespace core
+
+/// How far out sections are checked for being walled in. What lies beyond counts as seen when
+/// anything at this distance can be.
+pub const CAVES: i32 = 16
+const WIDE: i32 = CAVES * 2 + 1
+/// Levels of sections; one more stands for the sky above them.
+pub const SKY_AT: i32 = 8
+
+pub struct Sight {
+    /// For each chunk around the camera's, a bit for every level that can be reached.
+    open: Vec<u32>
+    ways: Vec<u8>
+    /// Eight words a chunk: its sections' links. Filled by the caller before `explore`.
+    links: Vec<u64>
+    pub beyond: bool = true
+}
+
+pub fn Sight.new() -> Sight { Sight { open: [], ways: [], links: [] } }
+
+/// Forgets every section's links; what isn't told of again counts as open.
+pub fn Sight.begin(mut t: Sight) { t.links = Vec.filled<u64>((WIDE * WIDE * 8).to_u64(), ALL_LINKS) }
+
+pub fn Sight.know(mut t: Sight, x: i32, z: i32, links: [u64; 8]) {
+    let at = ((x + CAVES + (z + CAVES) * WIDE) * 8).to_u64()
+    for k in 0..8u64 { t.links[at + k] = links[k] }
+}
+
+/// The levels that can be reached of the chunk this far from the camera's.
+@inline
+pub fn Sight.mask(t: Sight, x: i32, z: i32) -> u32 {
+    if x.abs() <= CAVES && z.abs() <= CAVES { t.open[(x + CAVES + (z + CAVES) * WIDE).to_u64()] & 255 } else if t.beyond { 255 } else { 0 }
+}
+
+/// Finds the sections some straight line from the camera can reach. Along such a line x only ever
+/// goes one way, and so do y and z, so each of the eight combinations is swept once, outward, and
+/// remembers through which sides each section was entered. A section that isn't loaded, and the sky
+/// above the highest, count as open.
+pub fn Sight.explore(mut t: Sight, py: i32) {
+    t.beyond = false
+    t.open = Vec.filled<u32>((WIDE * WIDE).to_u64(), 0)
+    let deep = (SKY_AT + 1).to_u64()
+    let wide = (CAVES + 2).to_u64()
+    for way in 0..8u32 {
+        let sx: i32 = if way & 1 == 0 { 1 } else { -1 }
+        let sy: i32 = if way & 2 == 0 { 1 } else { -1 }
+        let sz: i32 = if way & 4 == 0 { 1 } else { -1 }
+        // The sides left through and entered through when moving along x, y and z.
+        let outs: [u32; 3] = [if sx > 0 { 2 } else { 3 }, if sy > 0 { 0 } else { 1 }, if sz > 0 { 4 } else { 5 }]
+        let ins: [u32; 3] = [if sx > 0 { 3 } else { 2 }, if sy > 0 { 1 } else { 0 }, if sz > 0 { 5 } else { 4 }]
+        let levels = if sy > 0 { SKY_AT - py + 1 } else { py + 1 }
+        t.ways.clear()
+        t.ways.resize_u8(wide * wide * (deep + 1), 0)
+        t.ways[0] = 8
+        for a in 0..=CAVES { for c in 0..=CAVES {
+            let column = (a.to_u64() * wide + c.to_u64()) * (deep + 1)
+            let known = (((a * sx + CAVES) + (c * sz + CAVES) * WIDE) * 8).to_u64()
+            let mask: u32 = 0
+            for b in 0..levels {
+                let i = column + b.to_u64()
+                let w = t.ways[i]
+                if w == 0 { continue }
+                let y = py + b * sy
+                mask |= 1u32 << y.to_u32()
+                let out: u32 = 7
+                if w & 8 == 0 && y < SKY_AT {
+                    let links = t.links[known + y.to_u64()]
+                    if links != ALL_LINKS {
+                        out = 0
+                        for e in 0..3u64 { if (w >> e.to_u8()) & 1 == 1 { for o in 0..3u64 { if (links >> (ins[e] * 6 + outs[o]).to_u64()) & 1 == 1 { out |= 1u32 << o.to_u32() } } } }
+                    }
+                }
+                if out & 1 != 0 { t.ways[i + wide * (deep + 1)] |= 1 }
+                if out & 2 != 0 { t.ways[i + 1] |= 2 }
+                if out & 4 != 0 { t.ways[i + deep + 1] |= 4 }
+            }
+            if mask == 0 { continue }
+            if a == CAVES || c == CAVES { t.beyond = true }
+            t.open[((a * sx + CAVES) + (c * sz + CAVES) * WIDE).to_u64()] |= mask
+        } }
+    }
+}
+
+/// What a view or a light's box covers, made ready for testing chunks: for each of its five sides,
+/// how a chunk's place counts, and how much its farthest corner adds for a whole column and for each
+/// level. Boxes are a block larger than their section, since plants and liquid sway past it.
+@derive(Copy) pub struct Lens { a: [f32; 5], c: [f32; 5], whole: [f32; 5], level: [[f32; 5]; 8] }
+
+/// From a matrix that takes world positions to the screen.
+pub fn Lens.of(m: [f32; 16]) -> Lens {
+    let v = Lens { a: [0.0; 5], c: [0.0; 5], whole: [0.0; 5], level: [[0.0; 5]; 8] }
+    for i in 0..5u64 {
+        // Left, right, bottom and top; the last is what lies behind.
+        let sign: f32 = if i == 4 { 0.0 } else if i & 1 == 0 { 1.0 } else { -1.0 }
+        let row = i / 2 % 2
+        let a = m[3] + m[row] * sign
+        let b = m[7] + m[4 + row] * sign
+        let c = m[11] + m[8 + row] * sign
+        let d = m[15] + m[12 + row] * sign + (if a > 0.0 { a * 17.0 } else { -a }) + (if c > 0.0 { c * 17.0 } else { -c })
+        v.a[i] = a * 16.0
+        v.c[i] = c * 16.0
+        v.whole[i] = d + b * (if b > 0.0 { CH.to_f32() + 1.0 } else { -1.0 })
+        for k in 0..8u64 { v.level[k][i] = d + b * (if b > 0.0 { (k * 16 + 17).to_f32() } else { (k * 16).to_f32() - 1.0 }) }
+    }
+    v
+}
+
+/// Which of a chunk's sections, out of `mask`, may be in view.
+pub fn Lens.sections(v: Lens, cx: i32, cz: i32, mask: u32) -> u32 {
+    if mask == 0 { return 0 }
+    let x = cx.to_f32()
+    let z = cz.to_f32()
+    let p: [f32; 5] = [0.0; 5]
+    for i in 0..5u64 {
+        p[i] = v.a[i] * x + v.c[i] * z
+        if p[i] + v.whole[i] < 0.0 { return 0 }
+    }
+    let out: u32 = 0
+    for k in 0..8u64 {
+        if (mask >> k.to_u32()) & 1 == 0 { continue }
+        let q = v.level[k]
+        if p[0] + q[0] >= 0.0 && p[1] + q[1] >= 0.0 && p[2] + q[2] >= 0.0 && p[3] + q[3] >= 0.0 && p[4] + q[4] >= 0.0 { out |= 1u32 << k.to_u32() }
+    }
+    out
+}

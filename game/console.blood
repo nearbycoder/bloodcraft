@@ -1,0 +1,419 @@
+/// Talking and commands: the line being written, what it could go on with, and what was said.
+namespace game
+
+@derive(Copy) enum Manner { Told, Asked, Answer, Wrong }
+
+struct Said { text: str, how: Manner, at: f32, by: By = By {} }
+
+/// How much of the front of a line is a name, in what color, and whether it is for our eyes only.
+@derive(Copy) struct By { lead: u64 = 0, tint: u32 = 0, hush: bool = false }
+
+/// One line as it is drawn, already folded to the width of the window.
+struct Row { text: str, how: Manner, at: f32, dent: f32, more: bool, by: By = By {} }
+
+const SAID_MOST: u64 = 400
+const LINE_MOST: u64 = 4000
+const PAST_MOST: u64 = 100
+
+pub struct Console {
+    pub line: str = ""
+    /// Saying something rather than giving a command.
+    pub talk: bool = false
+    caret: u64 = 0
+    log: Vec<Said>
+    rows: Vec<Row>
+    /// How many of `log` are in `rows`, folded to this width.
+    laid: u64 = 0
+    wide: f32 = 0.0
+    /// Of everything the game has said, how much was heard.
+    heard: u64 = 0
+    listening: bool = false
+    /// Rows scrolled up from the newest.
+    up: f32 = 0.0
+    /// The row to bring to the top once it is folded: the first of a long answer.
+    lead: Option<u64> = .None
+    room: f32 = 10.0
+    /// What the lines just heard cover while playing.
+    pub spoken: Box = Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    past: Vec<str>
+    /// How far back in `past` the line came from, and what was being written before.
+    back: u64 = 0
+    draft: str = ""
+    /// What the word at the caret could be, where that word starts, and which is taken.
+    picks: Vec<str>
+    from: u64 = 0
+    pick: Option<u64> = .None
+    clock: f32 = 0.0
+}
+
+pub fn Console.new() -> Console { Console { log: [], rows: [], past: [], picks: [] } }
+
+pub fn Console.open(mut q: Console, mut d: Desk, talk: bool, start: str) {
+    q.talk = talk
+    q.line = start.clone()
+    q.up = 0.0
+    q.back = 0
+    q.picks = []
+    q.pick = .None
+    d.caret = start.len()
+    d.all = false
+    q.caret = d.caret
+}
+
+fn Console.add(mut q: Console, text: str, how: Manner) {
+    q.log.push(Said { text: text.trim_end().clone(), how, at: q.clock })
+    if q.log.len() > SAID_MOST { q.log = [Said { text: m.text.clone(), how: m.how, at: m.at, by: m.by } for m in q.log[q.log.len() - SAID_MOST / 2..q.log.len()]]; q.wide = 0.0 }
+}
+
+/// An answer to something sent from here.
+pub fn Console.answer(mut q: Console, text: str) {
+    // A bare "ok" says nothing the world doesn't show.
+    let t = if text.starts_with("ok ") || text.starts_with("ok\n") { text[3..text.len()].clone() } else { text.clone() }
+    if t.trim().len() == 0 { return }
+    let wrong = t.starts_with("error")
+    q.lead = .Some(q.log.len())
+    if t == "ok" { t = "Done.".clone() } else if t.starts_with("error: ") { let why = t[7..t.len()].clone(); t = capital(why).clone() }
+    q.add(t, if wrong { .Wrong } else { .Answer })
+}
+
+
+/// Takes in whatever the game has said since last time.
+fn Console.hear(mut q: Console, g: core.Game, dt: f32) {
+    q.clock += dt
+    // Another world counts its own lines, and a new one has said fewer.
+    if !q.listening || g.spoken < q.heard { q.listening = true; q.heard = if g.spoken > g.msgs.len() { g.spoken - g.msgs.len() } else { 0 } }
+    let fresh = g.spoken - q.heard
+    q.heard = g.spoken
+    let n = g.msgs.len()
+    for i in 0..n { if n - i <= fresh { let m = g.msgs[i]; q.add(m.text, .Told); let k = q.log.len() - 1; q.log[k].by = By { lead: m.lead, tint: m.tint, hush: m.secret } } }
+}
+
+/// Lines that hold a secret are sent and forgotten.
+fn secret(line: str) -> bool {
+    let a = core.words(line)
+    let i: u64 = if a.len() > 2 && a[0] == "as" { 2 } else { 0 }
+    a.len() > i && (a[i] == "password" || a[i] == "claim")
+}
+
+/// One frame of writing. Answers a line ready to be sent, as a command.
+pub fn Console.write(mut q: Console, mut d: Desk, g: core.Game, names: [str]) -> Option<str> {
+    let was = q.line.clone()
+    let at = d.caret
+    d.typed = d.typed.replace("\r", "").replace("\n", " ")
+    let walked = false
+    // Tab goes through what could stand here, and shift tab back.
+    if d.hits[43] != 0 && q.picks.len() > 0 {
+        let n = q.picks.len()
+        let k = match q.pick { .Some(i) => if d.shift { (i + n - 1) % n } else { (i + 1) % n }, .None => if d.shift { n - 1 } else { 0 } }
+        let word = q.picks[k].clone()
+        let rest = q.line[d.caret..q.line.len()].clone()
+        let only = n == 1
+        q.line = "${q.line[0..q.from]}$word${if only && !rest.starts_with(" ") { " " } else { "" }}$rest"
+        d.caret = q.from + word.len() + (if only { 1u64 } else { 0 })
+        if d.caret > q.line.len() { d.caret = q.line.len() }
+        q.pick = if only { .None } else { .Some(k) }
+        if only { q.picks = [] }
+        q.caret = d.caret
+        return .None
+    }
+    // Up and down go through what was sent before.
+    if d.hits[KEY_UP] != 0 && q.back < q.past.len() {
+        if q.back == 0 { q.draft = q.line.clone() }
+        q.back += 1
+        walked = true
+    } else if d.hits[KEY_DOWN] != 0 && q.back > 0 { q.back -= 1; walked = true }
+    if walked {
+        q.line = if q.back == 0 { q.draft.clone() } else { q.past[q.past.len() - q.back].clone() }
+        if q.talk && q.line.starts_with("say ") { q.line = q.line[4..q.line.len()].clone() } else if q.back > 0 && q.talk { q.talk = false }
+        d.caret = q.line.len()
+    }
+    if d.hits[75] != 0 { q.up += q.room - 1.0 }
+    if d.hits[78] != 0 { q.up -= q.room - 1.0 }
+    q.up += d.wheel * 3.0
+    let sent = d.edit(mut q.line, LINE_MOST)
+    q.caret = d.caret
+    if sent {
+        let l = q.line.trim().clone()
+        q.line = ""
+        q.picks = []
+        q.pick = .None
+        q.back = 0
+        q.up = 0.0
+        d.caret = 0
+        q.caret = 0
+        if l.len() == 0 { return .Some("") }
+        // A slash gives a command from anywhere, and is no part of it.
+        let whole = if l.starts_with("/") { l[1..l.len()].trim().clone() } else if q.talk && !l.starts_with("@") { "say $l" } else { l.clone() }
+        if !secret(whole) {
+            q.past.retain { p => p != whole }
+            q.past.push(whole.clone())
+            if q.past.len() > PAST_MOST { let _ = q.past.remove(0) ?? "" }
+        }
+        if !whole.starts_with("say ") && !whole.starts_with("@") { q.add(if secret(whole) { "${core.words(whole)[0]} \u{2022}\u{2022}\u{2022}" } else { whole }, .Asked) }
+        return .Some(whole)
+    }
+    if q.line != was || d.caret != at || walked { q.guess(g, names) }
+    .None
+}
+
+/// Works out what the word at the caret could be.
+fn Console.guess(mut q: Console, g: core.Game, names: [str]) {
+    q.pick = .None
+    q.picks = []
+    let head = q.line[0..q.caret].clone()
+    if head.len() == 0 || secret(head) { return }
+    let from = head.len()
+    while from > 0 && head.byte(from - 1) != ' ' { from -= 1 }
+    let word = head[from..head.len()].clone()
+    q.from = from
+    let slash = head.starts_with("/")
+    let before = core.words(if slash { head[1..if from > 0 { from } else { 1 }].clone() } else { head[0..from].clone() })
+    let all: Vec<str> = []
+    if q.talk && !slash || head.starts_with("@") {
+        if word.len() == 0 || word.starts_with("@") { return }
+        for n in names { all.push(n.clone()) }
+    } else {
+        if before.len() == 0 { if slash { q.from = 1; word = word[1..word.len()].clone() }; if word.len() == 0 { return } }
+        all = choices(g, names, before)
+    }
+    q.picks = matching(all, word)
+    // Nothing is left to finish.
+    if q.picks.len() == 1 && q.picks[0] == word { q.picks = [] }
+}
+
+/// Those that start with `word`, then those that hold it.
+fn matching(all: Vec<str>, word: str) -> Vec<str> {
+    let w = small_letters(word)
+    let out: Vec<str> = []
+    for s in all { if small_letters(s).starts_with(w) && !out.contains(s) { out.push(s.clone()) } }
+    if w.len() > 0 { for s in all { if small_letters(s).contains(w) && !out.contains(s) { out.push(s.clone()) } } }
+    out
+}
+
+/// A command's line in the help: how it is written, and what it does.
+fn usage(name: str) -> Option<(str, str)> {
+    for l in core.HELP.lines() {
+        if l.len() == 0 || l.byte(0) == ' ' { continue }
+        let part = l.split(" | ")
+        for i in 0..part.len() {
+            let p = part[i]
+            let w = core.words(p)
+            if w.len() == 0 || w[0] != name { continue }
+            let cut = p.trim().find("   ") ?? p.trim().len()
+            let last = part[part.len() - 1]
+            let about = (try last.trim().find("   ")).ok()
+            return .Some((p.trim()[0..cut].clone(), if about is .Some(k) { last.trim()[k..last.trim().len()].trim().clone() } else { "" }))
+        }
+    }
+    .None
+}
+
+/// What the help says may stand after these words.
+fn choices(g: core.Game, names: [str], before: Vec<str>) -> Vec<str> {
+    if before.len() == 0 { return core.commands() }
+    if before[0] == "as" { if before.len() == 1 { return [n.clone() for n in names] }; return choices(g, names, [s.clone() for s in before[2..before.len()]]) }
+    let .Some((how, _about)) = usage(before[0]) else { return [] }
+    let form = core.words(how)
+    if before.len() >= form.len() { return [] }
+    let slot = form[before.len()].replace("[", "").replace("]", "")
+    let out: Vec<str> = []
+    for t in slot.split("|") {
+        match t {
+            "BLOCK" | "OTHER" => for b in g.r.blocks { out.push(b.name.clone()) },
+            "ITEM" => { for b in g.r.items { out.push(b.name.clone()) }; for b in g.r.blocks { out.push(b.name.clone()) } },
+            "KIND" => if before[0] == "spawn" || before[0] == "kill" { for k in g.kinds { out.push(k.name.clone()) } },
+            "SHAPE" => for s in ["house", "tower", "castle", "dome", "tree", "pyramid", "bridge", "wall"] { out.push(s.clone()) },
+            "NAME" => match before[0] {
+                "rule" => for r in g.rules { out.push(r.name.clone()) },
+                "effect" => for a in core.AILMENTS { out.push(a.clone()) },
+                "kick" | "ban" | "op" | "deop" | "role" | "invite" | "uninvite" => for n in names { out.push(n.clone()) },
+                _ => {},
+            },
+            "VALUE" => if before[0] == "rule" { for r in g.rules { if r.name == before[1] { for v in r.choices.split("|") { out.push(v.trim().clone()) } } } },
+            _ => if t.len() > 0 && t.byte(0) >= 'a' && t.byte(0) <= 'z' && !t.contains("=") { out.push(t.clone()) },
+        }
+    }
+    out
+}
+
+/// The help lines its columns up with spaces, which mean little in this type.
+fn narrow(s: str) -> str { let out = s.clone(); while out.contains("    ") { out = out.replace("    ", "   ") }; out }
+
+/// Folds new lines to `w`, or everything if the width has changed.
+fn Console.fold(mut q: Console, u: Ui, w: f32) {
+    if q.wide != w { q.rows = []; q.laid = 0; q.wide = w; q.lead = .None }
+    for i in q.laid..q.log.len() {
+        let first = q.rows.len()
+        for l in q.log[i].text.lines() {
+            let body = l.trim_start()
+            let dent = core.clampf((l.len() - body.len()).to_f32() * 3.0, 0.0, 60.0)
+            let parts = u.wrap(narrow(body), 8.5, w - dent * u.s)
+            for k in 0..parts.len() { q.rows.push(Row { text: parts[k].clone(), how: q.log[i].how, at: q.log[i].at, dent: dent + (if k > 0 && dent == 0.0 { 10.0 } else { 0.0 }), more: q.rows.len() > first, by: By { lead: if q.rows.len() == first && q.log[i].by.lead <= parts[k].len() { q.log[i].by.lead } else { 0u64 }, tint: q.log[i].by.tint, hush: q.log[i].by.hush } }) }
+        }
+        // A long answer is read from its first line.
+        if q.lead is .Some(k) { if k == i { let n = (q.rows.len() - first).to_f32(); q.up = if n > q.room { n - q.room } else { 0.0 }; q.lead = .None } }
+    }
+    q.laid = q.log.len()
+}
+
+fn Manner.color(v: Manner) -> u32 { match v { .Told => BONE, .Asked => ASH, .Answer => 0xffd9b8, .Wrong => 0xff8a78 } }
+
+const ROW: f32 = 15.0
+
+/// Whoever spoke, in their own color, then what they said. Lines always lie on something dark, so these
+/// colors hold in both themes; `bare` ones have only the world behind them and get an edge as well.
+fn Row.put(r: Row, mut u: Ui, x: f32, y: f32, a: f32, bare: bool) {
+    let edge = std.f32.min(1.5 * u.s, u.heft(8.5))
+    if r.how is .Asked { u.letters(.Text, x, y, "/ ${r.text}", 8.5, 0.0, u.look.on_faint, a); return }
+    let n = if r.text.is_char_boundary(r.by.lead) { r.by.lead } else { 0u64 }
+    let at = x
+    // One line in two colors is still one line to a scripted player.
+    if n > 0 { u.mark(r.text, x, y, 1.0, 1.0); let who = r.text[0..n].clone(); if bare { u.letters(.Text, x, y + 0.4 * u.s, who, 8.5, edge, SHADE, a * 0.9) }; u.letters(.Text, x, y, who, 8.5, 0.2, r.by.tint, a); at += u.text_width(who, 8.5) }
+    let rest = r.text[n..r.text.len()].clone()
+    if bare { u.letters(.Text, at, y + 0.4 * u.s, rest, 8.5, edge, SHADE, a * 0.9) }
+    u.letters(.Text, at, y, rest, 8.5, if bare { 0.12 } else { 0.0 }, if r.by.hush { 0xd8c4f0 } else { r.how.color() }, a)
+}
+
+/// The latest lines while playing, each fading by itself: beside the instrument if there is room for a
+/// sentence, above it if not. `left` and `top` are where the instrument ends.
+fn Console.murmur(mut q: Console, mut u: Ui, left: f32, top: f32) {
+    let s = u.s
+    let side = left - 40.0 * s
+    let beside = side > 230.0 * s
+    let w = std.f32.min(if beside { side } else { u.w * 0.5 - 90.0 * s }, 460.0 * s)
+    q.fold(u, w)
+    let y = if beside { u.h - 30.0 * s } else { top - 52.0 * s }
+    let shown: u64 = 0
+    let first = q.rows.len()
+    let (wide, seen) = (0.0f32, 0.0f32)
+    for i in 0..q.rows.len() {
+        let r = q.rows[q.rows.len() - 1 - i]
+        let age = q.clock - r.at
+        if shown >= 7 || age > 8.0 { break }
+        first = q.rows.len() - 1 - i
+        if !(r.how is .Told) { continue }
+        // The shade closes in as lines leave, instead of ending where a line used to.
+        let a = core.clampf((8.0 - age) / 1.2, 0.0, 1.0)
+        wide = std.f32.max(wide, (u.text_width(r.text, 8.5) + r.dent * s) * a)
+        seen += a
+        shown += 1
+    }
+    if seen <= 0.01 { q.spoken.w = 0.0; return }
+    let a = core.clampf(seen, 0.0, 1.0)
+    let h = seen * ROW * s + 5.0 * s
+    let foot = y + ROW * s - 1.0 * s
+    q.spoken = Box { x: 0.0, y: foot - h, w: wide + 27.0 * s, h: u.h - foot + h }
+    u.glow(11.0 * s, foot - h, wide + 16.0 * s, h, 7.0 * s, SHADE, 0.30 * a)
+    u.leaf(11.0 * s, foot - h, wide + 16.0 * s, h, 8.0 * s, 8.0 * s, SHADE, 0.62 * a)
+    let at = y
+    for i in 0..q.rows.len() - first {
+        let r = q.rows[q.rows.len() - 1 - i]
+        if !(r.how is .Told) { continue }
+        r.put(mut u, (19.0 + r.dent) * s, at, core.clampf((8.0 - q.clock + r.at) / 1.2, 0.0, 1.0), true)
+        at -= ROW * s
+    }
+}
+
+/// Where each drawn row of the line being written starts and ends.
+fn folds(u: Ui, t: str, size: f32, w: f32) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let a: u64 = 0
+    while true {
+        let b = t.len()
+        if u.text_width(t[a..b].clone(), size) > w {
+            // Halve towards the longest piece that fits, then back up to a space.
+            let lo = after(t, a)
+            let hi = b
+            while lo < hi {
+                let m = t.floor_char_boundary((lo + hi + 1) / 2)
+                if m <= lo { break }
+                if u.text_width(t[a..m].clone(), size) <= w { lo = m } else { hi = t.floor_char_boundary(m - 1) }
+            }
+            b = lo
+            let k = b
+            while k > a + 1 && t.byte(k - 1) != ' ' { k -= 1 }
+            if k > a + 1 { b = k }
+        }
+        out.push((a, b))
+        if b >= t.len() { break }
+        a = b
+    }
+    out
+}
+
+/// The open console: what was said, what could be written, and the line itself.
+fn Console.draw(mut q: Console, mut u: Ui, thinking: str, above: f32) {
+    let s = u.s
+    let x = 14.0 * s
+    let w = std.f32.min(u.w - 28.0 * s, 560.0 * s)
+    let inner = w - 28.0 * s
+    let foot = std.f32.min(u.h - 116.0 * s, above)
+    // The line grows upwards as it fills.
+    let tag = if q.talk { "say" } else { "/" }
+    let lead = u.text_width(tag, 9.5) + 10.0 * s
+    let look = if secret(q.line) { let k = (q.line.find(" ") ?? q.line.len()); "${q.line[0..k]}${dotted(q.line[k..q.line.len()])}" } else { q.line.clone() }
+    let caret = if secret(q.line) { look.len() } else { q.caret }
+    let cuts = folds(u, look, 9.5, inner - lead - 4.0 * s)
+    let mine: u64 = 0
+    for i in 0..cuts.len() { if caret >= cuts[i].0 { mine = i } }
+    let tall: u64 = if cuts.len() > 7 { 7 } else { cuts.len() }
+    let skip: u64 = if mine >= tall { mine + 1 - tall } else { 0 }
+    let box_h = (12.0 + tall.to_f32() * 16.0) * s
+    let box_y = foot - box_h
+    let hint_y = box_y - 22.0 * s
+    let most = ((hint_y - 60.0 * s) / (ROW * s)).floor()
+    q.room = core.clampf(most, 3.0, 18.0)
+    q.fold(u, inner)
+    let n = q.rows.len().to_f32()
+    q.up = core.clampf(q.up, 0.0, std.f32.max(n - q.room, 0.0))
+    let rows = std.f32.min(q.room, n)
+    let top = hint_y - rows * ROW * s - 18.0 * s
+    u.pane(x, top, w, foot - top)
+    u.drop_of(x + 6.0 * s, top + 6.0 * s, w - 12.0 * s, hint_y - top - 8.0 * s, 11.0 * s, blend(u.look.well, SHADE, 0.45))
+    for i in 0..rows.to_u64() {
+        let k = n - q.up.floor() - rows + i.to_f32()
+        if k < 0.0 || k >= n { continue }
+        let r = q.rows[k.to_u64()]
+        let y = top + (13.0 + i.to_f32() * ROW) * s
+        r.put(mut u, x + (14.0 + r.dent) * s, y, 1.0, false)
+    }
+    if n > q.room {
+        let track = rows * ROW * s
+        let bar = std.f32.max(track * q.room / n, 14.0 * s)
+        let t = 1.0 - q.up / (n - q.room)
+        u.leaf(x + w - 13.0 * s, top + 11.0 * s + (track - bar) * t, 3.0 * s, bar, 1.5 * s, 1.5 * s, u.look.on, 0.45)
+    }
+    // What could come next, or how the command goes.
+    let hx = x + 14.0 * s
+    if q.picks.len() > 0 {
+        let first: u64 = if q.pick is .Some(k) { if k > 3 { k - 3 } else { 0 } } else { 0 }
+        for i in first..q.picks.len() {
+            let t = q.picks[i]
+            let tw = u.text_width(t, 8.5)
+            let left = q.picks.len() - i
+            if hx + tw > x + w - 74.0 * s { u.text(hx, hint_y + 3.0 * s, "and $left more", 8.0, u.look.faint, 1.0); break }
+            let on = if q.pick is .Some(k) { k == i } else { false }
+            if on { u.leaf(hx - 6.0 * s, hint_y - 2.0 * s, tw + 12.0 * s, 17.0 * s, 5.0 * s, 5.0 * s, u.look.act, 1.0) }
+            u.text(hx, hint_y + 3.0 * s, t, 8.5, if on { u.look.on } else if i == 0 { u.look.words } else { u.look.faint }, 1.0)
+            hx += tw + 16.0 * s
+        }
+    } else {
+        let a = core.words(if q.line.starts_with("/") { q.line[1..q.line.len()].clone() } else { q.line.clone() })
+        let how: Option<(str, str)> = if a.len() > 0 && (!q.talk || q.line.starts_with("/")) { usage(a[0]) } else { .None }
+        if thinking.len() > 0 { u.text(hx, hint_y + 3.0 * s, "$thinking is working${["", ".", "..", "..."][(q.clock * 3.0).to_u64() % 4]}", 8.0, u.look.good, 1.0) }
+        else if how is .Some((form, about)) {
+            let t = u.fit(form, 8.0, inner)
+            u.text(hx, hint_y + 3.0 * s, t, 8.0, u.look.accent, 1.0)
+            let used = u.text_width(t, 8.0) + 14.0 * s
+            if inner - used > 60.0 * s { u.text(hx + used, hint_y + 3.0 * s, u.fit(about, 8.0, inner - used), 8.0, u.look.faint, 1.0) }
+        } else { u.text(hx, hint_y + 3.0 * s, if q.talk { "Enter sends. Start with / for a command." } else { "Tab finishes words, up brings back earlier lines, help lists everything." }, 8.0, u.look.faint, 1.0) }
+    }
+    u.well(x + 6.0 * s, box_y, w - 12.0 * s, box_h - 6.0 * s, 10.0 * s, false)
+    u.text(x + 14.0 * s, box_y + 5.5 * s, tag, 9.5, u.look.accent, 1.0)
+    for i in 0..tall {
+        let (a, b) = cuts[skip + i]
+        let y = box_y + (5.5 + i.to_f32() * 16.0) * s
+        u.text(x + 14.0 * s + lead, y, look[a..b].clone(), 9.5, u.look.words, 1.0)
+        if skip + i == mine && (q.clock * 1.6).fract() < 0.6 { u.rect(x + 14.0 * s + lead + u.text_width(look[a..caret].clone(), 9.5) + 0.5 * s, y - 2.5 * s, 1.5 * s, 14.0 * s, u.look.accent, 1.0) }
+    }
+}

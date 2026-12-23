@@ -1,0 +1,151 @@
+/// Recordings, read and decoded away from the main thread. One more worker takes orders and sends back
+/// about a second of sound at a time, so a song is never in memory whole and neither a slow disk nor
+/// the decoder can hold up a frame. The main thread only adds up what has already arrived.
+namespace game
+
+pub enum ReelAsk { Open, More, Shut, Clip }
+
+pub struct ReelOrder { pub ask: ReelAsk, pub id: u64, pub path: str = "", pub data: Vec<u8> = [], pub loops: bool = false, pub rounds: u32 = 1 }
+
+/// Pairs of samples for a song, singles for a clip. `end` is the last of it.
+pub struct ReelSlab { pub id: u64, pub clip: bool = false, pub x: Vec<f32>, pub end: bool = false, pub fault: str = "", pub ns: u64 = 0 }
+
+/// The main thread's ends of the line to the reader.
+pub linear struct ReelLine { orders: std.sync.Sink<ReelOrder>, slabs: std.sync.Channel<ReelSlab> }
+
+pub fn ReelLine.new(orders: std.sync.Channel<ReelOrder>, move slabs: std.sync.Channel<ReelSlab>) -> ReelLine { ReelLine { orders: orders.sink(), slabs: move slabs } }
+/// Sends the reader home.
+pub fn ReelLine.hush(l: ReelLine) { l.orders.close() }
+pub fn ReelLine.close(move l: ReelLine) { let ReelLine { orders, slabs } = move l; std.sync.Sink.release(move orders); std.sync.Channel.release(move slabs) }
+
+const REEL_READ: u64 = 32768
+/// Pairs in a slab: about a quarter second, so that taking one in is never felt.
+const REEL_SLAB: u64 = 11025
+/// A clip longer than this is cut. A tiny file can claim to be hours of silence.
+pub const CLIP_SECS: u64 = 30
+/// No song is a gigabyte.
+const SONG_BYTES: u64 = 60000000
+
+/// A song being read.
+struct Spool { id: u64, path: str, size: u64 = 0, at: u64 = 0, rounds: u32 = 1, v: core.Ogg, turn: Resample = Resample {}, spare: Vec<f32> = [], heard: bool = false }
+
+/// The reader, until the line closes.
+pub fn reel_reader(orders: std.sync.Channel<ReelOrder>, out: std.sync.Sink<ReelSlab>) needs { std.sys.Fs } {
+    let open: Vec<Spool> = []
+    loop {
+        let o = orders.recv() catch { std.sync.ChannelClosed { .. } => break }
+        if reel_work(move o, mut open) is .Some(s) { let _ = out.send(move s) }
+    }
+}
+
+/// Carries out one order. Tests call it without a thread.
+pub fn reel_work(move o: ReelOrder, mut open: Vec<Spool>) -> Option<ReelSlab> needs { std.sys.Fs } {
+    let t0 = std.perf.now_ns()
+    match o.ask {
+        .Shut => { open.retain { q => q.id != o.id }; .None }
+        .Clip => {
+            let fault = ""
+            let b = if o.data.len() > 0 { std.mem.take(mut o.data) } else { reel_file(o.path, core.ASSET_MOST) }
+            let x = decode_clip(b, mut fault)
+            // Half a sound is worse than the synthesizer's whole one.
+            if fault.len() > 0 { x = [] }
+            if x.len() > 0 { x = fit_recording(move x, o.loops) }
+            .Some(ReelSlab { id: o.id, clip: true, x: move x, end: true, fault, ns: std.perf.now_ns() - t0 })
+        }
+        .Open | .More => {
+            if o.ask is .Open {
+                let st = (try std.sys.Fs.stat(o.path)).ok()
+                let size: u64 = if st is .Some(q) { q.len } else { 0 }
+                if size == 0 || size > SONG_BYTES || open.len() >= 6 { return .Some(ReelSlab { id: o.id, x: [], end: true, fault: "it cannot be read" }) }
+                open.push(Spool { id: o.id, path: o.path.clone(), size, rounds: o.rounds, v: core.Ogg.new() })
+            }
+            let k = open.find_index({ q => q.id == o.id })?
+            let x: Vec<f32> = []
+            let end = open[k].wind(mut x)
+            let fault = open[k].v.fault.clone()
+            if end { let _ = open.swap_remove(k) ?? Spool { id: 0, path: "", v: core.Ogg.new() } }
+            .Some(ReelSlab { id: o.id, x: move x, end, fault, ns: std.perf.now_ns() - t0 })
+        }
+    }
+}
+
+fn reel_file(path: str, most: u64) -> Vec<u8> needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat(path)).ok() is .Some(st) { if st.len <= most { return (try std.sys.Fs.read(path)).ok() ?? [] } }
+    []
+}
+
+/// Part of a file. Nothing at all if it can't be had.
+fn reel_part(path: str, at: u64, n: u64) -> std.bytes.Bytes needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    let _ = try { let f = std.sys.Fs.open(path, .Read)?; let got = try std.sys.Fs.read_at(f, at, n, mut b); std.sys.Fs.close(move f)?; if got.is_err() { b.clear() }; 0u8 } catch { std.sys.IoError { .. } => 1 }
+    b
+}
+
+/// Decodes about a second more. True when that was the last of it.
+fn Spool.wind(mut s: Spool, mut out: Vec<f32>) -> bool needs { std.sys.Fs } {
+    let idle: u32 = 0
+    while out.len() < REEL_SLAB * 2 {
+        s.spare.clear()
+        match s.v.step(mut s.spare) {
+            .Sound => {
+                if s.spare.len() == 0 { idle += 1; if idle > 4000 { return true }; continue }
+                s.heard = true
+                s.turn.pour(s.spare, s.v.channels, s.v.rate, mut out)
+            }
+            .Hungry => {
+                let b = reel_part(s.path, s.at, REEL_READ)
+                let got = b.len()
+                s.at += got
+                s.v.feed(b.view_of())
+                if got == 0 || s.at >= s.size { s.v.done() }
+            }
+            .End => {
+                // Round again, unless there was nothing to hear: that would spin for ever.
+                if s.rounds <= 1 || !s.heard || s.v.fault.len() > 0 { return true }
+                s.rounds -= 1
+                s.v = core.Ogg.new()
+                s.at = 0
+                s.heard = false
+            }
+        }
+    }
+    false
+}
+
+/// Brings any rate to 44100 pairs a second, remembering where it was between slabs.
+struct Resample { at: f64 = 0.0, l: [f32; 4] = [0.0; 4], r: [f32; 4] = [0.0; 4] }
+
+fn Resample.pour(mut t: Resample, x: [f32], ch: u64, rate: u32, mut out: Vec<f32>) {
+    let n = x.len() / ch
+    if rate == 44100 { if ch == 2 { for v in x { out.push(v) } } else { for v in x { out.push(v); out.push(v) } }; return }
+    let step = rate.to_f64() / 44100.0
+    for i in 0..n {
+        for k in 0..3u64 { t.l[k] = t.l[k + 1]; t.r[k] = t.r[k + 1] }
+        t.l[3] = x[i * ch]
+        t.r[3] = x[i * ch + ch - 1]
+        while t.at < 1.0 { let f = t.at.to_f32(); out.push(bend4(t.l, f)); out.push(bend4(t.r, f)); t.at += step }
+        t.at -= 1.0
+    }
+}
+
+/// A smooth curve through four samples, between the middle two.
+@inline fn bend4(p: [f32; 4], f: f32) -> f32 { p[1] + 0.5 * f * (p[2] - p[0] + f * (2.0 * p[0] - 5.0 * p[1] + 4.0 * p[2] - p[3] + f * (3.0 * (p[1] - p[2]) + p[3] - p[0]))) }
+
+/// A short sound, Ogg Vorbis or WAV, as one channel at 44100.
+pub fn decode_clip(b: Vec<u8>, mut fault: str) -> Vec<f32> {
+    let two: Vec<f32> = []
+    let t = Resample {}
+    if b.len() > 4 && b[0] == 'R' {
+        let .Some(x) = read_wav(b) else { fault = "it is a WAV of a kind this game cannot read"; return [] }
+        return x
+    }
+    let v = core.Ogg.new()
+    v.feed(b)
+    v.done()
+    let x: Vec<f32> = []
+    while two.len() < CLIP_SECS * 88200 { x.clear(); if !(v.step(mut x) is .Sound) { break }; if x.len() > 0 { t.pour(x, v.channels, v.rate, mut two) } }
+    fault = v.fault.clone()
+    let n = two.len() / 2
+    if n > CLIP_SECS * 44100 { n = CLIP_SECS * 44100 }
+    [((two[i * 2] + two[i * 2 + 1]) * 0.5) for i in 0..n]
+}

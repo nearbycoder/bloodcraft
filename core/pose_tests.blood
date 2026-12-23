@@ -1,0 +1,126 @@
+namespace core
+
+/// Someone moving about in a real game while their body is measured.
+struct Trial {
+    g: Game
+    m: Poser
+    k: Critic = Critic {}
+    /// A stance to be seen in, whatever the rules say; 255 for none.
+    guise: u8 = 255
+}
+
+fn trial() -> Trial {
+    let t = Trial { g: arena(), m: Poser {} }
+    t.g.p.body.p = v3(0.5, 41.001, 0.5)
+    t.g.p.mode = .Creative
+    t.g.mode = .Creative
+    t.watch(Input {}, 0.5)
+    t.clear()
+    t
+}
+
+fn Trial.clear(mut t: Trial) { t.k.clear() }
+
+/// Plays `secs` with one input held, measuring every frame.
+fn Trial.watch(mut t: Trial, input: Input, secs: f32) {
+    let n = (secs * 60.0).round().to_u32()
+    for k in 0..n {
+        let i = input
+        if k > 0 { i.hit = false; i.place = false; i.dodge = false }
+        t.g.tick(i, STEP)
+        t.see()
+    }
+}
+
+fn Trial.see(mut t: Trial) {
+    let c = t.g.cue()
+    if t.guise != 255 { c.stance = t.guise; c.ground = false }
+    t.look_at(c)
+}
+
+/// One frame of the body `c` describes.
+fn Trial.look_at(mut t: Trial, c: Cue) {
+    t.m.step(c, t.g.w, t.g.r, t.g.moves, STEP)
+    let b = t.m.bones(c, Figure {}, t.g.moves)
+    t.k.see(t.m, b)
+}
+
+const PACES: [(str, Input); 8] = [("walk", Input { fwd: 1.0 }), ("run", Input { fwd: 1.0, sprint: true }), ("creep", Input { fwd: 1.0, sink: true }), ("back", Input { fwd: -1.0 }), ("left", Input { side: -1.0 }), ("diagonal", Input { fwd: 1.0, side: 1.0 }), ("back right", Input { fwd: -1.0, side: 1.0 }), ("guarded walk", Input { fwd: 1.0, hold: true })]
+
+test "a foot on the ground stays there, at every pace and through every start and stop" {
+    for (name, i) in PACES {
+        let t = trial()
+        t.watch(i, 2.5)
+        t.watch(Input {}, 0.8)
+        dbg("$name: slide ${t.k.worst * 100.0} cm in ${t.k.steps} steps, turn ${t.k.snap} deg (${t.k.snapped}), sole ${t.k.gap * 100.0} cm off")
+        assert t.k.steps > 6
+        assert t.k.worst < 0.02
+        assert t.k.gap < 0.03 && t.k.broken == 0
+        assert t.k.snap < 46.0
+    }
+}
+
+/// One way of being, and how to get there from standing.
+fn Trial.into(mut t: Trial, k: u64) {
+    t.g.p.flying = false
+    t.g.p.foot = Stride {}
+    t.g.p.body.tall = TALL
+    match k {
+        0 => t.watch(Input {}, 0.35), 1 => t.watch(Input { fwd: 1.0 }, 0.6), 2 => t.watch(Input { fwd: 1.0, sprint: true }, 0.7), 3 => t.watch(Input { sink: true }, 0.4), 4 => t.watch(Input { fwd: -1.0 }, 0.5),
+        5 => t.watch(Input { fwd: 1.0, sprint: true, jump: true }, 0.4), 6 => { t.g.p.flying = true; t.g.p.body.p.y += 0.2; t.m.p.y += 0.2; t.watch(Input { fwd: 1.0 }, 0.4) },
+        7 => { t.watch(Input { side: 1.0 }, 0.4) },
+        // What the rules allow only in the right place, shown from outside.
+        _ => { t.guise = [SLIDING, SAILING, CLIMBING, SWIMMING, SITTING, RIDING, LYING, CHAIRED][k - 8]; t.watch(Input {}, 0.5); t.guise = 255 },
+    }
+}
+
+test "no part of a body ever jumps, whatever turns into whatever" {
+    let worst: f32 = 0.0
+    let what = ""
+    let slid: f32 = 0.0
+    let slip = ""
+    let t = trial()
+    for a in 0..16u64 { for b in 0..16u64 {
+        if a == b { continue }
+        t.into(a)
+        t.clear()
+        t.into(b)
+        if t.k.snap > 42.0 { dbg("$a to $b ${t.k.snap} ${t.k.snapped}") }
+        if t.k.snap > worst { worst = t.k.snap; what = "from $a to $b: ${t.k.snapped}" }
+        if t.k.worst > slid { slid = t.k.worst; slip = "from $a to $b" }
+    } }
+    dbg("at most $worst degrees in one frame, $what; feet slid ${slid * 100.0} cm $slip")
+    assert worst < 60.0 && t.k.broken == 0
+    assert slid < 0.035
+}
+
+test "deeds and emotes begin and end smoothly over a walk" {
+    let t = trial()
+    let worst: f32 = 0.0
+    let what = ""
+    for d in 0..t.g.moves.len() {
+        for early in [false, true] {
+            t.watch(Input { fwd: 1.0 }, 0.4)
+            t.clear()
+            t.g.p.deed = Gesture { kind: if d < FIRST_EMOTE && d < DEEDS.to_u64() { d.to_u8() } else { DEED_NONE }, beat: t.g.p.deed.beat.wrapping_add(1), emote: if d < DEEDS.to_u64() { 0 } else { d.to_u8() } }
+            t.watch(Input { fwd: if early { 1.0 } else { 0.0 } }, if early { 0.12 } else { 1.0 })
+            t.g.p.deed = Gesture { beat: t.g.p.deed.beat.wrapping_add(1) }
+            t.watch(Input {}, 0.4)
+            // A roll goes all the way round in under half a second; everything else is slower.
+            if d == DEED_ROLL.to_u64() { continue }
+            if t.k.snap > 60.0 { dbg("${t.g.moves[d].name} ${t.k.snap} ${t.k.snapped}") }
+            if t.k.snap > worst { worst = t.k.snap; what = "${t.g.moves[d].name}: ${t.k.snapped}" }
+        }
+    }
+    dbg("at most $worst degrees in one frame, $what")
+    assert worst < 60.0 && t.k.broken == 0
+}
+
+test "clips say what is wrong with them" {
+    let g = Game.new(3)
+    assert g.exec("defemote nod secs=0.8 keys=0:head=0,0,0|0.3:head=25,0,0|0.8:head=0,0,0") == "ok added"
+    assert g.exec("defemote nod secs=0.9 loop=0.2 keys=0:head=0,0,0|0.3:head=20,0,0|0.9:head=0,0,0") == "ok updated"
+    for bad in ["defemote nod secs=1", "defemote nod secs=1 keys=0:tail=1", "defemote nod secs=1 keys=0:head=1", "defemote nod secs=1 keys=0.5:head=1,1,1|0.2:head=1,1,1", "emote nosuch"] { assert g.exec(bad).starts_with("error") }
+    assert g.exec("emote nod") == "ok"
+    assert g.p.deed.emote.to_u64() == g.moves.len() - 1
+}

@@ -1,0 +1,108 @@
+/// The fifteen field crops: each can be found, grown, picked and used, and none is simply the best.
+namespace core
+
+fn a_breed(g: Game, i: u64) -> Breed { g.r.breed_of(CROP_A_BLOCKS + i.to_u32()) ?? Breed {} }
+
+test "each field crop has a home, and something it is for" {
+    let g = Game.new(2026)
+    for i in 0..15u64 {
+        let q = a_breed(g, i)
+        assert g.r.breed_name(q.block) == A_NAMES[i] && q.home != 0
+        let used = g.r.recipes.any({ c => c.a.item == q.gives || c.b.item == q.gives }) || g.r.feeds.any({ f => f.item == q.gives })
+        for (_o, _n, a, b, c) in g.r.cooks { used = used || a.item == q.gives || b.item == q.gives || c.item == q.gives }
+        assert used
+        assert g.found_in(q.seed).len() > 0 && g.found_in(q.gives).len() > 0
+    }
+    let a = g.audit_world()
+    for k in CROP_A_ITEMS..CROP_A_ITEMS + CROP_A_ITEM_COUNT { assert !a.lost.contains(g.r.items[(k - ITEM_BASE).to_u64()].name) }
+}
+
+test "each field crop stands wild in the biomes it is at home in, and nowhere else" {
+    let g = Game.new(2026)
+    let seen: Vec<u32> = Vec.filled<u32>(15, 0)
+    // One look at a chunk in every place far enough apart to be another biome.
+    for cz in -30..30i32 { for cx in -30..30i32 {
+        if (cx * 7 + cz * 3) % 4 != 0 { continue }
+        let c: Vec<u32> = Vec.filled<u32>(CELLS, AIR)
+        for i in 0..256u64 { c[cell_at((i % 16).to_i32(), 60, (i / 16).to_i32())] = LOAM }
+        g.r.wild_crops(mut c, 2026, cx, cz)
+        for z in 0..16i32 { for x in 0..16i32 {
+            let k = c[cell_at(x, 61, z)]
+            let b = k & ID
+            if b < CROP_A_BLOCKS || b >= CROP_A_BLOCKS + CROP_A_BLOCK_COUNT { continue }
+            seen[(b - CROP_A_BLOCKS).to_u64()] += 1
+            // The middle of its patch is within three blocks, and that is what was asked about.
+            let near: u64 = 0
+            for dz in -1..=1i32 { for dx in -1..=1i32 { near |= land_bits(2026, cx * 16 + x + dx * 3, cz * 16 + z + dz * 3) } }
+            assert sprout_of(k).wild && (g.r.breed_of(b) ?? Breed {}).home & near != 0
+        } }
+    } }
+    let kinds: u32 = 0
+    for n in seen { if n > 0 { kinds += 1 } }
+    assert kinds >= 11
+    for i in 0..15u64 { for w in A_HOMES[i].split(",") { assert biome_named(w).is_some() && a_breed(g, i).home & (1u64 << (4 + (biome_named(w) ?? 0)).to_u32()) != 0 } }
+}
+
+test "each field crop grows on its own ground, is picked, and pays for its seed" {
+    let g = arena()
+    let _ = g.exec("fill -6 40 -6 6 40 6 wet_furrow")
+    for i in 0..15u64 {
+        let q = a_breed(g, i)
+        let _ = g.exec("fill 2 41 2 2 46 2 air")
+        if q.way is .Climb { for y in 41..46i32 { let _ = g.w.set(2, y, 2, POLE) } }
+        g.set_stage(q, 2, 41, 2, 0, 0)
+        g.drops.clear()
+        for _i in 0..120u32 { see(mut g, 2, 41, 2, 1) }
+        assert stage_at(g, 2, 41, 2) == 3 && g.w.get(2, 41, 2) == q.block
+        g.break_block(2, 41, 2, 0, true)
+        assert g.w.get(2, 41, 2) != q.block
+        let seeds = dropped(g, q.seed)
+        assert dropped(g, q.gives) >= 1 && seeds >= 1 && seeds <= 6
+        // Dug up before its time it is one seed and nothing to eat.
+        g.drops.clear()
+        g.set_stage(q, 2, 41, 2, 0, 2)
+        g.break_block(2, 41, 2, 0, true)
+        assert dropped(g, q.seed) == 1 && (q.seed == q.gives || dropped(g, q.gives) == 0)
+    }
+}
+
+/// How many plants a part takes to grow. Meat counts as one.
+fn Game.plants(g: Game, p: Part) -> f32 {
+    if p.n == 0 { return 0.0 }
+    for q in g.r.breeds { if q.gives == p.item { return p.n.to_f32() * 2.0 / (1 + q.most).to_f32() } }
+    for (o, n, a, b, c) in g.r.cooks { if o == p.item { return (g.plants(a) + g.plants(b) + g.plants(c)) / n.to_f32() } }
+    p.n.to_f32()
+}
+
+test "no field dish beats another at everything, and none costs nothing" {
+    let g = Game.new(2026)
+    // What one gives, for each plant that went into it.
+    let worth: Vec<[f32; 5]> = []
+    for i in 0..12u32 {
+        let d = g.r.dish_of(A_TABLE + i) ?? Dish { food: 0.0, color: 0 }
+        let parts = g.plants(Part { item: A_TABLE + i, n: 1 })
+        assert parts > 0.75
+        worth.push([d.food / parts, d.warmth / parts, d.breath / parts, d.heal / parts, d.boon.secs / parts])
+    }
+    for i in 0..12u64 { for j in 0..12u64 {
+        if i == j { continue }
+        let better = true
+        for k in 0..5u64 { if worth[i][k] < worth[j][k] { better = false } }
+        assert !better
+    } }
+}
+
+test "a chunk full of field crops is all in its mesh, and no more than two cards to a cell" {
+    let g = big_field()
+    let s = Scratch.new()
+    let bare = build_mesh(bare_ground().w, g.r, 0, 0, mut s).solid.len()
+    let full = build_mesh(g.w, g.r, 0, 0, mut s).solid.len()
+    let cells: u64 = 0
+    for y in 41..50i32 { for z in 0..16i32 { for x in 0..16i32 { if g.r.breed_of(g.w.get(x, y, z)).is_some() { cells += 1 } } } }
+    assert cells >= 256
+    // Two crossed cards, seen from both sides, four corners of two words each; furrows add their own.
+    assert full >= bare + cells * 32 && full <= bare + cells * 32 + 256 * 5 * 8
+    let all: u32 = 0
+    for z in -22..23i32 { for x in -22..23i32 { if g.r.breed_of(g.w.get(x, 41, z)).is_some() { all += 1 } } }
+    assert all >= 2000
+}

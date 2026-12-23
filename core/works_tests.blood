@@ -1,0 +1,261 @@
+namespace core
+
+/// Everything the newer parts of a factory need, on top of `works`.
+fn big_works(lines: [str]) -> Game {
+    let g = works([])
+    for l in [
+        "defblock brine shape=liquid", "deffluid brine color=80c0ff block=brine", "deffluid slag color=ff8040",
+        "defblock tube", "deftube tube rate=5000", "defblock vat", "defmachine vat tank=20000", "defblock pump", "defmachine pump tankout=2000 pump=1000",
+        "defblock still", "defmachine still tankin=1000 tankout=1000 out=1 store=100", "defprocess still dust 1 = none 0 secs=0.5 fluid=brine:100 gives=slag:40",
+        "defblock belt shape=rig", "defbelt belt rate=4", "defblock split shape=rig", "defbelt split form=splitter rate=4", "defblock sort shape=rig", "defbelt sort form=sorter rate=4",
+        "defblock arm shape=rig", "defmachine arm in=1 arm=0.5", "defblock rod shape=rig", "defshaft rod", "defblock cog shape=rig", "defshaft cog form=cog",
+        "defblock great shape=rig", "defshaft great form=great", "defblock pinion shape=rig", "defshaft pinion form=pinion", "defblock turnbox", "defshaft turnbox form=gearbox",
+        "defblock crank", "defmachine crank mover=hand turns=16 force=10", "defblock motor", "defmachine motor mover=power turns=32 force=10 store=1000 draw=10",
+        "defblock press", "defmachine press in=1 out=1 strain=2 pace=16", "defprocess press bar 1 = dust 1 secs=0.5", "defblock hog", "defmachine hog in=1 out=1 strain=50 pace=16",
+        "defblock borer", "defmachine borer out=9 store=5000 draw=10 bore=1 bite=0.05",
+        "defblock link", "deflink link", "defblock heart", "defmachine heart post=heart store=5000 draw=1", "defblock drive", "defmachine drive drive=1000",
+        "defblock desk", "defmachine desk post=desk", "defblock fetch", "defmachine fetch post=fetch grip=4", "defblock send", "defmachine send in=1 post=send grip=8", "defblock scribe", "defmachine scribe post=scribe",
+        "defitem chip", "defitem board", "defitem haste", "defupgrade haste speed=2 power=1.5", "defblock fast", "defmachine fast in=1 out=1 plugs=2", "defprocess fast bar 1 = dust 1 secs=1",
+    ] { let r = g.exec(l); if !r.starts_with("ok") { dbg("$l: $r") }; assert r.starts_with("ok") }
+    g.does(lines)
+    g
+}
+
+/// Runs lines, all within one tick.
+fn Game.does(mut g: Game, lines: [str]) {
+    for l in lines {
+        let r = g.exec(l)
+        if !r.starts_with("ok") { dbg("$l: $r") }
+        assert r.starts_with("ok")
+    }
+    g.tick_world(STEP)
+}
+
+fn Rng.below(mut r: Rng, n: u32) -> u32 { r.next() % n }
+fn here(g: Game, x: i32, z: i32) -> u64 { g.unit_at(x, 42, z) ?? 999999 }
+fn holds(g: Game, i: u64, item: str) -> u32 { let k = g.r.find_item(item) ?? 0; let n: u32 = 0; for s in g.f.units[i].slots { if s.n > 0 && s.item == k { n += s.n } }; n }
+/// Every item in the world, whatever it is and wherever it has got to.
+fn all_items(g: Game) -> u64 {
+    let n: u64 = 0
+    for u in g.f.units { for s in u.slots { n += s.n.to_u64() }; for s in u.plugs { n += s.n.to_u64() }; for s in u.cargo { n += s.n.to_u64() } }
+    for p in g.f.parcels { n += p.s.n.to_u64() }
+    for b in g.f.belts { for i in 0..b.n { n += b.on[i].s.n.to_u64() } }
+    for d in g.drops { n += d.s.n.to_u64() }
+    n
+}
+fn all_fluid(g: Game) -> u64 { let n: u64 = 0; for u in g.f.units { for t in u.tanks { n += t.n.to_u64() } }; n }
+
+test "a pump fills a vat through tubes and a still drinks from it" {
+    let g = big_works(["set 0 41 0 brine", "set 0 42 0 pump", "fill 1 42 0 3 42 0 tube", "set 4 42 0 vat"])
+    idle(mut g, 3.0)
+    let v = here(g, 4, 0)
+    assert g.f.units[v].tanks[0].n > 1500 && g.f.units[v].tanks[0].fluid == (g.f.fluid_named("brine") ?? 9)
+    g.does(["set 0 41 0 bonestone", "set 2 42 1 still", "power 2 42 1 100"])
+    let before = all_fluid(g)
+    idle(mut g, 4.0)
+    let made = holds(g, here(g, 2, 1), "dust").to_u64()
+    // Each run turns 100 of one into 40 of the other, and loses not a drop beyond that.
+    assert made >= 3 && all_fluid(g) == before - made * 60
+}
+
+fn made(g: Game) -> u64 { let k = g.r.find_item("dust") ?? 0; let n: u64 = 0; for u in g.f.units { for s in u.slots { if s.n > 0 && s.item == k { n += s.n.to_u64() } } }; n }
+
+test "fluid is neither made nor lost in random tubes" {
+    let g = big_works([])
+    let rng = Rng { s: 77 }
+    for z in 0..12i32 { for x in 0..12i32 { let k = rng.below(10); let _ = g.exec("set $x 42 $z ${if k < 6 { "tube" } else if k < 8 { "vat" } else { "still" }}") } }
+    g.tick_world(STEP)
+    for i in 0..g.f.units.len() { let _ = g.exec("fluid ${g.f.units[i].x} 42 ${g.f.units[i].z} ${if i % 3 == 0 { "slag" } else { "brine" }} ${i * 37 % 900}") }
+    let was = all_fluid(g)
+    assert was > 5000
+    for k in 0..12u32 {
+        idle(mut g, 0.4)
+        // Cut and mend as it runs; only tubes go, so no tank is spilled.
+        let x = rng.below(12).to_i32()
+        let z = rng.below(12).to_i32()
+        if g.unit_at(x, 42, z).is_none() { let _ = g.exec("set $x 42 $z ${if k % 2 == 0 { "air" } else { "tube" }}") }
+        // The stills are at work all the while, and each run is 60 less.
+        assert all_fluid(g) + made(g) * 60 == was
+    }
+    assert made(g) > 10
+}
+
+test "gears change speed, and a line stops when overloaded or fighting itself" {
+    let g = big_works(["set 0 42 0 motor", "power 0 42 0 1000", "set 1 42 0 great", "turn 1 42 0 east", "set 1 42 1 pinion", "turn 1 42 1 east", "set 2 42 1 rod", "turn 2 42 1 east", "set 3 42 1 press", "put 3 42 1 dust 9"])
+    idle(mut g, 3.0)
+    let p = here(g, 3, 1)
+    // 32 turns through 16 teeth onto 8 makes 64.
+    assert (g.f.units[p].spin - 64.0).abs() < 0.1
+    assert holds(g, p, "bar") >= 3
+    assert g.exec("unit 3 42 1").contains("spin=64")
+    g.does(["set 4 42 1 rod", "turn 4 42 1 east", "set 0 42 0 rod", "turn 0 42 0 east"])
+    idle(mut g, 2.0)
+    assert g.f.units[here(g, 3, 1)].spin == 0.0
+    g.does(["set 0 42 0 motor", "power 0 42 0 1000", "set 2 42 0 rod", "turn 2 42 0 east", "set 3 42 0 hog"])
+    idle(mut g, 2.0)
+    // 50 of strain at 32 turns against 10 of force at 32 turns.
+    assert g.f.units[here(g, 3, 1)].spin == 0.0 && g.exec("unit 3 42 0").contains("stuck")
+    let _ = g.exec("set 3 42 0 air")
+    idle(mut g, 2.0)
+    assert g.f.units[here(g, 3, 1)].spin > 60.0
+    // A ring of cogs of odd length can't turn.
+    g.does(["set 0 42 9 motor", "power 0 42 9 1000", "set 1 42 9 turnbox", "set 2 42 9 cog", "turn 2 42 9 east", "set 2 42 10 cog", "turn 2 42 10 east", "set 1 42 10 turnbox", "set 3 42 9 rod", "turn 3 42 9 east", "set 4 42 9 press"])
+    idle(mut g, 1.0)
+    assert g.exec("unit 4 42 9").contains("stuck") && g.f.units[here(g, 4, 9)].spin == 0.0
+}
+
+test "a hand crank turns only while it is wound" {
+    let g = big_works(["set 0 42 0 crank", "set 1 42 0 rod", "turn 1 42 0 east", "set 2 42 0 press"])
+    idle(mut g, 0.5)
+    assert g.f.units[here(g, 2, 0)].spin == 0.0
+    assert g.exec("crank 0 42 0") == "ok"
+    idle(mut g, 0.8)
+    assert g.f.units[here(g, 2, 0)].spin > 10.0
+    idle(mut g, 4.0)
+    assert g.f.units[here(g, 2, 0)].spin == 0.0
+}
+
+test "belts carry, split and sort" {
+    let g = big_works(["set 0 42 0 box", "put 0 42 0 dust 40", "put 0 42 0 bar 20", "fill 1 42 0 3 42 0 belt", "set 4 42 0 sort", "filter 4 42 0 bar", "set 5 42 0 box", "set 4 42 1 split", "turn 4 42 1 south", "set 3 42 1 box", "set 5 42 1 box", "set 4 42 2 box"])
+    g.does(["turn 1 42 0 east", "turn 2 42 0 east", "turn 3 42 0 east", "turn 4 42 0 east"])
+    // The sorter's far side is a wall, so what it turns aside goes to the splitter.
+    idle(mut g, 45.0)
+    assert holds(g, here(g, 5, 0), "bar") == 20 && holds(g, here(g, 5, 0), "dust") == 0
+    let a = holds(g, here(g, 3, 1), "dust")
+    let b = holds(g, here(g, 5, 1), "dust")
+    let c = holds(g, here(g, 4, 2), "dust")
+    assert a + b + c == 40 && a >= 12 && b >= 12 && c >= 12
+}
+
+test "an arm feeds a machine and a belt leads away what it makes" {
+    let g = big_works(["set 0 42 0 box", "put 0 42 0 dust 10", "put 0 42 0 rod 5", "set 1 42 0 arm", "turn 1 42 0 east", "set 2 42 0 fast", "plug 2 42 0 haste", "set 3 42 0 belt", "turn 3 42 0 east", "set 4 42 0 box"])
+    assert g.f.units[here(g, 2, 0)].speed == 2.0
+    idle(mut g, 14.0)
+    // The arm leaves the rods, which the machine has no use for.
+    assert holds(g, here(g, 4, 0), "bar") == 10 && holds(g, here(g, 0, 0), "rod") == 5
+    assert g.exec("side 4 42 0 west shut") == "ok" && g.exec("put 0 42 0 dust 3") == "ok"
+    idle(mut g, 8.0)
+    assert holds(g, here(g, 4, 0), "bar") == 10
+}
+
+test "a gate holds a machine until its signal comes" {
+    let g = big_works(["set 0 42 0 fast", "put 0 42 0 dust 9", "gate 0 42 0 with"])
+    idle(mut g, 3.0)
+    assert holds(g, 0, "bar") == 0
+    assert g.exec("signal 0 42 1 15") == "ok"
+    idle(mut g, 3.0)
+    let n = holds(g, 0, "bar")
+    assert n >= 2
+    assert g.exec("signal 0 42 1 0") == "ok"
+    idle(mut g, 3.0)
+    assert holds(g, 0, "bar") <= n + 1
+}
+
+test "a borer keeps every block it digs" {
+    let g = big_works(["set 5 42 5 borer", "power 5 42 5 5000"])
+    idle(mut g, 20.0)
+    let gone: u64 = 0
+    for y in 1..=40i32 { for x in 4..=6i32 { for z in 4..=6i32 { if g.w.get(x, y, z) == AIR { gone += 1 } } } }
+    assert gone > 40 && all_items(g) == gone
+    for y in 1..=40i32 { assert g.w.get(3, y, 5) != AIR && g.w.get(7, y, 5) != AIR }
+}
+
+test "a store takes in, finds, makes and hands out" {
+    let g = big_works([
+        "set 0 42 0 heart", "power 0 42 0 5000", "fill 1 42 0 8 42 0 link", "set 2 42 1 drive", "set 3 42 1 drive", "set 5 42 1 send", "set 5 42 2 box", "set 7 42 1 scribe", "set 7 42 2 press",
+        "set 9 42 0 fetch", "set 10 42 0 box", "set 1 42 1 desk", "defrecipe chip 2 = bar 1", "defrecipe board 1 = chip 3 + dust 1", "put 5 42 2 dust 60", "learn 7 42 1 bar chip board",
+        "set 8 42 2 rod", "turn 8 42 2 east", "set 9 42 2 motor", "power 9 42 2 1000",
+    ])
+    idle(mut g, 4.0)
+    assert g.exec("shelf 1 42 1").contains("dust:60")
+    assert g.exec("order 1 42 1 rod 1").contains("no scribe")
+    assert g.exec("order 1 42 1 board 500").starts_with("error: not enough dust")
+    // Four boards need twelve chips, so six bars pressed from six dust, and four dust besides.
+    assert g.exec("order 1 42 1 board 4").starts_with("ok")
+    idle(mut g, 25.0)
+    let shelf = g.exec("shelf 1 42 1")
+    dbg("$shelf")
+    assert shelf.contains("board:4") && shelf.contains("dust:50") && !shelf.contains("chip")
+    assert g.exec("filter 9 42 0 board") == "ok"
+    idle(mut g, 20.0)
+    // It hands out what there is, then has more made for as long as there is something to make it of.
+    assert holds(g, here(g, 10, 0), "board") > 4
+    let _ = g.exec("set 0 42 0 air")
+    idle(mut g, 0.5)
+    assert g.exec("shelf 1 42 1").contains("asleep")
+}
+
+/// A tangle of everything that moves items, with no process to change them.
+fn tangle(seed: u32) -> Game {
+    let g = big_works([])
+    let rng = Rng { s: seed }
+    let kinds: [str; 10] = ["pipe", "pipe", "belt", "belt", "box", "box", "arm", "split", "sort", "send"]
+    let sides: [str; 4] = ["east", "west", "south", "north"]
+    for z in 0..14i32 { for x in 0..14i32 {
+        let _ = g.exec("set $x 42 $z ${kinds[rng.below(10).to_u64()]}")
+        let _ = g.exec("turn $x 42 $z ${sides[rng.below(4).to_u64()]}")
+    } }
+    g.does(["fill 0 43 0 13 43 0 link", "set 0 43 1 heart", "power 0 43 1 5000", "set 1 43 1 drive", "fill 0 42 0 13 42 0 send"])
+    g.tick_world(STEP)
+    for i in 0..g.f.units.len() { if g.f.machines[g.f.units[i].m.to_u64()].box { let _ = g.unit_put(i, if i % 2 == 0 { HEMITE } else { COAL }, 20, 99) } }
+    g
+}
+
+test "items are neither made nor lost in a random tangle, whatever is torn out of it" {
+    for seed in [5u32, 6, 7] {
+        let g = tangle(seed)
+        let was = all_items(g)
+        assert was > 300
+        let rng = Rng { s: seed * 31 }
+        for _k in 0..25u32 {
+            idle(mut g, 0.35)
+            let _ = g.exec("set ${rng.below(14)} 42 ${rng.below(14)} ${if rng.below(2) == 0 { "air" } else { "belt" }}")
+            g.tick_world(STEP)
+            let now = all_items(g)
+            if now != was { dbg("seed $seed: $was became $now") }
+            assert now == was
+        }
+        assert g.f.parcels.len() > 0 || g.f.belts.any({ b => b.n > 0 })
+    }
+}
+
+test "a works survives its chunks going away and coming back" {
+    let g = tangle(11)
+    idle(mut g, 2.0)
+    let was = all_items(g)
+    let cz = Vec.filled<V3>(1, v3(4000.0, 60.0, 4000.0))
+    g.w.trim(cz, 2)
+    assert !g.w.has(0, 0)
+    idle(mut g, 2.0)
+    assert all_items(g) == was
+    for _i in 0..40u32 { let _ = g.w.stream(g.r, v3(8.0, 60.0, 8.0), 3, 4) }
+    assert g.w.has(0, 0)
+    idle(mut g, 3.0)
+    assert all_items(g) == was
+}
+
+test "a save keeps a works in mid stride" {
+    let s = Server.new(3)
+    s.g = tangle(21)
+    s.g.does(["set 3 44 3 vat", "fluid 3 44 3 brine 777", "set 5 44 5 fast", "plug 5 44 5 haste", "put 5 44 5 dust 5", "side 5 44 5 up shut", "gate 5 44 5 without", "pin 5 44 5 bar", "set 7 44 7 scribe", "learn 7 44 7 chip", "signal 9 44 9 7"])
+    idle(mut s.g, 2.3)
+    s.g.does(["set 0 48 0 box", "fill 1 48 0 9 48 0 pipe", "set 10 48 0 mill", "put 0 48 0 hemite_ore 30"])
+    idle(mut s.g, 1.0)
+    let riders: u64 = 0
+    for b in s.g.f.belts { riders += b.n }
+    assert riders > 0 && s.g.f.parcels.len() > 0
+    s.g.drops.clear()
+    let was = all_items(s.g)
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    let after: u64 = 0
+    for b in t.g.f.belts { after += b.n }
+    dbg("$was items, $riders riders, ${s.g.f.parcels.len()} parcels; back: ${all_items(t.g)}, $after, ${t.g.f.parcels.len()}")
+    assert all_items(t.g) == was && after == riders && t.g.f.parcels.len() == s.g.f.parcels.len()
+    let f = t.g.unit_at(5, 44, 5) ?? 0
+    assert t.g.f.units[f].speed == 2.0 && t.g.f.units[f].side(2) == 3 && t.g.f.units[f].gate == 2 && t.g.f.units[f].pin >= 0
+    assert t.g.f.units[t.g.unit_at(3, 44, 3) ?? 0].tanks[0].n == 777
+    assert t.g.f.units[t.g.unit_at(7, 44, 7) ?? 0].knows.len() == 1 && t.g.f.signals.len() == 1
+    for _i in 0..60u32 { let _ = t.g.w.stream(t.g.r, v3(8.0, 60.0, 8.0), 3, 4) }
+    idle(mut t.g, 3.0)
+    assert all_items(t.g) == was
+}

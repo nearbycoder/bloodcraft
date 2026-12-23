@@ -1,0 +1,159 @@
+/// Everything heard. synth.blood renders each sound when it is first needed, recs.blood brings recordings
+/// that stand in for some, mixer.blood places it around the player, ears.blood notices what should be heard and
+/// music.blood writes the music as it goes.
+namespace game
+
+pub struct Sound {
+    pub m: Mixer
+    pub e: Ears
+    pub u: Music
+    pub rng: core.Rng = core.Rng { s: 91 }
+    /// What started in the last moment, so a crowd of the same sound doesn't shout.
+    lately: Vec<(u32, f32)>
+    /// Set to keep everything played, for `--tape`.
+    pub tape: Option<Vec<f32>> = .None
+    /// How far ahead sounds have been made before anyone asked.
+    ahead: u32 = 1
+    /// Seconds spent making sound, and seconds of sound made.
+    pub cost: f32 = 0.0
+    pub made: f32 = 0.0
+    /// How `cost` divides: noticing, composing, rendering clips, mixing. And the most one frame took.
+    pub parts: [f32; 4] = [0.0; 4]
+    pub worst: f32 = 0.0
+    /// Frames, and those in which sound took over 4 ms.
+    pub frames: u32 = 0
+    pub slow: u32 = 0
+    pub path: str = ""
+    /// True silences everything, for a window that isn't in front. Set it each frame.
+    pub quiet: bool = false
+    /// Recorded pieces the director may choose. See takes.blood.
+    pub tunes: Vec<Tune> = []
+    /// What there is to read, and what is being read. See recs.blood.
+    pub desk: ReelDesk = ReelDesk {}
+    out: Vec<f32>
+}
+
+pub fn Sound.new() -> Sound { Sound { m: Mixer.new(), e: Ears.new(), u: Music.new(), lately: [], out: [] } }
+
+/// The sound an id stands for. Ids past the table are creatures speaking in voices made up for them.
+fn sound_for(g: core.Game, id: u32) -> Option<core.Sound> {
+    if id.to_u64() < g.sounds.list.len() { return .Some(g.sounds.list[id.to_u64()].clone()) }
+    if id < core.VOICE_BASE { return .None }
+    let k = ((id - core.VOICE_BASE) / 4).to_u64()
+    if k >= g.kinds.len() { return .None }
+    .Some(voice_of(g.kinds[k], (id - core.VOICE_BASE) % 4))
+}
+
+/// Once a frame: hears what happened, and fills the speakers' queue.
+pub fn Sound.tick(mut s: Sound, mut c: core.Client, f: Face, dt: f32, line: ReelLine) needs { Win } {
+    let c0 = Win.worked_ns()
+    s.trade(c.g, line)
+    let t0 = std.perf.now_ns()
+    s.notice(mut c, f, dt)
+    s.parts[0] += snd_since(t0)
+    let room = if s.tape.is_some() { (dt * SND_RATE).to_i32() } else { Win.audio_room() }
+    if room > 0 {
+        s.out.clear()
+        s.pull(c.g, room.to_u64())
+        s.spent(Win.worked_ns() - c0)
+        if s.tape.is_some() { let t = std.mem.take(mut s.tape) ?? []; t.append_copy(s.out); s.tape = .Some(move t) } else { Win.audio_put(s.out) }
+    } else { s.spent(Win.worked_ns() - c0) }
+    s.made += dt
+}
+
+fn Sound.spent(mut s: Sound, ns: u64) {
+    let took = ns.to_f32() / 1000000000.0
+    s.cost += took
+    if took > s.worst { s.worst = took }
+    if took > 0.004 { s.slow += 1 }
+    s.frames += 1
+}
+
+fn snd_since(t0: u64) -> f32 { (std.perf.now_ns() - t0).to_f32() / 1000000000.0 }
+
+/// What sound has cost, for `--tape` and measuring.
+pub fn Sound.bill(s: Sound) -> str {
+    "${snd_milli(s.made)} s of sound took ${snd_milli(s.cost)} s of processor time. By the clock: noticing ${snd_milli(s.parts[0])}, composing ${snd_milli(s.parts[1])}, rendering ${snd_milli(s.parts[2])}, mixing ${snd_milli(s.parts[3])}; worst frame ${snd_milli(s.worst * 1000.0)} ms, ${s.slow} of ${s.frames} over 4 ms"
+}
+
+/// Makes `n` pairs of samples into `out`.
+fn Sound.pull(mut s: Sound, g: core.Game, n: u64) {
+    let t0 = std.perf.now_ns()
+    s.conduct(g, mood_now(g, s.e), n)
+    s.parts[1] += snd_since(t0)
+    let t1 = std.perf.now_ns()
+    // Someone is waiting for it, or it can be got out of the way while nothing else is.
+    if s.m.work.len() == 0 { s.get_ahead(g) }
+    if s.m.work.len() > 0 { s.m.render_some(if s.m.late.len() > 0 { 2500 } else { 1200 }) }
+    s.parts[2] += snd_since(t1)
+    let t2 = std.perf.now_ns()
+    s.m.quiet = s.quiet
+    s.m.pull(s.e.ear, n, mut s.out)
+    s.parts[3] += snd_since(t2)
+}
+
+/// Queues the next sound that has never been made, so none has to be made mid-swing.
+fn Sound.get_ahead(mut s: Sound, g: core.Game) {
+    while s.ahead.to_u64() < g.sounds.list.len() {
+        let i = s.ahead.to_u64()
+        if g.sounds.list[i].cycle > 0.0 || g.sounds.list[i].bus != core.BUS_EFFECTS && g.sounds.list[i].bus != core.BUS_INTERFACE || core.is_voice(g.sounds.list[i].name) { s.ahead += 1; continue }
+        for take in 0..g.sounds.list[i].takes { if s.m.prepare(g.sounds.list[i], s.ahead, take) { return } }
+        s.ahead += 1
+    }
+}
+
+pub const DIALS: [str; 5] = ["master", "effects", "music", "ambience", "interface"]
+
+/// The volumes in the order of `DIALS`, 0 to 1.
+pub fn Sound.levels(s: Sound) -> [f32; 5] { let l = s.m.levels; [l.all, l.effects, l.music, l.ambience, l.ui] }
+
+/// `volume [master|effects|music|ambience|interface] [0..100]`
+pub fn Sound.volume(mut s: Sound, a: Vec<str>) -> str needs { std.sys.Fs } {
+    let now = s.levels()
+    if a.len() == 2 && volume_dial(a[1]).is_none() { return s.volume([a[0].clone(), "master", a[1].clone()]) }
+    if a.len() >= 3 {
+        let .Some(i) = volume_dial(a[1]) else { return "error: volume [master|effects|music|ambience|interface] [0..100]" }
+        let v = std.num.parse_f64(a[2]) ?? -1.0
+        if v < 0.0 || v > 100.0 { return "error: a volume is 0 to 100" }
+        now[i] = v.to_f32() / 100.0
+        s.set_levels(now)
+        if !s.save_levels() { return "error: could not save ${s.path}" }
+    }
+    let out = "ok"
+    for i in 0..DIALS.len() { out.push(" ${DIALS[i]} ${(now[i] * 100.0 + 0.5).to_i32()}") }
+    out
+}
+
+fn volume_dial(s: str) -> Option<u64> { for i in 0..DIALS.len() { if DIALS[i] == s { return .Some(i) } }; .None }
+
+/// Sets the volumes in the order of `DIALS`; any left out stay as they are. `save_levels` keeps them.
+pub fn Sound.set_levels(mut s: Sound, v: [f32]) {
+    let w = s.levels()
+    for i in 0..DIALS.len() { if i < v.len() { w[i] = core.clampf(v[i], 0.0, 1.0) } }
+    s.m.levels = MixLevels { all: w[0], effects: w[1], music: w[2], ambience: w[3], ui: w[4] }
+}
+
+/// Keeps the volumes and the choice of music for next time.
+pub fn Sound.save_levels(s: Sound) -> bool needs { std.sys.Fs } {
+    let v = s.levels()
+    let t = ""
+    for i in 0..DIALS.len() { t.push("${DIALS[i]} ${(v[i] * 100.0 + 0.5).to_i32()}\n") }
+    t.push("music_from ${MUSIC_FROM[s.u.source.to_u64()]}\nmusic_often ${MUSIC_OFTEN[s.u.often.to_u64()]}\n")
+    try { let raw: [u8] = t; put_loose(s.path, raw)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Reads what was kept last time.
+pub fn Sound.load_levels(mut s: Sound, path: str) needs { std.sys.Fs } {
+    s.path = path.clone()
+    let raw: str = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    let v = s.levels()
+    for line in raw.lines() {
+        let a = core.words(line)
+        if a.len() != 2 { continue }
+        if a[0] == "music_from" { for i in 0..MUSIC_FROM.len() { if MUSIC_FROM[i] == a[1] { s.set_music(i.to_u8(), s.u.often) } }; continue }
+        if a[0] == "music_often" { for i in 0..MUSIC_OFTEN.len() { if MUSIC_OFTEN[i] == a[1] { s.set_music(s.u.source, i.to_u8()) } }; continue }
+        let k = (std.num.parse_f64(a[1]) ?? 80.0).to_f32()
+        if volume_dial(a[0]) is .Some(i) { v[i] = core.clampf(k / 100.0, 0.0, 1.0) }
+    }
+    s.set_levels(v)
+}

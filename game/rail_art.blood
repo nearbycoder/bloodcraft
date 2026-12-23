@@ -1,0 +1,252 @@
+/// How railways look: the line itself, whichever way up it runs, and everything on wheels.
+namespace game
+
+const RAIL_BONE: u32 = 0xe8dcc8
+const RAIL_DARK: u32 = 0x8a7468
+
+/// A frame on a rail: z along it, y away from what it is fixed to, the origin on its surface.
+fn line_frame(q: core.Seg, t: f32) -> Frame {
+    let z = q.head(t)
+    let y = q.up(t)
+    Frame { o: q.point(t), x: cross(z, y), y, z }
+}
+
+/// A square bar from one point to another, with `up` for its top.
+fn beam(mut g: Vec<f32>, a: core.V3, b: core.V3, up: core.V3, w: f32, h: f32, color: u32, glow: f32) {
+    let z = norm(b.sub(a))
+    let x = norm(cross(z, up))
+    boxy(mut g, Frame { o: a.add(b).mul(0.5), x, y: cross(x, z), z }, core.v3(0.0, 0.0, 0.0), core.v3(w, h, b.sub(a).len() * 0.5 + 0.008), 0.0, color, glow)
+}
+
+/// A stretch of line: a spine down the middle, ribs across it, and a rail on each side.
+fn draw_run(mut g: Vec<f32>, q: core.Seg, spine: u32, glow: f32, teeth: bool) {
+    let turn = dot(q.head(0.0), q.head(1.0))
+    let n: i32 = if turn > 0.999 { 1 } else if turn > 0.6 { 3 } else { 6 }
+    let a = line_frame(q, 0.0)
+    for i in 0..n {
+        let b = line_frame(q, (i + 1).to_f32() / n.to_f32())
+        let up = norm(a.y.add(b.y))
+        beam(mut g, a.p(0.0, -0.05, 0.0), b.p(0.0, -0.05, 0.0), up, 0.06, 0.035, spine, glow)
+        for side in [-0.36f32, 0.36] { beam(mut g, a.p(side, -0.015, 0.0), b.p(side, -0.015, 0.0), up, 0.032, 0.032, RAIL_BONE, 0.0) }
+        a = b
+    }
+    let ribs: i32 = if q.long < 0.7 { 2 } else { 3 }
+    for r in 0..ribs {
+        let f = line_frame(q, (r.to_f32() + 0.5) / ribs.to_f32())
+        boxy(mut g, f, core.v3(0.0, -0.075, 0.0), core.v3(0.42, 0.028, 0.045), 0.1, RAIL_DARK, 0.0)
+        if !teeth { boxy(mut g, f, core.v3(0.0, -0.02, 0.0), core.v3(0.10, 0.045, 0.06), 0.35, spine, glow) }
+    }
+    if teeth { for r in 0..6i32 { boxy(mut g, line_frame(q, (r.to_f32() + 0.5) / 6.0), core.v3(0.0, 0.0, 0.0), core.v3(0.085, 0.06, 0.035), 0.5, spine, glow) } }
+}
+
+fn draw_rail(mut g: Vec<f32>, w: core.World, x: i32, y: i32, z: i32) {
+    let cell = w.cell(x, y, z)
+    let id = cell & core.ID
+    let live = cell & core.LIVE != 0
+    let .Some(at) = core.rung_at(w, x, y, z) else { return }
+    let (spine, glow): (u32, f32) = if id == core.PULSERAIL { if live { (0xff4a5a, 0.8) } else { (0x7a1a28, 0.0) } }
+        else if id == core.LOADRAIL { (0x7ad04a, 0.15) } else if id == core.DROPRAIL { (0xffb04a, 0.15) }
+        else if id == core.GRIPRAIL { if live { (0xb03a30, 0.4) } else { (0x5a4a50, 0.0) } }
+        else { (RAIL_BONE, 0.0) }
+    let teeth = id == core.GRIPRAIL
+    let ends: Vec<u8> = []
+    for d in 0..6u8 { if core.rail_join(w, at, d).is_some() { ends.push(d) } }
+    // Lying by itself, it points along z, or up a wall.
+    let main = core.seg_of(w, at, if at.f < 2 { 4 } else { 0 }, if at.f < 2 { 5 } else { 1 })
+    if id == core.WAYRAIL && ends.len() == 0 { let d = core.arrow_of(cell); main = core.seg_of(w, at, d ^ 1, d) }
+    if ends.len() == 1 { main = core.seg_of(w, at, ends[0] ^ 1, ends[0]) }
+    if ends.len() == 2 && id != core.CROSSRAIL { main = core.seg_of(w, at, ends[0], ends[1]) }
+    if at.f == 1 && w.flat_rails.contains(id) && core.sunk(w, at) == 0.0 {} else if id == core.CROSSRAIL {
+        for d in 0..6u8 { if d & 1 == 0 && d >> 1 != at.f >> 1 { draw_run(mut g, core.seg_of(w, at, d ^ 1, d), spine, glow, false) } }
+    } else if ends.len() < 3 { draw_run(mut g, main, spine, glow, teeth) } else {
+        for d in ends { if d & 1 == 0 && ends.contains(d ^ 1) { main = core.seg_of(w, at, d ^ 1, d); draw_run(mut g, main, spine, glow, teeth) } }
+        // A branch curves both ways into the line it leaves.
+        if ends.len() == 3 { for d in ends { if !ends.contains(d ^ 1) { for e in ends { if e != d { draw_run(mut g, core.seg_of(w, at, d, e), spine, glow, teeth) } } } } }
+    }
+    draw_fitting(mut g, line_frame(main, 0.5), id, live, if id == core.WAYRAIL { core.arrow_of(cell) == main.to } else { true })
+}
+
+/// What tells one working rail from another, in a frame on its middle.
+fn draw_fitting(mut g: Vec<f32>, f: Frame, id: u32, live: bool, with: bool) {
+    let lit: f32 = if live { 0.95 } else { 0.12 }
+    if id == core.FORKRAIL {
+        // A lever that lies over to one side or the other.
+        boxy(mut g, f, core.v3(0.43, -0.04, 0.43), core.v3(0.07, 0.08, 0.07), 0.2, 0x5a4048, 0.0)
+        let arm = f.roll(f.p(0.43, 0.02, 0.43), if live { 0.65 } else { -0.65 })
+        boxy(mut g, arm, core.v3(0.0, 0.16, 0.0), core.v3(0.022, 0.16, 0.022), 0.0, RAIL_BONE, 0.0)
+        boxy(mut g, arm, core.v3(0.0, 0.34, 0.0), core.v3(0.05, 0.05, 0.05), 0.2, 0x46d6c8, if live { 0.9 } else { 0.15 })
+    }
+    if id == core.LOADRAIL || id == core.DROPRAIL {
+        // Small jaws at each corner: raised to give, lowered to take.
+        let color: u32 = if id == core.LOADRAIL { 0x7ad04a } else { 0xffb04a }
+        let tall: f32 = if id == core.LOADRAIL { 0.16 } else { 0.06 }
+        for a in [-0.45f32, 0.45] { for b in [-0.45f32, 0.45] { boxy(mut g, f, core.v3(a, tall - 0.12, b), core.v3(0.05, tall, 0.05), 0.4, color, 0.3) } }
+    }
+    if id == core.SENSERAIL {
+        // A tongue that lies between the rails and feels what rolls over it.
+        boxy(mut g, f, core.v3(0.0, 0.0, 0.0), core.v3(0.22, 0.03, 0.34), 0.25, if live { 0xd9a8ff } else { 0x8a5ab8 }, lit)
+        for a in [-0.45f32, 0.45] { boxy(mut g, f, core.v3(a, 0.0, 0.0), core.v3(0.05, 0.09, 0.09), 0.3, 0xc58aff, lit) }
+    }
+    if id == core.HOLDRAIL {
+        // Two hands that close on the wheels, and lie open once it may go.
+        for a in [-1.0f32, 1.0] {
+            let hand = f.roll(f.p(a * 0.44, -0.04, 0.0), -a * (if live { 0.9 } else { -0.15 }))
+            boxy(mut g, hand, core.v3(0.0, 0.11, 0.0), core.v3(0.035, 0.12, 0.26), 0.15, 0x9a4038, 0.0)
+            for z in [-0.18f32, 0.0, 0.18] { boxy(mut g, hand, core.v3(-a * 0.05, 0.22, z), core.v3(0.06, 0.03, 0.045), 0.3, 0xff5a3a, if live { 0.1 } else { 0.7 }) }
+        }
+    }
+    if id == core.TIPRAIL {
+        for a in [-1.0f32, 1.0] { boxy(mut g, f, core.v3(a * 0.45, -0.02, 0.0), core.v3(0.05, 0.09, 0.32), 0.3, 0x5ab0ff, lit) }
+        let lever = f.tip(f.p(0.0, -0.03, 0.0), if live { 0.5 } else { 0.0 })
+        boxy(mut g, lever, core.v3(0.0, 0.03, 0.0), core.v3(0.20, 0.02, 0.20), 0.2, 0x3a78b8, lit)
+    }
+    if id == core.WAYRAIL {
+        // Three chevrons, each two slanted bars, the way it lets things go.
+        let s: f32 = if with { 1.0 } else { -1.0 }
+        for k in [-0.28f32, 0.0, 0.28] { for a in [-1.0f32, 1.0] { beam(mut g, f.p(0.0, 0.03, s * (k + 0.12)), f.p(a * 0.2, 0.03, s * (k - 0.06)), f.y, 0.03, 0.02, 0xf4f0a0, 0.75) } }
+    }
+}
+
+// ---- carts ----
+
+fn draw_cart(mut g: Vec<f32>, f: Frame, v: core.Vehicle, c: core.Craft, clock: f32) {
+    let dark = blend(c.color, 0x1a0c10, 0.5)
+    let long = c.half_length() - 0.05
+    boxy(mut g, f, core.v3(0.0, 0.20, 0.0), core.v3(0.36, 0.05, long), 0.0, dark, 0.0)
+    let hubs = long * 0.62
+    for side in [-1.0f32, 1.0] {
+        for z in [-hubs, hubs] {
+            // Wheels turn with the distance rolled.
+            let hub = f.tip(f.p(side * 0.36, 0.10, z), v.gait * 7.0)
+            boxy(mut g, hub, core.v3(0.0, 0.0, 0.0), core.v3(0.045, 0.125, 0.055), 0.0, 0x3a2a30, 0.0)
+            boxy(mut g, hub, core.v3(0.0, 0.0, 0.0), core.v3(0.043, 0.055, 0.125), 0.0, 0x3a2a30, 0.0)
+            boxy(mut g, hub, core.v3(side * 0.03, 0.0, 0.0), core.v3(0.03, 0.045, 0.045), 0.0, c.accent, 0.0)
+        }
+        // A knuckle at each end to couple by.
+        boxy(mut g, f, core.v3(0.0, 0.19, side * (long + 0.06)), core.v3(0.07, 0.05, 0.08), 0.2, 0x5a4a50, 0.0)
+    }
+    match c.wagon {
+        .Tub => draw_tub(mut g, f, v, c, dark, long)
+        .Engine => draw_engine(mut g, f, v, c, dark, long, clock)
+        .Coach => draw_coach(mut g, f, c, dark, long)
+        .Vat => draw_vat(mut g, f, v, c, dark, long)
+        .Flat => draw_flat(mut g, f, v, c, dark, long)
+    }
+}
+
+fn draw_tub(mut g: Vec<f32>, f: Frame, v: core.Vehicle, c: core.Craft, dark: u32, long: f32) {
+    let deep: f32 = if c.hold > 0 { 0.30 } else { 0.20 }
+    for side in [-1.0f32, 1.0] {
+        boxy(mut g, f, core.v3(side * 0.38, 0.25 + deep, 0.0), core.v3(0.035, deep, long + 0.02), 0.0, c.color, 0.0)
+        boxy(mut g, f, core.v3(0.0, 0.25 + deep, side * (long - 0.01)), core.v3(0.36, deep, 0.035), 0.0, c.color, 0.0)
+        boxy(mut g, f, core.v3(side * 0.39, 0.26 + deep * 2.0, 0.0), core.v3(0.05, 0.028, long + 0.05), 0.0, c.accent, 0.05)
+        boxy(mut g, f, core.v3(0.0, 0.26 + deep * 2.0, side * (long + 0.01)), core.v3(0.42, 0.028, 0.05), 0.0, c.accent, 0.05)
+        for z in [-0.26f32, 0.26] { boxy(mut g, f, core.v3(side * 0.42, 0.24 + deep, z), core.v3(0.02, deep, 0.035), 0.0, dark, 0.0) }
+    }
+    if c.hold > 0 && v.fill > 0.0 { heap(mut g, f, v.fill, deep * 2.0) }
+    if c.seats > 0 { boxy(mut g, f, core.v3(0.0, 0.30, -0.2), core.v3(0.30, 0.05, 0.22), 0.0, 0x8a2a3a, 0.0) }
+}
+
+/// Loose cargo up to its mark in a tub `deep`.
+fn heap(mut g: Vec<f32>, f: Frame, fill: f32, deep: f32) {
+    let h = 0.05 + fill * (deep - 0.02)
+    boxy(mut g, f, core.v3(0.0, 0.25 + h * 0.5, 0.0), core.v3(0.34, h * 0.5, 0.45), 0.0, 0x8a4a3a, 0.0)
+    for i in 0..5i32 { let a = i.to_f32() * 2.4; boxy(mut g, f, core.v3(a.cos() * 0.19, 0.27 + h, a.sin() * 0.28), core.v3(0.11, 0.06, 0.12), 0.35, blend(0xb0604a, 0xffd08a, (i % 3).to_f32() * 0.35), 0.04) }
+}
+
+/// A heart in a cage of ribs drives it. The beat follows the wheels; the fire shows in the glow.
+fn draw_engine(mut g: Vec<f32>, f: Frame, v: core.Vehicle, c: core.Craft, dark: u32, long: f32, clock: f32) {
+    let hot = v.fire > 0.0
+    let pace = v.m.body.v.len()
+    let beat = (clock * (if hot { 3.2 } else { 0.0 }) + v.gait * 2.2).sin()
+    let swell = 1.0 + (if hot { 0.07 } else { 0.02 }) * beat
+    let glow: f32 = if hot { 0.55 + 0.35 * beat } else { 0.04 }
+    boxy(mut g, f, core.v3(0.0, 0.30, 0.02), core.v3(0.35, 0.06, long + 0.02), 0.0, c.color, 0.0)
+    // The heart: two chambers, one a little higher.
+    boxy(mut g, f, core.v3(-0.09, 0.62, 0.30), core.v3(0.17 * swell, 0.20 * swell, 0.24 * swell), 0.25, 0xd8283c, glow)
+    boxy(mut g, f, core.v3(0.10, 0.66, 0.22), core.v3(0.15 * swell, 0.19 * swell, 0.22 * swell), 0.3, 0xf0465a, glow)
+    for z in [0.02f32, 0.20, 0.38, 0.56] {
+        for side in [-1.0f32, 1.0] {
+            boxy(mut g, f, core.v3(side * 0.33, 0.62, z), core.v3(0.025, 0.28, 0.035), 0.0, 0xe8dcc8, 0.0)
+            let top = f.roll(f.p(side * 0.33, 0.89, z), side * 0.55)
+            boxy(mut g, top, core.v3(-side * 0.17, 0.0, 0.0), core.v3(0.19, 0.025, 0.035), 0.0, 0xe8dcc8, 0.0)
+        }
+    }
+    boxy(mut g, f, core.v3(0.0, 1.0, 0.29), core.v3(0.045, 0.035, 0.36), 0.0, 0xd6c8b0, 0.0)
+    // The pipe it breathes through, puffing when it works.
+    boxy(mut g, f, core.v3(0.0, 1.16, 0.46), core.v3(0.075, 0.20, 0.075), -0.25, 0x5a2a34, 0.0)
+    boxy(mut g, f, core.v3(0.0, 1.37, 0.46), core.v3(0.10, 0.03, 0.10), 0.0, c.accent, if hot { 0.4 } else { 0.0 })
+    if hot {
+        for i in 0..5i32 {
+            let t = (clock * 0.8 + i.to_f32() * 0.2) % 1.0
+            let p = f.p(0.0, 1.42, 0.46).add(core.v3(0.0, t * 1.5, 0.0)).sub(v.m.body.v.mul(t * 0.35))
+            let r = 0.05 + t * 0.15
+            boxy(mut g, yaw_frame(p, i.to_f32() + t), core.v3(0.0, 0.0, 0.0), core.v3(r, r, r), 0.3, blend(0xffb0a0, 0xe8dce0, t), 0.25 * (1.0 - t))
+        }
+    }
+    // A comb of teeth at the front, an eye above it, and a cab behind.
+    for i in -2..=2i32 { let tooth = f.tip(f.p(i.to_f32() * 0.14, 0.24, long + 0.05), 0.5); boxy(mut g, tooth, core.v3(0.0, -0.09, 0.0), core.v3(0.045, 0.11, 0.03), -0.4, 0xf4ecd8, 0.0) }
+    boxy(mut g, f, core.v3(0.0, 0.52, long - 0.01), core.v3(0.10, 0.10, 0.06), 0.15, dark, 0.0)
+    boxy(mut g, f, core.v3(0.0, 0.52, long + 0.055), core.v3(0.065, 0.065, 0.02), 0.2, 0xffe2a0, if hot { 1.0 } else { 0.3 })
+    for side in [-1.0f32, 1.0] {
+        boxy(mut g, f, core.v3(side * 0.36, 0.52, -0.40), core.v3(0.03, 0.18, 0.28), 0.0, c.color, 0.0)
+        boxy(mut g, f, core.v3(side * 0.36, 1.10, -0.64), core.v3(0.025, 0.62, 0.025), 0.0, 0xe8dcc8, 0.0)
+        boxy(mut g, f, core.v3(side * 0.36, 1.10, -0.14), core.v3(0.025, 0.62, 0.025), 0.0, 0xe8dcc8, 0.0)
+        // Rods from the heart to the wheels.
+        let a = v.gait * 7.0
+        beam(mut g, f.p(side * 0.42, 0.10 + 0.06 * a.sin(), -0.3 + 0.06 * a.cos()), f.p(side * 0.42, 0.10 + 0.06 * a.sin(), 0.36 + 0.06 * a.cos()), f.y, 0.018, 0.022, c.accent, 0.0)
+    }
+    boxy(mut g, f, core.v3(0.0, 1.75, -0.39), core.v3(0.44, 0.045, 0.36), 0.0, dark, 0.0)
+    boxy(mut g, f, core.v3(0.0, 1.82, -0.39), core.v3(0.36, 0.04, 0.30), 0.3, c.color, 0.0)
+    let lever = f.tip(f.p(0.22, 0.60, -0.16), core.clampf(pace * 0.05, 0.0, 0.6))
+    boxy(mut g, lever, core.v3(0.0, 0.12, 0.0), core.v3(0.018, 0.13, 0.018), 0.0, c.accent, 0.2)
+}
+
+fn draw_coach(mut g: Vec<f32>, f: Frame, c: core.Craft, dark: u32, long: f32) {
+    boxy(mut g, f, core.v3(0.0, 0.28, 0.0), core.v3(0.46, 0.04, long + 0.02), 0.0, blend(c.color, 0xffffff, 0.15), 0.0)
+    for side in [-1.0f32, 1.0] {
+        boxy(mut g, f, core.v3(side * 0.46, 0.46, 0.0), core.v3(0.03, 0.17, long), 0.0, c.color, 0.0)
+        boxy(mut g, f, core.v3(side * 0.46, 0.65, 0.0), core.v3(0.045, 0.025, long + 0.03), 0.0, c.accent, 0.05)
+        boxy(mut g, f, core.v3(0.0, 0.46, side * (long - 0.01)), core.v3(0.44, 0.17, 0.03), 0.0, c.color, 0.0)
+        for z in [-long + 0.03, 0.0, long - 0.03] { boxy(mut g, f, core.v3(side * 0.45, 1.24, z), core.v3(0.022, 0.62, 0.022), 0.0, 0xe8dcc8, 0.0) }
+        boxy(mut g, f, core.v3(0.0, 1.76, side * (long - 0.05)), core.v3(0.07, 0.07, 0.05), 0.3, 0xffd98a, 0.9)
+    }
+    boxy(mut g, f, core.v3(0.0, 1.88, 0.0), core.v3(0.52, 0.035, long + 0.06), 0.0, c.accent, 0.0)
+    boxy(mut g, f, core.v3(0.0, 1.96, 0.0), core.v3(0.46, 0.06, long), 0.35, c.color, 0.0)
+    for z in [0.22f32, -0.40] {
+        boxy(mut g, f, core.v3(0.0, 0.40, z - 0.02), core.v3(0.42, 0.07, 0.15), 0.0, 0x9a3a48, 0.0)
+        boxy(mut g, f, core.v3(0.0, 0.62, z - 0.18), core.v3(0.42, 0.20, 0.03), 0.0, dark, 0.0)
+    }
+}
+
+/// A bladder held in hoops. The glass down its side shows how much is in it, and of what.
+fn draw_vat(mut g: Vec<f32>, f: Frame, v: core.Vehicle, c: core.Craft, dark: u32, long: f32) {
+    boxy(mut g, f, core.v3(0.0, 0.62, 0.0), core.v3(0.36, 0.34, long - 0.03), 0.0, c.color, 0.0)
+    boxy(mut g, f, core.v3(0.0, 0.62, 0.0), core.v3(0.41, 0.20, long - 0.06), 0.0, blend(c.color, 0xffffff, 0.2), 0.0)
+    boxy(mut g, f, core.v3(0.0, 1.0, 0.0), core.v3(0.26, 0.05, long - 0.12), 0.3, c.color, 0.0)
+    boxy(mut g, f, core.v3(0.0, 1.09, 0.0), core.v3(0.11, 0.05, 0.11), 0.1, dark, 0.0)
+    for z in [-0.48f32, 0.0, 0.48] {
+        boxy(mut g, f, core.v3(0.0, 0.62, z), core.v3(0.43, 0.36, 0.035), 0.0, dark, 0.0)
+        boxy(mut g, f, core.v3(0.0, 1.03, z), core.v3(0.30, 0.05, 0.035), 0.3, dark, 0.0)
+    }
+    let full = if c.tank > 0 { v.tank.n.to_f32() / c.tank.to_f32() } else { 0.0 }
+    for side in [-1.0f32, 1.0] { for z in [-0.24f32, 0.24] {
+        boxy(mut g, f, core.v3(side * 0.43, 0.62, z), core.v3(0.012, 0.27, 0.09), 0.0, 0x2a2028, 0.0)
+        if full > 0.0 { boxy(mut g, f, core.v3(side * 0.445, 0.36 + 0.26 * full, z), core.v3(0.012, 0.26 * full, 0.075), 0.0, v.tint, 0.35) }
+    } }
+}
+
+fn draw_flat(mut g: Vec<f32>, f: Frame, v: core.Vehicle, c: core.Craft, dark: u32, long: f32) {
+    for i in -2..=2i32 { boxy(mut g, f, core.v3(i.to_f32() * 0.17, 0.275, 0.0), core.v3(0.078, 0.025, long + 0.02), 0.0, blend(c.color, dark, (i & 1).to_f32() * 0.3), 0.0) }
+    for side in [-1.0f32, 1.0] { for z in [-long + 0.05, long - 0.05] { boxy(mut g, f, core.v3(side * 0.42, 0.42, z), core.v3(0.025, 0.17, 0.025), 0.0, c.accent, 0.0) } }
+    // Bales, as many as there are full places.
+    let n = (v.fill * 9.0 + 0.5).to_i32()
+    for i in 0..n {
+        let layer = i / 4
+        let k = i % 4
+        let s: f32 = if layer == 2 { 0.0 } else { 1.0 }
+        let at = core.v3((k % 2).to_f32() * 0.38 - 0.19, 0.46 + layer.to_f32() * 0.31, ((k / 2).to_f32() * 0.54 - 0.27))
+        boxy(mut g, f, core.v3(at.x * s, at.y, at.z * s), core.v3(0.17, 0.15, 0.24), 0.0, [0xb98a5cu32, 0x8a5a48, 0xcfc3b4, 0x9a6b48][((i + layer) % 4).to_u64()], 0.0)
+        boxy(mut g, f, core.v3(at.x * s, at.y, at.z * s), core.v3(0.175, 0.155, 0.03), 0.0, 0x5a3038, 0.0)
+    }
+}

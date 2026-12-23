@@ -1,0 +1,430 @@
+/// Playing with friends anywhere, through tailcat: an encrypted tunnel between two machines that needs
+/// no account, no address and no change to a router. The game runs it as a helper program.
+///
+/// Tailcat promises no stable command line, so everything that knows how to run it or what its lines
+/// mean is in this one file, for one version of it (`tools/fetch-tailcat` holds the same number). The
+/// shape of a code is in core/farcode.blood; starting and stopping the program is native/tunnel.c.
+///
+/// Nothing here runs, and nothing leaves this machine, until the player hosts this way or gives a code.
+namespace game
+
+pub const TAILCAT: str = "v0.8.0"
+
+/// What can go wrong, told apart by what the player can do about it.
+@derive(Copy, Eq) pub enum Snag {
+    /// The helper isn't on this computer. Offer to fetch it.
+    Missing
+    /// It is, but another version.
+    WrongVersion
+    /// Not a code.
+    BadCode
+    /// No way out to the internet.
+    Offline
+    /// The meeting point didn't answer.
+    NoRelay
+    /// The code is fine and nobody is there: the world closed, or the code was replaced.
+    Nobody
+    Slow
+    /// The helper stopped.
+    Died
+}
+
+pub fn Snag.text(w: Snag) -> str {
+    match w {
+        .Missing => "Playing anywhere needs a small helper program, tailcat, which isn't here yet.", .WrongVersion => "The tailcat on this computer is another version. This game needs $TAILCAT.",
+        .BadCode => "That isn't a whole invite code. Copy all of it, from tc to the end.", .Offline => "Couldn't reach the internet.", .NoRelay => "The relay where players first meet isn't answering. Try again soon.",
+        .Nobody => "Nobody is there. The world may be closed, or its code replaced: ask for a new one.", .Slow => "It took too long to get through.", .Died => "The tunnel stopped.",
+    }
+}
+
+fn tube_text(n: i32, b: Vec<u8>) -> str { if n > 0 { std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()]) } else { "" } }
+
+/// Where the helper is, or empty.
+pub fn tailcat_path() -> str needs { Net } { let b: Vec<u8> = Vec.zeroed_u8(4096); let n = Net.tube_find(mut b); tube_text(n, b) }
+
+/// A running helper and the lines it says. They hold keys and addresses, so they stay in memory.
+struct Pipe { h: i32 = 0, part: str = "", last: str = "" }
+
+fn Pipe.start(prog: str, room: str, args: Vec<str>) -> Pipe needs { Net } { Pipe { h: Net.tube_start(prog, room, std.text.join(args, "\u{1}")) } }
+
+fn Pipe.lines(mut p: Pipe) -> Vec<str> needs { Net } {
+    let out: Vec<str> = []
+    if p.h == 0 { return out }
+    let b: Vec<u8> = Vec.zeroed_u8(32768)
+    for _k in 0..8u32 {
+        let n = Net.tube_read(p.h, mut b)
+        if n <= 0 { break }
+        p.part.push(tube_text(n, b))
+    }
+    if !p.part.contains("\n") { if p.part.len() > 100000 { p.part = "" }; return out }
+    let all = [l.clone() for l in p.part.split("\n")]
+    for k in 0..all.len() - 1 { if all[k].trim().len() > 0 { p.last = all[k].trim().clone() }; out.push(all[k].clone()) }
+    p.part = all[all.len() - 1].clone()
+    out
+}
+
+fn Pipe.stop(mut p: Pipe, wait: u32) needs { Net } { if p.h != 0 { Net.tube_stop(p.h, wait) }; p.h = 0; p.part = "" }
+
+/// Whether a relay may be used: `name.of.relay`, a few with commas between, or an https address of a
+/// relay list. Empty means Tailscale's own.
+pub fn relay_ok(r: str) -> bool {
+    if r.len() == 0 { return true }
+    if r.len() > 200 { return false }
+    if r.starts_with("https://") {
+        let b: [u8] = r[8..r.len()]
+        for c in b { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '/' || c == ':') { return false } }
+        return b.len() > 3
+    }
+    for h in r.split(",") { if !core.relay_host_ok(h) { return false } }
+    true
+}
+
+// ---- hosting ----
+
+@derive(Copy, Eq) pub enum FarState { Off, Starting, Open, Failed(Snag) }
+@derive(Copy, Eq) enum FarStep { Idle, Version, Key, Serve }
+
+/// Somebody who came through the tunnel. `direct` is false while a relay carries them.
+pub struct Visit { pub peer: u32, key: str, short: str, pub direct: bool, h: i32 }
+
+/// A helper whose code no longer works, kept only for those who are already through it.
+struct Retired { p: Pipe }
+
+pub struct Far {
+    pub state: FarState = .Off
+    /// The invite code, while open. Anyone holding it can connect: show it to the host and nobody else.
+    pub code: str = ""
+    /// The same code each time this world opens.
+    pub keep: bool = false
+    /// Relays of the player's own. See `relay_ok`.
+    pub relay: str = ""
+    pub visits: Vec<Visit> = []
+    /// Whether the file with the kept key had been readable by others, so a new one was made.
+    pub spilled: bool = false
+    step: FarStep = .Idle
+    dir: str = ""
+    file: str = ""
+    prog: str = ""
+    checked: bool = false
+    room: str = ""
+    door: i32 = -1
+    p: Pipe = Pipe {}
+    key: Vec<u8> = []
+    met: bool = false
+    t: f32 = 0.0
+    knocks: Vec<(str, bool)> = []
+    old: Vec<Retired> = []
+}
+
+/// `file` is where this world's key goes if it is to be kept.
+pub fn Far.new(root: str, world: str) -> Far needs { std.sys.Fs } {
+    let f = Far { dir: "$root/far", file: "$root/far/$world.key" }
+    f.keep = (try std.sys.Fs.exists(f.file)).ok() ?? false
+    let r: str = (try std.sys.Fs.read_text("$root/far/relay")).ok() ?? ""
+    if relay_ok(r.trim()) { f.relay = r.trim().clone() }
+    f
+}
+
+pub fn Far.live(f: Far) -> bool { f.state is .Starting | .Open }
+
+/// Opens the world to whoever has the code. Watch `state`.
+pub fn Far.open(mut f: Far) needs { Net, std.sys.Fs } {
+    if f.live() { return }
+    f.code = ""
+    f.met = false
+    f.t = 0.0
+    f.spilled = false
+    f.prog = tailcat_path()
+    if f.prog.len() == 0 { f.state = .Failed(.Missing); return }
+    let b: Vec<u8> = Vec.zeroed_u8(128)
+    let n = Net.tube_room(mut b)
+    f.room = tube_text(n, b)
+    f.door = if n > 0 { Net.tube_door(f.room) } else { -1 }
+    if f.door < 0 { f.fail(.Died); return }
+    f.state = .Starting
+    if f.checked { f.make_key() } else { f.step = .Version; f.p = Pipe.start(f.prog, f.room, ["version"]) }
+}
+
+const KEY_FILE: str = "./key.private.json"
+
+fn Far.root_flags(f: Far) -> Vec<str> { let a: Vec<str> = ["--verbose", "--key=$KEY_FILE"]; if f.relay.starts_with("https://") { a.push("--derpmap-url=${f.relay}") }; a }
+
+/// A fresh key, and with it a fresh code, unless this world keeps one.
+fn Far.make_key(mut f: Far) needs { Net, std.sys.Fs } {
+    f.key.clear()
+    if f.keep {
+        let old: Vec<u8> = (try std.sys.Fs.read(f.file)).ok() ?? []
+        if old.len() > 0 && Net.tube_hidden(f.file) == 0 { f.spilled = true } else if old.len() > 0 && old.len() < 8192 { f.key = move old; f.serve(); return }
+    }
+    let a: Vec<str> = []
+    if f.relay.starts_with("https://") { a.push("--derpmap-url=${f.relay}") }
+    a.push("genkey")
+    a.push("--key=$KEY_FILE")
+    a.push(if f.relay.len() > 0 && !f.relay.starts_with("https://") { "--region=${f.relay}" } else { "--fixed-region" })
+    f.step = .Key
+    f.p = Pipe.start(f.prog, f.room, a)
+}
+
+/// Serves one port and nothing else, which leads to one socket in a folder only this user can open.
+fn Far.serve(mut f: Far) needs { Net, std.sys.Fs } {
+    if f.key.len() == 0 || Net.tube_hide("${f.room}/key.private.json", f.key) == 0 { f.fail(.Died); return }
+    if f.keep { f.store() }
+    let a = f.root_flags()
+    a.push("serve")
+    a.push("--log")
+    // A list of the player's own relays is theirs to know about, so the code carries what it says.
+    if f.relay.starts_with("https://") { a.push("--full-address") }
+    a.push("${core.PORT}:unix:door")
+    f.step = .Serve
+    f.p = Pipe.start(f.prog, f.room, a)
+}
+
+fn Far.store(f: Far) -> bool needs { Net } { Net.tube_vault(f.dir) != 0 && Net.tube_hide(f.file, f.key) != 0 }
+
+fn Far.fail(mut f: Far, w: Snag) needs { Net } { f.shut(0); f.state = .Failed(w) }
+
+fn Far.shut(mut f: Far, wait: u32) needs { Net } {
+    f.p.stop(wait)
+    if f.door >= 0 { Net.close(f.door) }
+    f.door = -1
+    if f.room.len() > 0 { Net.tube_unroom(f.room) }
+    f.room = ""
+    f.code = ""
+    f.step = .Idle
+    f.knocks.clear()
+}
+
+/// Closes this way in, for everyone who came by it too. See `Hall.far_off` for doing it politely.
+pub fn Far.close(mut f: Far) needs { Net } {
+    f.shut(300)
+    for i in 0..f.old.len() { f.old[i].p.stop(300) }
+    f.old.clear()
+    f.state = .Off
+}
+
+/// Replaces the code. The old one lets nobody in from this moment; whoever is here stays.
+pub fn Far.renew(mut f: Far) needs { Net, std.sys.Fs } {
+    if f.keep { let _ = try { std.sys.Fs.remove(f.file)?; 0u8 } catch { std.sys.IoError { .. } => 1 } }
+    if !(f.state is .Open) { if f.live() { f.shut(0); f.state = .Off; f.open() }; return }
+    let h = f.p.h
+    if f.visits.any({ v => v.h == h }) { f.old.push(Retired { p: std.mem.replace(mut f.p, Pipe {}) }) }
+    f.shut(0)
+    f.state = .Off
+    f.open()
+}
+
+/// Whether this world opens with the same code every time. Turning it on keeps the code in use now.
+pub fn Far.set_keep(mut f: Far, on: bool) -> bool needs { Net, std.sys.Fs } {
+    f.keep = on
+    if !on { let _ = try { std.sys.Fs.remove(f.file)?; 0u8 } catch { std.sys.IoError { .. } => 1 }; return true }
+    f.key.len() == 0 || !(f.state is .Open) || f.store()
+}
+
+/// Uses other relays from the next code on.
+pub fn Far.set_relay(mut f: Far, r: str) -> bool needs { Net, std.sys.Fs } {
+    if !relay_ok(r) || Net.tube_vault(f.dir) == 0 || Net.tube_hide("${f.dir}/relay", r) == 0 { return false }
+    f.relay = r.clone()
+    if f.live() || f.keep { f.renew() }
+    true
+}
+
+/// Does a little of the work; call it every frame. Visitors go straight into the server, marked as
+/// coming from outside.
+pub fn Far.poll(mut f: Far, mut s: core.Server, dt: f32) needs { Net, std.sys.Fs } {
+    Net.tube_tend()
+    if f.state is .Off && f.old.len() == 0 && f.p.h == 0 { return }
+    f.visits.retain { v => s.peer(v.peer) is .Some(_) }
+    let i: u64 = 0
+    while i < f.old.len() {
+        let h = f.old[i].p.h
+        for l in f.old[i].p.lines() { f.path_line(l, h) }
+        if f.visits.any({ v => v.h == h }) { i += 1; continue }
+        let q = f.old.swap_remove(i) ?? Retired { p: Pipe {} }
+        q.p.stop(300)
+    }
+    if f.step == .Idle { return }
+    f.t += dt
+    // Whether it has ended is asked first, so its last lines are never missed.
+    let over = Net.tube_over(f.p.h)
+    let said = f.p.lines()
+    match f.step {
+        .Version => {
+            if over == -1 && f.t < 10.0 { return }
+            let ok = over == 0 && f.p.last == TAILCAT
+            f.p.stop(0)
+            if !ok { f.fail(if over == 127 { .Missing } else { .WrongVersion }); return }
+            f.checked = true
+            f.make_key()
+        }
+        .Key => {
+            if over == -1 && f.t < 30.0 { return }
+            f.p.stop(0)
+            let at = "${f.room}/key.private.json"
+            f.key = (try std.sys.Fs.read(at)).ok() ?? []
+            if over != 0 || f.key.len() == 0 || f.key.len() > 8192 { f.fail(if over == -1 { .Slow } else { .Offline }); return }
+            f.serve()
+        }
+        .Serve => {
+            for l in said { f.serve_line(l) }
+            if f.state is .Starting && f.met && f.code.len() > 0 {
+                f.state = .Open
+                // It has read the key by now.
+                let _ = try { std.sys.Fs.remove("${f.room}/key.private.json")?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+            }
+            if over != -1 { f.fail(if f.state is .Open { .Died } else { .Offline }); return }
+            if f.state is .Starting && f.t > 40.0 { f.fail(.NoRelay); return }
+            f.admit(mut s)
+        }
+        .Idle => {}
+    }
+}
+
+/// The word that follows `mark` in a line.
+fn word_after(l: str, mark: str) -> Option<str> {
+    let p = l.split(mark)
+    if p.len() < 2 { return .None }
+    .Some(p[1].split(" ")[0].clone())
+}
+
+/// What a serving helper's lines tell us.
+fn Far.serve_line(mut f: Far, l: str) {
+    if l.starts_with("# ") && l.contains(" listening with ") {
+        let w = l.split(" ")
+        if core.far_code(w[w.len() - 1]) is .Some(c) { f.code = c.text.clone() }
+    } else if l.contains("magicsock: derp-") && l.contains(" connected; ") { f.met = true }
+    else if l.contains(" [conn] open ") {
+        if f.knocks.len() < 64 { f.knocks.push(((word_after(l, "peer=nodekey:") ?? "").clone(), l.contains(" via=direct:"))) }
+    } else { let h = f.p.h; f.path_line(l, h) }
+}
+
+/// Notes when somebody's traffic starts to flow straight between the two machines.
+fn Far.path_line(mut f: Far, l: str, h: i32) {
+    if !l.contains(" now using ") { return }
+    let who = word_after(l, "disco: node ") ?? ""
+    for i in 0..f.visits.len() { if f.visits[i].h == h && f.visits[i].short == who { f.visits[i].direct = true } }
+}
+
+/// How the helper abbreviates a key: its first five letters in base64, in brackets.
+fn short_key(hex: str) -> str {
+    let b: Vec<u8> = (try std.enc.hex_decode_vec(hex)).ok() ?? []
+    if b.len() != 32 { return "" }
+    "[${std.enc.base64_str(b, .Standard)[0..5]}]"
+}
+
+fn Far.admit(mut f: Far, mut s: core.Server) needs { Net } {
+    for _k in 0..4u32 {
+        let fd = Net.tube_visitor(f.door, f.p.h)
+        if fd < 0 { return }
+        if f.knocks.len() == 0 { for l in f.p.lines() { f.serve_line(l) } }
+        let (key, direct) = if f.knocks.len() > 0 { f.knocks.remove(0) ?? ("", false) } else { ("", false) }
+        if s.peers.len() >= 48 { Net.close(fd); continue }
+        let peer = s.open_from(fd, FAR_FROM)
+        f.visits.push(Visit { peer, short: short_key(key), key, direct, h: f.p.h })
+    }
+}
+
+/// Where the server believes these visitors come from: a name for "the tunnel" that no network address
+/// can have. `core.relayed` knows it, so they are always strangers from outside, never this machine's own.
+const FAR_FROM: str = "/invite"
+
+/// How a player got here, for the host's list: empty when it wasn't through the tunnel.
+pub fn Far.path_of(f: Far, peer: u32) -> str { for v in f.visits { if v.peer == peer { return if v.direct { "invite code, direct" } else { "invite code, through a relay" } } }; "" }
+
+// ---- joining ----
+
+@derive(Copy, Eq) pub enum WayState {
+    /// Getting the helper going. Nothing to connect to yet.
+    Starting
+    /// Connect to 127.0.0.1 at `port`. The far end is found as that connection opens.
+    Ready
+    Failed(Snag)
+}
+
+/// A way to one world, for as long as someone plays there.
+pub struct Way {
+    pub state: WayState = .Starting
+    pub port: u32 = 0
+    /// Whether the two machines talk straight to each other by now.
+    pub direct: bool = false
+    /// Whether the relay has answered, so the internet works and only the friend is missing.
+    pub met: bool = false
+    /// The relay the code names, if it isn't one of Tailscale's.
+    pub relay: str = ""
+    code: str = ""
+    room: str = ""
+    p: Pipe = Pipe {}
+    asked: bool = false
+    t: f32 = 0.0
+}
+
+/// Starts looking for the world behind a code. Returns at once.
+pub fn Way.start(raw: str) -> Way needs { Net } {
+    let w = Way {}
+    let .Some(c) = core.far_code(raw) else { w.state = .Failed(.BadCode); return w }
+    if c.unsafe_relay && Net.tube_trial() == 0 { w.state = .Failed(.BadCode); return w }
+    let prog = tailcat_path()
+    if prog.len() == 0 { w.state = .Failed(.Missing); return w }
+    let b: Vec<u8> = Vec.zeroed_u8(128)
+    let n = Net.tube_room(mut b)
+    if n <= 0 { w.state = .Failed(.Died); return w }
+    w.room = tube_text(n, b)
+    w.code = c.text.clone()
+    w.relay = c.relay.clone()
+    w.p = Pipe.start(prog, w.room, ["version"])
+    w
+}
+
+/// Call it every frame, from start to `stop`.
+pub fn Way.poll(mut w: Way, dt: f32) -> WayState needs { Net } {
+    if w.state is .Failed(_) { return w.state }
+    Net.tube_tend()
+    w.t += dt
+    let over = Net.tube_over(w.p.h)
+    let said = w.p.lines()
+    if !w.asked {
+        if over == -1 && w.t < 10.0 { return w.state }
+        let ok = over == 0 && w.p.last == TAILCAT
+        let prog = tailcat_path()
+        w.p.stop(0)
+        if !ok { return w.fail(if over == 127 { .Missing } else { .WrongVersion }) }
+        w.asked = true
+        w.t = 0.0
+        // A key of its own each time, so two visits can't be told to be the same person's.
+        w.p = Pipe.start(prog, w.room, ["--verbose", "--key=new", "forward", w.code.clone(), "0:${core.PORT}"])
+        return w.state
+    }
+    for l in said {
+        if word_after(l, "# forwarding 127.0.0.1:") is .Some(p) { w.port = (std.num.parse_u64(p) ?? 0).to_u32(); if w.port > 0 && w.port < 65536 { w.state = .Ready } }
+        else if l.contains("magicsock: derp-") && l.contains(" connected; ") { w.met = true }
+        else if l.contains(" now using ") { w.direct = true }
+        else if l.contains(" dial remote target ") { return w.fail(if w.met { .Nobody } else if l.contains("DERPMap") || l.contains("DERP map") { .Offline } else { .NoRelay }) }
+    }
+    if over != -1 { return w.fail(.Died) }
+    if w.state is .Starting && w.t > 10.0 { return w.fail(.Slow) }
+    w.state
+}
+
+fn Way.fail(mut w: Way, s: Snag) -> WayState needs { Net } { w.stop(); w.state = .Failed(s); w.state }
+
+/// Lets go of it. What was already sent gets a moment to arrive.
+pub fn Way.stop(mut w: Way) needs { Net } {
+    w.p.stop(700)
+    if w.room.len() > 0 { Net.tube_unroom(w.room) }
+    w.room = ""
+    w.code = ""
+}
+
+/// Whether there is a helper to stop.
+pub fn Way.live(w: Way) -> bool { w.p.h != 0 }
+
+/// What stopped it, if anything did.
+pub fn Way.snag(w: Way) -> Option<Snag> { match w.state { .Failed(q) => .Some(q), _ => .None } }
+
+/// What to tell a waiting player.
+pub fn Way.text(w: Way) -> str {
+    match w.state {
+        .Failed(why) => why.text()
+        .Starting => "Starting the tunnel"
+        .Ready => if w.direct { "Connected directly" } else if w.met { "Finding your friend" } else if w.relay.len() > 0 { "Calling the relay ${w.relay}" } else { "Calling the relay" }
+    }
+}

@@ -1,0 +1,109 @@
+/// Who lives where. The world is a set of places (`LANDS`: the biomes of the surface, then what lies
+/// under them and beyond), and every kind says which it belongs to and how rare it is there. So each
+/// place has its own cast, and adding an animal touches no list but its own file.
+namespace core
+
+/// The first thirty are the surface biomes, in the order of `BIOMES`. Add others at the end; at most 64.
+pub const LANDS: [str; 38] = [
+    "scarlet_moor", "goldwood", "ash_flats", "the_rime", "reedmere", "saltpan_reach",
+    "violet_glasswaste", "nightglass_field", "ochre_steppe", "palecap_wood", "sapphire_coast", "verdigris_canyons",
+    "painted_tables", "jade_steps", "hollow_karst", "needle_choir", "lantern_fen", "the_crumbs",
+    "chalk_leap", "cinder_cones", "rosewater_flats", "mint_tundra", "the_blue_shelf", "saffron_dunes",
+    "rustwood", "plum_heath", "tar_sump", "singing_reef", "storm_highlands", "sulfur_stairs",
+    "caves", "deeps", "underworld", "far_1", "far_2", "far_3", "far_4", "far_5",
+]
+pub const SURFACE_LANDS: u64 = 30
+pub const IN_CAVES: u64 = 30
+/// Below this the caves are the deeps.
+pub const IN_DEEPS: u64 = 31
+pub const IN_UNDER: u64 = 32
+const DEEP_BELOW: i32 = 26
+
+/// Where a kind lives, one bit for each of `LANDS`. `spare` kinds only fill in where a cast is thin.
+@derive(Copy, Eq) pub struct Home { pub common: u64 = 0, pub uncommon: u64 = 0, pub rare: u64 = 0, pub spare: u64 = 0 }
+
+/// Reads `"goldwood rustwood:uncommon plum_heath:rare caves:spare"`; plain means common. `surface` is
+/// every biome. `.None` if it names a place there isn't.
+pub fn home_named(s: str) -> Option<Home> {
+    let h = Home {}
+    for w in words(s.replace(",", " ")) {
+        let q: Vec<str> = [p.clone() for p in w.split(":")]
+        let bit: u64 = if q[0] == "surface" { (1u64 << SURFACE_LANDS.to_u32()) - 1 } else { 1u64 << LANDS.find_index({ p => p == q[0] })?.to_u32() }
+        let how = if q.len() > 1 { q[1].clone() } else { "common" }
+        if how == "common" { h.common = h.common | bit } else if how == "uncommon" { h.uncommon = h.uncommon | bit } else if how == "rare" { h.rare = h.rare | bit } else if how == "spare" { h.spare = h.spare | bit } else { return .None }
+    }
+    .Some(h)
+}
+
+/// The same for the tables in kinds_*.blood. A test reads every one of them again to catch slips.
+fn lives(s: str) -> Home { home_named(s) ?? Home {} }
+
+fn Home.any(h: Home) -> bool { (h.common | h.uncommon | h.rare | h.spare) != 0 }
+
+/// How often a kind turns up in a place next to its neighbours there: 0 not at all, 0.5 if only as a spare.
+fn Home.share(h: Home, place: u64) -> f32 {
+    let bit = 1u64 << place.to_u32()
+    if h.common & bit != 0 { 10.0 } else if h.uncommon & bit != 0 { 4.0 } else if h.rare & bit != 0 { 1.0 } else if h.spare & bit != 0 { 0.5 } else { 0.0 }
+}
+
+/// The biome a column of the surface is in, as an index into `LANDS`.
+pub fn biome_land(seed: u32, x: i32, z: i32) -> u64 { biome_at(seed, x, z) }
+
+/// The place a spot belongs to. `roofed` is whether solid ground hangs over it.
+pub fn land_of(seed: u32, x: i32, y: i32, z: i32, roofed: bool) -> u64 {
+    let realm = realm_of(x)
+    if realm > 0 && realm < 7 { return 31 + realm.to_u64() }
+    if !roofed { return biome_land(seed, x, z) }
+    if y < DEEP_BELOW { IN_DEEPS } else { IN_CAVES }
+}
+
+@derive(Copy) pub struct Casting { pub kind: u32, pub share: f32 }
+
+fn lives_wet(k: Kind) -> bool { k.haunt is .Ichor }
+
+/// A place's cast: everyone at home there, and then spares, in the order of the table, until there are
+/// enough gentle kinds and enough hunters. `wet` asks for those of its waters instead.
+pub fn cast_of(kinds: Vec<Kind>, place: u64, wet: bool) -> Vec<Casting> {
+    let out: Vec<Casting> = []
+    let gentle: u32 = 0
+    let fierce: u32 = 0
+    for spare in [false, true] { for i in 0..kinds.len() {
+        if !kinds[i].home.any() || lives_wet(kinds[i]) != wet { continue }
+        let share = kinds[i].home.share(place)
+        if share <= 0.0 || (share < 1.0) != spare { continue }
+        if spare && (if kinds[i].hostile { fierce >= (if wet { 0 } else { 2 }) } else { gentle >= (if wet { 1u32 } else { 4 }) }) { continue }
+        if kinds[i].hostile { fierce += 1 } else { gentle += 1 }
+        out.push(Casting { kind: i.to_u32(), share: if spare { 4.0 } else { share } })
+    } }
+    out
+}
+
+/// How much a kind is about at this light: 1 in its hours, 0 out of them.
+fn about(h: Hours, light: f32) -> f32 {
+    match h {
+        .Any => 1.0, .Day => if light >= 0.35 { 1.0 } else { 0.0 }, .Night => if light < 0.35 { 1.0 } else { 0.0 },
+        // Dawn and dusk, and a few stay up.
+        .Dusk => if light > 0.04 && light < 0.7 { 2.5 } else if light <= 0.04 { 0.3 } else { 0.0 },
+    }
+}
+
+/// Whether a kind could stand at a spot at all: `here` is what the ground is like, `place` where it is.
+fn Kind.fits(k: Kind, here: Haunt, place: u64) -> bool {
+    if k.home.any() { return k.home.share(place) > 0.0 && lives_wet(k) == (here is .Ichor) }
+    !(k.haunt is .Nowhere) && suits(k.haunt, here)
+}
+
+/// `cast [PLACE]`: who lives in a place, commonest first.
+fn Game.exec_cast(g: Game, a: Vec<str>) -> str {
+    let place = if a.len() > 1 { let .Some(i) = LANDS.find_index({ p => p == a[1] }) else { return "error: no place named ${a[1]}; try ${list_of(LANDS)}" }; i }
+        else { let p = g.p.body.p; let (x, z) = (p.x.floor().to_i32(), p.z.floor().to_i32()); land_of(g.w.seed, x, p.y.floor().to_i32(), z, g.w.ground(g.r, x, z).to_f32() > p.y + 2.0) }
+    let out = "ok ${LANDS[place]}"
+    for wet in [false, true] {
+        let all = cast_of(g.kinds, place, wet)
+        for want in [10.0f32, 4.0, 1.0] { for q in all { if q.share == want {
+            let k: view Kind = g.kinds[q.kind.to_u64()]
+            out.push("\n${k.name} ${if want == 10.0 { "common" } else if want == 4.0 { "uncommon" } else { "rare" }} ${match k.hours { .Any => "any hour", .Day => "day", .Night => "night", .Dusk => "dusk" }}${if k.hostile { " hunter" } else { "" }}${if wet { " water" } else { "" }}")
+        } } }
+    }
+    out
+}

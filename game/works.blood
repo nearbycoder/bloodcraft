@@ -1,0 +1,418 @@
+/// Factories as they are drawn: belts, shafts and gears, arms, sails, and the moving and glowing
+/// parts of machines. What stands still is built once for each chunk; what moves is built each
+/// frame for whatever is near.
+namespace game
+
+/// One part of a factory in a chunk.
+@derive(Copy) struct Part { x: i32, y: i32, z: i32, b: u32, dir: u8 }
+
+fn Part.mid(p: Part) -> core.V3 { core.v3(p.x.to_f32() + 0.5, p.y.to_f32() + 0.5, p.z.to_f32() + 0.5) }
+
+/// A frame whose z axis points out of side `d`.
+fn side_frame(o: core.V3, d: u8) -> Frame {
+    let (x, y, z) = core.SIDES[(d % 6).to_u64()]
+    let f = core.v3(x.to_f32(), y.to_f32(), z.to_f32())
+    let up = if y != 0 { core.v3(1.0, 0.0, 0.0) } else { core.v3(0.0, 1.0, 0.0) }
+    Frame { o, x: cross(f, up), y: up, z: f }
+}
+
+/// Every chunk slot's parts, and a mesh of what never moves in it.
+pub struct Shop { stands: Vec<Stand> }
+
+/// What a chunk has of factories: the parts that move, and a mesh of what doesn't, if there is any.
+struct Stand { cx: i32, cz: i32, parts: Vec<Part>, mesh: u64, n: u32 }
+
+fn Shop.new() -> Shop { Shop { stands: [] } }
+
+fn Shop.clear(mut h: Shop, k: u64) needs { Gl } {
+    if h.stands[k].mesh != 0 { Gl.mesh_free(h.stands[k].mesh) }
+    let _ = (try h.stands.swap_remove(k)).ok()
+}
+
+/// Forgets chunks that were unloaded.
+fn Shop.tidy(mut h: Shop, w: core.World) needs { Gl } {
+    let k = h.stands.len()
+    while k > 0 { k -= 1; if !w.has(h.stands[k].cx, h.stands[k].cz) { h.clear(k) } }
+}
+
+/// Finds the parts in a loaded chunk again, and builds what stands still.
+fn Shop.set_up(mut h: Shop, g: core.Game, cx: i32, cz: i32) needs { Gl } {
+    if h.stands.find_index({ s => s.cx == cx && s.cz == cz }) is .Some(k) { h.clear(k) }
+    let i = g.w.find(cx, cz)
+    if i == core.TABLE { return }
+    let geo: Vec<f32> = []
+    let parts: Vec<Part> = []
+    for (x, y, z) in core.rigs_in(g.w, g.r, i) {
+        let p = Part { x, y, z, b: g.w.get(x, y, z), dir: core.side_in(g.w.cell(x, y, z)) }
+        draw_fixed(mut geo, g, p)
+        if moves(g, p) { parts.push(p) }
+    }
+    if geo.len() == 0 && parts.len() == 0 { return }
+    h.stands.push(Stand { cx, cz, parts, mesh: if geo.len() > 0 { Gl.solid(geo) } else { 0 }, n: geo.len().to_u32() })
+}
+
+/// Draws what stands still with the body program: `within` reach, and in the picture unless `all`.
+fn Shop.draw_still(h: Shop, w: core.World, vp: [f32; 16], eye: core.V3, within: f32, all: bool) needs { Gl } {
+    let v = core.Lens.of(vp)
+    for s in h.stands {
+        if s.mesh == 0 || !w.has(s.cx, s.cz) { continue }
+        let dx = (s.cx * 16 + 8).to_f32() - eye.x
+        let dz = (s.cz * 16 + 8).to_f32() - eye.z
+        if dx * dx + dz * dz > within * within || (!all && v.sections(s.cx, s.cz, 255) == 0) { continue }
+        Gl.solid_draw(s.mesh, s.n)
+    }
+}
+
+/// Whether anything about a part can change without its block changing.
+fn moves(g: core.Game, p: Part) -> bool {
+    let role = g.r.blocks[p.b.to_u64()].role
+    if role is .Wire | .Pipe | .Link { return false }
+    if role is .Machine { if g.machine_of(p.b) is .Some(m) { return !g.f.machines[m].box && g.f.machines[m].look != "none" } }
+    true
+}
+
+fn paints(r: core.Registry, b: u32) -> (u32, u32) { let t = r.blocks[b.to_u64()].side.to_u64(); (r.texs[t].base, r.texs[t].accent) }
+fn item_paint(r: core.Registry, item: u32) -> u32 { if item < core.ITEM_BASE { r.texs[r.blocks[item.to_u64()].side.to_u64()].base } else if r.item(item) is .Some(it) { it.color } else { 0xffffff } }
+
+fn draw_fixed(mut g: Vec<f32>, a: core.Game, p: Part) {
+    let (base, trim) = paints(a.r, p.b)
+    let f = side_frame(p.mid(), p.dir)
+    let bl = a.r.blocks[p.b.to_u64()]
+    if bl.role is .Wire | .Pipe | .Tube | .Link { if bl.shape is .Rig { draw_line(mut g, a, p, bl.role, base, trim) }; return }
+    if bl.role is .Belt {
+        let deck = blend(base, 0x000000, 0.45)
+        // Side walls, a dark band between them, and feet.
+        for s in [-1.0f32, 1.0] {
+            boxy(mut g, f, core.v3(s * 0.45, 0.16, 0.0), core.v3(0.05, 0.12, 0.5), 0.0, base, 0.0)
+            boxy(mut g, f, core.v3(s * 0.40, -0.25, 0.0), core.v3(0.05, 0.25, 0.08), 0.0, trim, 0.0)
+        }
+        boxy(mut g, f, core.v3(0.0, 0.18, 0.0), core.v3(0.40, 0.05, 0.5), 0.0, deck, 0.0)
+        if bl.form != core.BELT {
+            // A hood over the crossing, open on every side.
+            boxy(mut g, f, core.v3(0.0, 0.47, 0.0), core.v3(0.46, 0.03, 0.46), 0.0, base, 0.0)
+            for s in [-1.0f32, 1.0] { for t in [-1.0f32, 1.0] { boxy(mut g, f, core.v3(s * 0.42, 0.24, t * 0.42), core.v3(0.05, 0.23, 0.05), 0.0, trim, 0.0) } }
+        }
+        return
+    }
+    if !(bl.role is .Machine) || !(bl.shape is .Rig) { return }
+    let .Some(m) = a.machine_of(p.b) else { return }
+    if a.f.machines[m].arm > 0.0 {
+        let up = Frame { o: p.mid(), x: f.x, y: core.v3(0.0, 1.0, 0.0), z: f.z }
+        boxy(mut g, up, core.v3(0.0, -0.42, 0.0), core.v3(0.34, 0.08, 0.34), 0.1, base, 0.0)
+        boxy(mut g, up, core.v3(0.0, -0.20, 0.0), core.v3(0.14, 0.16, 0.14), 0.2, trim, 0.0)
+        return
+    }
+    // Something to hold up a sail, a wheel or a crank.
+    boxy(mut g, f, core.v3(0.0, -0.40, -0.05), core.v3(0.30, 0.10, 0.36), 0.2, trim, 0.0)
+    boxy(mut g, f, core.v3(0.0, 0.0, -0.10), core.v3(0.17, 0.42, 0.24), 0.25, base, 0.0)
+    boxy(mut g, f, core.v3(0.0, 0.0, 0.0), core.v3(0.07, 0.07, 0.5), 0.0, trim, 0.0)
+}
+
+fn view_of(g: core.Game, p: Part) -> core.View {
+    let k = core.spot(p.x, p.y, p.z)
+    if g.f.view_at.lookup(k) is .Some(i) { g.f.views[i.to_u64()] } else { core.View { k, look: core.Look {} } }
+}
+
+/// Only the top of a thin thing, a sixth of the work of a box.
+fn plate(mut g: Vec<f32>, f: Frame, c: core.V3, hx: f32, hz: f32, color: u32) {
+    let r = channel(color, 0) / 255.0
+    let gr = channel(color, 1) / 255.0
+    let b = channel(color, 2) / 255.0
+    for q in [(-1.0f32, 1.0f32), (1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+        let p = f.p(c.x + q.0 * hx, c.y, c.z + q.1 * hz)
+        g.push(p.x)
+        g.push(p.y)
+        g.push(p.z)
+        g.push(f.y.x)
+        g.push(f.y.y)
+        g.push(f.y.z)
+        g.push(r)
+        g.push(gr)
+        g.push(b)
+        g.push(0.0)
+    }
+}
+
+/// A toothed wheel: three squares turned against each other for the disc, and bars for the teeth.
+/// From far off a square and the teeth will do.
+fn gear(mut g: Vec<f32>, f: Frame, r: f32, bars: u32, base: u32, trim: u32, near: bool) {
+    let k: f32 = 0.68
+    if !near {
+        boxy(mut g, f, core.V3 {}, core.v3(r * k, r * k, 0.07), 0.0, base, 0.0)
+        for i in 0..bars / 2 { boxy(mut g, f.roll(f.o, i.to_f32() * 6.28318 / bars.to_f32()), core.V3 {}, core.v3(r + 0.045, 0.06, 0.055), 0.0, trim, 0.0) }
+        return
+    }
+    for i in 0..3u32 { boxy(mut g, f.roll(f.o, i.to_f32() * 0.5236), core.V3 {}, core.v3(r * k, r * k, 0.075 - i.to_f32() * 0.006), 0.0, base, 0.0) }
+    for i in 0..bars { boxy(mut g, f.roll(f.o, i.to_f32() * 3.14159 / bars.to_f32()), core.V3 {}, core.v3(r + 0.045, 0.045, 0.055), 0.0, trim, 0.0) }
+    boxy(mut g, f, core.V3 {}, core.v3(0.15, 0.15, 0.13), 0.0, trim, 0.0)
+}
+
+fn draw_shaft(mut g: Vec<f32>, a: core.Game, p: Part, near: bool) {
+    let (base, trim) = paints(a.r, p.b)
+    let form = a.r.blocks[p.b.to_u64()].form
+    if form == core.GEARBOX { return }
+    let v = view_of(a, p)
+    // Facing the other way along the same line must not turn the other way.
+    let f = side_frame(p.mid(), p.dir & 6)
+    let r = core.gear_radius(form)
+    let bars: u32 = if form == core.COG { 6 } else if form == core.GREAT { 8 } else { 4 }
+    // Neighbours are half a tooth apart, so teeth fall into gaps.
+    let half: f32 = if (p.x + p.y + p.z) & 1 == 0 || r <= 0.0 { 0.0 } else { 1.5708 / bars.to_f32() }
+    let q = f.roll(f.o, v.turn * 6.28318 + half)
+    boxy(mut g, q, core.V3 {}, core.v3(0.085, 0.085, 0.5), 0.0, if r > 0.0 { trim } else { base }, 0.0)
+    if r > 0.0 { gear(mut g, q, r, bars, base, trim, near) } else if near { boxy(mut g, q, core.V3 {}, core.v3(0.12, 0.12, 0.06), 0.0, trim, 0.0) }
+}
+
+fn draw_reacher(mut g: Vec<f32>, a: core.Game, p: Part, m: u64) {
+    let (base, trim) = paints(a.r, p.b)
+    let v = view_of(a, p)
+    let t = core.clampf(v.age / (a.f.machines[m].arm * 0.5), 0.0, 1.0)
+    let s = t * t * (3.0 - 2.0 * t)
+    // Stage 0 rests over what it takes from, 2 over what it gives to.
+    let ang: f32 = if v.look.stage == 1 { 3.14159 * (1.0 - s) } else if v.look.stage == 2 { 0.0 } else if v.look.stage == 3 { 3.14159 * s } else { 3.14159 }
+    let lift: f32 = if v.look.stage & 1 == 1 { (s * 3.14159).sin() * 0.25 } else { 0.0 }
+    let (dx, _dy, dz) = core.SIDES[p.dir.to_u64()]
+    let yaw = dx.to_f32().atan2(-(dz.to_f32())) + ang
+    let f = yaw_frame(p.mid(), yaw)
+    boxy(mut g, f, core.v3(0.0, 0.0, 0.0), core.v3(0.11, 0.09, 0.11), 0.0, base, 0.0)
+    let up = f.tip(f.p(0.0, 0.02, 0.0), 0.75 + lift)
+    boxy(mut g, up, core.v3(0.0, 0.0, 0.24), core.v3(0.05, 0.05, 0.26), 0.0, base, 0.0)
+    let elbow = up.p(0.0, 0.0, 0.48)
+    boxy(mut g, f, core.v3(0.0, elbow.y - f.o.y, 0.35), core.v3(0.075, 0.075, 0.075), 0.0, trim, 0.0)
+    let fore = f.tip(elbow, -0.25 + lift)
+    boxy(mut g, fore, core.v3(0.0, 0.0, 0.22), core.v3(0.04, 0.04, 0.24), 0.0, base, 0.0)
+    let hand = fore.p(0.0, 0.0, 0.46)
+    let h = Frame { o: hand, x: f.x, y: f.y, z: f.z }
+    for s in [-1.0f32, 1.0] { boxy(mut g, h, core.v3(s * 0.09, -0.09, 0.0), core.v3(0.02, 0.10, 0.05), 0.0, trim, 0.0) }
+    if v.look.item != 0 { draw_load(mut g, a.r, h, core.v3(0.0, -0.15, 0.0), v.look.item) }
+}
+
+/// One item, small, on the move.
+fn draw_load(mut g: Vec<f32>, r: core.Registry, f: Frame, c: core.V3, item: u32) {
+    let color = item_paint(r, item)
+    if item < core.ITEM_BASE { boxy(mut g, f, c, core.v3(0.095, 0.095, 0.095), 0.0, color, 0.08) } else { boxy(mut g, f, c, core.v3(0.10, 0.06, 0.10), 0.35, color, 0.2) }
+}
+
+/// The moving parts of one machine, by the words in its `look`.
+fn draw_machine(mut g: Vec<f32>, a: core.Game, p: Part, m: u64, clock: f32, near: bool) {
+    if a.f.machines[m].arm > 0.0 { draw_reacher(mut g, a, p, m); return }
+    let (base, trim) = paints(a.r, p.b)
+    let v = view_of(a, p)
+    let l = v.look
+    let f = side_frame(p.mid(), p.dir)
+    let look = a.f.machines[m].look.clone()
+    let beat = clock * 6.0 + (p.x * 7 + p.z * 13).to_f32()
+    if look.contains("sail") {
+        let q = f.roll(f.p(0.0, 0.0, 0.62), v.turn * 6.28318)
+        boxy(mut g, q, core.V3 {}, core.v3(0.16, 0.16, 0.12), 0.3, trim, 0.0)
+        for i in 0..4u32 {
+            let b = q.roll(q.o, i.to_f32() * 1.5708)
+            boxy(mut g, b, core.v3(0.0, 1.15, 0.0), core.v3(0.045, 1.15, 0.035), 0.0, trim, 0.0)
+            boxy(mut g, b, core.v3(0.24, 1.32, 0.02), core.v3(0.20, 0.88, 0.012), 0.0, base, 0.06)
+        }
+        return
+    }
+    if look.contains("wheel") {
+        let q = f.roll(p.mid(), v.turn * 6.28318)
+        for i in 0..8u32 {
+            let b = q.roll(q.o, i.to_f32() * 0.7854)
+            boxy(mut g, b, core.v3(0.0, 0.60, 0.0), core.v3(0.035, 0.42, 0.05), 0.0, trim, 0.0)
+            boxy(mut g, b, core.v3(0.0, 1.02, 0.0), core.v3(0.035, 0.18, 0.40), 0.0, base, 0.0)
+            boxy(mut g, b.roll(b.o, 0.3927), core.v3(0.0, 0.88, 0.0), core.v3(0.35, 0.03, 0.06), 0.0, base, 0.0)
+        }
+        return
+    }
+    if look.contains("crank") {
+        let q = f.roll(f.p(0.0, 0.0, 0.52), v.turn * 6.28318)
+        boxy(mut g, q, core.v3(0.0, 0.17, 0.0), core.v3(0.05, 0.22, 0.04), 0.0, trim, 0.0)
+        boxy(mut g, q, core.v3(0.0, 0.34, 0.14), core.v3(0.05, 0.05, 0.15), 0.0, base, 0.0)
+        return
+    }
+    if !near { if l.busy && look.contains("fire") { boxy(mut g, f, core.v3(0.0, -0.18, 0.503), core.v3(0.26, 0.14, 0.012), 0.0, 0xff7a28, 1.0) }; return }
+    if look.contains("fire") {
+        let k = if l.busy { 0.75 + 0.25 * beat.sin() * (beat * 1.7).sin() } else { 0.0 }
+        boxy(mut g, f, core.v3(0.0, -0.18, 0.502), core.v3(0.30, 0.18, 0.012), 0.0, 0x1a1012, 0.0)
+        boxy(mut g, f, core.v3(0.0, -0.20, 0.512), core.v3(0.24, 0.12, 0.010), 0.0, blend(0x3a1a12, 0xff8a30, k), k)
+        for i in -1..=1i32 { boxy(mut g, f, core.v3(i.to_f32() * 0.14, -0.18, 0.525), core.v3(0.018, 0.17, 0.012), 0.0, trim, 0.0) }
+    }
+    if look.contains("press") {
+        let k = if l.busy { (beat * 0.8).sin().abs() } else { 0.15 }
+        for s in [-1.0f32, 1.0] { boxy(mut g, f, core.v3(s * 0.34, 0.70, 0.0), core.v3(0.04, 0.20, 0.06), 0.0, trim, 0.0) }
+        boxy(mut g, f, core.v3(0.0, 0.58 + k * 0.22, 0.0), core.v3(0.32, 0.06, 0.26), 0.0, base, 0.0)
+        boxy(mut g, f, core.v3(0.0, 0.92, 0.0), core.v3(0.40, 0.04, 0.10), 0.0, trim, 0.0)
+    }
+    if look.contains("drum") {
+        let a = if l.busy { beat * 0.7 } else { 0.0 }
+        for s in [-1.0f32, 1.0] {
+            let d = Frame { o: f.p(s * 0.17, 0.52, 0.0), x: f.x, y: f.y, z: f.z }
+            let q = d.roll(d.o, a * s)
+            for i in 0..2u32 { boxy(mut g, q.roll(q.o, i.to_f32() * 0.7854), core.V3 {}, core.v3(0.13, 0.13, 0.40), 0.0, if i == 0 { trim } else { base }, 0.0) }
+        }
+    }
+    if look.contains("fan") {
+        let q = f.roll(f.p(0.0, 0.12, 0.53), if l.spin != 0.0 { v.turn * 6.28318 } else if l.busy { beat * 1.5 } else { 0.0 })
+        boxy(mut g, f, core.v3(0.0, 0.12, 0.503), core.v3(0.32, 0.32, 0.01), 0.0, 0x1a1418, 0.0)
+        for i in 0..2u32 { boxy(mut g, q.roll(q.o, i.to_f32() * 1.5708), core.V3 {}, core.v3(0.29, 0.055, 0.014), 0.0, base, 0.0) }
+        boxy(mut g, q, core.V3 {}, core.v3(0.07, 0.07, 0.03), 0.0, trim, 0.0)
+    }
+    if look.contains("vat") && l.level > 0 && l.fluid > 0 {
+        let q = a.f.fluids[l.fluid.to_u64() - 1]
+        let h = l.level.to_f32() / 15.0 * 0.47
+        boxy(mut g, yaw_frame(p.mid(), 0.0), core.v3(0.0, h - 0.485, 0.0), core.v3(0.47, h, 0.47), 0.0, q.color, 0.12 + q.glow * 0.8)
+    }
+    if look.contains("bore") {
+        let q = yaw_frame(p.mid(), if l.busy { beat } else { 0.4 })
+        let y: f32 = if l.busy { (beat * 1.3).sin() * 0.05 } else { 0.0 }
+        boxy(mut g, q, core.v3(0.0, -0.66 + y, 0.0), core.v3(0.20, 0.16, 0.20), 0.0, trim, 0.0)
+        boxy(mut g, q, core.v3(0.0, -0.95 + y, 0.0), core.v3(0.12, 0.16, 0.12), -0.5, base, if l.busy { 0.25 } else { 0.0 })
+    }
+    if look.contains("screen") {
+        boxy(mut g, f, core.v3(0.0, 0.06, 0.503), core.v3(0.38, 0.30, 0.012), 0.0, 0x0c1a1c, 0.1)
+        for i in 0..4u32 {
+            let w = if l.busy { 0.10 + 0.20 * ((beat * 0.3 + i.to_f32() * 1.9).sin() * 0.5 + 0.5) } else { 0.06 }
+            boxy(mut g, f, core.v3(-0.31 + w, 0.26 - i.to_f32() * 0.13, 0.518), core.v3(w, 0.032, 0.006), 0.0, trim, if l.busy { 0.9 } else { 0.1 })
+        }
+    }
+    if look.contains("drive") {
+        for i in 0..6u32 {
+            let on = l.busy || (beat * 0.4 + i.to_f32() * 2.3).sin() > 0.2
+            boxy(mut g, f, core.v3(-0.22 + (i % 2).to_f32() * 0.44, 0.27 - (i / 2).to_f32() * 0.27, 0.503), core.v3(0.17, 0.075, 0.012), 0.0, 0x1a1420, 0.0)
+            boxy(mut g, f, core.v3(-0.10 + (i % 2).to_f32() * 0.44, 0.27 - (i / 2).to_f32() * 0.27, 0.518), core.v3(0.022, 0.022, 0.006), 0.0, trim, if on { 0.9 } else { 0.2 })
+        }
+    }
+    if look.contains("heart") {
+        let k = if l.busy { 1.0 + 0.10 * (beat * 0.9).sin() } else { 0.8 }
+        let q = yaw_frame(p.mid().add(core.v3(0.0, 0.72, 0.0)), clock * 0.7)
+        boxy(mut g, q, core.V3 {}, core.v3(0.15 * k, 0.15 * k, 0.15 * k), 0.0, trim, if l.busy { 1.0 } else { 0.1 })
+        boxy(mut g, q.tip(q.o, 0.785).roll(q.o, 0.785), core.V3 {}, core.v3(0.14 * k, 0.14 * k, 0.14 * k), 0.0, trim, if l.busy { 0.8 } else { 0.1 })
+    }
+    if look.len() == 0 || look.contains("lamp") { boxy(mut g, f, core.v3(0.33, 0.35, 0.503), core.v3(0.05, 0.05, 0.015), 0.0, if l.busy { 0x7affa0 } else { 0x4a2024 }, if l.busy { 1.0 } else { 0.05 }) }
+}
+
+/// Everything of a factory that a player at `eye` can see move.
+fn Shop.draw_moving(h: Shop, mut geo: Vec<f32>, g: core.Game, eye: core.V3, fwd: core.V3, clock: f32, vp: [f32; 16]) {
+    let v = core.Lens.of(vp)
+    for s in h.stands {
+        if s.parts.len() == 0 { continue }
+        let dx = (s.cx * 16 + 8).to_f32() - eye.x
+        let dz = (s.cz * 16 + 8).to_f32() - eye.z
+        let far = dx * dx + dz * dz
+        // Shadows fall into view from behind, so close chunks are always drawn.
+        if far > 100.0 * 100.0 || !g.w.has(s.cx, s.cz) || (far > 900.0 && v.sections(s.cx, s.cz, 255) == 0) { continue }
+        for p in s.parts {
+            let away = p.mid().sub(eye)
+            let d = away.len()
+            if d > 84.0 || (d > 10.0 && dot(away, fwd) < d * 0.35) { continue }
+            let near = d < 36.0
+            let role = g.r.blocks[p.b.to_u64()].role
+            if role is .Shaft { draw_shaft(mut geo, g, p, d < 20.0) }
+            else if role is .Belt { if near { draw_belt(mut geo, g, p, clock, d < 22.0) } }
+            else if role is .Tube { if near { draw_flow(mut geo, g, p, clock) } }
+            else if g.machine_of(p.b) is .Some(m) { draw_machine(mut geo, g, p, m, clock, near) }
+        }
+    }
+    for q in g.f.glides {
+        let away = q.p.sub(eye)
+        let d = away.len()
+        if d > 40.0 || (d > 8.0 && dot(away, fwd) < d * 0.35) { continue }
+        draw_load(mut geo, g.r, yaw_frame(q.p, 0.0), core.V3 {}, q.item)
+    }
+}
+
+// ---- wires, ducts and tubes ----
+
+/// The sides on which a line goes on: more of the same, or a machine it serves.
+fn joins(a: core.Game, p: Part, role: core.Role) -> [bool; 6] {
+    let out: [bool; 6] = [false; 6]
+    for d in 0..6u64 {
+        let (x, y, z) = core.SIDES[d]
+        let b = a.w.get(p.x + x, p.y + y, p.z + z)
+        let r = a.r.blocks[b.to_u64()].role
+        if r == role { out[d] = true; continue }
+        if !(r is .Machine) { continue }
+        let .Some(i) = a.machine_of(b) else { continue }
+        out[d] = match role {
+            .Wire => a.f.machines[i].store > 0.0
+            .Pipe => a.f.machines[i].ins + a.f.machines[i].outs > 0 && a.f.machines[i].arm <= 0.0
+            .Tube => a.f.machines[i].vats.len() > 0
+            _ => a.f.machines[i].drive > 0 || !(a.f.machines[i].post is .None)
+        }
+    }
+    out
+}
+
+/// A cable or link is a cord with a knot where it bends, a tube a pipe with collars, and a duct a
+/// cage, so what goes by inside can be seen.
+fn draw_line(mut g: Vec<f32>, a: core.Game, p: Part, role: core.Role, base: u32, trim: u32) {
+    let j = joins(a, p, role)
+    let n: u32 = 0
+    for d in 0..6u64 { if j[d] { n += 1 } }
+    let lit = if role is .Wire | .Link { a.r.blocks[p.b.to_u64()].glow.to_f32() / 15.0 } else { 0.0 }
+    let straight = n == 2 && (j[0] && j[1] || j[2] && j[3] || j[4] && j[5])
+    let o = yaw_frame(p.mid(), 0.0)
+    if role is .Pipe {
+        let r: f32 = 0.21
+        let t: f32 = 0.022
+        if !straight { for u in [-1.0f32, 1.0] { for v in [-1.0f32, 1.0] {
+            boxy(mut g, o, core.v3(0.0, u * r, v * r), core.v3(r + t, t, t), 0.0, trim, 0.0)
+            boxy(mut g, o, core.v3(u * r, 0.0, v * r), core.v3(t, r + t, t), 0.0, trim, 0.0)
+            boxy(mut g, o, core.v3(u * r, v * r, 0.0), core.v3(t, t, r + t), 0.0, trim, 0.0)
+        } } }
+        for d in 0..6u8 {
+            if !j[d.to_u64()] { continue }
+            let f = side_frame(p.mid(), d)
+            let from: f32 = if straight { 0.0 } else { r }
+            for u in [-1.0f32, 1.0] { for v in [-1.0f32, 1.0] { boxy(mut g, f, core.v3(u * r, v * r, (from + 0.5) * 0.5), core.v3(t, t, (0.5 - from) * 0.5), 0.0, base, 0.0) } }
+            // A hoop at each join holds the bars together.
+            if d & 1 == 0 { for u in [-1.0f32, 1.0] { boxy(mut g, f, core.v3(0.0, u * r, 0.5), core.v3(r + 0.03, 0.03, 0.03), 0.0, trim, 0.0); boxy(mut g, f, core.v3(u * r, 0.0, 0.5), core.v3(0.03, r + 0.03, 0.03), 0.0, trim, 0.0) } }
+        }
+        return
+    }
+    let r: f32 = if role is .Tube { 0.15 } else { 0.07 }
+    if !straight { boxy(mut g, o, core.V3 {}, core.v3(r * 1.5, r * 1.5, r * 1.5), 0.0, trim, lit) }
+    for d in 0..6u8 {
+        if !j[d.to_u64()] { continue }
+        let f = side_frame(p.mid(), d)
+        if role is .Tube {
+            // Two halves of pipe with a gap between, where the fluid shows.
+            for u in [-1.0f32, 1.0] { boxy(mut g, f, core.v3(0.0, u * 0.105, 0.25), core.v3(r, 0.045, 0.25), 0.0, base, 0.0) }
+            boxy(mut g, f, core.v3(0.0, 0.0, 0.46), core.v3(r + 0.035, r + 0.035, 0.04), 0.0, trim, 0.0)
+        } else {
+            boxy(mut g, f, core.v3(0.0, 0.0, 0.25), core.v3(r, r, 0.25), 0.0, base, lit * 0.6)
+            boxy(mut g, f, core.v3(0.0, 0.0, 0.40), core.v3(r + 0.02, r + 0.02, 0.03), 0.0, trim, lit)
+        }
+    }
+}
+
+/// The fluid in a tube, with a bright patch running through it.
+fn draw_flow(mut g: Vec<f32>, a: core.Game, p: Part, clock: f32) {
+    let l = view_of(a, p).look
+    if l.fluid == 0 { return }
+    let q = a.f.fluids[l.fluid.to_u64() - 1]
+    let j = joins(a, p, .Tube)
+    for d in 0..6u8 {
+        if !j[d.to_u64()] { continue }
+        let f = side_frame(p.mid(), d)
+        boxy(mut g, f, core.v3(0.0, 0.0, 0.25), core.v3(0.135, 0.06, 0.25), 0.0, q.color, 0.15 + q.glow * 0.7)
+    }
+}
+
+/// The band's slats, always on the move, and what a sorter is set to.
+fn draw_belt(mut g: Vec<f32>, a: core.Game, p: Part, clock: f32, close: bool) {
+    let (base, trim) = paints(a.r, p.b)
+    let f = side_frame(p.mid(), p.dir)
+    let bl = a.r.blocks[p.b.to_u64()]
+    let slide = clock * bl.rate
+    if close {
+        let color = blend(base, trim, 0.5)
+        for i in 0..3u32 {
+            let t = slide + i.to_f32() / 3.0
+            plate(mut g, f, core.v3(0.0, 0.242, (t - t.floor()) - 0.5), 0.38, 0.035, color)
+        }
+    }
+    if bl.form == core.SORTER {
+        let item = view_of(a, p).look.item
+        if item != 0 { draw_load(mut g, a.r, yaw_frame(p.mid().add(core.v3(0.0, 0.66, 0.0)), clock), core.V3 {}, item) } else { boxy(mut g, f, core.v3(0.0, 0.54, 0.0), core.v3(0.10, 0.04, 0.10), 0.0, 0x4a2024, 0.1) }
+    }
+    if bl.form == core.SPLITTER { boxy(mut g, yaw_frame(p.mid(), clock * 2.0), core.v3(0.0, 0.54, 0.0), core.v3(0.16, 0.03, 0.05), 0.0, trim, 0.2) }
+}

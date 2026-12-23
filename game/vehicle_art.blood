@@ -1,0 +1,266 @@
+/// How vehicles and rails look. Rails and hulls keep meshes of their own; the rest is built from
+/// boxes every frame like any creature.
+namespace game
+
+struct Hull { id: u32, cut: u32, solid: u64, solid_n: u32, clear: u64, clear_n: u32, shaped: u64, shaped_n: u32, tint: u64, tint_n: u32, pics: Vec<u32> }
+
+struct Rails { cx: i32, cz: i32, mesh: u64, n: u32, flat: u64, flat_n: u32, pics: Vec<u32> }
+
+/// Meshes for what rolls and flies: one of rails for each chunk that has some, one or two for each ship.
+pub struct Yard { rails: Vec<Rails>, ships: Vec<Hull> }
+
+fn Yard.new() -> Yard { Yard { rails: [], ships: [] } }
+
+/// Builds the rails of a loaded chunk again.
+fn Yard.lay(mut y: Yard, game: core.Game, cx: i32, cz: i32, mut stock: Stock) needs { Gl } {
+    if y.rails.find_index({ r => r.cx == cx && r.cz == cz }) is .Some(k) { y.lift(k, mut stock) }
+    // Rails are always built by someone, never part of untouched ground.
+    let i = game.w.find(cx, cz)
+    if i == core.TABLE || game.w.slots[i].pure { return }
+    let g: Vec<f32> = []
+    let flat: Vec<u32> = []
+    for (x, ry, z) in core.rails_in(game.w, i) { if game.w.flat_rails.len() > 0 { flat_rail(mut flat, game, x, ry, z) }; if game.w.get(x, ry, z) == core.SINEW_ROPE { draw_rope(mut g, core.v3(x.to_f32() + 0.5, ry.to_f32(), z.to_f32() + 0.5), x * 7 + z * 3) } else { draw_line_thing(mut g, game.w, x, ry, z) } }
+    let pics: Vec<u32> = []
+    for i in 0..flat.len() / 2 { let p = core.pic_of(flat[i * 2], flat[i * 2 + 1]); if !pics.contains(p) { pics.push(p) } }
+    stock.take(pics)
+    if g.len() + flat.len() > 0 { y.rails.push(Rails { cx, cz, mesh: Gl.solid(g), n: g.len().to_u32(), flat: if flat.len() > 0 { Gl.mesh(flat) } else { 0 }, flat_n: flat.len().to_u32(), pics: move pics }) }
+}
+
+fn Yard.lift(mut y: Yard, k: u64, mut stock: Stock) needs { Gl } {
+    stock.leave(y.rails[k].pics)
+    Gl.mesh_free(y.rails[k].mesh)
+    if y.rails[k].flat != 0 { Gl.mesh_free(y.rails[k].flat) }
+    let _ = (try y.rails.swap_remove(k)).ok()
+}
+
+fn Yard.sink(mut y: Yard, k: u64, mut stock: Stock) needs { Gl } {
+    for mesh in [y.ships[k].solid, y.ships[k].clear, y.ships[k].shaped, y.ships[k].tint] { if mesh != 0 { Gl.mesh_free(mesh) } }
+    stock.leave(y.ships[k].pics)
+    let _ = (try y.ships.swap_remove(k)).ok()
+}
+
+/// Lets go of everything, for when another world takes this one's place.
+fn Yard.scrap(mut y: Yard, mut stock: Stock) needs { Gl } {
+    while y.rails.len() > 0 { y.lift(y.rails.len() - 1, mut stock) }
+    while y.ships.len() > 0 { y.sink(y.ships.len() - 1, mut stock) }
+}
+
+/// Meshes hulls that are new or were built on, and forgets ships that are gone and rails out of range.
+fn Yard.refit(mut y: Yard, g: core.Game, mut s: core.Scratch, mut stock: Stock) needs { Gl } {
+    let k = y.rails.len()
+    while k > 0 { k -= 1; if !g.w.has(y.rails[k].cx, y.rails[k].cz) { y.lift(k, mut stock) } }
+    while k < y.ships.len() {
+        let same = if g.fleet.find(y.ships[k].id) is .Some(i) { g.fleet.list[i].cut == y.ships[k].cut && g.fleet.list[i].hull.len() > 0 } else { false }
+        if same { k += 1; continue }
+        y.sink(k, mut stock)
+    }
+    for v in g.fleet.list {
+        if v.hull.len() == 0 { continue }
+        let id = v.id
+        if y.ships.find_index({ h => h.id == id }) is .Some(_i) { continue }
+        let m = core.build_mesh(v.hull[0], g.r, 0, 0, mut s)
+        stock.take(m.pics)
+        y.ships.push(Hull { id, cut: v.cut, solid: if m.solid.len() > 0 { Gl.mesh(m.solid) } else { 0 }, solid_n: m.solid.len().to_u32(), clear: if m.liquid.len() > 0 { Gl.mesh(m.liquid) } else { 0 }, clear_n: m.liquid.len().to_u32(), shaped: if m.shaped.len() > 0 { Gl.mesh(m.shaped) } else { 0 }, shaped_n: m.shaped.len().to_u32(), tint: if m.tint.len() > 0 { Gl.mesh(m.tint) } else { 0 }, tint_n: m.tint.len().to_u32(), pics: m.pics.clone() })
+    }
+}
+
+/// Draws hulls with the terrain program, each where its ship is.
+fn Yard.sail(y: Yard, g: core.Game, clear: bool) needs { Gl } {
+    if !clear { for r in y.rails { if r.flat != 0 { Gl.vec("origin", (r.cx * 16).to_f32(), 0.0, (r.cz * 16).to_f32(), 0.0); Gl.mesh_draw(r.flat, r.flat_n) } } }
+    for h in y.ships {
+        let mesh = if clear { h.clear } else { h.solid }
+        let .Some(i) = g.fleet.find(h.id) else { continue }
+        if mesh == 0 { continue }
+        let o = core.hull_offset(g.fleet.list[i].show)
+        Gl.vec("origin", o.x, o.y, o.z, 0.0)
+        Gl.mesh_draw(mesh, if clear { h.clear_n } else { h.solid_n })
+    }
+    if !clear { y.sail_shapes(g, false) }
+}
+
+/// What on the ships isn't a cube, in the finer format. See shape_draw.blood.
+fn Yard.sail_shapes(y: Yard, g: core.Game, tint: bool) needs { Gl } {
+    for h in y.ships {
+        let mesh = if tint { h.tint } else { h.shaped }
+        let .Some(i) = g.fleet.find(h.id) else { continue }
+        if mesh == 0 { continue }
+        let o = core.hull_offset(g.fleet.list[i].show)
+        Gl.int("fine", 1)
+        Gl.vec("origin", o.x, o.y, o.z, 0.0)
+        Gl.mesh_draw(mesh, if tint { h.tint_n } else { h.shaped_n })
+        Gl.int("fine", 0)
+    }
+}
+
+/// Draws rails with the body program: those `within` of the eye, and in the picture unless `all`.
+fn Yard.track(y: Yard, w: core.World, vp: [f32; 16], eye: core.V3, within: f32, all: bool) needs { Gl } {
+    let v = core.Lens.of(vp)
+    for r in y.rails {
+        let dx = (r.cx * 16 + 8).to_f32() - eye.x
+        let dz = (r.cz * 16 + 8).to_f32() - eye.z
+        if dx * dx + dz * dz > within * within || (!all && v.sections(r.cx, r.cz, 255) == 0) { continue }
+        Gl.solid_draw(r.mesh, r.n)
+    }
+}
+
+// ---- ropes ----
+
+/// A frame whose z runs from `a` to `b`, with y as near to up as that allows.
+fn spanned(a: core.V3, b: core.V3) -> Frame {
+    let z = norm(b.sub(a))
+    let up = if z.y.abs() > 0.98 { core.v3(1.0, 0.0, 0.0) } else { core.v3(0.0, 1.0, 0.0) }
+    let x = norm(cross(z, up))
+    Frame { o: a.add(b).mul(0.5), x, y: cross(x, z), z }
+}
+
+/// A block's height of rope: two strands wound round each other, and a knot to stand on.
+fn draw_rope(mut g: Vec<f32>, at: core.V3, turn: i32) {
+    for i in 0..4i32 {
+        let f = yaw_frame(at, (i + turn).to_f32() * 0.785)
+        let y = i.to_f32() * 0.25 + 0.125
+        for side in [-1.0f32, 1.0] { boxy(mut g, f, core.v3(side * 0.028, y, 0.0), core.v3(0.03, 0.128, 0.034), 0.0, if side > 0.0 { 0xe0b890 } else { 0xb07a5c }, 0.0) }
+    }
+    boxy(mut g, yaw_frame(at, 0.4), core.v3(0.0, 0.5, 0.0), core.v3(0.085, 0.055, 0.085), 0.25, 0x8a5a48, 0.0)
+}
+
+// ---- vehicles ----
+
+/// Tips a frame about its own middle: nose up by `pitch`, over to the right by `lean`.
+fn Frame.trim(f: Frame, pitch: f32, lean: f32) -> Frame { f.tip(f.o, -pitch).roll(f.o, -lean) }
+
+fn in_view(p: core.V3, eye: core.V3, fwd: core.V3) -> bool {
+    let d = p.sub(eye)
+    let far = d.len()
+    far < 220.0 && (far < 28.0 || dot(d, fwd) > far * 0.35)
+}
+
+fn draw_vehicle(mut g: Vec<f32>, v: core.Vehicle, c: core.Craft, clock: f32) {
+    let f = if v.train != 0 && v.fore.len() > 0.5 { Frame { o: v.show, x: cross(v.fore, v.over), y: v.over, z: v.fore } } else { yaw_frame(v.show, v.show_yaw).trim(v.m.tilt, 0.0) }
+    match c.drive {
+        .Skiff => draw_skiff(mut g, f, v, c, clock)
+        .Cart => draw_cart(mut g, f, v, c, clock)
+        .Walker => draw_walker(mut g, f, v, c, clock)
+        .Ship => {
+            if v.hull.len() == 0 { return }
+            let o = core.hull_offset(v.show)
+            for (x, y, z, b) in core.hull_cells(v.hull[0]) { if b & core.ID == core.SINEW_ROPE { draw_rope(mut g, o.add(core.v3(x.to_f32() + 0.5, y.to_f32(), z.to_f32() + 0.5)), x * 7 + z * 3) } }
+        }
+    }
+}
+
+/// Half of a huge fruit's rind, with a living fin at the back.
+fn draw_skiff(mut g: Vec<f32>, base: Frame, v: core.Vehicle, c: core.Craft, clock: f32) {
+    let s = c.size
+    let pace = core.v3(v.m.body.v.x, 0.0, v.m.body.v.z).len()
+    let rock = (clock * 1.7 + v.id.to_f32()).sin() * 0.025
+    let f = base.trim(core.clampf(pace * 0.008, 0.0, 0.08) + rock * 0.6, rock - v.m.spin * 0.09)
+    let pith = blend(c.accent, 0xffffff, 0.25)
+    boxy(mut g, f, core.v3(0.0, 0.05 * s, 0.0), core.v3(0.44 * s, 0.07 * s, 1.15 * s), 0.0, c.color, 0.0)
+    boxy(mut g, f, core.v3(0.0, 0.125 * s, 0.0), core.v3(0.42 * s, 0.012, 1.12 * s), 0.0, pith, 0.0)
+    for side in [-1.0f32, 1.0] {
+        // Two panels to a side, each leaning further out than the last.
+        let low = f.roll(f.p(side * 0.44 * s, 0.06 * s, 0.0), -side * 0.72)
+        boxy(mut g, low, core.v3(0.0, 0.13 * s, 0.0), core.v3(0.05 * s, 0.17 * s, 1.18 * s), 0.0, c.color, 0.0)
+        boxy(mut g, low, core.v3(-side * 0.05 * s, 0.14 * s, 0.0), core.v3(0.012, 0.15 * s, 1.14 * s), 0.0, pith, 0.0)
+        let high = f.roll(f.p(side * 0.64 * s, 0.26 * s, 0.0), -side * 0.22)
+        boxy(mut g, high, core.v3(0.0, 0.11 * s, 0.0), core.v3(0.045 * s, 0.13 * s, 1.12 * s), 0.0, blend(c.color, 0x2a3010, 0.18), 0.0)
+        boxy(mut g, high, core.v3(0.0, 0.25 * s, 0.0), core.v3(0.065 * s, 0.022 * s, 1.14 * s), 0.0, c.accent, 0.0)
+        // Bow and stern close in with a pair of slanted leaves each.
+        for end in [-1.0f32, 1.0] {
+            let q = yaw_frame(f.p(side * 0.33 * s, 0.10 * s, end * 1.32 * s), 0.0)
+            let turned = Frame { o: q.o, x: norm(f.x.mul(side * 0.55).add(f.z.mul(end * 0.83))), y: f.y, z: norm(f.z.mul(-end * 0.55).add(f.x.mul(side * 0.83))) }
+            let leaf = if side * end > 0.0 { turned } else { Frame { o: turned.o, x: turned.x.mul(-1.0), y: turned.y, z: turned.z } }
+            boxy(mut g, leaf, core.v3(0.0, 0.15 * s, 0.0), core.v3(0.05 * s, 0.24 * s, 0.40 * s), 0.0, c.color, 0.0)
+        }
+    }
+    // The stalk curls up at the bow and carries a seed lamp.
+    let stalk = f.tip(f.p(0.0, 0.30 * s, 1.52 * s), 0.5)
+    boxy(mut g, stalk, core.v3(0.0, 0.18 * s, 0.0), core.v3(0.05 * s, 0.26 * s, 0.05 * s), 0.3, 0x6b4a30, 0.0)
+    let curl = stalk.tip(stalk.p(0.0, 0.42 * s, 0.0), -1.5)
+    boxy(mut g, curl, core.v3(0.0, 0.10 * s, 0.0), core.v3(0.035 * s, 0.14 * s, 0.035 * s), 0.2, 0x6b4a30, 0.0)
+    boxy(mut g, f, core.v3(0.0, 0.62 * s, 1.26 * s), core.v3(0.07 * s, 0.09 * s, 0.07 * s), 0.3, 0xffd27a, 1.0)
+    for z in [-0.62f32, 0.33] { boxy(mut g, f, core.v3(0.0, 0.24 * s, z * s), core.v3(0.60 * s, 0.03 * s, 0.13 * s), 0.0, 0x9a6b48, 0.0) }
+    let beat = (clock * (2.5 + pace * 1.3)).sin() * core.clampf(0.12 + pace * 0.06, 0.0, 0.6)
+    let fin = Frame { o: f.p(0.0, 0.02, -1.5 * s), x: norm(f.x.mul(beat.cos()).add(f.z.mul(beat.sin()))), y: f.y, z: norm(f.z.mul(beat.cos()).sub(f.x.mul(beat.sin()))) }
+    boxy(mut g, fin, core.v3(0.0, 0.0, -0.22 * s), core.v3(0.022, 0.13 * s, 0.26 * s), 0.0, 0xd8586a, 0.08)
+    boxy(mut g, fin, core.v3(0.0, 0.0, -0.58 * s), core.v3(0.016, 0.24 * s, 0.13 * s), 0.0, 0xf08a8a, 0.12)
+}
+
+/// Where a two-boned leg bends, given its ends, leaning out along `out`.
+fn knee(hip: core.V3, foot: core.V3, bone: f32, out: core.V3) -> core.V3 {
+    let half = foot.sub(hip).mul(0.5)
+    let d = half.len()
+    let rise = (core.clampf(bone * bone - d * d, 0.01, 100.0)).sqrt()
+    let dir = norm(half)
+    let side = norm(out.sub(dir.mul(dot(out, dir))))
+    hip.add(half).add(side.mul(rise))
+}
+
+fn bone_between(mut g: Vec<f32>, a: core.V3, b: core.V3, wide: f32, color: u32) {
+    boxy(mut g, spanned(a, b), core.v3(0.0, 0.0, 0.0), core.v3(wide, wide, b.sub(a).len() * 0.5), 0.0, color, 0.0)
+}
+
+/// A palanquin with nobody carrying it: a litter on four long legs.
+fn draw_walker(mut g: Vec<f32>, base: Frame, v: core.Vehicle, c: core.Craft, clock: f32) {
+    let s = c.size
+    let lifted: f32 = 0.0
+    for q in v.feet { if q.t < 1.0 { lifted += (q.t * 3.14159).sin() } }
+    let f0 = base.trim((clock * 1.1).sin() * 0.012, -v.m.spin * 0.05)
+    let f = Frame { o: f0.o.add(core.v3(0.0, lifted * 0.035 * s, 0.0)), ..f0 }
+    let dark = blend(c.color, 0x3a2028, 0.62)
+    boxy(mut g, f, core.v3(0.0, 0.40 * s, 0.0), core.v3(0.62 * s, 0.13 * s, 0.98 * s), 0.0, dark, 0.0)
+    boxy(mut g, f, core.v3(0.0, 0.55 * s, 0.0), core.v3(0.68 * s, 0.045 * s, 1.05 * s), 0.0, c.color, 0.0)
+    boxy(mut g, f, core.v3(0.0, 0.20 * s, 0.0), core.v3(0.40 * s, 0.11 * s, 0.62 * s), -0.4, 0x5a3038, 0.0)
+    // Whatever drives it glows through the belly.
+    boxy(mut g, f, core.v3(0.0, 0.09 * s, 0.0), core.v3(0.18 * s, 0.05 * s, 0.30 * s), 0.0, c.accent, 0.7 + (clock * 2.0).sin() * 0.25)
+    for side in [-1.0f32, 1.0] {
+        boxy(mut g, f, core.v3(side * 0.64 * s, 0.76 * s, 0.0), core.v3(0.03 * s, 0.03 * s, 0.95 * s), 0.0, c.color, 0.0)
+        for z in [-0.95f32, 0.95] {
+            boxy(mut g, f, core.v3(side * 0.62 * s, 1.75 * s, z * s), core.v3(0.035 * s, 1.20 * s, 0.035 * s), 0.0, c.color, 0.0)
+            boxy(mut g, f, core.v3(side * 0.70 * s, 2.76 * s, z * 1.08 * s), core.v3(0.03 * s, 0.11 * s, 0.03 * s), 0.0, c.accent, 0.6)
+        }
+    }
+    boxy(mut g, f, core.v3(0.0, 2.98 * s, 0.0), core.v3(0.78 * s, 0.06 * s, 1.14 * s), 0.0, 0x8a2438, 0.02)
+    boxy(mut g, f, core.v3(0.0, 3.13 * s, 0.0), core.v3(0.72 * s, 0.11 * s, 1.06 * s), 0.45, 0xb03048, 0.02)
+    boxy(mut g, f, core.v3(0.0, 3.30 * s, 0.0), core.v3(0.10 * s, 0.09 * s, 0.10 * s), 0.6, c.accent, 0.5)
+    for z in [0.0f32, -0.82] { boxy(mut g, f, core.v3(0.0, 0.64 * s, (z + 0.12) * s), core.v3(0.34 * s, 0.06 * s, 0.26 * s), 0.1, 0xc03a50, 0.0) }
+    for i in 0..v.feet.len() {
+        let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
+        let end: f32 = if i < 2 { 1.0 } else { -1.0 }
+        let hip = f.p(side * 0.60 * s, 0.36 * s, end * 0.72 * s)
+        let foot = v.feet[i].at
+        let long = foot.sub(hip).len()
+        let bend = knee(hip, foot, if long * 0.52 > 1.45 * s { long * 0.52 } else { 1.45 * s }, f.x.mul(side * 0.8).add(f.y.mul(0.9)).add(f.z.mul(end * 0.5)))
+        boxy(mut g, yaw_frame(hip, v.show_yaw), core.v3(0.0, 0.0, 0.0), core.v3(0.15 * s, 0.15 * s, 0.15 * s), 0.0, dark, 0.0)
+        bone_between(mut g, hip, bend, 0.085 * s, c.color)
+        boxy(mut g, spanned(hip, bend), core.v3(0.0, 0.0, 0.0), core.v3(0.12 * s, 0.12 * s, 0.34 * s), 0.0, 0x9a3044, 0.0)
+        boxy(mut g, yaw_frame(bend, v.show_yaw), core.v3(0.0, 0.0, 0.0), core.v3(0.12 * s, 0.12 * s, 0.12 * s), 0.0, c.accent, 0.35)
+        bone_between(mut g, bend, foot.add(core.v3(0.0, 0.08, 0.0)), 0.06 * s, c.color)
+        boxy(mut g, yaw_frame(foot, v.show_yaw), core.v3(0.0, 0.05, 0.0), core.v3(0.15 * s, 0.05, 0.19 * s), 0.35, dark, 0.0)
+    }
+}
+
+/// The bars around a hull's block, when that is nearer than the ground's. False if it isn't.
+fn draw_ship_target(mut g: Vec<f32>, game: core.Game) -> bool {
+    let .Some((i, h)) = game.look_ship(core.REACH) else { return false }
+    if game.look() is .Some(t) { if t.d < h.d { return false } }
+    let o = core.hull_offset(game.fleet.list[i].m.body.p)
+    let (lo, hi) = core.bounds_at(game.fleet.list[i].hull[0], game.r, h.x, h.y, h.z)
+    draw_bars(mut g, o.add(core.v3(h.x.to_f32(), h.y.to_f32(), h.z.to_f32())).add(lo.add(hi).mul(0.5)), hi.sub(lo).mul(0.5), game.p.mine_t)
+    true
+}
+
+/// How to leave what is being ridden. Its name and speed are on the instrument, and getting in is said at the crosshair.
+fn ride_note(g: core.Game) -> str {
+    if g.fleet.track.on && g.fleet.track.far { return g.fleet.track.note.clone() }
+    let on = g.p.perch
+    let .Some(i) = g.fleet.find(on.on) else { return "" }
+    if on.seat < 0 { return "" }
+    if on.seat == 0 { if g.fleet.train(g.fleet.list[i].train) is .Some(k) { if g.fleet.craft_of(i).haul > 0.0 {
+        let t = g.fleet.trains[k]
+        let flip: f32 = if t.cars.find_index({ q => q.id == on.on }) is .Some(q) { if t.cars[q].flip { -1.0 } else { 1.0 } } else { 1.0 }
+        return "Lever ${(t.throttle * flip * 100.0).round().to_i32()}${if t.hot { "" } else { ", fire out" }}   W S lever, A D points, Ctrl brakes, Space whistles, F gets out"
+    } } }
+    if on.seat == 0 && g.fleet.craft_of(i).drive is .Ship { return "Space rises, Ctrl sinks, F leaves the helm" }
+    "F to get out"
+}

@@ -1,0 +1,105 @@
+/// Rules of the world: named values an operator can change with `rule NAME VALUE`, saved with the
+/// world and known to every client. To add one, put a line in `standard_rules` (or send `defrule`
+/// from a plugin) and read it with `g.rule`, `g.rule_on` or `g.rule_num` where it matters.
+namespace core
+
+pub struct Rule {
+    pub name: str
+    pub value: str
+    /// `a|b|c` for a choice, `10..500` for a number in a range, empty for any word.
+    pub choices: str
+    pub about: str
+}
+
+const SWITCH: str = "on|off"
+
+pub fn standard_rules() -> Vec<Rule> {
+    [
+        Rule { name: "difficulty", value: "fair", choices: "calm|fair|harsh", about: "how hard creatures hit and how fast hunger and cold bite" },
+        Rule { name: "keep_satchel", value: "off", choices: SWITCH, about: "keep your things when you die" },
+        Rule { name: "cairn", value: "on", choices: SWITCH, about: "death leaves a cairn holding your things; off scatters them" },
+        Rule { name: "fire", value: "on", choices: SWITCH, about: "fire burns and spreads; off puts every flame out" },
+        Rule { name: "liquids", value: "on", choices: SWITCH, about: "liquids run and drain" },
+        Rule { name: "day_length", value: "600", choices: "60..7200", about: "seconds from one dawn to the next" },
+        Rule { name: "guests_build", value: "on", choices: SWITCH, about: "guests can change the world; off leaves them only plots they own or are trusted in" },
+        Rule { name: "plots", value: "3", choices: "0..50", about: "how many plots of protected ground each guest may claim" },
+        Rule { name: "plot_size", value: "16", choices: "1..100", about: "how many blocks a guest's plot may reach each way from its middle" },
+        Rule { name: "pvp", value: "off", choices: SWITCH, about: "players can hurt each other" },
+        Rule { name: "events", value: "on", choices: SWITCH, about: "eclipses, falling stars, murk and migrations beginning by themselves" },
+        Rule { name: "journal", value: "on", choices: SWITCH, about: "goals, their rewards and their messages" },
+        Rule { name: "gifts", value: "on", choices: SWITCH, about: "things that let people fly, stride over liquid and the like; off makes them ordinary" },
+        Rule { name: "map", value: "on", choices: SWITCH, about: "the map, the minimap and the dots on them; waypoints and the compass always work" },
+        Rule { name: "map_players", value: "near", choices: "off|near|all", about: "which players the map shows: nobody, those within 96 blocks, or everyone in the realm" },
+        Rule { name: "skins", value: "on", choices: SWITCH, about: "players may wear skins of their own; off gives everyone an ordinary look" },
+        Rule { name: "share_seed", value: "off", choices: SWITCH, about: "guests are shown the world's seed, which gives away where everything lies" },
+        Rule { name: "weather", value: "on", choices: SWITCH, about: "new weather arrives by itself; off leaves only what a command calls" },
+    ]
+}
+
+/// The rule's value, or an empty string if there is no such rule.
+pub fn Game.rule(g: Game, name: str) -> str { for i in 0..g.rules.len() { if g.rules[i].name == name { return g.rules[i].value.clone() } }; "" }
+pub fn Game.rule_is(g: Game, name: str, value: str) -> bool { for i in 0..g.rules.len() { if g.rules[i].name == name { return g.rules[i].value == value } }; false }
+pub fn Game.rule_on(g: Game, name: str) -> bool { g.rule_is(name, "on") }
+pub fn Game.rule_num(g: Game, name: str) -> f32 { num(g.rule(name)) ?? 0.0 }
+
+/// How much more or less than usual the world hurts. Multiply damage from creatures by this.
+pub fn Game.peril(g: Game) -> f32 { if g.rule_is("difficulty", "calm") { 0.5 } else if g.rule_is("difficulty", "harsh") { 1.6 } else { 1.0 } }
+/// How fast hunger and cold bite.
+pub fn Game.want(g: Game) -> f32 { if g.rule_is("difficulty", "calm") { 0.5 } else if g.rule_is("difficulty", "harsh") { 1.4 } else { 1.0 } }
+
+fn Rule.takes(q: Rule, v: str) -> bool {
+    if v.len() == 0 || v.len() > 40 { return false }
+    if q.choices.len() == 0 { return true }
+    let ends = q.choices.split("..")
+    if ends.len() == 2 {
+        let .Some(x) = num(v) else { return false }
+        return x >= (num(ends[0]) ?? 0.0) && x <= (num(ends[1]) ?? 0.0)
+    }
+    for c in q.choices.split("|") { if c == v { return true } }
+    false
+}
+
+/// Changes a rule if the value makes sense for it.
+pub fn Game.set_rule(mut g: Game, name: str, value: str) -> bool {
+    let .Some(i) = g.rules.find_index({ q => q.name == name }) else { return false }
+    if !g.rules[i].takes(value) { return false }
+    g.rules[i].value = value.clone()
+    g.rules_new = true
+    if name == "day_length" { g.day_len = clampf(num(value) ?? 600.0, 10.0, 100000.0) }
+    true
+}
+
+fn Game.exec_rule(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 { let out = "ok"; for q in g.rules { out.push("\n${q.name} ${q.value}   (${q.choices}) ${q.about}") }; return out }
+    let .Some(i) = g.rules.find_index({ q => q.name == a[1] }) else { return "error: no rule named ${a[1]}; `rule` lists them" }
+    if a.len() < 3 { return "ok ${g.rules[i].value}" }
+    if !g.set_rule(a[1], a[2]) { return "error: ${a[1]} is ${g.rules[i].choices}" }
+    if g.serving { g.say("Rule: ${label_of(a[1])} is now ${a[2]}.") }
+    "ok"
+}
+
+fn label_of(s: str) -> str { s.replace("_", " ") }
+
+fn Game.exec_defrule(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 4 || !valid_name(a[1]) { return "error: defrule NAME VALUE CHOICES [WHAT IT DOES], choices like on|off or 1..100" }
+    let q = Rule { name: a[1].clone(), value: a[2].clone(), choices: a[3].clone(), about: std.text.join([a[k].clone() for k in 4..a.len()], " ") }
+    if !q.takes(a[2]) { return "error: ${a[2]} is not one of ${a[3]}" }
+    if g.rules.find_index({ o => o.name == a[1] }) is .Some(i) {
+        // What an operator chose outlives a plugin reload.
+        if q.takes(g.rules[i].value) { q.value = g.rules[i].value.clone() }
+        g.rules[i] = move q
+    } else if g.rules.len() >= 200 { return "error: too many rules" } else { g.rules.push(move q) }
+    g.rules_new = true
+    "ok"
+}
+
+fn put_rules(mut b: Vec<u8>, g: Game) {
+    b.push_u16_le(g.rules.len().to_u16())
+    for q in g.rules { put_s(mut b, q.name); put_s(mut b, q.value) }
+}
+
+/// Rules this version doesn't know are read past, so saves and plugins can come and go.
+fn Game.get_rules(mut g: Game, mut r: std.bytes.Reader) -> Option<()> {
+    for _i in 0..r.u16_le()? { let n = get_s(mut r)?; let v = get_s(mut r)?; let _ = g.set_rule(n, v) }
+    .Some(())
+}

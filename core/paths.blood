@@ -1,0 +1,131 @@
+/// How creatures find their way: feeling a step ahead, and a short search when something is in the way.
+namespace core
+
+/// The floor a body could stand on at a column, looking from two above to `drop` below `y`. `.None`
+/// means a wall, a cliff, or liquid when `wade` is false.
+fn floor_at(w: World, r: Registry, x: i32, y: i32, z: i32, high: i32, drop: i32, wade: bool) -> Option<i32> {
+    // One step up at most.
+    let top = if solid_at(w, r, x, y, z) { y + 1 } else { y }
+    for k in 0..high { if solid_at(w, r, x, top + k, z) { return .None } }
+    for k in 1..=(drop + 1) {
+        let b = w.get(x, top - k, z)
+        let s = r.blocks[b.to_u64()].shape
+        if s is .Cube { return .Some(top - k + 1) }
+        if s is .Liquid { return if wade { .Some(top - k + 1) } else { .None } }
+    }
+    .None
+}
+
+/// How tall a body is in whole blocks, for clearance.
+fn blocks_tall(b: Body) -> i32 { clampf(b.tall.ceil(), 1.0, 4.0).to_i32() }
+
+/// Whether a straight walk of `len` along (dx, dz) stays on footing. Wide bodies check their edges.
+fn clear_way(w: World, r: Registry, b: Body, dx: f32, dz: f32, len: f32, drop: i32, wade: bool) -> bool {
+    let y = (b.p.y + 0.05).floor().to_i32()
+    let high = blocks_tall(b)
+    let lane: f32 = if b.half > 0.6 { b.half * 0.8 } else { 0.0 }
+    let from = b.half + 0.25
+    let at = from
+    while at < from + len {
+        let x = b.p.x + dx * at
+        let z = b.p.z + dz * at
+        let .Some(h) = floor_at(w, r, x.floor().to_i32(), y, z.floor().to_i32(), high, drop, wade) else { return false }
+        if lane > 0.0 { for s in [-lane, lane] { if floor_at(w, r, (x - dz * s).floor().to_i32(), y, (z + dx * s).floor().to_i32(), high, drop, wade).is_none() { return false } } }
+        y = h
+        at += 0.8
+    }
+    true
+}
+
+/// The heading nearest `want` that can be walked. `bias` is the side tried first, so a creature
+/// follows a wall instead of dithering at it.
+fn steer(w: World, r: Registry, b: Body, want: f32, drop: i32, wade: bool, bias: f32) -> Option<f32> {
+    for a in [0.0f32, 0.6, -0.6, 1.2, -1.2, 1.9, -1.9, 2.7] {
+        let h = want + a * bias
+        if clear_way(w, r, b, h.sin(), -(h.cos()), 1.1, drop, wade) { return .Some(h) }
+    }
+    .None
+}
+
+/// Whether nothing solid stands between two points.
+pub fn sees(w: World, r: Registry, a: V3, b: V3) -> bool {
+    let d = b.sub(a)
+    let n = (d.len() * 1.7).ceil().to_u32() + 1
+    let k = d.mul(1.0 / n.to_f32())
+    let p = a
+    for _i in 0..n {
+        let c = w.get(p.x.floor().to_i32(), p.y.floor().to_i32(), p.z.floor().to_i32())
+        if c != AIR { let q = c.to_u64(); if r.blocks[q].opaque && r.blocks[q].shape is .Cube { return false } }
+        p = p.add(k)
+    }
+    true
+}
+
+const WAY_SPAN: i32 = 33
+
+/// Searches the ground around a body for a way to `goal` and returns a point on it a few steps
+/// along, reachable in a straight line. When the goal can't be reached it heads for the closest
+/// place that can. Looks at no more than `most` cells.
+fn find_way(w: World, r: Registry, b: Body, goal: V3, drop: i32, wade: bool, most: u64) -> Option<V3> {
+    let x0 = b.p.x.floor().to_i32()
+    let z0 = b.p.z.floor().to_i32()
+    let mid = WAY_SPAN / 2
+    let high = blocks_tall(b)
+    let from: Vec<i32> = Vec.filled<i32>((WAY_SPAN * WAY_SPAN).to_u64(), -1)
+    let level: Vec<i32> = Vec.filled<i32>((WAY_SPAN * WAY_SPAN).to_u64(), 0)
+    // A* with one bucket per whole-numbered cost, each a linked list through `next`.
+    let steps: Vec<i32> = Vec.filled<i32>((WAY_SPAN * WAY_SPAN).to_u64(), 0)
+    let next: Vec<i32> = Vec.filled<i32>((WAY_SPAN * WAY_SPAN).to_u64(), -1)
+    let heads: [i32; 256] = [-1; 256]
+    let start = mid * WAY_SPAN + mid
+    from[start.to_u64()] = start
+    level[start.to_u64()] = (b.p.y + 0.05).floor().to_i32()
+    let gx = clampf((goal.x.floor() - x0.to_f32()), -60.0, 60.0).to_i32()
+    let gz = clampf((goal.z.floor() - z0.to_f32()), -60.0, 60.0).to_i32()
+    let best = start
+    let score = gx.abs() + gz.abs()
+    let f = score.to_u64()
+    heads[f] = start
+    let seen: u64 = 0
+    while f < 256 && seen < most {
+        let c = heads[f]
+        if c < 0 { f += 1; continue }
+        heads[f] = next[c.to_u64()]
+        seen += 1
+        let cx = c % WAY_SPAN - mid
+        let cz = c / WAY_SPAN - mid
+        let d = (cx - gx).abs() + (cz - gz).abs()
+        if d < score { score = d; best = c; if d == 0 { break } }
+        for k in 0..4u32 {
+            let nx = cx + (if k == 0 { 1 } else if k == 1 { -1 } else { 0i32 })
+            let nz = cz + (if k == 2 { 1 } else if k == 3 { -1 } else { 0i32 })
+            if nx.abs() > mid || nz.abs() > mid { continue }
+            let n = (nz + mid) * WAY_SPAN + nx + mid
+            if from[n.to_u64()] >= 0 { continue }
+            let .Some(h) = floor_at(w, r, x0 + nx, level[c.to_u64()], z0 + nz, high, drop, wade) else { continue }
+            from[n.to_u64()] = c
+            level[n.to_u64()] = h
+            steps[n.to_u64()] = steps[c.to_u64()] + 1
+            let cost = (steps[n.to_u64()] + (nx - gx).abs() + (nz - gz).abs()).to_u64()
+            if cost > 255 { continue }
+            next[n.to_u64()] = heads[cost]
+            heads[cost] = n
+        }
+    }
+    if best == start { return .None }
+    // Walk back from the goal, keeping the last few cells, then take the farthest in plain reach.
+    let tail: Vec<i32> = []
+    let c = best
+    while c != start && tail.len() < 400 { tail.push(c); c = from[c.to_u64()] }
+    let pick = tail[tail.len() - 1]
+    for k in 2..=9u64 {
+        if k > tail.len() { break }
+        let q = tail[tail.len() - k]
+        let dx = (q % WAY_SPAN - mid).to_f32() + 0.5 + x0.to_f32() - b.p.x
+        let dz = (q / WAY_SPAN - mid).to_f32() + 0.5 + z0.to_f32() - b.p.z
+        let len = (dx * dx + dz * dz).sqrt()
+        if len < 0.01 || !clear_way(w, r, b, dx / len, dz / len, clampf(len - b.half, 0.1, 12.0), drop, wade) { break }
+        pick = q
+    }
+    .Some(v3((x0 + pick % WAY_SPAN - mid).to_f32() + 0.5, level[pick.to_u64()].to_f32(), (z0 + pick / WAY_SPAN - mid).to_f32() + 0.5))
+}

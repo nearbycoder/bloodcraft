@@ -1,0 +1,170 @@
+namespace core
+
+/// A connection that takes time: bytes arrive `lag` steps after they were sent, both ways.
+pub struct Lane { lag: u64, up: Vec<Vec<u8>>, down: Vec<Vec<u8>> }
+
+fn lane(lag: u64) -> Lane { Lane { lag, up: [], down: [] } }
+
+fn Lane.pass(mut l: Lane, mut s: Server, mut c: Client, id: u32) {
+    let .Some(p) = s.peer(id) else { return }
+    l.up.push(std.mem.take(mut c.out))
+    l.down.push(std.mem.take(mut s.peers[p].out))
+    if l.up.len() > l.lag { let b = l.up.remove(0) ?? []; s.peers[p].inb.append_copy(b) }
+    if l.down.len() > l.lag { let b = l.down.remove(0) ?? []; c.inb.append_copy(b) }
+    assert c.receive()
+}
+
+/// Everyone plays `n` steps with 100 ms on the wire each way. The first player holds `input`.
+fn far_turns(mut s: Server, mut cs: Vec<Client>, ids: [u32], mut ls: Vec<Lane>, n: u32, input: Input) {
+    for _i in 0..n {
+        for k in 0..cs.len() { cs[k].step(if k == 0 { input } else { Input {} }); let _ = cs[k].stream(3, 4); ls[k].pass(mut s, mut cs[k], ids[k]); cs[k].animate(STEP) }
+        s.step()
+    }
+}
+
+/// A server whose first player stands on a wide stone floor at y=60, in both copies of the world.
+fn stage(n: u32) -> (Server, Vec<Client>, Vec<u32>, Vec<Lane>) {
+    let (s, cs, ids) = party(n)
+    for l in ["fill -40 60 -40 40 60 40 bonestone", "fill -40 61 -40 40 90 40 air"] { assert s.command(0, l).starts_with("ok") }
+    for k in 0..n.to_u64() { s.g.seats[k].p.body.p = v3(0.5 + k.to_f32() * 3.0, 61.001, 0.5); s.g.seats[k].p.body.v = V3 {} }
+    turns(mut s, mut cs, ids, 20, Input {})
+    let ls: Vec<Lane> = []
+    for k in 0..n.to_u64() { ls.push(lane(6)); cs[k].jolt = 0.0; cs[k].g.p.yaw = 0.0 }
+    (move s, move cs, move ids, move ls)
+}
+
+test "every way of moving on foot is predicted through 100 ms of delay" {
+    let (s, cs, ids, ls) = stage(1)
+    for l in ["fill -8 61 -6 8 61 -6 bonebrick", "fill -8 61 -12 8 63 -12 bonebrick", "fill 0 61 -11 0 66 -11 sinew_rope", "fill 12 61 -8 20 64 8 ichor"] { assert s.command(0, l).starts_with("ok") }
+    far_turns(mut s, mut cs, ids, mut ls, 20, Input {})
+    let run_in = Input { fwd: 1.0, sprint: true }
+    far_turns(mut s, mut cs, ids, mut ls, 50, run_in)
+    far_turns(mut s, mut cs, ids, mut ls, 30, Input { fwd: 1.0, sprint: true, sink: true })
+    far_turns(mut s, mut cs, ids, mut ls, 200, Input { fwd: 1.0, jump: true })
+    cs[0].g.p.yaw = 1.5708
+    far_turns(mut s, mut cs, ids, mut ls, 300, Input { fwd: 1.0, jump: true, sprint: true })
+    far_turns(mut s, mut cs, ids, mut ls, 60, Input { side: 1.0, sink: true })
+    assert cs[0].g.p.body.p.sub(v3(0.5, 61.0, 0.5)).len() > 8.0
+    assert cs[0].jolt < 0.05
+}
+
+test "a jump still works a moment after the edge and a moment before the floor" {
+    let g = arena()
+    let _ = g.exec("fill -1 41 -1 1 43 1 bonebrick")
+    g.p.body.p = v3(0.5, 44.001, 0.5)
+    run(mut g, Input {}, 0.1)
+    while g.p.body.grounded { g.tick(Input { fwd: 1.0 }, STEP) }
+    for _i in 0..3u32 { g.tick(Input { fwd: 1.0 }, STEP) }
+    let y = g.p.body.p.y
+    g.tick(Input { fwd: 1.0, jump: true }, STEP)
+    assert g.p.body.v.y > 7.0 && g.p.body.p.y > y
+    // Too late is too late.
+    let h = arena()
+    h.p.body.p = v3(0.5, 50.0, 0.5)
+    run(mut h, Input {}, 0.3)
+    h.tick(Input { jump: true }, STEP)
+    assert h.p.body.v.y < 0.0
+    // Pressed just before landing, then let go: the jump happens on the floor.
+    while h.p.body.p.y > 41.5 { h.tick(Input {}, STEP) }
+    h.tick(Input { jump: true }, STEP)
+    let rose = false
+    for _i in 0..8u32 { h.tick(Input {}, STEP); if h.p.body.v.y > 3.0 { rose = true } }
+    assert rose
+}
+
+test "holding jump goes higher than tapping it" {
+    let tops: Vec<f32> = []
+    for hold in [2u32, 30] {
+        let g = arena()
+        run(mut g, Input {}, 0.1)
+        let top: f32 = 0.0
+        for i in 0..60u32 { g.tick(Input { jump: i < hold }, STEP); if g.p.body.p.y > top { top = g.p.body.p.y } }
+        tops.push(top - 41.0)
+    }
+    assert tops[1] > 1.2 && tops[1] < 1.6
+    assert tops[0] > 0.4 && tops[0] < tops[1] - 0.3
+}
+
+test "crouching never falls off an edge and fits under a low roof" {
+    for yaw in [0.0f32, 0.7, 1.9, 3.3, 5.1] {
+        let g = arena()
+        let _ = g.exec("fill -1 41 -1 1 45 1 bonebrick")
+        g.p.body.p = v3(0.5, 46.001, 0.5)
+        g.p.yaw = yaw
+        run(mut g, Input { fwd: 1.0, sink: true }, 4.0)
+        assert g.p.body.grounded && g.p.body.p.y > 45.9
+    }
+    let g = arena()
+    let _ = g.exec("fill -3 42 -6 3 42 -3 bonebrick")
+    let _ = g.exec("fill -3 41 -6 -1 41 -3 bonebrick")
+    // A gap one block tall stays shut even to a crouch.
+    run(mut g, Input { fwd: 1.0, sink: true }, 4.0)
+    assert g.p.body.p.z > -3.0
+}
+
+test "a sprint takes one block in stride and two stop it" {
+    let g = arena()
+    let _ = g.exec("fill -3 41 -4 3 41 -9 bonebrick")
+    let _ = g.exec("fill -3 41 -10 3 43 -10 bonebrick")
+    run(mut g, Input { fwd: 1.0, sprint: true }, 0.9)
+    assert (g.p.body.p.y - 42.0).abs() < 0.05 && g.p.body.p.z < -4.0
+    run(mut g, Input { fwd: 1.0, sprint: true }, 1.0)
+    assert g.p.body.p.z > -9.8
+    assert g.p.body.p.y < 42.1
+}
+
+test "sliding is faster than sprinting and ends in a crouch" {
+    let g = arena()
+    g.p.body.p = v3(0.5, 41.001, 20.5)
+    run(mut g, Input { fwd: 1.0, sprint: true }, 0.8)
+    let was = g.p.body.v.len()
+    run(mut g, Input { fwd: 1.0, sprint: true, sink: true }, 0.1)
+    assert g.p.body.v.len() > was + 1.0
+    run(mut g, Input { fwd: 1.0, sprint: true, sink: true }, 1.6)
+    assert g.p.foot.low && g.p.body.v.len() < 3.0
+}
+
+test "a rope is climbed, held and let go" {
+    let g = arena()
+    let _ = g.exec("fill 0 41 0 0 50 0 sinew_rope")
+    run(mut g, Input { jump: true }, 1.0)
+    assert g.p.body.p.y > 43.0
+    let y = g.p.body.p.y
+    run(mut g, Input {}, 1.0)
+    assert (g.p.body.p.y - y).abs() < 0.3
+    run(mut g, Input { sink: true }, 3.0)
+    assert g.p.body.grounded && g.p.health == 100.0
+}
+
+test "a swimmer can leave a pool with a one-block rim" {
+    let g = arena()
+    let _ = g.exec("fill -4 38 -4 4 40 4 ichor")
+    g.p.body.p = v3(0.5, 39.0, 0.5)
+    run(mut g, Input { fwd: 1.0, jump: true }, 3.0)
+    assert g.p.body.p.z < -4.0 && g.p.body.p.y > 40.9
+}
+
+test "a sail turns height into distance and never makes height" {
+    let g = arena()
+    let _ = g.give(SAILBACK, 1)
+    g.p.body.p = v3(0.5, 100.0, 30.0)
+    run(mut g, Input {}, 0.3)
+    g.p.pitch = -0.15
+    g.tick(Input { jump: true }, STEP)
+    assert g.p.foot.sail
+    let top: f32 = 0.0
+    let from = g.p.body.p
+    for i in 0..240u32 {
+        // Pumping the nose up and down gains nothing.
+        g.p.pitch = if i / 40 % 2 == 0 { -0.5 } else { 0.5 }
+        g.tick(Input {}, STEP)
+        if g.p.body.p.y > top { top = g.p.body.p.y }
+    }
+    assert g.p.foot.sail && top <= from.y + 0.2
+    let far = g.p.body.p.sub(from)
+    assert v3(far.x, 0.0, far.z).len() > 12.0
+    // Held steady it goes at least four blocks for each it drops.
+    let b = Body { v: v3(0.0, -4.0, -4.0) }
+    for _i in 0..600u32 { soar(mut b, look_dir(0.0, -0.1), STEP); b.p = b.p.add(b.v.mul(STEP)) }
+    assert -b.p.z > -b.p.y * 4.0
+}

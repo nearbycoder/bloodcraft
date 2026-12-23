@@ -1,0 +1,232 @@
+/// The recipe browser: everything the player has learned to make, searched by typing. A closer look
+/// at one item shows what it is made from, where it is found and what it goes into.
+namespace game
+
+pub struct Browse {
+    pub query: str = ""
+    /// Letters go into the search instead of working as keys.
+    pub typing: bool = false
+    /// The items being looked at, newest last. Empty shows the list.
+    pub trail: Vec<u32> = []
+    pub scroll: u64 = 0
+    /// Set for one frame when the player asks about whatever is under the pointer.
+    pub ask: bool = false
+}
+
+const PALE: u32 = 0xd9b9a8
+const LEAF: u32 = 0x8fe0b0
+const LACK: u32 = 0xe8909a
+
+/// Keys while the satchel is open. True when the browser used them.
+pub fn Browse.keys(mut b: Browse, hits: [u8], typed: str) -> bool {
+    if b.typing {
+        if hits[41] == 1 || hits[40] == 1 || hits[43] == 1 { b.typing = false; return true }
+        if hits[42] != 0 && b.query.len() > 0 { let k = b.query.floor_char_boundary(b.query.len() - 1); let cut = b.query[0..k].clone(); b.query = cut; b.scroll = 0 }
+        else if typed.len() > 0 && b.query.len() < 24 { b.query.push(std.text.ascii_lower_str(typed)); b.scroll = 0; b.trail.clear() }
+        return true
+    }
+    if hits[56] == 1 || hits[43] == 1 { b.typing = true; return true }
+    if hits[21] == 1 { b.ask = true; return true }
+    if hits[42] == 1 && b.trail.len() > 0 { let _ = b.trail.pop() ?? 0; return true }
+    false
+}
+
+pub fn Browse.look(mut b: Browse, item: u32) { b.scroll = 0; if b.trail.len() == 0 || b.trail[b.trail.len() - 1] != item { b.trail.push(item) }; if b.trail.len() > 30 { let _ = b.trail.remove(0) ?? 0 } }
+
+/// The parts of a recipe, each with how many the player has.
+fn parts(mut u: Ui, g: core.Game, c: core.Recipe, x: f32, y: f32) {
+    let s = u.s
+    let at = x
+    for q in [c.a, c.b, c.c] {
+        if q.n == 0 { continue }
+        let have = g.count(q.item)
+        u.icon(g.r, q.item, at + 6.0 * s, y + 4.0 * s, 6.5 * s)
+        let t = "${if have > 99 { 99 } else { have }}/${q.n} ${label(g.r.item_name(q.item))}"
+        u.text(at + 16.0 * s, y, t, 6.4, if have >= q.n { LEAF } else { LACK }, 0.95)
+        at += u.text_width(t, 6.4) + 24.0 * s
+    }
+}
+
+/// One recipe as a row. Click makes it, a right click looks closer.
+fn recipe_row(mut u: Ui, g: core.Game, mut f: Face, i: u64, x: f32, y: f32, w: f32) -> Option<(u8, u32, bool)> {
+    let s = u.s
+    let c = g.r.recipes[i]
+    let here = f.screen is .Machine
+    let ok = if c.forge { here && g.has_parts(c) } else { g.can_craft(c) }
+    let on = hover(f, x, y, w, 37.0 * s)
+    u.panel(x, y, w, 37.0 * s, if on && ok { ROSE } else { INK }, if ok { 0.78 } else { 0.48 })
+    u.icon(g.r, c.out.item, x + 20.0 * s, y + 18.0 * s, 13.0 * s)
+    let t = label(g.r.item_name(c.out.item))
+    u.text(x + 40.0 * s, y + 6.0 * s, if c.out.n > 1 { "$t x${c.out.n}" } else { t.clone() }, 8.0, BONE, if ok { 1.0 } else { 0.7 })
+    if c.forge && !here { let q = "at a forge"; let qw = u.text_width(q, 6.4); u.text(x + w - qw - 9.0 * s, y + 7.0 * s, q, 6.4, 0xffa860, 0.95) }
+    parts(mut u, g, c, x + 40.0 * s, y + 22.0 * s)
+    if on && f.click && ok { return .Some((if c.forge { core.ACT_FORGE } else { core.ACT_CRAFT }, i.to_u32(), false)) }
+    if on && (f.click || f.alt) { f.browse.look(c.out.item) }
+    .None
+}
+
+/// Whether a recipe belongs in the list: known, and matching what was typed.
+fn listed(g: core.Game, c: core.Recipe, forge: bool, q: str) -> bool {
+    if forge && !c.forge || !g.knows(c) { return false }
+    if q.len() == 0 { return true }
+    if label(g.r.item_name(c.out.item)).contains(q) { return true }
+    for p in [c.a, c.b, c.c] { if p.n > 0 && label(g.r.item_name(p.item)).contains(q) { return true } }
+    false
+}
+
+/// Draws the browser in a box and returns what the player asked the server for.
+fn browse(mut u: Ui, g: core.Game, mut f: Face, x: f32, y: f32, w: f32, h: f32, forge: bool) -> Option<(u8, u32, bool)> {
+    let s = u.s
+    if f.browse.trail.len() > 0 { return closer(mut u, g, mut f, x, y, w, h) }
+    let on = hover(f, x, y, w, 24.0 * s)
+    u.panel(x, y, w, 24.0 * s, if f.browse.typing { ROSE } else { INK }, if f.browse.typing || on { 0.9 } else { 0.6 })
+    u.panel(x + 1.5 * s, y + 1.5 * s, w - 3.0 * s, 21.0 * s, INK, 0.85)
+    let q = f.browse.query.clone()
+    u.text(x + 10.0 * s, y + 8.0 * s, if f.browse.typing { "${q}_" } else if q.len() > 0 { q.clone() } else { "click or / to search" }, 8.0, if q.len() > 0 || f.browse.typing { BONE } else { PALE }, if q.len() > 0 || f.browse.typing { 1.0 } else { 0.6 })
+    if q.len() > 0 {
+        let bx = x + w - 26.0 * s
+        u.text(bx + 8.0 * s, y + 8.0 * s, "x", 8.0, BONE, 0.9)
+        if f.click && hover(f, bx, y, 26.0 * s, 24.0 * s) { f.browse.query = ""; f.click = false }
+    }
+    if f.click { f.browse.typing = on }
+    let ready: Vec<u64> = []
+    let rest: Vec<u64> = []
+    let hidden: u64 = 0
+    let want = q.trim().clone()
+    for i in 0..g.r.recipes.len() {
+        let c = g.r.recipes[i]
+        if !listed(g, c, forge, want) { if (!forge || c.forge) && !g.knows(c) { hidden += 1 }; continue }
+        if g.has_parts(c) && (!c.forge || forge) { ready.push(i) } else { rest.push(i) }
+    }
+    ready.append_copy(rest)
+    let step = 41.0 * s
+    let top = y + 31.0 * s
+    let rows = ((h - 31.0 * s - 16.0 * s) / step).to_u64()
+    let most = if ready.len() > rows { ready.len() - rows } else { 0 }
+    if f.browse.scroll > most { f.browse.scroll = most }
+    let wish: Option<(u8, u32, bool)> = .None
+    for k in 0..rows {
+        let n = k + f.browse.scroll
+        if n >= ready.len() { break }
+        let r = recipe_row(mut u, g, mut f, ready[n], x, top + k.to_f32() * step, w - 8.0 * s)
+        if r.is_some() { wish = r }
+    }
+    if ready.len() == 0 {
+        for l in u.wrap(if want.len() > 0 { "Nothing you know of matches that." } else if forge { "Find something that needs heat, such as raw meat, sand or hemite, and it will be listed here." } else { "Pick something up. What it can become will be listed here." }, 8.0, w - 20.0 * s) { u.text(x + 8.0 * s, top + 8.0 * s, l, 8.0, PALE, 0.9); top += 15.0 * s }
+    }
+    if most > 0 {
+        let track = rows.to_f32() * step - 4.0 * s
+        u.rect(x + w - 4.0 * s, top, 2.0 * s, track, INK, 0.8)
+        u.rect(x + w - 4.5 * s, top + track * f.browse.scroll.to_f32() / ready.len().to_f32(), 3.0 * s, track * rows.to_f32() / ready.len().to_f32(), PALE, 0.9)
+    }
+    let foot = if hidden > 0 { "right click looks closer    $hidden still to discover" } else { "right click looks closer" }
+    u.text(x, y + h - 9.0 * s, foot, 6.2, PALE, 0.75)
+    wish
+}
+
+fn small_button(mut u: Ui, f: Face, x: f32, y: f32, w: f32, t: str) -> bool {
+    let s = u.s
+    let on = hover(f, x, y, w, 20.0 * s)
+    u.panel(x, y, w, 20.0 * s, if on { ROSE } else { INK }, 0.85)
+    if !on { u.leaf(x, y, w, 20.0 * s, 5.0 * s, 5.0 * s, BONE, 0.09) }
+    let tw = u.text_width(t, 7.0)
+    u.text(x + (w - tw) * 0.5, y + 6.5 * s, t, 7.0, BONE, 1.0)
+    on && f.click
+}
+
+/// What an item is good for, in a few words.
+fn use_of(g: core.Game, item: u32) -> str {
+    let out: Vec<str> = []
+    if g.r.item(item) is .Some(it) {
+        if it.kind is .Tool { out.push("digs ${(it.power * 10.0).to_i32().to_f32() / 10.0}x as fast as hands") }
+        if it.kind is .Blade { out.push("hits for ${it.power.to_i32()}") }
+        if it.kind is .Food { out.push("fills ${it.power.to_i32()}") }
+    }
+    let burn = g.fuel_of(item)
+    if burn > 0.0 { out.push("burns ${burn.to_i32()} seconds") }
+    if item < core.ITEM_BASE && g.r.blocks[item.to_u64()].glow >= 8 { out.push("keeps you warm") }
+    std.text.join(out, ", ")
+}
+
+fn closer(mut u: Ui, g: core.Game, mut f: Face, x: f32, y: f32, w: f32, h: f32) -> Option<(u8, u32, bool)> {
+    let s = u.s
+    let item = f.browse.trail[f.browse.trail.len() - 1]
+    let wish: Option<(u8, u32, bool)> = .None
+    if !g.known_item(item) { f.browse.trail.clear(); return .None }
+    if small_button(mut u, f, x, y, 52.0 * s, "back") { let _ = f.browse.trail.pop() ?? 0; return .None }
+    let held = g.p.journal.pins.contains(item)
+    let makes = [i for i in 0..g.r.recipes.len() if g.r.recipes[i].out.item == item]
+    if makes.len() > 0 && small_button(mut u, f, x + w - 82.0 * s, y, 82.0 * s, if held { "unpin" } else { "pin" }) { wish = .Some((core.ACT_PIN_RECIPE, item, false)) }
+    u.panel(x, y + 28.0 * s, w, 50.0 * s, INK, 0.55)
+    u.icon(g.r, item, x + 27.0 * s, y + 53.0 * s, 18.0 * s)
+    u.text(x + 56.0 * s, y + 38.0 * s, label(g.r.item_name(item)), 11.0, BONE, 1.0)
+    let about = use_of(g, item)
+    if about.len() > 0 { u.text(x + 56.0 * s, y + 60.0 * s, about, 6.8, PALE, 0.95) }
+    let at = y + 92.0 * s
+    let end = y + h - 14.0 * s
+    let step = 41.0 * s
+    if makes.len() > 0 {
+        u.text(x, at, "made from", 7.5, 0xffd9a0, 1.0)
+        at += 15.0 * s
+        for k in 0..makes.len() { if k < 3 { let r = recipe_row(mut u, g, mut f, makes[k], x, at, w); if r.is_some() { wish = r }; at += step } }
+    }
+    let found = g.found_in(item)
+    if found.len() > 0 {
+        at += 4.0 * s
+        u.text(x, at, "found", 7.5, 0xffd9a0, 1.0)
+        at += 15.0 * s
+        for k in 0..found.len() { if k < 3 { for l in u.wrap(found[k], 7.0, w) { u.text(x + 4.0 * s, at, l, 7.0, BONE, 0.9); at += 13.0 * s } } }
+    }
+    let into = [i for i in 0..g.r.recipes.len() if uses(g.r.recipes[i], item)]
+    if into.len() > 0 && at + 58.0 * s < end {
+        at += 6.0 * s
+        u.text(x, at, "goes into", 7.5, 0xffd9a0, 1.0)
+        at += 15.0 * s
+        let rows = ((end - at) / step).to_u64()
+        let most = if into.len() > rows { into.len() - rows } else { 0 }
+        if f.browse.scroll > most { f.browse.scroll = most }
+        for k in 0..rows { let n = k + f.browse.scroll; if n < into.len() { let r = recipe_row(mut u, g, mut f, into[n], x, at + k.to_f32() * step, w); if r.is_some() { wish = r } } }
+        if most > 0 { u.text(x, y + h - 9.0 * s, "${into.len()} things, wheel for more", 6.2, PALE, 0.8) }
+    }
+    wish
+}
+
+fn uses(c: core.Recipe, item: u32) -> bool { for q in [c.a, c.b, c.c] { if q.n > 0 && q.item == item { return true } }; false }
+
+/// The forge's screen: its ingredients, fire and results on top, what it can make below.
+fn forge_screen(mut u: Ui, c: core.Client, mut f: Face, x: f32, y: f32, w: f32, h: f32, mut tip: Option<core.Stack>) -> Option<(u8, u32, bool)> {
+    let .Some(p) = c.panel else { return .None }
+    let s = u.s
+    let z = 40.0 * s
+    let wish: Option<(u8, u32, bool)> = .None
+    if p.slots.len() < 6 { return .None }
+    u.title(x, y - 31.0 * s, "Forge", 19.0)
+    u.panel(x - 6.0 * s, y - 4.0 * s, w + 12.0 * s, 104.0 * s, INK, 0.45)
+    for i in 0..6u64 {
+        // Three for what goes in, the hearth beneath, two for what comes out.
+        let (cx, cy) = if i < 3 { (x + i.to_f32() * (z + 4.0 * s), y) } else if i == 3 { (x + z + 4.0 * s, y + z + 14.0 * s) } else { (x + w - (6 - i).to_f32() * (z + 4.0 * s) + 4.0 * s, y) }
+        u.mark("forge $i", cx, cy, z, z)
+        let on = hover(f, cx, cy, z, z)
+        cell(mut u, c.g.r, cx, cy, z, p.slots[i], on)
+        if !on { continue }
+        if p.slots[i].n > 0 { tip = .Some(p.slots[i]) }
+        if f.click || f.alt { wish = .Some((core.ACT_UNIT, i.to_u32(), !f.click)) }
+    }
+    // The bar between them fills as the work goes on.
+    let bx = x + 3.0 * (z + 4.0 * s) + 8.0 * s
+    let bw = x + w - 2.0 * (z + 4.0 * s) - 8.0 * s - bx
+    u.stroke(bx + 4.0 * s, y + 20.0 * s, bx + bw - 4.0 * s, y + 20.0 * s, 4.0 * s, 0x0c0508, 0.9)
+    if p.done > 0.0 { u.stroke(bx + 4.0 * s, y + 20.0 * s, bx + 4.0 * s + (bw - 8.0 * s) * core.clampf(p.done, 0.02, 1.0), y + 20.0 * s, 2.8 * s, 0xffa040, 1.0) }
+    let fy = y + z + 14.0 * s
+    let hot = p.fuel > 0.0
+    let flick = 1.0 + 0.12 * (f.mx * 0.0 + p.done * 90.0).sin()
+    for k in 0..3u32 { let q = k.to_f32() - 1.0; u.stroke(x + 20.0 * s + q * 8.0 * s, fy + 34.0 * s, x + 20.0 * s + q * 5.0 * s, fy + (if k == 1 { 6.0 } else { 14.0 }) * s * flick, (if k == 1 { 5.0 } else { 3.6 }) * s, if hot { (if k == 1 { 0xffd070 } else { 0xff8038 }) } else { 0x4a3438 }, 1.0) }
+    let tx = x + 2.0 * (z + 4.0 * s) + 6.0 * s
+    let state = if p.busy { "working" } else if p.want == 0 { "choose something below" } else if p.slots[4].n >= 90 { "take out what is done" } else if !hot && p.slots[3].n == 0 { "it needs fuel: coal, ribwood, splinters" } else { "ready for more ${label(c.g.r.item_name(p.want))}" }
+    let ls = u.wrap(state, 7.2, w - 2.0 * (z + 4.0 * s) - 8.0 * s)
+    for k in 0..ls.len() { if k < 2 { u.text(tx, fy + (1.0 + k.to_f32() * 11.0) * s, ls[k], 7.2, if p.busy { 0xffc070 } else { PALE }, 1.0) } }
+    if small_button(mut u, f, tx, fy + 23.0 * s, 96.0 * s, "add fuel") { wish = .Some((core.ACT_STOKE, 0, false)) }
+    if hot { u.text(tx + 104.0 * s, fy + 29.0 * s, "${p.fuel.ceil().to_i32()} s of fire", 6.8, 0xffc070, 1.0) }
+    let r = browse(mut u, c.g, mut f, x, y + 112.0 * s, w, h - 112.0 * s, true)
+    if r.is_some() { r } else { wish }
+}

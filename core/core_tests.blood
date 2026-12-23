@@ -1,0 +1,202 @@
+namespace core
+
+/// A flat stone floor with its top at y=41, so results don't depend on terrain.
+fn arena() -> Game {
+    let g = Game.new(7)
+    let flat: Vec<u32> = Vec.filled<u32>(CELLS, AIR)
+    for y in 0..41i32 { for z in 0..16i32 { for x in 0..16i32 { flat[cell_at(x, y, z)] = if y == 0 { ROOTBED } else { BONESTONE } } } }
+    for cz in -2..=2i32 { for cx in -2..=2i32 { let _ = g.w.install(cx, cz, flat) } }
+    g.p.body.p = v3(0.5, 41.0, 0.5)
+    g.p.spawn = g.p.body.p
+    g.time = 0.25
+    g.spawn_t = 100000.0
+    g
+}
+
+fn run(mut g: Game, input: Input, secs: f32) {
+    let n = (secs * 60.0).to_u32()
+    for _i in 0..n { g.tick(input, 1.0 / 60.0) }
+}
+
+test "the same seed makes the same world" {
+    let a = generate(42, 3, -5)
+    assert a == generate(42, 3, -5)
+    assert a != generate(43, 3, -5)
+    assert a[cell_at(4, 0, 4)] == ROOTBED
+}
+
+test "edits survive a chunk leaving and coming back" {
+    let w = World.new(1)
+    let c = generate(1, 0, 0)
+    let _ = w.install(0, 0, c)
+    assert w.set(5, 90, 5, EMBERLAMP)
+    w.trim([v3(9000.0, 0.0, 0.0)], 2)
+    assert w.get(5, 90, 5) == AIR
+    let _ = w.install(0, 0, c)
+    assert w.get(5, 90, 5) == EMBERLAMP
+}
+
+test "chunk keys round trip through negative coordinates" (seed: u64) {
+    let q = Rng { s: seed.to_u32() + 9 }
+    let x = (q.next() % 4000).to_i32() - 2000
+    let z = (q.next() % 4000).to_i32() - 2000
+    let (a, b) = key_chunk(chunk_key(x, z))
+    assert a == x && b == z
+}
+
+test "players far apart keep their own ground" {
+    let w = World.new(1)
+    let c: Vec<u32> = Vec.filled<u32>(CELLS, BONESTONE)
+    for k in 0..8i32 { assert w.install(k * 64, 0, c) }
+    for k in 0..8i32 { assert w.get(k * 1024 + 3, 5, 3) == BONESTONE }
+    assert !w.install(8 * 64, 0, c)
+    w.trim([v3(0.0, 0.0, 0.0)], 4)
+    assert w.has(0, 0) && !w.has(64, 0)
+}
+
+test "a lone block has six faces and a covered one is hidden" {
+    let g = Game.new(1)
+    let _ = g.w.install(0, 0, Vec.filled<u32>(CELLS, AIR))
+    let s = Scratch.new()
+    let _ = g.w.set(8, 50, 8, BONESTONE)
+    assert build_mesh(g.w, g.r, 0, 0, mut s).solid.len() == 6 * 8
+    let _ = g.w.set(9, 50, 8, BONESTONE)
+    assert build_mesh(g.w, g.r, 0, 0, mut s).solid.len() == 10 * 8
+}
+
+test "a lamp lights the floor beside it" {
+    let g = arena()
+    let s = Scratch.new()
+    let dark = lamp_total(build_mesh(g.w, g.r, 0, 0, mut s))
+    let _ = g.w.set(8, 42, 8, EMBERLAMP)
+    assert dark == 0
+    assert lamp_total(build_mesh(g.w, g.r, 0, 0, mut s)) > 1000
+}
+
+fn lamp_total(m: Mesh) -> u64 {
+    let t: u64 = 0
+    for i in 0..m.solid.len() { if i % 2 == 1 { t += ((m.solid[i] >> 16) & 63).to_u64() } }
+    t
+}
+
+test "gravity lands you on the floor and walls stop you" {
+    let g = arena()
+    g.p.body.p = v3(0.5, 46.0, 0.5)
+    run(mut g, Input {}, 2.0)
+    assert g.p.body.grounded
+    assert (g.p.body.p.y - 41.0).abs() < 0.05
+    assert g.exec("fill -3 41 -4 3 44 -4 bonebrick").starts_with("ok")
+    run(mut g, Input { fwd: 1.0 }, 3.0)
+    assert g.p.body.p.z > -3.0 && g.p.body.p.z < -2.5
+}
+
+test "a long fall hurts, but not in creative" {
+    let g = arena()
+    g.p.body.p = v3(0.5, 62.0, 0.5)
+    run(mut g, Input {}, 3.0)
+    assert g.p.health < 90.0
+    g.p.health = 100.0
+    g.p.mode = .Creative
+    g.p.body.p = v3(0.5, 62.0, 0.5)
+    run(mut g, Input {}, 3.0)
+    assert g.p.health == 100.0
+}
+
+test "mining needs the right tool to drop, then the drop is collected" {
+    let g = arena()
+    g.p.pitch = -1.5
+    run(mut g, Input { mine: true }, 12.0)
+    assert g.w.get(0, 40, 0) == AIR
+    assert g.count(BONESTONE) == 0
+    g.p.body.p = v3(3.5, 41.0, 3.5)
+    let _ = g.give(RIB_PICK, 1)
+    run(mut g, Input { mine: true }, 1.2)
+    run(mut g, Input {}, 2.0)
+    assert g.count(BONESTONE) == 1
+}
+
+test "placing uses one from the bag and never inside yourself" {
+    let g = arena()
+    let _ = g.give(RIBPLANK, 2)
+    g.p.pitch = -1.5
+    g.tick(Input { place: true }, 0.016)
+    assert g.count(RIBPLANK) == 2
+    g.p.pitch = -0.6
+    g.tick(Input { place: true }, 0.016)
+    assert g.count(RIBPLANK) == 1
+}
+
+test "crafting climbs from wood to a pick, and hemite waits for the forge" {
+    let g = arena()
+    let _ = g.give(RIBWOOD, 4)
+    assert g.craft(0) && g.craft(0) && g.craft(1) && g.craft(2)
+    assert g.count(RIB_PICK) == 1
+    let _ = g.give(HEMITE, 3)
+    let i = g.r.recipes.find_index { c => c.out.item == HEMITE_PICK } ?? 0
+    let _ = g.w.set(2, 41, 0, FORGE)
+    assert !g.craft(i)
+}
+
+test "night is cold and a lamp keeps you warm" {
+    let g = arena()
+    g.time = 0.7
+    run(mut g, Input {}, 20.0)
+    let cold = g.p.warmth
+    assert cold < 80.0
+    let _ = g.w.set(2, 41, 0, EMBERLAMP)
+    run(mut g, Input {}, 5.0)
+    assert g.p.warmth > cold
+}
+
+test "clots hunt at night and split when killed" {
+    let g = arena()
+    g.time = 0.75
+    assert g.exec("spawn clot 6 41 0") == "ok 1 spawned"
+    run(mut g, Input {}, 12.0)
+    assert g.p.health < 100.0
+    g.mobs[0].hp = 0.0
+    run(mut g, Input {}, 0.05)
+    assert g.mobs.len() == 2
+}
+
+test "commands reply with errors instead of trapping" {
+    let g = arena()
+    for bad in ["set", "set a b c bonestone", "fill 0 0 0 1 1 1 nope", "sphere 0 50 0 999 loam", "spawn", "spawn dragon", "time 9", "give", "give x", "defblock Bad!", "defmob", "defrecipe a", "nonsense", "tp nan 0 0", "set 99999999999 1 1 loam", "fill 0 0 0 9999 127 9999 loam", "get 1", "launch 1"] {
+        assert g.exec(bad).starts_with("error")
+    }
+    assert g.exec("") == "ok"
+}
+
+test "a block defined live can be built with, and redefining repaints it" {
+    let g = arena()
+    assert g.exec("defblock pulsegem paint=glow base=22ffaa accent=ffffff glow=14").starts_with("ok")
+    assert g.exec("fill 4 41 4 6 43 6 pulsegem") == "ok 27"
+    assert g.exec("get 5 42 5") == "ok pulsegem"
+    let n = g.r.blocks.len()
+    assert g.exec("defblock pulsegem base=ff0000").starts_with("ok")
+    assert g.r.blocks.len() == n
+    assert g.exec("defmob gemling build=blob hp=5 drop=pulsegem") == "ok added"
+    assert g.exec("defrecipe pulsegem 2 = coal 1 + hemite 1 forge") == "ok"
+}
+
+test "random play never traps" (seed: u64) {
+    let q = Rng { s: seed.to_u32() + 77 }
+    let g = arena()
+    g.time = 0.6
+    g.spawn_t = 0.0
+    let _ = g.give(BONEBRICK, 50)
+    for _i in 0..60u64 {
+        g.p.yaw = (q.next() % 628).to_f32() / 100.0
+        g.p.pitch = (q.next() % 300).to_f32() / 100.0 - 1.5
+        let k = q.next() % 64
+        run(mut g, Input { fwd: if k & 1 == 1 { 1.0 } else { -1.0 }, side: if k & 2 == 2 { 1.0 } else { 0.0 }, jump: k & 4 == 4, sprint: k & 8 == 8, mine: k & 16 == 16, hit: k & 16 == 16, place: k & 32 == 32 }, 0.15)
+        if k == 7 { g.explode(g.p.body.p.add(v3(3.0, 0.0, 0.0)), 3.0) }
+    }
+    assert g.p.body.p.y > -30.0
+}
+
+test "every feature's blocks and items sit where its constants say" {
+    let r = Registry.standard()
+    assert r.blocks.len() == (BOSS_BLOCKS + BOSS_BLOCK_COUNT).to_u64()
+    assert r.items.len() == (BOSS_ITEMS + BOSS_ITEM_COUNT - ITEM_BASE).to_u64()
+}

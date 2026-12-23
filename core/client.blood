@@ -1,0 +1,423 @@
+/// A player's own copy of the world. It predicts the player's movement so controls feel instant,
+/// then lets the server correct it; everything else is drawn as the server reports it.
+namespace core
+
+@derive(Copy) pub struct Other { pub id: u32, pub p: V3, pub goal: V3, pub yaw: f32 = 0.0, pub pitch: f32 = 0.0, pub swing: f32 = 0.0, pub gait: f32 = 0.0, pub held: Stack = Stack {}, pub seen: bool = true, pub agent: bool = false, pub worn: [u32; 4] = [0; 4], pub guard: bool = false, pub draw: f32 = 0.0, pub ails: u8 = 0, pub poise: Poise = Poise {}, look: u64 = 0, pub stance: u8 = 0, pub face: f32 = 0.0, nod: f32 = 0.0, told: u8 = 0, heard: bool = false, tick: u8 = 0, shown: u16 = 0, pub perch: Perch = Perch {}, pub rel: V3 = V3 {}, pub fore: V3 = V3 {}, pub over: V3 = V3 {}, pub ground: bool = true, pub fly: bool = false, pub deed: Gesture = Gesture {}, pub digging: bool = false, pub crown: V3 = V3 { y: 1.85 } }
+
+pub struct Panel {
+    pub title: str
+    pub note: str
+    pub ins: u64
+    pub power: f32
+    pub store: f32
+    pub done: f32
+    pub busy: bool
+    pub slots: Vec<Stack>
+    pub buttons: Vec<str>
+    pub block: u32 = 0
+    /// A forge: what it was asked for, and seconds of fuel burning.
+    pub want: u32 = 0
+    pub fuel: f32 = 0.0
+}
+
+pub struct Client {
+    pub g: Game
+    pub id: u32 = 0
+    pub joined: bool = false
+    /// Whether commands that change the world would be obeyed.
+    pub op: bool = false
+    /// What we may do here. The server decides afresh each time; this is for menus.
+    pub role: Rank = .Guest
+    pub inb: Vec<u8>
+    pub out: Vec<u8>
+    pub others: Vec<Other>
+    pub names: Map<u32, str>
+    /// Answers to commands: (tag, text).
+    pub replies: Vec<(u32, str)>
+    pub panel: Option<Panel> = .None
+    /// Waypoints and signs, and whom the map may show. See marks.blood.
+    pub marks: Vec<Seen> = []
+    pub dots: Vec<Dot> = []
+    /// The rest of an open machine's screen. See tech_wire.blood.
+    pub works: Works = Works {}
+    puff_t: f32 = 0.0
+    puff_n: u32 = 0
+    /// Frames heard that said something.
+    pub words: u64 = 0
+    /// Why the server let us go, once it has.
+    pub ended: str = ""
+    /// The same as something a menu can act on.
+    pub refusal: Option<Refusal> = .None
+    /// What the world said about itself before we joined.
+    pub greeting: Greeting = Greeting {}
+    me: Hello = Hello {}
+    /// Milliseconds there and back for everyone here, by id.
+    pub pings: Map<u32, u32>
+    pub roles: Map<u32, Rank>
+    /// The color each name wears.
+    pub tints: Map<u32, u32>
+    /// Ground we can't change. See plots.blood.
+    pub fence: Fence = Fence {}
+    asks: Vec<Asked> = []
+    pub answers: Vec<Answer> = []
+    ask_id: u32 = 0
+    /// Goals just met, for the screen to announce.
+    pub news: Vec<u64> = []
+    read_journal: bool = false
+    seq: u32 = 0
+    /// Machines at work nearby.
+    pub hums: Vec<(i32, i32, i32)> = []
+    tag: u32 = 0
+    steps: Vec<Step>
+    /// Chunks asked for, by when. One whose answer came stays here until it is built.
+    pub asked: Map<u64, f32>
+    /// Chunks whose changes are all here, and far ones asked about for that. The server keeps the same
+    /// list and tells us of changes in no others, so a chunk leaves it only by `trim`. See far, ground.
+    known: Map<u64, u8>
+    asked_far: Map<u64, f32>
+    pub ripe: Vec<(i32, i32)>
+    goals: Map<u32, Course>
+    /// Everything we have been told of, exactly as told. See scene.blood.
+    view: Glance
+    last: Map<u8, Vec<u8>>
+    guess: Guess = Guess {}
+    /// The server's clock in the newest picture.
+    beat: u16 = 0
+    watch: Watch = Watch {}
+    /// Our own acts already shown here, by kind and time.
+    early: Vec<(u8, f32)> = []
+    said: Gesture = Gesture {}
+    clock: f32 = 0.0
+    /// What is left of the last correction, faded out so it can't be seen.
+    slip: V3 = V3 {}
+    before: V3 = V3 {}
+    /// Seconds everything on screen still holds, after a blow landed; and how fresh that blow is.
+    stop: f32 = 0.0
+    pub told: f32 = 0.0
+    /// The largest correction since someone last reset this. Good prediction keeps it near nothing.
+    pub jolt: f32 = 0.0
+    wake: Wake = Wake {}
+    /// See assets.blood.
+    pub trunk: Trunk = Trunk {}
+    /// See offers.blood.
+    pub leaflets: Leaflets = Leaflets {}
+    pub closet: Closet = Closet {}
+    /// What everyone was last seen doing. See deeds.blood.
+    deeds: Vec<(u32, u32)> = []
+}
+
+pub fn Client.new() -> Client {
+    let g = Game.new(0)
+    g.replica = true
+    g.w.logging = false
+    g.w.watching = true
+    Client { g, inb: [], out: [], others: [], names: Map.new(), replies: [], steps: [], asked: Map.new(), known: Map.new(), asked_far: Map.new(), ripe: [], goals: Map.new(), view: Glance.new(), last: Map.new(), pings: Map.new(), roles: Map.new(), tints: Map.new() }
+}
+
+/// Sends a command; the answer turns up in `replies` under the returned tag.
+pub fn Client.ask(mut c: Client, line: str) -> u32 {
+    c.tag += 1
+    let at = begin(mut c.out, LINE)
+    c.out.push_u32_le(c.tag)
+    put_s(mut c.out, line)
+    end(mut c.out, at)
+    c.tag
+}
+
+/// Applies one step of controls here at once and sends it on.
+pub fn Client.step(mut c: Client, input: Input) {
+    if !c.joined { return }
+    c.seq += 1
+    let s = Step { seq: c.seq, input, yaw: c.g.p.yaw, pitch: c.g.p.pitch, held: c.g.p.held.to_u8(), seen: c.aimed_at() }
+    put_step(mut c.out, s)
+    let base = c.base()
+    let rode = c.g.p.perch.on
+    c.before = c.g.p.body.p.sub(base)
+    if c.driven() is .Some(i) { c.wake.before = c.g.fleet.list[i].m.body.p; c.wake.yaw = c.g.fleet.list[i].m.yaw }
+    c.send_asks()
+    let dodge = c.g.p.fight.dodge
+    c.predict(s)
+    c.act_early(s, dodge)
+    if c.g.p.perch.on != rode { c.before = c.before.add(base).sub(c.base()) }
+    c.guess_hands(s)
+    if c.driven() is .Some(i) { if c.g.fleet.craft_of(i).drive is .Skiff | .Cart && c.g.fleet.list[i].train == 0 { c.g.p.yaw += c.g.fleet.list[i].m.yaw - c.wake.yaw } }
+    c.steps.push(s)
+    if c.steps.len() > 240 { let _ = c.steps.remove(0) ?? s }
+}
+
+fn Client.predict(mut c: Client, s: Step) {
+    let yaw = c.g.p.yaw
+    let pitch = c.g.p.pitch
+    c.g.p.yaw = s.yaw
+    c.g.p.pitch = s.pitch
+    if s.input.lift && c.g.may_fly() { c.g.p.flying = !c.g.p.flying }
+    c.g.move_player(s.input, STEP)
+    c.g.p.yaw = yaw
+    c.g.p.pitch = pitch
+}
+
+/// Asks for missing chunks nearby and builds the ones that were answered.
+pub fn Client.stream(mut c: Client, radius: i32, budget: u32) -> u32 {
+    let made: u32 = 0
+    while made < budget && c.ripe.len() > 0 {
+        let (x, z) = c.ripe.remove(0) ?? (0, 0)
+        let _ = c.asked.remove(chunk_key(x, z))
+        if c.g.w.has(x, z) { continue }
+        let _ = c.g.w.install(x, z, generate_with(c.g.w.seed, x, z, c.g.r))
+        made += 1
+    }
+    c.seek(radius, 32)
+    made
+}
+
+/// When a chunk was asked for, once the answer has come and it only has to be made.
+pub const ANSWERED: f32 = 1000000000.0
+
+/// Asks for missing chunks, nearest first, until `most` questions are waiting for an answer.
+pub fn Client.seek(mut c: Client, radius: i32, most: u32) {
+    if !c.joined { return }
+    let px = c.g.p.body.p.x.floor().to_i32() >> 4
+    let pz = c.g.p.body.p.z.floor().to_i32() >> 4
+    let open: u32 = 0
+    for k in 0..c.asked.len() { if (c.clock - c.asked.values_view()[k]).abs() < 5.0 { open += 1 } }
+    for q in 0..=radius { for dz in -q..=q { for dx in -q..=q {
+        if (dx.abs() != q && dz.abs() != q) || dx * dx + dz * dz > radius * radius + 2 { continue }
+        let x = px + dx
+        let z = pz + dz
+        if c.g.w.has(x, z) { continue }
+        let key = chunk_key(x, z)
+        if c.asked.lookup(key) is .Some(t) { if c.clock - t < 5.0 { continue } }
+        if open >= most { return }
+        c.asked.insert(key, c.clock)
+        open += 1
+        let at = begin(mut c.out, WANT)
+        put_i(mut c.out, x)
+        put_i(mut c.out, z)
+        end(mut c.out, at)
+    } } }
+}
+
+/// Whether every change to a chunk is known here, which a far mesh needs. Asks when it isn't.
+pub fn Client.knows(mut c: Client, cx: i32, cz: i32) -> bool {
+    let key = chunk_key(cx, cz)
+    if c.known.contains(key) { return true }
+    if c.asked_far.lookup(key) is .Some(t) { if c.clock - t < 5.0 { return false } } else if c.asked_far.len() >= 200 { return false }
+    c.asked_far.insert(key, c.clock)
+    let at = begin(mut c.out, WANT)
+    put_i(mut c.out, cx)
+    put_i(mut c.out, cz)
+    end(mut c.out, at)
+    false
+}
+
+/// Whether everything within `radius` has arrived.
+pub fn Client.settled(c: Client, radius: i32) -> bool {
+    let px = c.g.p.body.p.x.floor().to_i32() >> 4
+    let pz = c.g.p.body.p.z.floor().to_i32() >> 4
+    for dz in -radius..=radius { for dx in -radius..=radius { if dx * dx + dz * dz <= radius * radius && !c.g.w.has(px + dx, pz + dz) { return false } } }
+    c.joined
+}
+
+/// Reads what the server sent. False means the stream makes no sense and should be closed.
+pub fn Client.receive(mut c: Client) -> bool {
+    let b = std.mem.take(mut c.inb)
+    let .Some(at) = c.read_frames(b, true) else { return false }
+    c.look_on()
+    if at < b.len() { c.inb = [b[k] for k in at..b.len()] }
+    true
+}
+
+/// Reads the whole frames in `b` and returns where they stop.
+fn Client.read_frames(mut c: Client, b: Vec<u8>, packed: bool) -> Option<u64> {
+    let at: u64 = 0
+    loop {
+        match next_frame(b, at, 16000000) {
+            .Wait => return .Some(at)
+            .Bad => return .None
+            .Rest(to) => at = to
+            .Got(from, to) => {
+                c.words += 1
+                let r = std.bytes.Reader.new(b.view_of()[from + 1..to])
+                let kind = b[from]
+                if kind == PACKED {
+                    if !packed { return .None }
+                    let all = unpack_frames(mut r)?
+                    if c.read_frames(all, false)? != all.len() { return .None }
+                } else if kind == LEAN {
+                    let (k, body) = c.fatten(mut r)?
+                    let q = std.bytes.Reader.new(body)
+                    c.take_frame(k, mut q)?
+                    c.last.insert(k, move body)
+                } else {
+                    c.take_frame(kind, mut r)?
+                    if is_lean(kind) { c.last.insert(kind, bytes_of(b.view_of()[from + 1..to])) }
+                }
+                at = to
+            }
+        }
+    }
+}
+
+fn Client.take_frame(mut c: Client, kind: u8, mut r: std.bytes.Reader) -> Option<()> {
+    if kind == BYE { return c.take_bye(mut r) }
+    if kind == ANSWER { return c.take_answer(mut r) }
+    if kind == GREETING { return c.take_greeting(mut r) }
+    if kind == WELCOME {
+        if c.joined { return .None }
+        c.id = r.u32_le()?
+        c.g.w.seed = r.u32_le()?
+        c.role = rank_of(r.u8()?)
+        c.op = c.role != .Guest
+        c.g.p.body.p = get_v(mut r)?
+        c.g.p.yaw = get_f(mut r)?
+        c.before = c.g.p.body.p
+        c.joined = true
+        return .Some(())
+    }
+    if !c.joined { return .None }
+    match kind {
+        DEFINE => { let line = get_s(mut r)?; if !line.starts_with("def") { return .None }; if line.starts_with("defnames ") { c.g.r.reserve(line) } else { let _ = c.g.exec(line) }; c.g.defs.clear(); c.g.defs_new.clear() }
+        CHUNK => {
+            let cx = get_i(mut r)?
+            let cz = get_i(mut r)?
+            // This is all of them: what we knew from an earlier visit may have been undone since.
+            let _ = c.g.w.edits.remove(chunk_key(cx, cz))
+            for _i in 0..r.u32_le()? {
+                let cell = r.u16_le()?.to_u32()
+                let b = get_cell(mut r)?
+                if cell >= 32768 || (b & ID).to_u64() >= c.g.r.blocks.len() { return .None }
+                c.g.w.remember(cx, cz, cell, b)
+            }
+            let key = chunk_key(cx, cz)
+            c.known.insert(key, 1)
+            if c.asked_far.remove(key) is .Some(_) { if !c.asked.contains(key) { return .Some(()) } }
+            if (c.asked.lookup(key) ?? 0.0) != ANSWERED && c.ripe.len() < 2000 { c.asked.insert(key, ANSWERED); c.ripe.push((cx, cz)) }
+        }
+        EDITS => return c.take_edits(mut r)
+        SADDLE => return c.g.take_saddle(mut r)
+        TAGS => return c.g.take_tags(mut r)
+        ME => return c.take_me(mut r)
+        SHOTS => return c.take_shots(mut r)
+        BAG => {
+            let bag: Vec<Stack> = []
+            for _i in 0..32u32 { bag.push(get_stack(mut r, c.g.r)?) }
+            c.guess.bag = move bag
+            c.guess.carried = get_stack(mut r, c.g.r)?
+            for i in 0..4u64 { c.guess.worn[i] = get_stack(mut r, c.g.r)? }
+            // The ME right behind it says how much of what we did is already in there.
+        }
+        FLEET => return c.take_fleet(mut r)
+        HULL => return c.take_hull(mut r)
+        STOPS => return c.take_stops(mut r)
+        TRAINS => return c.take_trains(mut r)
+        SCENE => { c.take_scene(mut r)?; c.look_on() }
+        DEEDS_FRAME => return c.take_deeds(mut r)
+        DOOM => return c.g.take_doom(mut r)
+        EFFECTS => {
+            for _i in 0..r.u16_le()? {
+                let at = get_v(mut r)?
+                let a = r.u32_le()?
+                let v = get_f(mut r)?
+                let pitch = get_f(mut r)?
+                if a >= FX_FALL && a < VOICE_BASE { c.g.show_fall(at, a & 0xffff); continue }
+                if c.heard_it(a, at) { continue }
+                let far = at.sub(c.g.p.body.p).len()
+                if c.g.notes.len() < 40 { c.g.notes.push(Note { kind: a, vol: clampf(v, 0.0, 4.0), at, pitch: clampf(pitch, 0.2, 5.0) }) }
+                if c.g.sounds.find("blast") is .Some(id) { if a == id { c.g.shake = clampf(c.g.shake + v * 5.6 / (far + 2.0), 0.0, 1.5) } }
+            }
+        }
+        DRESSED => return c.take_dressed(mut r)
+        SKIN => return c.take_skin(mut r)
+        HUM => return c.take_hum(mut r)
+        SHOWS => return c.take_shows(mut r)
+        TEXT => { let t = get_s(mut r)?; c.g.say(t) }
+        REPLY => { let tag = r.u32_le()?; let t = get_s(mut r)?; if c.replies.len() < 100 { c.replies.push((tag, t)) } }
+        PING => { let stamp = r.u32_le()?; let at = begin(mut c.out, PONG); c.out.push_u32_le(stamp); end(mut c.out, at); c.pings.clear(); c.roles.clear(); for _i in 0..r.u8()? { let id = r.u32_le()?; c.pings.insert(id, r.u16_le()?.to_u32()); c.roles.insert(id, rank_of(r.u8()?)) } }
+        ROSTER => { c.names.clear(); c.tints.clear(); for _i in 0..r.u8()? { let id = r.u32_le()?; c.tints.insert(id, r.u32_le()? & 0xffffff); let n = get_s(mut r)?; c.names.insert(id, n) } }
+        FENCE => return c.take_fence(mut r)
+        CHAT => return c.take_word(mut r)
+        HUDS => {
+            c.g.huds.clear()
+            for _i in 0..r.u8()? { let x = get_f(mut r)?; let y = get_f(mut r)?; let color = r.u32_le()?; let text = get_s(mut r)?; c.g.huds.push(Hud { key: "", x, y, color, text }) }
+        }
+        PLUG_KEYS | PLUG_PAGE => return c.take_offers(kind, mut r),
+        ASSET_LIST => return c.take_list(mut r)
+        ASSET_PIECE => return c.take_piece(mut r)
+        MARKS => return c.take_marks(mut r)
+        DOTS => return c.take_dots(mut r)
+        JOURNAL => return c.take_journal(mut r)
+        RULES => return c.g.get_rules(mut r)
+        SKY => return c.g.sky.get(mut r)
+        LOOKS => return c.take_looks(mut r)
+        GLIDES => return c.take_glides(mut r)
+        WORKS => return c.take_works(mut r)
+        PUFFS => {
+            let n = c.g.motes.len()
+            c.g.get_puffs(mut r)?
+            if c.guess.shown.len() == 0 || n > c.g.motes.len() { return .Some(()) }
+            let new = [c.g.motes[k] for k in n..c.g.motes.len()]
+            c.g.motes.truncate(n)
+            for q in new { if !c.heard_it(PUFF_ECHO + q.kind, q.at) { c.g.motes.push(q) } }
+        }
+        SKETCH => return c.g.get_sketch(mut r)
+        SIGN => return c.g.get_sign(mut r)
+        PANEL => {
+            if r.u8()? == 0 { c.panel = .None; return .Some(()) }
+            let p = Panel { title: get_s(mut r)?, note: get_s(mut r)?, ins: r.u8()?.to_u64(), power: get_f(mut r)?, store: get_f(mut r)?, done: get_f(mut r)?, busy: r.u8()? != 0, slots: [], buttons: [] }
+            for _i in 0..r.u8()? { p.slots.push(get_stack(mut r, c.g.r)?) }
+            for _i in 0..r.u8()? { p.buttons.push(get_s(mut r)?) }
+            p.block = get_n(mut r)?
+            p.want = get_n(mut r)?
+            p.fuel = get_f(mut r)?
+            c.panel = .Some(move p)
+        }
+        _ => return .None
+    }
+    .Some(())
+}
+
+fn Client.take_me(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let ack = r.u32_le()?
+    let acts = r.u16_le()?.to_u32()
+    c.look_on()
+    c.beat = r.u16_le()?
+    let was = c.g.p.body.p
+    let rode = c.g.p.perch
+    let drove = if c.driven() is .Some(i) { c.g.fleet.list[i].m } else { Motion {} }
+    let health = c.g.p.health
+    c.g.p.body.p = get_v(mut r)?
+    c.g.p.body.v = get_v(mut r)?
+    let k = r.u8()?
+    c.g.p.body.grounded = k & 1 != 0
+    c.g.p.body.wet = k & 2 != 0
+    c.g.p.flying = k & 4 != 0
+    c.g.p.mode = if k & 8 != 0 { .Creative } else { .Survival }
+    c.g.mode = c.g.p.mode
+    c.role = rank_of((k >> 4) & 3)
+    c.op = c.role != .Guest
+    c.g.p.sat = k & 64 != 0
+    c.g.p.foot = get_stride(mut r)?
+    c.take_ride(mut r)?
+    c.g.p.body.tall = if c.g.p.foot.low { TALL_LOW } else { TALL }
+    c.g.fit_saddle()
+    c.g.p.health = get_f(mut r)?
+    c.g.p.food = get_f(mut r)?
+    c.g.p.warmth = get_f(mut r)?
+    c.g.p.stamina = get_f(mut r)?
+    c.g.p.hurt = get_f(mut r)?
+    let swing = get_f(mut r)?
+    let mine_t = get_f(mut r)?
+    if !c.guess.own { c.g.p.swing = swing; c.g.p.mine_t = mine_t }
+    c.take_fight(mut r)?
+    c.g.p.air = get_f(mut r)?
+    c.g.p.lent = get_gifts(mut r)?
+    c.g.p.struck = get_f(mut r) ?? 10.0
+    if c.g.p.health < health - 2.0 { c.g.shake = clampf(c.g.shake + (health - c.g.p.health) * 0.02, 0.0, 0.8) }
+    // Replay whatever the server hasn't seen yet on top of its answer.
+    c.settle_guesses(ack, acts)
+    c.steps.retain { s => s.seq > ack }
+    let todo = c.steps.clone()
+    for s in todo { c.predict(s) }
+    c.settle_ride(was, rode, drove)
+    .Some(())
+}

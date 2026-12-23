@@ -1,0 +1,170 @@
+/// Moments that plugins may stop or change before they happen.
+///
+/// The rules cannot call a plugin, so a gated deed is put aside as an `Deed` instead of being done. The
+/// program around the server puts it to the plugins and hands it back, perhaps changed, to `Server.allow`,
+/// which does it. That happens after every step, so nobody can tell. A gate nobody listens at costs one
+/// comparison.
+///
+/// To gate a deed, begin the function that does it with
+/// `if g.gated("before_thing", [...]) { return }` and do it in `Game.allow`.
+namespace core
+
+pub struct Deed {
+    pub name: str
+    pub args: Vec<str>
+    /// The id of the player who acts, or 0.
+    pub who: u32 = 0
+    /// Gates this deed has already passed.
+    pub through: Vec<str> = []
+    /// What `before_strike` cannot say in words.
+    pub blow: Option<Blunt> = .None
+}
+
+/// The rest of a blow: which way it pushes, what it leaves behind and how it staggers.
+@derive(Copy) pub struct Blunt { pub shove: V3, pub boon: Boon, pub stagger: f32 }
+
+pub struct Gates {
+    /// What plugins listen for right now.
+    pub on: Vec<str> = []
+    pub asks: Vec<Deed> = []
+    through: Vec<str> = []
+}
+
+/// Whether a deed must wait. The last player to act is remembered with it.
+pub fn Game.gated(mut g: Game, name: str, args: Vec<str>) -> bool {
+    if !g.gates.on.contains(name) || g.gates.through.contains(name) { return false }
+    let who = if g.turn >= 0 { g.seats[g.turn.to_u64()].id } else { 0 }
+    // Several steps may run before anyone answers; the same question is asked once.
+    if g.gates.asks.len() < 2000 && !g.gates.asks.any({ q => q.name == name && q.who == who && q.args == args }) { g.gates.asks.push(Deed { name: name.clone(), args: args.clone(), who, through: g.gates.through.clone() }) }
+    true
+}
+
+/// True when someone listens, so callers can skip building the arguments.
+@inline pub fn Game.minds(g: Game, name: str) -> bool { g.gates.on.len() > 0 && g.gates.on.contains(name) }
+
+fn part(a: Vec<str>, i: u64) -> str { if i < a.len() { a[i].clone() } else { "" } }
+fn numf(a: Vec<str>, i: u64) -> f32 { num(part(a, i)) ?? 0.0 }
+fn numi(a: Vec<str>, i: u64) -> i32 { fi(numf(a, i)) }
+
+/// A plugin said no. The player hears why, if it gave a reason.
+pub fn Server.refuse(mut s: Server, q: Deed, why: str) {
+    let seat = s.seat(q.who)
+    if seat < 0 { return }
+    let i = seat.to_u64()
+    if why.len() > 0 && s.g.seats[i].p.mail.len() < 50 { s.g.seats[i].p.mail.push(why.clone()) }
+    // Dropped things wait a while before they are offered again.
+    if q.name == "before_pick" { if s.g.drop_near(q.args) is .Some(k) { s.g.drops[k].age = -2.0 } }
+    // Someone who was not allowed to die is left standing.
+    if q.name == "before_death" && s.g.seats[i].p.health < 1.0 { s.g.seats[i].p.health = 1.0 }
+}
+
+/// Does what was put aside.
+pub fn Server.allow(mut s: Server, q: Deed) {
+    let seat = s.seat(q.who)
+    if q.who != 0 && seat < 0 { return }
+    s.g.gates.through = q.through.clone()
+    s.g.gates.through.push(q.name.clone())
+    if q.name == "before_chat" { s.speak(q.who, part(q.args, 1)) } else {
+        s.g.sit(seat)
+        if q.blow is .Some(b) { let id = numi(q.args, 1).to_u32(); if s.g.mobs.find_index({ m => m.id == id }) is .Some(i) { s.g.hit_mob(i, numf(q.args, 3), b.shove, b.boon, b.stagger) } }
+        s.g.allow(q.name, q.args)
+        s.g.sit(-1)
+    }
+    s.g.gates.through.clear()
+}
+
+fn Game.allow(mut g: Game, name: str, a: Vec<str>) {
+    match name {
+        "before_break" => {
+            let (x, y, z) = (numi(a, 1), numi(a, 2), numi(a, 3))
+            if g.w.get(x, y, z) != AIR { g.mine_out(x, y, z, part(a, 5) != "nothing") }
+        }
+        "before_place" => { if g.r.find_block(part(a, 0)) is .Some(b) { g.put_down(numi(a, 1), numi(a, 2), numi(a, 3), b, clampf(numf(a, 5), 0.0, 65535.0).to_u32() << STATE) } }
+        // The rest of a right click runs again from the start, past this gate.
+        "before_touch" | "before_use" => g.use_hands(Input { place: true, sink: g.p.sneak }, 0.0)
+        "before_hurt" => g.hurt_player(numf(a, 1), part(a, 2))
+        "before_death" => g.undo_player(part(a, 1), part(a, 2) == "keep")
+        "before_make" => { let i = numi(a, 3); if i >= 0 { let _ = g.craft_as(i.to_u64(), g.r.find_item(part(a, 0)) ?? 0, clampf(numf(a, 1), 0.0, 9999.0).to_u32()) } }
+        "before_spawn" => { if g.find_kind(part(a, 0)) is .Some(k) { let _ = g.spawn(k, v3(numf(a, 1), numf(a, 2), numf(a, 3)), clampf(numf(a, 4), 0.2, 8.0)) } }
+        "before_explode" => g.explode(v3(numf(a, 0), numf(a, 1), numf(a, 2)), numf(a, 3))
+        "before_pick" => { if g.drop_near(a) is .Some(k) { g.pick_up(k) } }
+        "before_toss" => g.toss_held()
+        _ => {}
+    }
+}
+
+/// The dropped thing an ask was about: by then it may have drifted.
+fn Game.drop_near(g: Game, a: Vec<str>) -> Option<u64> {
+    let at = v3(numf(a, 3), numf(a, 4), numf(a, 5))
+    let best: Option<u64> = .None
+    let far: f32 = 1.5
+    for i in 0..g.drops.len() { let d = g.drops[i].body.p.sub(at).len(); if d < far && g.r.stack_name(g.drops[i].s) == a[1] { best = .Some(i); far = d } }
+    best
+}
+
+/// Finishes mining a block with what the player holds. `drop` is false when a plugin wants it to leave nothing.
+fn Game.mine_out(mut g: Game, x: i32, y: i32, z: i32, drop: bool) {
+    let b = g.r.blocks[g.w.get(x, y, z).to_u64()]
+    if g.minds("before_break") && g.gated("before_break", [b.name.clone(), "$x", "$y", "$z", g.actor(), "drops"]) { return }
+    let h = g.held()
+    let tier: u8 = 0
+    let tool = false
+    if h.n > 0 && g.r.item(h.item) is .Some(it) { if it.kind is .Tool { tier = it.tier; tool = it.power * g.r.brand_power(h) > 1.0 } }
+    g.break_block(x, y, z, tier, drop && !(g.p.mode is .Creative))
+    if tool && b.hard > 0.1 { g.wear_held(1) }
+}
+
+/// Puts down a block from the player's hand, if it fits there.
+fn Game.put_down(mut g: Game, x: i32, y: i32, z: i32, b: u32, how: u32) {
+    if b.to_u64() >= g.r.blocks.len() { return }
+    let turn = how
+    // How the old block stood means nothing to a shape a plugin puts in its place.
+    if g.r.blocks[b.to_u64()].shape is .Model && (turn >> STATE) >= g.r.blocks[b.to_u64()].made.count { turn = 0 }
+    if !g.may_stand(x, y, z, b | turn) { return }
+    let who = g.actor()
+    if g.minds("before_place") && g.gated("before_place", [g.r.blocks[b.to_u64()].name.clone(), "$x", "$y", "$z", who.clone(), "${turn >> STATE}"]) { return }
+    if !g.w.set(x, y, z, b | turn) { return }
+    if g.r.blocks[b.to_u64()].made.kit is .Door { let _ = g.w.set(x, y + 1, z, b | turn | (8 << STATE)) }
+    g.act_out(DEED_PLACE)
+    g.hear_block("place", b, v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5), 1.0)
+    g.events.push("place ${g.r.blocks[b.to_u64()].name} $x $y $z $who")
+    if !(g.p.mode is .Creative) && g.held().n > 0 { g.p.bag[g.p.held].n -= 1 }
+}
+
+/// A right click on a block, before anything comes of it. True when it must wait.
+fn Game.touch_block(mut g: Game, t: Hit) -> bool {
+    let b = g.r.blocks[g.w.get(t.x, t.y, t.z).to_u64()].name.clone()
+    let who = g.actor()
+    let with = if g.held().n > 0 { g.r.stack_name(g.held()) } else { "-" }
+    if g.minds("before_touch") && g.gated("before_touch", [b.clone(), "${t.x}", "${t.y}", "${t.z}", who.clone(), with.clone()]) { return true }
+    g.events.push("touch $b ${t.x} ${t.y} ${t.z} $who $with")
+    false
+}
+
+/// Asks whether someone may pick a thing up.
+fn Game.offer(mut g: Game, d: Drop, seat: i32) {
+    let was = g.turn
+    g.sit(seat)
+    let _ = g.gated("before_pick", [g.actor(), g.r.stack_name(d.s), "${d.s.n}", tell_num(d.body.p.x), tell_num(d.body.p.y), tell_num(d.body.p.z)])
+    g.sit(was)
+}
+
+fn Game.pick_up(mut g: Game, k: u64) {
+    let d = g.drops[k]
+    g.stash(mut d.s)
+    if d.s.n == 0 { g.sound_at("pickup", d.body.p, 1.0, 1.0); let _ = g.drops.swap_remove(k) ?? d } else { d.age = 0.0; g.drops[k] = d }
+}
+
+/// A number the way a person would write it: 10, not 10.0, and at most three places.
+pub fn tell_num(x: f32) -> str {
+    if !x.is_finite() { return "0" }
+    let n = (x.to_f64() * 1000.0).round().to_i64()
+    let t = "${n.abs() / 1000}"
+    let f = n.abs() % 1000
+    if f > 0 { let s = "${1000 + f}"; let k = 4u64; while s.byte(k - 1) == '0' { k -= 1 }; t.push("."); t.push(s[1..k]) }
+    if n < 0 { "-$t" } else { t }
+}
+
+test "numbers read the way people write them" {
+    assert tell_num(10.0) == "10" && tell_num(-0.5) == "-0.5" && tell_num(3.0625) == "3.063" && tell_num(100.04) == "100.04" && tell_num(0.0) == "0"
+}

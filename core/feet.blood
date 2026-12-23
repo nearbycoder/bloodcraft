@@ -1,0 +1,134 @@
+/// Feet that stay where they are put. A walking foot stands still on the world while the body passes
+/// over it, then swings to where the body will be, so nothing slides, not even in a turn. Only viewers
+/// run this, on what they see of a creature's movement; the server knows nothing of legs.
+///
+/// Legs go in pairs from front to back, left before right: 0 front left, 1 front right, 2 next left...
+/// They share `Mob.trail`: `trail[i]` is foot i, with how high it is lifted, 0 to 1, in place of y;
+/// `trail[8]` is where the stride is, the share of it spent on the ground, and how much it runs;
+/// `trail[9]` is how far the body pitches from speeding up, leans into a turn, and how fast it goes.
+namespace core
+
+@derive(Copy) pub struct Legs {
+    /// 0 for none of this, or 2, 4, 6 or 8. Or 3, which stand in a ring `wide` across: 0 ahead, then clockwise.
+    pub n: u8 = 0
+    /// Where feet rest at size 1: how far ahead the front pair is and how far behind (negative) the
+    /// last, and how far out to each side.
+    pub front: f32 = 0.3
+    pub back: f32 = -0.3
+    pub wide: f32 = 0.15
+    /// Extra width of the last pair.
+    pub flare: f32 = 0.0
+    /// How far it goes in one round of all its feet, at size 1 and at a walk.
+    pub stride: f32 = 1.2
+    /// Share of a walk each foot spends on the ground.
+    pub duty: f32 = 0.66
+    /// Pairs move together, as a hare's do.
+    pub bounds: bool = false
+}
+
+pub fn Legs.rest(l: Legs, i: u64) -> V3 {
+    if l.n == 3 { let a = i.to_f32() * 2.0943951; return v3(a.sin() * l.wide, 0.0, a.cos() * l.wide) }
+    let rows = (l.n / 2).to_f32()
+    let row = (i / 2).to_f32()
+    let t = if rows > 1.0 { row / (rows - 1.0) } else { 0.0 }
+    let x = l.wide + l.flare * t
+    v3(if i % 2 == 0 { -x } else { x }, 0.0, l.front + (l.back - l.front) * t)
+}
+
+/// A point in a creature's frame, on the ground.
+fn Mob.beneath(m: Mob, q: V3) -> V3 {
+    let (s, c) = (m.yaw.sin() * m.size, m.yaw.cos() * m.size)
+    v3(m.body.p.x + c * q.x + s * q.z, 0.0, m.body.p.z + s * q.x - c * q.z)
+}
+
+/// All feet at rest beneath it.
+pub fn stand(m: Mob, l: Legs) -> [V3; 10] {
+    let t: [V3; 10] = [V3 {}; 10]
+    for i in 0..l.n.to_u64() { t[i] = m.beneath(l.rest(i)) }
+    t[8] = v3(0.0, l.duty, 0.0)
+    t
+}
+
+/// When in the stride a foot begins to stand, walking and running.
+fn beat_of(l: Legs, i: u64, run: f32) -> f32 {
+    if l.n == 3 { return i.to_f32() / 3.0 }
+    let side: f32 = if i % 2 == 0 { 0.0 } else { 1.0 }
+    if l.bounds { return if i < 2 && l.n > 2 { 0.42 + side * 0.10 } else { side * 0.05 } }
+    if l.n == 4 {
+        // A walk puts each hind foot down, then the forefoot on its side; a trot moves them crosswise.
+        let walk = [0.25f32, 0.75, 0.0, 0.5][i]
+        let trot = [0.5f32, 1.0, 0.0, 0.5][i]
+        return walk + (trot - walk) * run
+    }
+    let rows = (l.n / 2).to_f32()
+    side * 0.5 - (i / 2).to_f32() / rows * (1.0 - 0.45 * run)
+}
+
+/// One frame.
+pub fn step_feet(mut m: Mob, l: Legs, dt: f32) {
+    if dt < 0.0001 { return }
+    let n = l.n.to_u64()
+    let s = m.size
+    let vel = v3(m.body.v.x, 0.0, m.body.v.z)
+    let speed = flat_len(vel)
+    let far = false
+    for i in 0..n { if flat_len(m.trail[i].sub(m.beneath(l.rest(i)))) > l.stride * s * 1.3 + 0.3 { far = true } }
+    if far { let lean = m.trail[9]; m.trail = stand(m, l); m.trail[9] = lean }
+    let gear = m.trail[8]
+    let ahead = v3(m.yaw.sin(), 0.0, -(m.yaw.cos()))
+    // It pitches as it gathers or loses speed, and leans into its turns.
+    let was = m.trail[9]
+    let pace = vel.x * ahead.x + vel.z * ahead.z
+    let push = clampf((pace - was.z) / dt * 0.014, -0.09, 0.08)
+    let ease = 1.0 - (-dt * 7.0).exp()
+    m.trail[9] = v3(was.x + (push - was.x) * ease, was.y + (clampf(m.bend * (0.03 + speed * 0.022), -0.24, 0.24) - was.y) * ease, was.z + (pace - was.z) * (1.0 - (-dt * 10.0).exp()))
+
+    // More than so many strides a second and it breaks into a run, with a longer stride.
+    let brisk = speed / (l.stride * s)
+    let run = gear.z + ((if l.bounds { 1.0 } else { clampf((brisk - 1.25) * 1.4, 0.0, 1.0) }) - gear.z) * (1.0 - (-dt * 5.0).exp())
+    let long = l.stride * s * (1.0 + 0.55 * clampf(brisk - 1.0, 0.0, 1.6))
+    let untidy = false
+    for i in 0..n { if m.trail[i].y > 0.0 || flat_len(m.trail[i].sub(m.beneath(l.rest(i)))) > 0.09 * s { untidy = true } }
+    let moving = speed > 0.06
+    let turning = m.bend.abs() * (l.front - l.back).abs() * 0.7 / l.stride
+    // Standing, it takes small steps until its feet are under it, one at a time, and then stops.
+    let rate = if moving { (speed / long + turning * 0.5).max(0.7) } else if untidy || turning > 0.15 { turning.max(1.3) } else { 0.0 }
+    let grounded = if moving { l.duty * (1.0 - 0.32 * run) } else { 1.0 - 0.8 / n.to_f32() }
+    let duty = gear.y + (grounded - gear.y) * (1.0 - (-dt * 9.0).exp())
+    let clock = gear.x + rate * dt
+    m.trail[8] = v3(clock - clock.floor(), duty, run)
+    if rate <= 0.0 { return }
+    let air = 1.0 - duty
+    for i in 0..n {
+        let t = clock + beat_of(l, i, run) + 1.0
+        t -= t.floor()
+        if t < duty { m.trail[i].y = 0.0; continue }
+        let u = (t - duty) / air
+        let left = clampf(1.0 - u, 0.0, 1.0)
+        // Where the body will be over it halfway through the time it stands.
+        let lead = vel.mul(clampf((left * air + duty * 0.5) / rate, 0.0, 1.2))
+        let home = m.beneath(l.rest(i))
+        let goal = v3(home.x + lead.x, 0.0, home.z + lead.z)
+        let step = rate * dt / air
+        // Slow to leave, quick across, soft to land.
+        let k = clampf(step * (1.0 + u * 1.4) / (left + step), 0.0, 1.0)
+        let f = m.trail[i]
+        m.trail[i] = v3(f.x + (goal.x - f.x) * k, (u * 3.1415927).sin().max(0.001), f.z + (goal.z - f.z) * k)
+    }
+}
+
+/// Follows the ground under its front and hind feet, so the body tilts with a slope and rides up a step
+/// smoothly instead of jumping.
+fn Game.level_feet(g: Game, mut m: Mob, l: Legs, dt: f32) {
+    let ease = 1.0 - (-dt * 9.0).exp()
+    let ends = [l.front, l.back]
+    let got: [f32; 2] = [0.0; 2]
+    for e in 0..2u64 {
+        let q = m.beneath(v3(0.0, 0.0, ends[e]))
+        let (x, z) = (q.x.floor().to_i32(), q.z.floor().to_i32())
+        let y = (m.body.p.y + 0.95).floor().to_i32()
+        for k in 0..3i32 { if solid_at(g.w, g.r, x, y - k, z) { got[e] = (y - k + 1).to_f32() - m.body.p.y; break } }
+    }
+    if !m.body.grounded && m.body.v.y.abs() > 3.0 { got = [0.0, 0.0] }
+    m.tilt = v3(m.tilt.x + (clampf(got[0], -1.0, 1.0) - m.tilt.x) * ease, m.tilt.y + (clampf(got[1], -1.0, 1.0) - m.tilt.y) * ease, 0.0)
+}

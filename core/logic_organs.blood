@@ -1,0 +1,402 @@
+/// What each signal block makes of its input, and what it does about it.
+namespace core
+
+/// Beats a pulse is held back, and beats from one heartbeat to the next.
+const DELAYS: [u64; 5] = [2, 4, 8, 12, 16]
+const RHYTHMS: [u64; 6] = [4, 6, 10, 20, 40, 100]
+const LONGEST_PUSH: u64 = 12
+
+fn first_set(k: Sig) -> u8 { if k is .Delay { 1 } else if k is .Heart { 2 } else if k is .Tally { 15 } else { 0 } }
+
+/// How many choices a click walks through; 0 when there is nothing to choose.
+fn choices(k: Sig) -> u8 {
+    match k {
+        .Delay => 5,
+        .Heart => 6,
+        .Latch => 2,
+        .Weigh | .ProwlEye | .GutEye => 3,
+        .SunEye => 2,
+        .Tally => 16,
+        .Throat => 25,
+        _ => 0,
+    }
+}
+
+fn describe(k: Sig, v: u8) -> str {
+    let i = v.to_u64()
+    match k {
+        .Delay => "Holds a pulse back ${DELAYS[i].to_f32() / 10.0} s",
+        .Heart => "Beats every ${RHYTHMS[i].to_f32() / 10.0} s",
+        .Latch => if i == 0 { "Hold: the back sets it, a side clears it" } else { "Flip: each pulse from the back turns it over, a side clears it" },
+        .Weigh => if i == 0 { "Gives when the back is at least the sides" } else if i == 1 { "Gives when the back equals the sides" } else { "Gives the back less the sides" },
+        .Tally => "Counts to $v, then starts again; a side clears it",
+        .SunEye => if i == 0 { "Sees daylight" } else { "Sees darkness" },
+        .ProwlEye => if i == 0 { "Watches for anything alive" } else if i == 1 { "Watches for creatures" } else { "Watches for people" },
+        .GutEye => if i == 0 { "Tells whether the machine is running" } else if i == 1 { "Tells how full the machine is" } else { "Tells how much power it holds" },
+        .Throat => "Note ${i + 1} of 25",
+        _ => "",
+    }
+}
+
+/// The strongest pulse on any face but one.
+fn Game.strongest(g: Game, n: Node, but: u64) -> u8 {
+    let best: u8 = 0
+    for f in 0..6u64 { if f != but { let (_, v) = g.feel(n, f); if v > best { best = v } } }
+    best
+}
+
+/// Decides a node's next level from its neighbours. It may change its own memory and nothing else,
+/// which is what lets a whole beat be read before any of it is written.
+fn Game.judge(mut g: Game, i: u64) -> u8 {
+    let n = g.s.nodes[i]
+    let now = g.s.beat
+    if gate_like(n.kind) { return g.judge_gate(i) }
+    match n.kind {
+        .Button | .Plate => {
+            if n.level == 0 { return 0 }
+            if now >= n.until { return 0 }
+            g.wake(i)
+            n.level
+        }
+        .SunEye => {
+            g.wake(i)
+            if (now + i) % 10 != 0 && n.was != 0 || !g.loaded(n.x, n.z) { return n.level }
+            g.s.nodes[i].was = 1
+            let k = if g.w.ground(g.r, n.x, n.z) <= n.y { (g.daylight() * 15.0).round().to_u8() } else { 0 }
+            if n.set == 0 { k } else { 15 - k }
+        }
+        .ProwlEye => { g.wake(i); if (now + i) % 3 != 0 { n.level } else { g.watch(n) } }
+        .GutEye => { g.wake(i); if (now + i) % 3 != 0 { n.level } else { g.taste(n) } }
+        .Muscle | .Grip => {
+            let v = g.strongest(n, n.face.to_u64())
+            // A muscle that could not move keeps trying, but not so often that it costs much.
+            if (v > 0) != (n.n > 0) { if (now + i) % 3 == 0 || v != n.level { g.s.acts.push(n.key()) }; g.wake(i) }
+            v
+        }
+        .Sinew => {
+            let v = g.strongest(n, 6)
+            if (v > 0) != (n.n > 0) { if (now + i) % 3 == 0 || v != n.level { g.s.acts.push(n.key()) }; g.wake(i) }
+            v
+        }
+        .Spitter | .Gnawer | .Setter | .Throat => {
+            let v = g.strongest(n, if n.kind is .Throat { 6 } else { n.face.to_u64() })
+            if v > 0 && n.level == 0 { g.s.acts.push(n.key()) }
+            v
+        }
+        .Lamp | .Bridle => g.strongest(n, 6),
+        .Sense => {
+            let v = g.strongest(n, 6)
+            if v != n.level && g.events.len() < 400 { g.events.push("signal ${g.r.blocks[n.base.to_u64()].name} ${n.x} ${n.y} ${n.z} $v") }
+            v
+        }
+        .Own => {
+            let v = g.strongest(n, 6)
+            if v != n.was {
+                g.s.nodes[i].was = v
+                g.obey(n.key())
+                if g.events.len() < 400 { g.events.push("signal ${g.r.blocks[n.base.to_u64()].name} ${n.x} ${n.y} ${n.z} $v") }
+            }
+            n.level
+        }
+        _ => n.level,
+    }
+}
+
+fn Game.judge_gate(mut g: Game, i: u64) -> u8 {
+    let n = g.s.nodes[i]
+    let face = n.face.to_u64()
+    // The two level faces beside the way it points, or beside +x for a gate that points up or down.
+    let (l, r): (u64, u64) = if face >> 1 == 1 { (4, 5) } else { (2, 3) }
+    let (back_on, back) = g.feel(n, face ^ 1)
+    let (left_on, left) = g.feel(n, l)
+    let (right_on, right) = g.feel(n, r)
+    let side = if left > right { left } else { right }
+    let any = back > 0 || side > 0
+    let rise = back > 0 && n.was == 0
+    g.s.nodes[i].was = back
+    match n.kind {
+        .And => if any && (back > 0 || !back_on) && (left > 0 || !left_on) && (right > 0 || !right_on) { 15 } else { 0 },
+        .Or => if any { 15 } else { 0 },
+        .Not => if any { 0 } else { 15 },
+        .Latch => if side > 0 { 0 } else if n.set == 0 { if back > 0 { 15 } else { n.level } } else if rise { 15 - n.level } else { n.level },
+        .Weigh => if n.set == 0 { if back >= side && back > 0 { 15 } else { 0 } } else if n.set == 1 { if back == side { 15 } else { 0 } } else if back > side { back - side } else { 0 },
+        .Tally => if side > 0 { 0 } else if rise { if n.level >= n.set { 0 } else { n.level + 1 } } else { n.level },
+        .Heart => {
+            if any { return 0 }
+            g.wake(i)
+            let beat = RHYTHMS[n.set.to_u64()]
+            if g.s.beat % beat < beat / 2 { 15 } else { 0 }
+        }
+        _ => {
+            let past = ((n.past & 0x0fffffffffffffff) << 4) | back.to_u64()
+            g.s.nodes[i].past = past
+            // Awake only while something is still on its way through.
+            if past != back.to_u64() * 0x1111111111111111 { g.wake(i) }
+            ((past >> ((DELAYS[n.set.to_u64()] - 1) * 4)) & 15).to_u8()
+        }
+    }
+}
+
+/// Fades from 15 right beside the eye to nothing ten blocks off.
+fn Game.watch(g: Game, n: Node) -> u8 {
+    let at = n.mid()
+    let near: f32 = 10.0
+    if n.set != 1 { for q in g.people() { let d = q.p.add(v3(0.0, 0.8, 0.0)).sub(at).len(); if d < near { near = d } } }
+    if n.set != 2 { for m in g.mobs { let d = m.body.p.add(v3(0.0, m.body.tall * 0.5, 0.0)).sub(at).len(); if d < near { near = d } } }
+    if near >= 10.0 { 0 } else { (15.0 - clampf(near - 1.5, 0.0, 8.5) * 1.6).ceil().to_u8() }
+}
+
+fn Game.unit_beside(g: Game, n: Node, face: u64) -> Option<u64> { let (x, y, z) = n.beside(face, 1); if g.f.units.len() == 0 { .None } else { g.unit_at(x, y, z) } }
+
+fn Game.taste(g: Game, n: Node) -> u8 {
+    for f in 0..6u64 {
+        let (x, y, z) = n.beside(f, 1)
+        if g.cart_full(x, y, z) is .Some(v) { return v }
+        let .Some(u) = g.unit_beside(n, f) else { continue }
+        if n.set == 0 { return if g.f.units[u].busy { 15 } else { 0 } }
+        if n.set == 2 { let top = g.f.machines[g.f.units[u].m.to_u64()].store; return if top > 0.0 { (g.f.units[u].power / top * 15.0).ceil().to_u8() } else { 0 } }
+        // What it has made, or for a box with no job, all it holds.
+        if g.f.units[u].slots.len() == 0 || g.f.machines[g.f.units[u].m.to_u64()].drive > 0 { return g.unit_level(u) }
+        let outs = g.outs_of(u)
+        let from = if outs > 0 { g.f.units[u].slots.len() - outs } else { 0 }
+        let room: u32 = 0
+        let have: u32 = 0
+        for k in from..g.f.units[u].slots.len() { let s = g.f.units[u].slots[k]; have += s.n; room += if s.n > 0 { g.r.most(s.item) } else { 99 } }
+        return if room == 0 { 0 } else { ((have * 15 + room - 1) / room).to_u8() }
+    }
+    0
+}
+
+/// Whether a bridle holds this machine still: one touches it, and none that does feels a pulse.
+pub fn Game.reined(g: Game, x: i32, y: i32, z: i32) -> bool {
+    if g.s.bridles == 0 { return false }
+    let held = false
+    for (dx, dy, dz) in WAYS6 {
+        let .Some(j) = g.node_at(x + dx, y + dy, z + dz) else { continue }
+        if !(g.s.nodes[j].kind is .Bridle) { continue }
+        if g.s.nodes[j].level > 0 { return false }
+        held = true
+    }
+    held
+}
+
+/// Plates under anyone's feet, or under a creature or a dropped thing.
+fn Game.feel_steps(mut g: Game) {
+    for q in g.people() { g.step_on(q.p) }
+    for k in 0..g.mobs.len() { let p = g.mobs[k].body.p; g.step_on(p) }
+    for k in 0..g.drops.len() { let p = g.drops[k].body.p; g.step_on(p) }
+}
+
+fn Game.step_on(mut g: Game, p: V3) {
+    let .Some(i) = g.node_at(fi(p.x), fi(p.y - 0.06), fi(p.z)) else { return }
+    if !(g.s.nodes[i].kind is .Plate) { return }
+    g.s.nodes[i].until = g.s.beat + 4
+    if g.s.nodes[i].level > 0 { return }
+    g.pulse(i, 15)
+    g.wake(i)
+    let at = g.s.nodes[i].mid()
+    g.sound_at("button", at, 0.9, 0.7)
+}
+
+fn Game.act(mut g: Game, i: u64) {
+    let n = g.s.nodes[i]
+    if !g.loaded(n.x, n.z) { return }
+    let face = n.face.to_u64()
+    let (x, y, z) = n.beside(face, 1)
+    if !g.loaded(x, z) { return }
+    match n.kind {
+        .Muscle | .Grip => { if n.level > 0 && n.n == 0 { g.push_out(i) } else if n.level == 0 && n.n > 0 { g.pull_in(i) } }
+        .Sinew => g.draw_doors(i)
+        .Throat => {
+            // What it stands on gives it its voice.
+            let under = g.w.get(n.x, n.y - 1, n.z)
+            let p = g.r.texs[g.r.blocks[under.to_u64()].top.to_u64()].paint
+            let voice = if p is .Glass | .Glow | .Ore { "throat_ring" } else if p is .Stone | .Brick { "throat_knock" } else { "throat_hum" }
+            // Two octaves of semitones, from A below middle C.
+            g.sound_at(voice, n.mid(), 0.4 + n.level.to_f32() * 0.05, 0.5 * (n.set.to_f32() * 0.0577623).exp())
+            g.burst(n.mid().add(v3(0.0, 0.7, 0.0)), 0xc79bff, 3, 0.7, 1.0)
+        }
+        .Gnawer => {
+            let b = g.w.get(x, y, z)
+            let q = g.r.blocks[b.to_u64()]
+            if b == AIR || q.shape is .Liquid | .Air || q.tier > 3 || q.hard > 100.0 { return }
+            let had = g.drops.len()
+            g.break_block(x, y, z, 3, true)
+            // What it bites off goes to whatever holds things behind it.
+            let .Some(u) = g.unit_beside(n, face ^ 1) else { return }
+            while g.drops.len() > had {
+                let .Some(d) = (try g.drops.pop()).ok() else { return }
+                let s = d.s
+                g.unit_stash(u, mut s, 99)
+                if s.n > 0 { g.toss(d.body.p, s); return }
+            }
+        }
+        .Spitter => {
+            let .Some(s) = g.feed(i, false) else { return }
+            if g.drops.len() > 400 { return }
+            let (dx, dy, dz) = WAYS6[face]
+            let d = v3(dx.to_f32(), dy.to_f32(), dz.to_f32())
+            g.drops.push(Drop { body: Body { p: n.mid().add(d.mul(0.75)).add(v3(0.0, -0.1, 0.0)), v: d.mul(5.0).add(v3(0.0, if dy == 0 { 1.5 } else { 0.0 }, 0.0)), half: 0.12, tall: 0.24 }, s })
+            g.sound_at("spit", n.mid(), 1.0, 1.0)
+        }
+        .Setter => {
+            let was = g.w.get(x, y, z)
+            if !g.fits(x, y, z, BONESTONE) || y < 1 { return }
+            let .Some(s) = g.feed(i, true) else { return }
+            let b = s.item
+            let turn: u32 = if g.r.blocks[b.to_u64()].turns { n.face.to_u32() << STATE } else { 0 }
+            if g.r.blocks[was.to_u64()].shape is .Plant { g.break_block(x, y, z, 0, true) }
+            let _ = g.w.set(x, y, z, b | turn)
+            g.hear_block("place", b & ID, v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5), 1.0)
+        }
+        _ => {}
+    }
+}
+
+/// One item from what it is loaded with, or from the machine or box behind it.
+fn Game.feed(mut g: Game, i: u64, block: bool) -> Option<Stack> {
+    let n = g.s.nodes[i]
+    if n.s.n > 0 && (!block || g.is_block(n.s.item)) {
+        let s = n.s
+        let one = split(mut s, 1)
+        g.s.nodes[i].s = s
+        return .Some(one)
+    }
+    let u = g.unit_beside(n, n.face.to_u64() ^ 1)?
+    let outs = g.outs_of(u)
+    for k in (if outs > 0 { g.f.units[u].slots.len() - outs } else { 0 })..g.f.units[u].slots.len() {
+        let s = g.f.units[u].slots[k]
+        if s.n == 0 || (block && !g.is_block(s.item)) { continue }
+        let one = split(mut s, 1)
+        g.f.units[u].slots[k] = s
+        // It may have been waiting for the room.
+        g.f.units[u].wake = true
+        return .Some(one)
+    }
+    .None
+}
+
+fn Game.is_block(g: Game, item: u32) -> bool { item > 0 && item < ITEM_BASE && !(g.r.blocks[item.to_u64()].shape is .Air) }
+
+/// Blocks a muscle can shift. Machines hold too much to be shoved about, and the rootbed holds.
+fn Game.shifts(g: Game, x: i32, y: i32, z: i32) -> bool {
+    let b = g.w.get(x, y, z)
+    let q = g.r.blocks[b.to_u64()]
+    if b == ROOTBED || b == TENDON || q.hard > 500.0 || q.role is .Machine { return false }
+    if (q.signs.kind is .Muscle | .Grip) && b != q.signs.base { return false }
+    y >= 1
+}
+
+fn Game.gives_way(g: Game, x: i32, y: i32, z: i32) -> bool { g.r.blocks[g.w.get(x, y, z).to_u64()].shape is .Air | .Liquid | .Plant }
+
+fn Game.push_out(mut g: Game, i: u64) {
+    let n = g.s.nodes[i]
+    let face = n.face.to_u64()
+    let row: u64 = 0
+    let (ex, ey, ez) = (n.x, n.y, n.z)
+    loop {
+        let (x, y, z) = n.beside(face, row.to_i32() + 1)
+        if y < 1 || y >= CH || !g.loaded(x, z) { return }
+        ex = x
+        ey = y
+        ez = z
+        if g.gives_way(x, y, z) { break }
+        if row >= LONGEST_PUSH || !g.shifts(x, y, z) { return }
+        row += 1
+    }
+    if !g.shove(ex, ey, ez, face) { return }
+    if g.r.blocks[g.w.get(ex, ey, ez).to_u64()].shape is .Plant { g.break_block(ex, ey, ez, 0, true) }
+    for k in 0..row { let r = (row - k).to_i32(); g.carry(n.beside(face, r), n.beside(face, r + 1)) }
+    let (x, y, z) = n.beside(face, 1)
+    let _ = g.w.set(x, y, z, TENDON)
+    g.s.nodes[i].n = 1 + row.to_u32()
+    g.redraw(i)
+    g.sound_at("muscle_out", n.mid(), 1.0, 1.0)
+}
+
+/// A plain muscle only lets go. A gripping one brings back as many blocks as it pushed.
+fn Game.pull_in(mut g: Game, i: u64) {
+    let n = g.s.nodes[i]
+    let face = n.face.to_u64()
+    let (x, y, z) = n.beside(face, 1)
+    if g.w.get(x, y, z) == TENDON {
+        let _ = g.w.set(x, y, z, AIR)
+        if n.kind is .Grip {
+            for k in 0..(if n.n > 2 { n.n - 1 } else { 1 }) {
+                let (fx, fy, fz) = n.beside(face, k.to_i32() + 2)
+                if !g.loaded(fx, fz) || g.gives_way(fx, fy, fz) || !g.shifts(fx, fy, fz) { break }
+                g.carry((fx, fy, fz), n.beside(face, k.to_i32() + 1))
+            }
+        }
+    }
+    g.s.nodes[i].n = 0
+    g.redraw(i)
+    g.sound_at("muscle_in", n.mid(), 1.0, 1.0)
+}
+
+/// Moves one block, and its place among the nerves if it has one, memory and all.
+fn Game.carry(mut g: Game, from: (i32, i32, i32), to: (i32, i32, i32)) {
+    let (ax, ay, az) = from
+    let (bx, by, bz) = to
+    let b = g.w.cell(ax, ay, az)
+    let _ = g.w.set(ax, ay, az, AIR)
+    let _ = g.w.set(bx, by, bz, b)
+    let .Some(i) = g.node_at(ax, ay, az) else { return }
+    let _ = g.s.at.remove(spot(ax, ay, az))
+    g.s.at.insert(spot(bx, by, bz), i)
+    g.s.nodes[i].x = bx
+    g.s.nodes[i].y = by
+    g.s.nodes[i].z = bz
+    // Its old place in every line is void.
+    g.s.nodes[i].queued = false
+    g.s.nodes[i].drawn = true
+    g.wake(i)
+    g.redraw(i)
+    g.twitch(ax, ay, az)
+    g.twitch(bx, by, bz)
+}
+
+/// Moves whoever stands in a cell one block along. False when a person has nowhere to go: a muscle
+/// waits rather than crush them.
+fn Game.shove(mut g: Game, x: i32, y: i32, z: i32, face: u64) -> bool {
+    let (dx, dy, dz) = WAYS6[face]
+    let d = v3(dx.to_f32() * 1.01, dy.to_f32() * 1.01, dz.to_f32() * 1.01)
+    let all = g.people()
+    for q in all { if body_in(q.p, x, y, z) && collides(g.w, g.r, q.p.add(d), 0.29, 1.74) { return false } }
+    let was = g.turn
+    for q in all { if body_in(q.p, x, y, z) { g.sit(q.seat); g.p.body.p = q.p.add(d); g.sit(was) } }
+    for k in 0..g.mobs.len() {
+        let m = g.mobs[k].body
+        if !over(m, x, y, z) { continue }
+        if collides(g.w, g.r, m.p.add(d), m.half, m.tall) { g.mobs[k].hp -= 6.0; g.mobs[k].hurt = 1.0 } else { g.mobs[k].body.p = m.p.add(d) }
+    }
+    for k in 0..g.drops.len() { let m = g.drops[k].body; if over(m, x, y, z) { g.drops[k].body.p = m.p.add(d) } }
+    true
+}
+
+fn over(b: Body, x: i32, y: i32, z: i32) -> bool {
+    x.to_f32() < b.p.x + b.half && x.to_f32() + 1.0 > b.p.x - b.half && z.to_f32() < b.p.z + b.half && z.to_f32() + 1.0 > b.p.z - b.half && y.to_f32() < b.p.y + b.tall && y.to_f32() + 1.0 > b.p.y
+}
+
+/// Opens or closes every membrane joined to a sinew, up to sixty-four.
+fn Game.draw_doors(mut g: Game, i: u64) {
+    let n = g.s.nodes[i]
+    let open = n.level > 0
+    if open == (n.n > 0) { return }
+    let todo: Vec<(i32, i32, i32)> = [(n.x, n.y, n.z)]
+    let k: u64 = 0
+    while k < todo.len() {
+        let (x, y, z) = todo[k]
+        k += 1
+        for (dx, dy, dz) in WAYS6 {
+            let q = (x + dx, y + dy, z + dz)
+            let b = g.w.get(q.0, q.1, q.2)
+            if todo.len() <= 64 && (b == MEMBRANE || b == MEMBRANE_OPEN) && !todo.contains(q) { todo.push(q) }
+        }
+    }
+    // A door never closes on anyone; the sinew tries again until the way is clear.
+    if !open { for q in 1..todo.len() { let (x, y, z) = todo[q]; for p in g.people() { if body_in(p.p, x, y, z) { return } }; for m in g.mobs { if over(m.body, x, y, z) { return } } } }
+    for q in 1..todo.len() { let (x, y, z) = todo[q]; let _ = g.w.set(x, y, z, if open { MEMBRANE_OPEN } else { MEMBRANE }) }
+    g.s.nodes[i].n = if open { 1 } else { 0 }
+    g.sound_at(if open { "door_open" } else { "door_close" }, n.mid(), 1.0, 1.0)
+}

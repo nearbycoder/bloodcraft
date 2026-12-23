@@ -1,0 +1,301 @@
+/// Places worth finding again: each player's waypoints, the spot where they last died, and markers
+/// that plugins put on everyone's map. The server keeps them, so they follow a player from one
+/// computer to the next. It also decides which players and creatures a map may show; a client is
+/// never told more than that, and never about anything hostile.
+namespace core
+
+pub const MARK_ICONS: [str; 12] = ["pin", "home", "star", "flag", "tower", "gate", "leaf", "pick", "heart", "gem", "boat", "skull"]
+pub const MARK_COLORS: [u32; 8] = [0xff5a6e, 0xffa040, 0xffd84a, 0x7fe07a, 0x46d6c8, 0x6aa8ff, 0xc08aff, 0xf6e7d6]
+
+pub const MARK_WAY: u8 = 0
+/// Put there by a plugin or an operator, for everyone.
+pub const MARK_SIGN: u8 = 1
+pub const MARK_DEATH: u8 = 2
+
+const MOST_WAYS: u64 = 64
+const MOST_SIGNS: u64 = 256
+const MOST_MARKS: u64 = 6000
+
+pub struct Mark {
+    pub id: u32
+    pub kind: u8
+    pub key: str
+    /// The token of the player it belongs to; empty for a plugin's.
+    pub owner: str
+    pub by: str
+    pub p: V3
+    pub color: u32
+    pub icon: u8
+    pub shared: bool = false
+    /// Kept on the map but not shown in the world.
+    pub quiet: bool = false
+}
+
+/// A mark as a client knows it.
+pub struct Seen { pub id: u32, pub kind: u8, pub mine: bool, pub shared: bool, pub quiet: bool, pub key: str, pub by: str, pub p: V3, pub color: u32, pub icon: u8 }
+
+pub const DOT_PLAYER: u8 = 0
+pub const DOT_COMPANION: u8 = 1
+pub const DOT_TAME: u8 = 2
+
+/// Someone a map may show. `id` is a player's, or a creature's when tame.
+@derive(Copy) pub struct Dot { pub kind: u8, pub id: u32, pub p: V3 }
+
+pub struct Marks { pub list: Vec<Mark> = [], pub next: u32 = 1, pub rev: u32 = 1 }
+
+pub fn icon_named(s: str) -> Option<u8> { for i in 0..MARK_ICONS.len() { if MARK_ICONS[i] == s { return .Some(i.to_u8()) } }; .None }
+
+fn mark_name(raw: str) -> Option<str> {
+    let low: Vec<u8> = []
+    let b: [u8] = raw
+    for c in b { low.push(std.text.ascii_lower(c)) }
+    let s = std.text.from_utf8_lossy(low)
+    if valid_name(s) && s.len() <= 24 { .Some(s) } else { .None }
+}
+
+/// A label may hold anything printable, but not much of it.
+fn mark_label(raw: str) -> str {
+    let out: Vec<u8> = []
+    let b: [u8] = raw
+    for c in b { if out.len() < 40 && c >= 32 && c < 127 { out.push(c) } }
+    std.text.from_utf8_lossy(out)
+}
+
+const WAY_USAGE: str = "waypoint add NAME [X Y Z] [color=RRGGBB] [icon=pin|home|star|..] | remove|share|unshare|hide|show NAME | move NAME X Y Z | color NAME RRGGBB | icon NAME ICON | rename NAME NEW"
+
+fn Server.way_owner(s: Server, id: u32) -> Option<(i32, str)> {
+    // Tools with no player of their own speak for the first person here.
+    if id == 0 { for q in s.peers { if q.joined && !q.agent { return .Some((s.seat(q.id), q.token.clone())) } }; return .None }
+    let i = s.peer(id)?
+    if s.peers[i].agent { .None } else { .Some((s.seat(id), s.peers[i].token.clone())) }
+}
+
+fn Server.way_at(s: Server, owner: str, key: str) -> Option<u64> { s.marks.list.find_index { m => m.kind != MARK_SIGN && m.owner == owner && m.key == key } }
+
+fn say_mark(m: Mark) -> str {
+    let more = "${if m.shared { " shared" } else { "" }}${if m.quiet { " hidden" } else { "" }}"
+    "${m.key} ${m.p.x.floor().to_i32()} ${m.p.y.floor().to_i32()} ${m.p.z.floor().to_i32()} ${MARK_ICONS[m.icon.to_u64()]}$more"
+}
+
+fn Server.exec_waypoint(mut s: Server, id: u32, a: Vec<str>) -> str {
+    let .Some((seat, owner)) = s.way_owner(id) else { return "error: there is no player here to keep a waypoint for" }
+    if a.len() < 2 {
+        let out = "ok"
+        for m in s.marks.list { if m.kind != MARK_SIGN && (m.owner == owner || m.shared) { out.push("\n${say_mark(m)}${if m.owner == owner { "" } else { " from ${m.by}" }}") } }
+        return out
+    }
+    let c = a[1].clone()
+    if a.len() < 3 { return "error: $WAY_USAGE" }
+    let .Some(key) = mark_name(a[2]) else { return "error: a waypoint's name is up to 24 letters, digits and _" }
+    let at = s.way_at(owner, key)
+    if c == "add" {
+        if at.is_some() { return "error: you already have a waypoint called $key" }
+        let mine: u64 = 0
+        for m in s.marks.list { if m.kind == MARK_WAY && m.owner == owner { mine += 1 } }
+        if mine >= MOST_WAYS || s.marks.list.len() >= MOST_MARKS { return "error: $MOST_WAYS waypoints is the most you can keep" }
+        s.g.sit(seat)
+        let p = s.g.p.body.p
+        let spot: Option<V3> = if a.len() > 3 && opt(a, "color").is_none() && opt(a, "icon").is_none() || a.len() >= 6 { s.g.point(a, 3) } else { .Some(p) }
+        s.g.sit(-1)
+        let .Some(q) = spot else { return "error: $WAY_USAGE" }
+        let icon: u8 = 0
+        if opt(a, "icon") is .Some(n) { let .Some(k) = icon_named(n) else { return "error: no icon named $n; try ${std.text.join([v.clone() for v in MARK_ICONS], " ")}" }; icon = k }
+        let color = optc(a, "color", MARK_COLORS[(mine % 8)])
+        let by = s.g.seats[seat.to_u64()].name.clone()
+        s.add_mark(Mark { id: 0, kind: MARK_WAY, key, owner, by, p: v3(q.x, clampf(q.y, -64.0, 400.0), q.z), color, icon })
+        return "ok"
+    }
+    let .Some(i) = at else { return "error: you have no waypoint called $key" }
+    s.marks.rev += 1
+    if c == "remove" { let _ = s.marks.list.swap_remove(i) ?? blank_mark(); return "ok" }
+    if c == "share" || c == "unshare" {
+        s.marks.list[i].shared = c == "share"
+        if c == "share" && s.crowd() > 1 { let p = s.marks.list[i].p; s.g.say("${s.marks.list[i].by} shared a waypoint: ${label_of(key)}, ${p.x.floor().to_i32()} ${p.y.floor().to_i32()} ${p.z.floor().to_i32()}.") }
+        return "ok"
+    }
+    if c == "hide" || c == "show" { s.marks.list[i].quiet = c == "hide"; return "ok" }
+    if c == "move" {
+        s.g.sit(seat)
+        let spot = s.g.point(a, 3)
+        s.g.sit(-1)
+        let .Some(q) = spot else { return "error: waypoint move NAME X Y Z" }
+        s.marks.list[i].p = q
+        return "ok"
+    }
+    let v = if a.len() > 3 { a[3].clone() } else { "" }
+    if c == "color" { let .Some(k) = hex(v) else { return "error: waypoint color NAME RRGGBB" }; s.marks.list[i].color = k; return "ok" }
+    if c == "icon" { let .Some(k) = icon_named(v) else { return "error: icons are ${std.text.join([q.clone() for q in MARK_ICONS], " ")}" }; s.marks.list[i].icon = k; return "ok" }
+    if c == "rename" {
+        let .Some(n) = mark_name(v) else { return "error: waypoint rename NAME NEW" }
+        if s.way_at(owner, n).is_some() { return "error: you already have a waypoint called $n" }
+        s.marks.list[i].key = n
+        // A place you name is one you mean to keep, even if you died there.
+        if s.marks.list[i].kind == MARK_DEATH { s.marks.list[i].kind = MARK_WAY }
+        return "ok"
+    }
+    "error: $WAY_USAGE"
+}
+
+/// `marker KEY X Z COLOR LABEL` puts a sign on everyone's map; `marker KEY` takes it down.
+fn Server.exec_marker(mut s: Server, a: Vec<str>) -> str {
+    let usage = "error: marker KEY [X Z RRGGBB [icon=NAME] LABEL]"
+    if a.len() < 2 { return usage }
+    let key = mark_label(a[1])
+    let old = s.marks.list.find_index { m => m.kind == MARK_SIGN && m.key == key }
+    if a.len() < 3 {
+        if old is .Some(i) { let _ = s.marks.list.swap_remove(i) ?? blank_mark(); s.marks.rev += 1 }
+        return "ok cleared"
+    }
+    if a.len() < 6 { return usage }
+    let (.Some(x), .Some(z), .Some(color)) = (s.g.coord(a[2], 0), s.g.coord(a[3], 2), hex(a[4])) else { return usage }
+    let icon: u8 = 3
+    if opt(a, "icon") is .Some(n) { let .Some(k) = icon_named(n) else { return usage }; icon = k }
+    let by = mark_label(std.text.join([a[k].clone() for k in 5..a.len() if !a[k].starts_with("icon=")], " "))
+    let id = if old is .Some(i) { s.marks.list[i].id } else { 0 }
+    let m = Mark { id, kind: MARK_SIGN, key, owner: "", by, p: v3(x, 0.0, z), color, icon, shared: true }
+    if old is .Some(i) {
+        let o = s.marks.list[i].clone()
+        // A plugin that repeats itself every tick costs nothing.
+        if o.p.x == x && o.p.z == z && o.color == color && o.icon == icon && o.by == m.by { return "ok" }
+        s.marks.list[i] = move m
+        s.marks.rev += 1
+        return "ok"
+    }
+    let n: u64 = 0
+    for q in s.marks.list { if q.kind == MARK_SIGN { n += 1 } }
+    if n >= MOST_SIGNS { return "error: too many markers" }
+    s.add_mark(move m)
+    "ok"
+}
+
+fn blank_mark() -> Mark { Mark { id: 0, kind: 0, key: "", owner: "", by: "", p: V3 {}, color: 0, icon: 0 } }
+
+fn Server.add_mark(mut s: Server, move m: Mark) {
+    m.id = s.marks.next
+    s.marks.next += 1
+    s.marks.rev += 1
+    s.marks.list.push(m)
+}
+
+/// Marks where people died since the last call. Each new death replaces the one before.
+fn Server.note_deaths(mut s: Server) {
+    for k in 0..s.g.seats.len() {
+        let .Some(p) = s.g.seats[k].p.fell else { continue }
+        s.g.seats[k].p.fell = .None
+        let id = s.g.seats[k].id
+        let .Some(i) = s.peer(id) else { continue }
+        if s.peers[i].agent { continue }
+        let owner = s.peers[i].token.clone()
+        s.marks.list.retain { m => !(m.kind == MARK_DEATH && m.owner == owner) }
+        s.add_mark(Mark { id: 0, kind: MARK_DEATH, key: "last_death", owner, by: s.g.seats[k].name.clone(), p, color: 0xf6e7d6, icon: 11 })
+    }
+}
+
+/// Sends a client the marks it may know, when they changed, and twice a second its dots.
+fn Server.put_marks(mut s: Server, mut b: Vec<u8>, i: u64, k: u64) {
+    let turn = s.beat / 2 + i.to_u32() * 3
+    // A plugin that moves a marker every tick is heard six times a second.
+    if s.peers[i].marks_rev != s.marks.rev && turn % 5 == 0 {
+        s.peers[i].marks_rev = s.marks.rev
+        let at = begin(mut b, MARKS)
+        let mine = s.peers[i].token.clone()
+        for m in s.marks.list {
+            if m.owner != mine && !m.shared { continue }
+            b.push_u32_le(m.id)
+            b.push(m.kind)
+            b.push((if m.owner == mine { 1u8 } else { 0 }) | (if m.shared { 2u8 } else { 0 }) | (if m.quiet { 4u8 } else { 0 }))
+            b.push(m.icon)
+            b.push_u32_le(m.color)
+            put_v(mut b, m.p)
+            put_s(mut b, m.key)
+            put_s(mut b, m.by)
+        }
+        end(mut b, at)
+    }
+    if turn % 15 == 0 { s.put_dots(mut b, k) }
+}
+
+fn Server.put_dots(s: Server, mut b: Vec<u8>, k: u64) {
+    let at = begin(mut b, DOTS)
+    if s.g.rule_on("map") {
+        let me = s.g.seats[k].p.body.p
+        let far: f32 = if s.g.rule_is("map_players", "all") { 100000000.0 } else if s.g.rule_is("map_players", "near") { 96.0 } else { 0.0 }
+        for i in 0..s.g.seats.len() {
+            let p = s.g.seats[i].p.body.p
+            let agent = s.seat_is_agent(i)
+            if i == k || !agent && p.sub(me).len() > far || realm_of(fi(p.x)) != realm_of(fi(me.x)) { continue }
+            b.push(if agent { DOT_COMPANION } else { DOT_PLAYER })
+            b.push_u32_le(s.g.seats[i].id)
+            put_v(mut b, p)
+        }
+        let n: u32 = 0
+        for m in s.g.mobs { if m.tame && n < 200 && m.body.p.sub(me).len() < 400.0 { n += 1; b.push(DOT_TAME); b.push_u32_le(m.id); put_v(mut b, m.body.p) } }
+    }
+    end(mut b, at)
+}
+
+fn Client.take_marks(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let out: Vec<Seen> = []
+    while !r.is_empty() {
+        let id = r.u32_le()?
+        let kind = r.u8()?
+        let k = r.u8()?
+        let icon = r.u8()?
+        let color = r.u32_le()?
+        let p = get_v(mut r)?
+        let key = mark_label(get_s(mut r)?)
+        let by = mark_label(get_s(mut r)?)
+        if kind > MARK_DEATH || icon.to_u64() >= MARK_ICONS.len() || out.len() >= MOST_MARKS { return .None }
+        out.push(Seen { id, kind, mine: k & 1 != 0, shared: k & 2 != 0, quiet: k & 4 != 0, key, by, p, color: color & 0xffffff, icon })
+    }
+    c.marks = move out
+    .Some(())
+}
+
+fn Client.take_dots(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    c.dots.clear()
+    while !r.is_empty() {
+        let kind = r.u8()?
+        let id = r.u32_le()?
+        let p = get_v(mut r)?
+        if kind > DOT_TAME || c.dots.len() >= 1000 { return .None }
+        c.dots.push(Dot { kind, id, p })
+    }
+    .Some(())
+}
+
+/// What a mark is called on screen.
+pub fn Seen.title(m: Seen) -> str { if m.kind == MARK_SIGN { m.by.clone() } else { label_of(m.key) } }
+
+// ---- the save file ----
+fn Server.save_marks(s: Server) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push(1)
+    b.push_u32_le(s.marks.list.len().to_u32())
+    for m in s.marks.list {
+        b.push(m.kind)
+        b.push((if m.shared { 1u8 } else { 0 }) | (if m.quiet { 2u8 } else { 0 }))
+        put_s(mut b, MARK_ICONS[m.icon.to_u64()])
+        b.push_u32_le(m.color)
+        put_v(mut b, m.p)
+        for t in [m.key.clone(), m.owner.clone(), m.by.clone()] { put_s(mut b, t) }
+    }
+    b
+}
+
+fn Server.load_marks(mut s: Server, mut r: std.bytes.Reader) -> Option<()> {
+    if r.u8()? != 1 { return .Some(()) }
+    for _i in 0..r.u32_le()? {
+        let kind = r.u8()?
+        let k = r.u8()?
+        let icon = icon_named(get_s(mut r)?) ?? 0
+        let color = r.u32_le()?
+        let p = get_v(mut r)?
+        let key = get_s(mut r)?
+        let owner = get_s(mut r)?
+        let by = get_s(mut r)?
+        if kind > MARK_DEATH || s.marks.list.len() >= MOST_MARKS { continue }
+        s.add_mark(Mark { id: 0, kind, key, owner, by, p, color, icon, shared: k & 1 != 0, quiet: k & 2 != 0 })
+    }
+    .Some(())
+}

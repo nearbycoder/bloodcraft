@@ -1,0 +1,87 @@
+/// Finding the way along the rails to a station: the shortest line there, forks and all, going round
+/// stretches other trains are in where there is a way round.
+namespace core
+
+/// Most rails looked at for one trip.
+const FARTHEST: u64 = 24000
+/// What a rail in a taken stretch costs, over the 1 of any other.
+const BUSY_COST: u32 = 12
+
+/// A rail reached from side `back`; `from` is the step before it.
+@derive(Copy) struct Reach { at: Rung, back: u8, from: u32, out: u8, cost: u32, forked: bool }
+
+/// The way found: what to do at each junction, and the station's rail.
+struct Way { turns: Vec<Turn>, goal: u64, stop: u64, cost: u32 }
+
+/// A heap of (cost, place), cheapest first.
+fn heap_push(mut h: Vec<(u32, u32)>, q: (u32, u32)) {
+    h.push(q)
+    let i = h.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if h[up].0 <= h[i].0 { break }
+        h.swap(i, up)
+        i = up
+    }
+}
+fn heap_pop(mut h: Vec<(u32, u32)>) -> Option<(u32, u32)> {
+    if h.len() == 0 { return .None }
+    let top = h.swap_remove(0) ?? (0, 0)
+    let i: u64 = 0
+    loop {
+        let a = i * 2 + 1
+        if a >= h.len() { break }
+        let k = if a + 1 < h.len() && h[a + 1].0 < h[a].0 { a + 1 } else { a }
+        if h[i].0 <= h[k].0 { break }
+        h.swap(i, k)
+        i = k
+    }
+    .Some(top)
+}
+
+/// The cheapest way on from the front of a train to a station named `name`, or to any but the one
+/// it stands at when `name` is empty.
+fn Game.find_way(g: Game, k: Train, name: str) -> Option<Way> {
+    let at: Map<u64, u64> = Map.new()
+    for i in 0..g.fleet.stops.len() { if g.fleet.stops[i].at is .Some(r) && (name.len() == 0 || g.fleet.stops[i].name == name) { at.insert(spot(r.x, r.y, r.z), i) } }
+    if at.len() == 0 { return .None }
+    let (f, _t) = k.find(k.s)
+    let head = k.path[f]
+    let here = spot(head.at.x, head.at.y, head.at.z)
+    let all: Vec<Reach> = [Reach { at: head.at, back: head.from, from: 0, out: head.to, cost: 0, forked: false }]
+    let seen: Map<u64, u8> = Map.new()
+    let heap: Vec<(u32, u32)> = [(0, 0)]
+    while heap_pop(mut heap) is .Some((_c, n)) {
+        let q = all[n.to_u64()]
+        let s = spot(q.at.x, q.at.y, q.at.z)
+        let key = s ^ (q.back.to_u64() << 60)
+        if seen.contains(key) { continue }
+        seen.insert(key, 1)
+        if n != 0 && s != here { if at.lookup(s) is .Some(stop) {
+            let turns: Vec<Turn> = []
+            let i = n
+            while i != 0 {
+                let r = all[i.to_u64()]
+                let p = all[r.from.to_u64()]
+                if r.forked { turns.push(Turn { at: p.at, back: p.back, to: r.out }) }
+                i = r.from
+            }
+            return .Some(Way { turns, goal: s, stop, cost: q.cost })
+        } }
+        if all.len() > FARTHEST { return .None }
+        // Every way out of it, or the one it is already on for the rail it stands on.
+        let outs: [u8; 6] = [NOWAY, NOWAY, NOWAY, NOWAY, NOWAY, NOWAY]
+        let m: u64 = 0
+        if n == 0 { outs[0] = head.to; m = 1 }
+        else if g.w.rail_cell(q.at.x, q.at.y, q.at.z) & ID == CROSSRAIL { outs[0] = q.back ^ 1; m = 1 }
+        else { for d in 0..6u8 { if d != q.back && d >> 1 != q.at.f >> 1 && rail_join(g.w, q.at, d).is_some() { outs[m] = d; m += 1 } } }
+        for o in 0..m {
+            let .Some(j) = rail_join(g.w, q.at, outs[o]) else { continue }
+            if !lets_in(g.w, j.at, j.back) { continue }
+            let toll = if g.fleet.zones.len() > 0 { let z = g.fleet.zones.lookup(spot(j.at.x, j.at.y, j.at.z)) ?? 0; if z != 0 && (g.fleet.taken.lookup(z) ?? k.id) != k.id { BUSY_COST } else { 0 } } else { 0 }
+            all.push(Reach { at: j.at, back: j.back, from: n, out: outs[o], cost: q.cost + 1 + toll, forked: m > 1 })
+            heap_push(mut heap, (q.cost + 1 + toll, (all.len() - 1).to_u32()))
+        }
+    }
+    .None
+}

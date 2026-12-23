@@ -1,0 +1,115 @@
+namespace game
+
+fn two_screens() -> Vec<ScreenKind> { read_screens("screen Studio 27\nmode 2560 1440 16500\nmode 2560 1440 16500\nmode 2560 1440 5994\nmode 1920 1080 6000\nmode 1920 1080 14400\nscreen Laptop\nmode 2880 1800 12000\nmode 1440 900 6000\nnonsense\nmode 0 5 1\n") }
+
+test "screens are read as the system tells them, each mode once, sizes largest first" {
+    let s = two_screens()
+    assert s.len() == 2 && s[0].name == "Studio 27" && s[0].modes.len() == 4 && s[1].modes.len() == 2
+    assert s[0].sizes() == [(2560, 1440), (1920, 1080)]
+    assert s[0].rates(2560, 1440) == [16500, 5994]
+    assert hz_text(5994) == "59.94 Hz" && hz_text(16500) == "165 Hz"
+    assert !s[0].windows().contains((2560, 1440)) && s[0].windows().contains((1920, 1080))
+}
+
+test "a saved screen or mode that is gone gives the nearest thing there is" {
+    let s = two_screens()
+    let (a, said) = (Placing { seat: .Full, screen: "Laptop", w: 1440, h: 900, hz: 5900 }).fit(s)
+    assert a.seat == .Full && a.hz == 6000 && said == ""
+    let (b, gone) = (Placing { seat: .Full, screen: "Projector", w: 1920, h: 1080, hz: 14400 }).fit(s)
+    assert b.seat == .Full && b.hz == 14400 && gone.contains("Projector")
+    let (c, none) = (Placing { seat: .Full, screen: "Studio 27", w: 800, h: 600, hz: 6000 }).fit(s)
+    assert c.seat == .Borderless && none.len() > 0
+    let (d, _q) = (Placing { w: 9000, h: 100 }).fit(s)
+    assert d.w == 2560 && d.h == 360
+    let (e, _r) = (Placing { seat: .Full }).fit([])
+    assert e.seat == .Window
+}
+
+test "only what could leave a black screen asks for a yes" {
+    let was = Placing { screen: "Studio 27" }
+    assert !was.risky(was)
+    assert !(Placing { screen: "Studio 27", w: 1920, h: 1080 }).risky(was)
+    assert !(Placing { screen: "Studio 27", seat: .Borderless }).risky(was)
+    assert (Placing { screen: "Studio 27", seat: .Full }).risky(was)
+    assert (Placing { screen: "Laptop", seat: .Borderless }).risky(was)
+}
+
+test "settings of the display survive being written and read, and nonsense is ignored" {
+    let d = Display { at: Placing { seat: .Full, screen: "Studio 27", w: 1920, h: 1080, hz: 5994 }, sync: 2, limit: 144, away: 10, hold: 90 }
+    let k = Display {}
+    for (n, v) in pairs(d.lines()) { k.take(n, v) }
+    assert k.at == d.at && k.sync == 2 && k.limit == 144 && k.away == 10 && k.hold == 90
+    for (n, v) in pairs("mode sideways\nsize 12\nsize axb@c\nsync maybe\nlimit -4\naway 1\nhold 5000\n") { k.take(n, v) }
+    assert k.at == d.at && k.sync == 2 && k.limit == 144 && k.away == 10 && k.hold == 90
+    assert (read_size("1280x720@59.94") ?? ScreenMode {}).hz == 5994
+}
+
+test "the finest drawing stays within what the graphics chip should hold" {
+    assert fair_scale(1920, 1080, 2.0) == 2.0
+    assert fair_scale(1280, 720, 0.1) == 0.4
+    let k = fair_scale(3840, 2160, 2.0)
+    assert k > 1.3 && k < 1.5
+    assert fair_scale(7680, 4320, 1.0) < 1.0
+}
+
+fn heavy(k: f32) -> f32 { 0.024 * k * k }
+
+test "automatic scale comes down soon, goes back up late, and settles instead of swinging" {
+    let p = Pacer {}
+    // The chip needs 24 ms for the whole picture and proportionally less for fewer pixels.
+    let t: f32 = 0.0
+    while t < 5.0 { let gpu = heavy(p.scale); let took = std.f32.max(gpu, 1.0 / 60.0); let _ = p.step(took, gpu, 60, 1.0); t += took }
+    let low = p.scale
+    assert heavy(low) <= 0.95 / 60.0 && low >= 0.65
+    let moves: u32 = 0
+    while t < 20.0 { let was = p.scale; let gpu = heavy(p.scale); let _ = p.step(std.f32.max(gpu, 1.0 / 60.0), gpu, 60, 1.0); if p.scale != was { moves += 1 }; t += 1.0 / 60.0 }
+    assert moves <= 1
+    // Looking at the ground costs nothing, so it is drawn finely again.
+    while t < 60.0 { let _ = p.step(1.0 / 60.0, 0.003, 60, 1.0); t += 1.0 / 60.0 }
+    assert p.scale == 1.0
+    // One long hitch changes nothing, and turned off it is as asked.
+    let _ = p.step(0.9, 0.9, 60, 1.0)
+    assert p.scale == 1.0
+    assert p.step(0.05, 0.05, 0, 1.5) == 1.5
+}
+
+test "a window that isn't in front takes the lower limit" {
+    let d = Display { limit: 120, away: 30 }
+    assert (d.gap() - 1.0 / 30.0).abs() < 0.0001
+    d.real[5] = 1
+    assert (d.gap() - 1.0 / 120.0).abs() < 0.0001
+    d.limit = 0
+    assert d.gap() == 0.0
+}
+
+test "automatic is light by day and dark by night, without flickering at dusk" {
+    let a = Appearance { theme: 2 }
+    assert a.bright(false, 1.0, 0)
+    assert a.bright(false, 0.5, 0)
+    assert !a.bright(false, 0.3, 0)
+    assert !a.bright(false, 0.5, 0)
+    assert a.bright(false, 0.7, 2)
+    // In the menu the computer decides, and one that says nothing gets the dark one.
+    assert a.bright(true, 0.0, 1)
+    assert !a.bright(true, 1.0, 2)
+    assert !a.bright(true, 1.0, 0)
+    a.theme = 1
+    assert a.bright(true, 0.0, 2)
+}
+
+test "an appearance is read back as it was written" {
+    let a = Appearance {}
+    for w in core.words("automatic solid") { assert a.take(w) }
+    assert a.line() == "automatic solid"
+    assert a.take("clear") && a.take("light")
+    assert a.line() == "light"
+    assert !a.take("pink")
+}
+
+test "speakers are picked by name, by number, or left to the computer" {
+    let all: Vec<str> = ["Desk speakers", "Head phones"]
+    assert pick_speakers(core.words("sound device Head phones"), all) == .Ok("Head phones")
+    assert pick_speakers(core.words("sound device 1"), all) == .Ok("Desk speakers")
+    assert pick_speakers(core.words("sound device default"), all) == .Ok("")
+    assert pick_speakers(core.words("sound device 3"), all).is_err()
+}

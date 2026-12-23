@@ -1,0 +1,119 @@
+/// Boxes against blocks, one axis at a time, and the ray that finds what you are looking at.
+namespace core
+
+/// Whether a block stops bodies.
+pub fn stops(b: Block) -> bool { b.shape is .Cube | .Rig || b.dim }
+
+@inline pub fn solid_at(w: World, r: Registry, x: i32, y: i32, z: i32) -> bool { r.blocks[w.get(x, y, z).to_u64()].shape is .Cube | .Rig }
+
+pub fn collides(w: World, r: Registry, p: V3, half: f32, tall: f32) -> bool { top_in(w, r, p, half, tall) > -999.0 }
+
+/// The highest top among everything solid a body at `p` would overlap; under -999 when it is clear.
+pub fn top_in(w: World, r: Registry, p: V3, half: f32, tall: f32) -> f32 {
+    let lo = v3(p.x - half, p.y, p.z - half)
+    let hi = v3(p.x + half, p.y + tall, p.z + half)
+    let best: f32 = -1000.0
+    let y0 = lo.y.floor().to_i32()
+    // One cell lower too: fences reach above their own.
+    for y in (y0 - 1)..=hi.y.floor().to_i32() {
+        for z in lo.z.floor().to_i32()..=hi.z.floor().to_i32() {
+            for x in lo.x.floor().to_i32()..=hi.x.floor().to_i32() {
+                let c = w.cell(x, y, z)
+                let s = r.blocks[(c & ID).to_u64()].shape
+                if s is .Cube | .Rig { if y >= y0 && y.to_f32() + 1.0 > best { best = y.to_f32() + 1.0 } }
+                else if s is .Model { best = best.max(model_top(w, r, c, x, y, z, lo, hi)) }
+            }
+        }
+    }
+    best
+}
+
+pub fn step_body(w: World, r: Registry, mut b: Body, dt: f32, gravity: f32, climb: bool) {
+    soak(w, r, mut b, b.tall * 0.4, gravity, dt)
+    b.v.y = clampf(b.v.y, -48.0, 48.0)
+    b.bumped = false
+    let was = b.grounded
+    b.grounded = false
+    // Substeps keep fast bodies from passing through a one-block wall.
+    let far = b.v.len() * dt
+    let n = (far / 0.4).to_u32() + 1
+    let h = dt / n.to_f32()
+    for _i in 0..n {
+        let q = b.p
+        q.y += b.v.y * h
+        if collides(w, r, q, b.half, b.tall) {
+            if b.v.y < 0.0 { b.grounded = true; b.p.y = snap_down(w, r, b, q) }
+            b.v.y = 0.0
+        } else { b.p.y = q.y }
+        for axis in 0..2u32 {
+            let t = b.p
+            if axis == 0 { t.x += b.v.x * h } else { t.z += b.v.z * h }
+            let wall = top_in(w, r, t, b.half, b.tall)
+            if wall < -999.0 { b.p = t; continue }
+            // Low enough to walk up without a jump.
+            let rise = wall + 0.001 - b.p.y
+            if (was || b.grounded) && rise > 0.0 && rise < STEP_UP && b.tall > 0.5 {
+                t.y += rise
+                if !collides(w, r, t, b.half, b.tall) { b.p = t; b.grounded = true; continue }
+                t.y -= rise
+            }
+            let up = t
+            up.y += 1.02
+            if climb && (was || b.grounded) && !collides(w, r, up, b.half, b.tall) { b.v.y = 7.6 }
+            b.bumped = true
+            if axis == 0 { b.v.x = 0.0 } else { b.v.z = 0.0 }
+        }
+    }
+}
+
+/// Stands a falling body on whatever it was about to sink into.
+fn snap_down(w: World, r: Registry, b: Body, q: V3) -> f32 {
+    let y = top_in(w, r, q, b.half, b.tall) + 0.001
+    let s = v3(b.p.x, y, b.p.z)
+    if y <= b.p.y + 0.01 && !collides(w, r, s, b.half, b.tall) { y } else { b.p.y }
+}
+
+@derive(Copy) pub struct Hit { pub x: i32, pub y: i32, pub z: i32, pub nx: i32, pub ny: i32, pub nz: i32, pub d: f32 }
+
+/// Walks the grid cell by cell, so it never skips a corner.
+pub fn raycast(w: World, r: Registry, o: V3, d: V3, reach: f32) -> Option<Hit> {
+    let x = o.x.floor().to_i32()
+    let y = o.y.floor().to_i32()
+    let z = o.z.floor().to_i32()
+    let sx: i32 = if d.x > 0.0 { 1 } else { -1 }
+    let sy: i32 = if d.y > 0.0 { 1 } else { -1 }
+    let sz: i32 = if d.z > 0.0 { 1 } else { -1 }
+    let big: f32 = 1000000.0
+    let ix = if d.x.abs() < 0.00001 { big } else { 1.0 / d.x.abs() }
+    let iy = if d.y.abs() < 0.00001 { big } else { 1.0 / d.y.abs() }
+    let iz = if d.z.abs() < 0.00001 { big } else { 1.0 / d.z.abs() }
+    let tx = (if sx > 0 { x.to_f32() + 1.0 - o.x } else { o.x - x.to_f32() }) * ix
+    let ty = (if sy > 0 { y.to_f32() + 1.0 - o.y } else { o.y - y.to_f32() }) * iy
+    let tz = (if sz > 0 { z.to_f32() + 1.0 - o.z } else { o.z - z.to_f32() }) * iz
+    let t: f32 = 0.0
+    let nx: i32 = 0
+    let ny: i32 = 0
+    let nz: i32 = 0
+    while t <= reach {
+        let c = w.cell(x, y, z)
+        let s = r.blocks[(c & ID).to_u64()].shape
+        if s is .Cube | .Plant | .Rig { return .Some(Hit { x, y, z, nx, ny, nz, d: t }) }
+        if s is .Model {
+            if model_ray(w, r, c, x, y, z, o, d, reach) is .Some((far, side)) {
+                let q: i32 = if side & 1 == 1 { 1 } else { -1 }
+                return .Some(Hit { x, y, z, nx: if side == 1 || side == 2 { q } else { 0 }, ny: if side == 3 || side == 4 { q } else { 0 }, nz: if side >= 5 { q } else { 0 }, d: far })
+            }
+        }
+        nx = 0
+        ny = 0
+        nz = 0
+        if tx < ty && tx < tz { x += sx; t = tx; tx += ix; nx = -sx }
+        else if ty < tz { y += sy; t = ty; ty += iy; ny = -sy }
+        else { z += sz; t = tz; tz += iz; nz = -sz }
+    }
+    .None
+}
+
+pub fn look_dir(yaw: f32, pitch: f32) -> V3 {
+    v3(yaw.sin() * pitch.cos(), pitch.sin(), -(yaw.cos()) * pitch.cos())
+}

@@ -1,0 +1,131 @@
+namespace core
+
+test "the underworld is the same twice and differs by seed" {
+    let a = generate(42, 2048 + 7, -9)
+    assert a == generate(42, 2048 + 7, -9)
+    assert a != generate(43, 2048 + 7, -9)
+}
+
+/// A game with the underworld's middle loaded.
+fn below(seed: u32) -> Game {
+    let g = Game.new(seed)
+    g.p.body.p = v3(realm_x(1).to_f32() + 0.5, 60.0, 0.5)
+    let _ = g.w.stream(g.r, g.p.body.p, 2, 100)
+    g.spawn_t = 100000.0
+    g
+}
+
+test "there is standing room at the realm's zero, whatever the seed" {
+    for seed in [1u32, 7, 42, 2026, 99991, 4000000000] {
+        let g = below(seed)
+        let room: u32 = 0
+        for z in -8..=8i32 { for x in -8..=8i32 {
+            let y = g.w.ground(g.r, realm_x(1) + x, z)
+            if y > UNDER_SEA && y < 70 && g.w.stands(g.r, realm_x(1) + x, y, z) { room += 1 }
+        } }
+        assert room > 200
+    }
+}
+
+test "the underworld is roofed, floored and walled in" {
+    for k in 0..6i32 {
+        let c = generate(5, 2048 + k * 37 - 90, k * 53)
+        for i in 0..256i32 { assert c[cell_at(i & 15, 0, i >> 4)] == ROOTBED && c[cell_at(i & 15, 127, i >> 4)] == ROOTBED }
+    }
+    let edge = generate(5, 1024, 3)
+    for y in 0..CH { assert edge[cell_at(0, y, 8)] == ROOTBED }
+}
+
+test "all six organs turn up, none of them rare" {
+    let n: [u32; 6] = [0; 6]
+    for z in -30..30i32 { for x in -30..30i32 {
+        let i: u64 = match organ_at(11, realm_x(1) + x * 60, z * 60) { .Ribvault => 0, .Alveola => 1, .Scorchgut => 2, .Gallmere => 3, .Vitreous => 4, .Nervewood => 5 }
+        n[i] += 1
+    } }
+    for k in n { assert k > 180 }
+}
+
+test "gall burns, natives excepted" {
+    let g = below(7)
+    let x = realm_x(1)
+    assert g.exec("fill ${x - 3} 60 -3 ${x + 3} 63 3 gall").starts_with("ok")
+    assert g.exec("fill ${x - 3} 59 -3 ${x + 3} 59 3 titanbone").starts_with("ok")
+    for _i in 0..60u32 { g.tick(Input {}, 1.0 / 60.0) }
+    assert g.p.health < 90.0
+    g.p.mode = .Creative
+    let loper = g.spawn(g.find_kind("loper") ?? 0, v3(x.to_f32() + 0.5, 61.0, 0.5), 1.0)
+    let maw = g.spawn(g.find_kind("gallmaw") ?? 0, v3(x.to_f32() + 0.5, 61.0, 0.5), 1.0)
+    for _i in 0..300u32 { g.tick(Input {}, 1.0 / 60.0) }
+    assert !g.mobs.any({ m => m.id == loper })
+    assert g.mobs.any({ m => m.id == maw })
+}
+
+test "it is hot below, and a breathpod is a refuge" {
+    let g = below(7)
+    let x = realm_x(1)
+    assert g.exec("hollow ${x - 4} 58 -4 ${x + 4} 64 4 titanbone").starts_with("ok")
+    assert g.exec("set ${x + 2} 59 0 emberpore").starts_with("ok")
+    for _i in 0..600u32 { g.tick(Input {}, 1.0 / 60.0) }
+    let hot = g.p.warmth
+    assert hot < 80.0
+    assert g.exec("set ${x - 2} 59 0 breathpod").starts_with("ok")
+    for _i in 0..60u32 { g.tick(Input {}, 1.0 / 60.0) }
+    assert g.p.warmth > hot
+    assert g.daylight() == 0.0
+}
+
+test "only natives spawn below, on ground that holds them" {
+    let g = below(7)
+    let _ = g.w.stream(g.r, g.p.body.p, 5, 200)
+    let at = g.p.body.p
+    for _i in 0..300u32 { g.under_spawn(at) }
+    assert g.mobs.len() > 10
+    for m in g.mobs { assert g.under_native(m.kind) && !collides(g.w, g.r, m.body.p, m.body.half, m.body.tall) }
+}
+
+test "falling gall stays a thread when someone digs beside it" {
+    let g = below(2026)
+    let at = v3(0.0, 0.0, 0.0)
+    for cx in -40..40i32 { for cz in -6..6i32 {
+        if at.y > 0.0 { continue }
+        let c = generate(2026, (realm_x(1) >> 4) + cx, cz)
+        for z in 1..15i32 { for x in 1..15i32 { let i = cell_at(x, 44, z); if at.y == 0.0 && c[i] == GALL | (POUR << STATE) && c[i + 1] == AIR && c[i + 256] == c[i] { at = v3((realm_x(1) + cx * 16 + x).to_f32(), 44.0, (cz * 16 + z).to_f32()) } } }
+    } }
+    assert at.y > 0.0
+    let x = at.x.to_i32()
+    let z = at.z.to_i32()
+    let _ = g.w.stream(g.r, at, 3, 200)
+    assert g.w.cell(x, 44, z) == GALL | (POUR << STATE)
+    assert g.exec("set ${x + 1} 44 ${z} titanbone").starts_with("ok")
+    for _i in 0..60u32 { g.tick_world(1.0 / 60.0) }
+    assert g.exec("set ${x + 1} 44 ${z} air").starts_with("ok")
+    for _i in 0..240u32 { g.tick_world(1.0 / 60.0) }
+    assert g.w.cell(x, 44, z) == GALL | (POUR << STATE)
+    assert g.w.get(x + 1, 44, z) == AIR
+}
+
+test "nothing from below shares its name with anything else" {
+    let r = Registry.standard()
+    let mine: Vec<str> = []
+    for i in 0..UNDER_BLOCK_COUNT { mine.push(r.blocks[(UNDER_BLOCKS + i).to_u64()].name.clone()) }
+    for i in 0..UNDER_ITEM_COUNT { mine.push(r.items[(UNDER_ITEMS - ITEM_BASE + i).to_u64()].name.clone()) }
+    for name in mine {
+        let n: u32 = 0
+        for b in r.blocks { if b.name == name { n += 1 } }
+        for q in r.items { if q.name == name { n += 1 } }
+        assert n == 1
+    }
+}
+
+test "a dewsac cools you below, and a hot dish does not" {
+    let g = below(7)
+    g.p.warmth = 20.0
+    g.p.food = 50.0
+    let _ = g.give(DEWSAC, 2)
+    g.p.held = (g.p.bag.find_index({ s => s.item == DEWSAC && s.n > 0 }) ?? 0)
+    assert g.eat()
+    assert g.p.warmth == 100.0
+    assert g.comfort_of(PALE_MEAT, 40.0) == 0.0
+    g.p.body.p.x = 0.0
+    assert g.comfort_of(PALE_MEAT, 40.0) == 40.0
+}

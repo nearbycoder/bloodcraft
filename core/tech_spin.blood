@@ -1,0 +1,177 @@
+/// Turning force. Wind sails, flow wheels, cranks and engines turn shafts; gears change the speed and
+/// boxes the direction; machines hang on the end. A line that is asked for more force than it has,
+/// or whose gears fight, stands still until someone fixes it.
+namespace core
+
+pub const ROD: u8 = 0
+pub const COG: u8 = 1
+pub const GREAT: u8 = 2
+pub const PINION: u8 = 3
+pub const GEARBOX: u8 = 4
+
+/// Teeth, which are also the radius: two gears side by side mesh when their radii fill the gap, so a
+/// cog meets a cog and a great gear meets a pinion.
+fn teeth(form: u8) -> f32 { if form == COG { 12.0 } else if form == GREAT { 16.0 } else if form == PINION { 8.0 } else { 0.0 } }
+pub fn gear_radius(form: u8) -> f32 { teeth(form) / 24.0 }
+
+/// How fast `b` turns next to `a` when they touch on `a`'s side `d`, or `.None` when they don't join.
+pub fn meshes(a: Cell, d: u64, b: Cell) -> Option<f32> {
+    let along = (d >> 1).to_u8()
+    let end_a = a.form == GEARBOX || a.dir >> 1 == along
+    let end_b = b.form == GEARBOX || b.dir >> 1 == along
+    if end_a && end_b { return .Some(1.0) }
+    if end_a || end_b || a.dir >> 1 != b.dir >> 1 { return .None }
+    let ta = teeth(a.form)
+    let tb = teeth(b.form)
+    if ta <= 0.0 || tb <= 0.0 || (ta + tb - 24.0).abs() > 0.5 { return .None }
+    .Some(-ta / tb)
+}
+
+/// Joins shafts, working out how fast each part turns next to the first.
+fn Game.trace_shaft(mut g: Game, from: u64) {
+    let net = Net.new(.Shaft)
+    let n = (g.f.spare.pop() ?? g.f.nets.len().to_u32())
+    g.f.serial += 1
+    let mark = g.f.serial
+    let c0 = g.f.cells.lookup(from) ?? Cell { b: 0, role: .Shaft }
+    c0.net = n
+    c0.slot = 0
+    g.f.cells.insert(from, c0)
+    net.cells.push(from)
+    net.gears.push(1.0)
+    let i: u64 = 0
+    while i < net.cells.len() {
+        let k = net.cells[i]
+        let gear = net.gears[i]
+        i += 1
+        let here = g.f.cells.lookup(k) ?? c0
+        let rate = g.r.blocks[here.b.to_u64()].rate
+        if rate < net.rate { net.rate = rate }
+        for d in 0..6u64 {
+            let q = beside(k, d)
+            if g.f.cells.lookup(q) is .Some(c) {
+                if !(c.role is .Shaft) { continue }
+                let .Some(turn) = meshes(here, d, c) else { continue }
+                if c.net == n { if (net.gears[c.slot.to_u64()] - gear * turn).abs() > 0.001 { net.jammed = true }; continue }
+                if c.net != NO_NET { continue }
+                c.net = n
+                c.slot = net.cells.len().to_u32()
+                g.f.cells.insert(q, c)
+                net.cells.push(q)
+                net.gears.push(gear * turn)
+            } else if g.f.at.lookup(q) is .Some(ui) {
+                let u = ui.to_u64()
+                let m = g.f.units[u].m.to_u64()
+                if !(here.form == GEARBOX || here.dir.to_u64() >> 1 == d >> 1) || (g.f.machines[m].mover is .Still && g.f.machines[m].strain <= 0.0) { continue }
+                if g.f.units[u].mark == mark { continue }
+                g.f.units[u].mark = mark
+                net.taps_at.insert(q, net.taps.len().to_u32())
+                net.taps.push(Tap { u: ui, faces: bit(d ^ 1), gear, kind: if g.f.machines[m].mover is .Still { USER } else { MAKER } })
+            }
+        }
+    }
+    if n.to_u64() == g.f.nets.len() { g.f.nets.push(move net) } else { g.f.nets[n.to_u64()] = move net }
+}
+
+/// Balances one line of shafts: the fastest mover sets the speed, everything that moves adds force,
+/// and everything that hangs on it adds strain.
+fn Game.turn_shafts(mut g: Game, n: u64) {
+    let best: f32 = 0.0
+    let force: f32 = 0.0
+    for t in g.f.nets[n].taps {
+        if t.kind != MAKER { continue }
+        let s = g.f.units[t.u.to_u64()].spin
+        if s <= 0.0 { continue }
+        let root = s / t.gear
+        if root.abs() > best.abs() { best = root }
+        force += g.f.machines[g.f.units[t.u.to_u64()].m.to_u64()].force * s
+    }
+    let strain: f32 = 0.0
+    for t in g.f.nets[n].taps { if t.kind == USER && (g.f.units[t.u.to_u64()].by == n.to_u32() || g.f.units[t.u.to_u64()].spin == 0.0) { strain += g.f.machines[g.f.units[t.u.to_u64()].m.to_u64()].strain * (best * t.gear).abs() } }
+    let limit = g.f.nets[n].rate
+    let can = if force < limit { force } else { limit }
+    g.f.nets[n].force = can
+    g.f.nets[n].strain = strain
+    let want = if g.f.nets[n].jammed || strain > can * 1.0001 { 0.0 } else { best }
+    // Heavy things take a moment to start and stop.
+    let now = g.f.nets[n].speed
+    let step = (if want.abs() > now.abs() { want.abs() } else { now.abs() }) * 0.12 + 0.05
+    now = if (want - now).abs() <= step { want } else if want > now { now + step } else { now - step }
+    g.f.nets[n].speed = now
+    let turned = g.f.nets[n].phase + now / 60.0 * BEAT
+    g.f.nets[n].phase = turned - (turned / 64.0).floor() * 64.0
+    let taps = std.mem.take(mut g.f.nets[n].taps)
+    // A machine between two lines goes with the faster, not with whichever spoke last.
+    for t in taps {
+        if t.kind != USER { continue }
+        let u = t.u.to_u64()
+        let s = (now * t.gear).abs()
+        if g.f.units[u].by == n.to_u32() || s > g.f.units[u].spin { g.f.units[u].by = n.to_u32(); g.f.units[u].spin = s }
+    }
+    g.f.nets[n].taps = move taps
+    if (now - g.f.nets[n].told).abs() > 0.4 || (now == want && now != g.f.nets[n].told) { g.f.nets[n].told = now; g.tell_shafts(n) }
+}
+
+/// Works out how fast something that turns shafts is going. True while it turns.
+fn Game.push_shaft(mut g: Game, i: u64, m: u64, h: f32, beat: u32) -> bool {
+    let most = g.f.machines[m].turns
+    let x = g.f.units[i].x
+    let y = g.f.units[i].y
+    let z = g.f.units[i].z
+    let k: f32 = 0.0
+    match g.f.machines[m].mover {
+        .Still => {}
+        .Wind => {
+            // Open air in front, and height, make a good sail. Only looked at now and then.
+            if (beat / 6 + i.to_u32()) % 30 == 0 || g.f.units[i].stage == 0 { g.f.units[i].stage = 1 + g.open_air(i) }
+            let gust = 0.85 + 0.15 * ((beat / 6).to_f32() * 0.013 + x.to_f32() * 0.05).sin()
+            k = (g.f.units[i].stage - 1).to_f32() / 25.0 * clampf((y.to_f32() - 30.0) / 50.0, 0.25, 1.4) * gust
+            if k < 0.1 { k = 0.0 }
+        }
+        .Flow => {
+            let wet: f32 = 0.0
+            for d in 0..6u64 { let (dx, dy, dz) = SIDES[d]; if g.r.blocks[g.w.get(x + dx, y + dy, z + dz).to_u64()].shape is .Liquid { wet += 1.0 } }
+            k = clampf(wet / 2.0, 0.0, 1.0)
+        }
+        .Hand => { if g.f.units[i].fuel > 0.0 { g.f.units[i].fuel -= h; k = clampf(g.f.units[i].fuel * 2.0, 0.2, 1.0) } }
+        .Power => { if g.use_power(i, m, h) { k = 1.0 } }
+        .Fire => { if g.burn(i, m, h) { k = 1.0 } }
+        .Fluid => { if g.drink(i, m, h) { k = 1.0 } }
+    }
+    g.f.units[i].spin = most * k
+    k > 0.0
+}
+
+/// How many of the twenty-five cells in front of a sail are clear.
+fn Game.open_air(g: Game, i: u64) -> u32 {
+    let (dx, _dy, dz) = SIDES[g.f.units[i].dir.to_u64()]
+    let n: u32 = 0
+    for up in -2..=2i32 { for side in -2..=2i32 {
+        let x = g.f.units[i].x + dx + (if dx == 0 { side } else { 0 })
+        let z = g.f.units[i].z + dz + (if dz == 0 { side } else { 0 })
+        if g.r.blocks[g.w.get(x, g.f.units[i].y + up, z).to_u64()].shape is .Air { n += 1 }
+    } }
+    n
+}
+
+/// Winds a hand crank. False when this machine has none.
+pub fn Game.crank(mut g: Game, i: u64) -> bool {
+    if !(g.f.machines[g.f.units[i].m.to_u64()].mover is .Hand) { return false }
+    g.f.units[i].fuel = clampf(g.f.units[i].fuel + 1.5, 0.0, 4.0)
+    true
+}
+
+/// The balance of the line a machine hangs on: force it has, strain on it, and whether it is stuck.
+pub fn Game.line_of(g: Game, i: u64) -> Option<(f32, f32, bool)> {
+    let k = spot(g.f.units[i].x, g.f.units[i].y, g.f.units[i].z)
+    let best: Option<u64> = .None
+    for d in 0..6u64 {
+        if g.f.cells.lookup(beside(k, d)) is .Some(c) {
+            if !(c.role is .Shaft) || c.net == NO_NET || !g.f.nets[c.net.to_u64()].taps_at.contains(k) { continue }
+            if best.is_none() || c.net == g.f.units[i].by || g.f.nets[c.net.to_u64()].jammed { best = .Some(c.net.to_u64()) }
+            if c.net == g.f.units[i].by { break }
+        }
+    }
+    let .Some(q) = best else { return .None }
+    .Some((g.f.nets[q].force, g.f.nets[q].strain, g.f.nets[q].jammed || g.f.nets[q].strain > g.f.nets[q].force * 1.0001))
+}

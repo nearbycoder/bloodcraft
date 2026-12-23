@@ -1,0 +1,85 @@
+/// What everybody is up to, on its way to everybody: their last act, their emote, and whether their
+/// feet are on anything. Six bytes for each person, and only when one of them changes.
+namespace core
+
+const DEEDS_FRAME: u8 = 34
+
+/// Bit 0 on the ground, 1 flying, 2 digging; then the act, its beat and the emote.
+fn deed_code(p: Player) -> u32 {
+    (if p.body.grounded { 1u32 } else { 0 }) | (if p.flying { 2u32 } else { 0 }) | (if p.deed.kind == DEED_DIG && p.swing > 0.0 { 4u32 } else { 0 }) | (p.deed.kind & 15).to_u32() << 4 | p.deed.beat.to_u32() << 8 | p.deed.emote.to_u32() << 16
+}
+
+/// Adds the news to what every client is sent. `all` when someone has just come in and knows nothing.
+fn Server.put_deeds(mut s: Server, mut b: Vec<u8>, all: bool) {
+    let news: Vec<(u32, u32)> = []
+    for i in 0..s.g.seats.len() {
+        let p = s.g.seats[i].p
+        // Walking off ends an emote.
+        if p.deed.emote != 0 && (v3(p.body.v.x, 0.0, p.body.v.z).len() > 0.8 || !p.body.grounded || p.perch.on != 0 || p.swing > 0.0) { s.g.seats[i].p.deed.emote = 0 }
+        let code = deed_code(s.g.seats[i].p)
+        let id = s.g.seats[i].id
+        let at = s.deeds.find_index { q => q.0 == id }
+        if at is .Some(k) { if s.deeds[k].1 == code && !all { continue }; s.deeds[k] = (id, code) } else { s.deeds.push((id, code)) }
+        news.push((id, code))
+    }
+    if s.deeds.len() > s.g.seats.len() { let here = [q.id for q in s.g.seats]; s.deeds.retain { q => here.contains(q.0) } }
+    if news.len() == 0 { return }
+    let at = begin(mut b, DEEDS_FRAME)
+    b.push(news.len().to_u8())
+    for (id, code) in news { b.push_u32_le(id); b.push((code & 255).to_u8()); b.push_u16_le((code >> 8).to_u16()) }
+    end(mut b, at)
+}
+
+fn Client.take_deeds(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    for _i in 0..r.u8()? {
+        let id = r.u32_le()?
+        let k = r.u8()?.to_u32()
+        let code = k | r.u16_le()?.to_u32() << 8
+        if (k >> 4).to_u8() >= DEEDS { return .None }
+        if id == c.id { c.own_deed(deed_of(code)); continue }
+        if c.deeds.find_index({ q => q.0 == id }) is .Some(i) { c.deeds[i] = (id, code) } else { if c.deeds.len() > 300 { c.deeds.clear() }; c.deeds.push((id, code)) }
+    }
+    .Some(())
+}
+
+fn deed_of(code: u32) -> Gesture { Gesture { kind: ((code >> 4) & 15).to_u8(), beat: ((code >> 8) & 255).to_u8(), emote: ((code >> 16) & 255).to_u8() } }
+
+fn Other.wear(mut o: Other, code: u32) {
+    o.ground = code & 1 == 1
+    o.fly = code & 2 == 2
+    o.digging = code & 4 == 4
+    o.deed = deed_of(code)
+}
+
+// ---- one's own ----
+
+/// Shows something we did before the server has heard of it.
+fn Client.show_early(mut c: Client, kind: u8) {
+    if c.early.len() > 40 { c.early.drop_front(20) }
+    c.early.push((kind, c.clock))
+    c.g.p.deed = Gesture { kind, beat: c.g.p.deed.beat.wrapping_add(1), emote: 0 }
+}
+
+/// What a step will surely do: a blow, if they are rested and not behind their guard, and a roll.
+fn Client.act_early(mut c: Client, s: Step, dodge: f32) {
+    if c.g.p.fight.dodge > dodge + 0.05 { c.show_early(DEED_ROLL); return }
+    if !s.input.hit || c.g.p.perch.on != 0 || c.g.p.fight.guard > 0.0 || c.g.p.fight.cool > 0.02 { return }
+    if c.g.hand_kind() is .Bow | .Throw { return }
+    if c.g.hand_kind() is .Blade || c.g.ahead(4.2, 0.2).len() > 0 {
+        for (k, t) in c.early { if k == DEED_STRIKE && c.clock - t < 0.30 { return } }
+        c.show_early(DEED_STRIKE)
+    }
+}
+
+/// The server says what we last did. If that has been shown already it is not shown again.
+fn Client.own_deed(mut c: Client, d: Gesture) {
+    let new = d.beat != c.said.beat || d.kind != c.said.kind
+    let mood = d.emote != c.said.emote
+    c.said = d
+    if new && d.kind != DEED_NONE {
+        let now = c.clock
+        c.early.retain { q => now - q.1 < 1.5 }
+        if c.early.find_index({ q => q.0 == d.kind }) is .Some(i) { let _ = (try c.early.remove(i)).ok(); if !mood { return } }
+    }
+    if new || mood { c.g.p.deed = Gesture { kind: d.kind, beat: c.g.p.deed.beat.wrapping_add(1), emote: d.emote } }
+}

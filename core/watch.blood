@@ -1,0 +1,264 @@
+/// Watching other people over a network. What the server says of someone comes 30 times a second at
+/// best, unevenly, and sometimes not for a quarter of a second at a time. So everyone else is shown a
+/// little in the past, between two things the server really said, along a smooth curve through them.
+///
+/// How far in the past follows the link: about a tenth of a second on a good one and up to a third on
+/// a bad one, and it changes by playing a little faster or slower and never by a jump. When word is late all
+/// the same, people carry on the way they were going for a moment and then wait. What they do with
+/// their hands and feet travels with where they are, so nobody lands before they reach the ground.
+///
+/// `Client.look_on` files what has arrived; `Client.see_others` shows it. Neither knows the wire.
+namespace core
+
+/// One thing the server said about someone. `t` is their own clock, in seconds, by which they moved;
+/// `beat` is the server's when it said so.
+@derive(Copy) struct Glimpse { t: f64, p: V3, yaw: f32, pitch: f32, stance: u8 = 0, code: u32 = 1, beat: f32 = 0.0 }
+
+/// Someone being watched. `lead` is how far this machine's clock runs ahead of theirs when word of
+/// them comes quickest, and `late` how much slower than that it has come lately. `now` is the
+/// moment of theirs being shown, and `rate` how fast it runs. `slip` is what is left of a surprise,
+/// let out slowly.
+struct Trail { id: u32, seen: Vec<Glimpse> = [], ticks: i64 = 0, beat: i64 = 0, moving: bool = false, lead: f64 = 0.0, late: f32 = 0.0, now: f64 = 0.0, rate: f32 = 1.0, slip: V3 = V3 {}, turn: f32 = 0.0, nod: f32 = 0.0 }
+
+/// `here` is this machine's clock and `beat` the server's, no longer wrapping.
+struct Watch { here: f64 = 0.0, beat: i64 = 0, all: Vec<Trail> = [] }
+
+/// Nobody is shown further back than this, however bad the link. Beyond it they stop and wait.
+const MOST_LAG: f32 = 0.50
+/// People carry on this long without news, slowing down as they do.
+const CARRY: f32 = 0.11
+
+/// What a wrapping number means, given about what it should be.
+fn unwrap(x: i64, bits: i64, near: i64) -> i64 { let all = 1i64 << bits; let d = (x - near) & (all - 1); near + (if d >= all / 2 { d - all } else { d }) }
+
+/// Word of someone at `ticks` steps of their own, just now.
+fn Trail.hear(mut t: Trail, ticks: i64, here: f64) {
+    let took = clampf((ticks - t.ticks).to_f32() / 60.0, 0.0, 5.0)
+    t.ticks = ticks
+    let o = here - ticks.to_f64() / 60.0
+    if t.seen.len() == 0 { t.lead = o; t.late = 0.0; return }
+    // Quicker than ever: everything before was late by as much.
+    if o < t.lead { t.late = clampf(t.late + (t.lead - o).to_f32(), 0.0, 0.5); t.lead = o } else { t.lead += std.f64.min(o - t.lead, took.to_f64() * 0.002) }
+    let slow = (o - t.lead).to_f32()
+    // Someone whose game stood still for a while starts afresh.
+    if slow > 1.0 { t.lead = o; t.late = 0.1; return }
+    t.late = std.f32.max(slow, t.late * (-took / 7.0).exp())
+}
+
+/// Adds a glimpse.
+fn Trail.file(mut t: Trail, s: Glimpse) {
+    if s.t <= t.seen[t.seen.len() - 1].t { return }
+    let was = t.at(t.now)
+    t.seen.push(s)
+    if t.seen.len() > 40 { t.seen.drop_front(8) }
+    // Whatever this changes about this very moment is let out slowly.
+    let is = t.at(t.now)
+    let by = was.p.sub(is.p)
+    if by.len() > 3.0 { t.slip = V3 {}; t.turn = 0.0; t.nod = 0.0; return }
+    t.slip = t.slip.add(by)
+    t.turn += wrap(was.yaw - is.yaw)
+    t.nod += was.pitch - is.pitch
+}
+
+/// Slope through the middle of three moments, flat where they turn back.
+fn course_at(a: V3, ta: f64, b: V3, tb: f64, c: V3, tc: f64) -> V3 {
+    let p = b.sub(a).mul(1.0 / (tb - ta).to_f32())
+    let q = c.sub(b).mul(1.0 / (tc - tb).to_f32())
+    v3(tangent(p.x, q.x), tangent(p.y, q.y), tangent(p.z, q.z))
+}
+
+/// Whether they were put somewhere else between two glimpses: through a gate, or by a word of command.
+fn leapt(a: Glimpse, b: Glimpse) -> bool { b.p.sub(a.p).len() > 2.0 + (b.t - a.t).to_f32() * 70.0 }
+
+/// `v` after some quarter turns to the right, as a change of yaw turns it.
+fn quarter_turned(v: V3, turn: i32) -> V3 { match turn & 3 { 0 => v, 1 => v3(-v.z, v.y, v.x), 2 => v3(-v.x, v.y, -v.z), _ => v3(v.z, v.y, -v.x) } }
+/// How many quarter turns to the right lie nearest a change of yaw.
+fn quarters(by: f32) -> i32 { (wrap(by) / 1.5707964).round().to_i32() & 3 }
+
+/// Glimpse `i` and then `e` seconds more of what they were doing. On the ground they don't sink or rise.
+/// Someone fresh out of a gate goes on as they went in, turned as the gate turned them.
+fn Trail.on(k: Trail, i: u64, e: f32) -> Glimpse {
+    let r = k.seen[i]
+    if i == 0 || e <= 0.0 { return r }
+    let j = i
+    let turn = 0
+    if leapt(k.seen[i - 1], r) { if i < 2 { return r }; j = i - 1; turn = quarters(r.yaw - k.seen[j].yaw) }
+    let (a, b) = (k.seen[j], k.seen[j - 1])
+    if leapt(b, a) { return r }
+    let h = (a.t - b.t).to_f32()
+    let v = quarter_turned(a.p.sub(b.p).mul(1.0 / h), turn)
+    if v.len() > 60.0 { return r }
+    if r.code & 1 == 1 { v.y = 0.0 }
+    let on_for = std.f32.min(e, CARRY)
+    r.p = r.p.add(v.mul(on_for))
+    r.yaw = wrap(r.yaw + clampf(wrap(a.yaw - b.yaw) / h, -8.0, 8.0) * on_for * 0.5)
+    r
+}
+
+/// Where they were at `t` on the server's clock.
+fn Trail.at(k: Trail, t: f64) -> Glimpse {
+    let n = k.seen.len()
+    let i = n - 1
+    while i > 0 && k.seen[i].t > t { i -= 1 }
+    let a = k.seen[i]
+    if t <= a.t || n == 1 { return a }
+    let r = a
+    r.t = t
+    // Nothing newer has come, or they were put somewhere else next: they carry on until then.
+    if i + 1 == n || leapt(a, k.seen[i + 1]) { let q = k.on(i, (t - a.t).to_f32()); q.t = t; return q }
+    let b = k.seen[i + 1]
+    let h = (b.t - a.t).to_f32()
+    let s = (t - a.t).to_f32() / h
+    let by = b.p.sub(a.p)
+    let slope = by.mul(1.0 / h)
+    let u = if i > 0 && !leapt(k.seen[i - 1], a) { course_at(k.seen[i - 1].p, k.seen[i - 1].t, a.p, a.t, b.p, b.t) } else { slope }
+    let v = if i + 2 < n && !leapt(b, k.seen[i + 2]) { course_at(a.p, a.t, b.p, b.t, k.seen[i + 2].p, k.seen[i + 2].t) } else { slope }
+    let s2 = s * s
+    let s3 = s2 * s
+    r.p = a.p.mul(2.0 * s3 - 3.0 * s2 + 1.0).add(b.p.mul(3.0 * s2 - 2.0 * s3)).add(u.mul((s3 - 2.0 * s2 + s) * h)).add(v.mul((s3 - s2) * h))
+    r.yaw = wrap(a.yaw + wrap(b.yaw - a.yaw) * s)
+    r.pitch = a.pitch + (b.pitch - a.pitch) * s
+    // A step up is taken when they get there, a leap when they leave the ground.
+    r.beat = a.beat + (b.beat - a.beat) * s
+    if s > 0.5 { r.stance = b.stance; r.code = b.code }
+    r
+}
+
+/// How far in the past they are shown, with news every `gap` seconds.
+fn Trail.lag(t: Trail, gap: f32) -> f32 { clampf(gap * 1.25 + t.late * 0.92 + 0.028, 0.07, MOST_LAG + gap) }
+
+/// Someone about to come out of a gate nearby was too far off to be seen: they needn't be shown
+/// as long ago as the far away are.
+fn Trail.arrive(mut t: Trail, gap: f32, here: f64) {
+    let soon = here - t.lead - t.lag(gap).to_f64()
+    if soon <= t.now { return }
+    for i in 1..t.seen.len() { if t.seen[i].t > t.now && leapt(t.seen[i - 1], t.seen[i]) { t.now = soon; t.rate = 1.0; t.slip = V3 {}; t.turn = 0.0; t.nod = 0.0; return } }
+}
+
+/// One frame of being watched, with news every `gap` seconds.
+fn Trail.show(mut t: Trail, gap: f32, here: f64, dt: f32) -> Glimpse {
+    let want = t.lag(gap)
+    // How far behind where they ought to be shown: made good by running their time a little faster or
+    // slower. Nobody notices a tenth more or less. Far behind, they hurry along the way they really went.
+    let over = (here - t.lead - t.now).to_f32() - want
+    if over.abs() > 1.6 { t.now = here - t.lead - want.to_f64(); t.rate = 1.0; over = 0.0 }
+    let to = 1.0 + clampf(over * 2.5, -0.16, 0.75)
+    t.rate += clampf(to - t.rate, -dt * 7.0, dt * 7.0)
+    // Past the last word of someone on the move their time runs out, and stands still until the next.
+    if t.moving { t.rate = std.f32.min(t.rate, clampf(1.0 + (t.seen[t.seen.len() - 1].t - t.now).to_f32() / CARRY, 0.0, 9.0)) }
+    t.now += (t.rate * dt).to_f64()
+    let fade = (-dt * 9.0).exp()
+    t.slip = t.slip.mul(fade)
+    t.turn *= fade
+    t.nod *= fade
+    let s = t.at(t.now)
+    s.p = s.p.add(t.slip)
+    s.yaw = wrap(s.yaw + t.turn)
+    s.pitch += t.nod
+    s
+}
+
+/// Files what the server's last beat said about everyone. Someone it says nothing of is where they were
+/// if they had stopped; if they were moving, word of them is late.
+fn Client.look_on(mut c: Client) {
+    let beat = unwrap(c.beat.to_i64(), 16, c.watch.beat)
+    if beat < c.watch.beat { return }
+    c.watch.beat = beat
+    let here = c.watch.here
+    for i in 0..c.others.len() {
+        let o = c.others[i]
+        let news = o.heard
+        c.others[i].heard = false
+        let at = c.watch.all.find_index { q => q.id == o.id }
+        if o.perch.on != 0 { if at is .Some(k) { c.watch.all[k].seen.clear(); c.watch.all[k].slip = V3 {} }; continue }
+        let k = if at is .Some(k) { k } else { c.watch.all.push(Trail { id: o.id }); c.watch.all.len() - 1 }
+        let n = c.watch.all[k].seen.len()
+        let code = 1u32
+        if c.deeds.find_index({ q => q.0 == o.id }) is .Some(j) { code = c.deeds[j].1 }
+        let s = Glimpse { t: 0.0, p: o.goal, yaw: o.face, pitch: o.nod, stance: o.told, code, beat: beat.to_f32() }
+        if n == 0 { let t = o.tick.to_i64(); c.watch.all[k].hear(t, here); c.watch.all[k].beat = beat; s.t = t.to_f64() / 60.0; c.watch.all[k].now = s.t - 0.1; c.watch.all[k].seen.push(s); continue }
+        let last = c.watch.all[k].seen[n - 1]
+        // About what their clock should say by now.
+        let near = c.watch.all[k].ticks + beat - c.watch.all[k].beat
+        if !news {
+            // A new act of someone standing still.
+            if last.code == code || c.watch.all[k].moving || near <= c.watch.all[k].ticks { continue }
+            s.t = near.to_f64() / 60.0
+            c.watch.all[k].file(s)
+            continue
+        }
+        let ticks = unwrap(o.tick.to_i64(), 8, near)
+        let gap = c.span(o.goal) - 0.01
+        s.t = ticks.to_f64() / 60.0
+        if s.t <= last.t { continue }
+        c.watch.all[k].hear(ticks, here)
+        c.watch.all[k].beat = beat
+        // They stood where they were until just before.
+        if !c.watch.all[k].moving && s.t - last.t > gap.to_f64() * 1.5 {
+            // When word of a start is late it comes with a good part of the way, which took them a while.
+            let far = s.p.sub(last.p).len()
+            let took = clampf(if far > 2.0 + gap * 70.0 { 0.0 } else { far / 5.0 }, gap, (s.t - last.t).to_f32() * 0.9)
+            let q = last
+            q.t = s.t - took.to_f64()
+            q.beat = s.beat - took * 60.0
+            c.watch.all[k].file(q) }
+        c.watch.all[k].moving = s.p.sub(last.p).len() > 0.0001
+        c.watch.all[k].file(s)
+    }
+    if c.watch.all.len() > c.others.len() { let who = [o.id for o in c.others]; c.watch.all.retain { q => who.contains(q.id) } }
+}
+
+/// Moves everyone else to where they should be seen now.
+fn Client.see_others(mut c: Client, dt: f32) {
+    c.watch.here += dt.to_f64()
+    for i in 0..c.others.len() {
+        let o = c.others[i]
+        o.swing = clampf(o.swing - dt * 4.0, 0.0, 1.0)
+        let at = c.watch.all.find_index { q => q.id == o.id }
+        let k = at ?? 0
+        if o.perch.on != 0 || at is .None || c.watch.all[k].seen.len() == 0 {
+            o.yaw += wrap(o.face - o.yaw) * (1.0 - (-dt * 16.0).exp())
+            o.pitch = o.nod
+            o.stance = o.told
+            o.shown = c.beat
+            if c.deeds.find_index({ q => q.0 == o.id }) is .Some(j) { o.wear(c.deeds[j].1) }
+            c.others[i] = o
+            continue
+        }
+        // Someone a little nearer than where word of them thins out is shown as if already past it.
+        let gap = every(o.goal.sub(c.g.p.body.p).len() + 3.0).to_f32() / BEATS
+        if o.p.sub(c.g.p.body.p).len() > 48.0 { c.watch.all[k].arrive(gap, c.watch.here) }
+        let s = c.watch.all[k].show(gap, c.watch.here, dt)
+        let by = s.p.sub(o.p)
+        o.p = s.p
+        o.yaw = s.yaw
+        o.pitch = s.pitch
+        o.stance = s.stance
+        o.shown = (s.beat.to_i64() & 0xffff).to_u16()
+        if by.len() < 4.0 { o.gait += v3(by.x, 0.0, by.z).len() }
+        o.wear(s.code)
+        c.others[i] = o
+    }
+}
+
+/// Which of the server's beats a blow is aimed at: the one in which whoever is in front of us was
+/// where we see them. See rewind.blood.
+fn Client.aimed_at(c: Client) -> u16 {
+    let best: f32 = 7.0
+    let r = c.beat
+    let eye = c.g.eye()
+    let look = upright(eye, c.g.p.yaw).z
+    for o in c.others {
+        let to = o.p.sub(c.g.p.body.p)
+        let far = to.len()
+        if far < best && to.dot(look) > far * 0.6 { best = far; r = o.shown }
+    }
+    r
+}
+
+/// How many steps of their own someone has taken. A companion's are the server's.
+fn Server.tick_of(s: Server, i: u64) -> u8 {
+    let id = s.g.seats[i].id
+    if s.peer(id) is .Some(k) { if !s.peers[k].agent { return (s.peers[k].seq & 255).to_u8() } }
+    (s.beat & 255).to_u8()
+}

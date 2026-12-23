@@ -1,0 +1,200 @@
+namespace core
+
+fn shaped(mut g: Game, name: str, shape: str) -> u32 {
+    let said = g.exec("defblock $name of=bonebrick shape=$shape")
+    assert said.starts_with("ok")
+    g.r.find_block(name) ?? 0
+}
+
+test "every state of every shape has a model inside its cell, and a name that reads back" {
+    let g = arena()
+    for name in SHAPE_NAMES.split(" ") {
+        let id = shaped(mut g, "t_$name", name)
+        assert id > 0
+        let f = g.r.blocks[id.to_u64()].made
+        assert f.count > 0 && f.count == f.kit.count() && f.count <= 64
+        for s in 0..f.count {
+            let cell = id | (s << STATE)
+            assert g.r.find_cell(g.r.cell_name(cell)) is .Some(back) && back == cell
+            for c in g.r.models[g.r.model_of(cell)].cuts { assert c.x0 < c.x1 && c.y0 < c.y1 && c.z0 < c.z1 && c.x1 <= 16 && c.y1 <= 16 && c.z1 <= 16 }
+            let t = cell
+            for _i in 0..4u32 { t = g.r.turned_cell(t) }
+            assert t == cell
+            assert g.r.mirrored_cell(g.r.mirrored_cell(cell, true), true) == cell
+        }
+    }
+}
+
+test "state bits nobody defined still draw, collide and aim" (seed: u64) {
+    let q = Rng { s: seed.to_u32() | 1 }
+    let g = arena()
+    let ids: Vec<u32> = []
+    for name in SHAPE_NAMES.split(" ") { ids.push(shaped(mut g, "t_$name", name)) }
+    for _i in 0..300u32 {
+        let id = ids[(q.next() % ids.len().to_u32()).to_u64()]
+        let _ = g.w.set((q.next() % 16).to_i32(), 41 + (q.next() % 6).to_i32(), (q.next() % 16).to_i32(), id | ((q.next() % (if _i < 150 { 64u32 } else { 65536 })) << STATE))
+    }
+    let s = Scratch.new()
+    let m = build_mesh(g.w, g.r, 0, 0, mut s)
+    assert m.shaped.len() > 0 && m.shaped.len() % 8 == 0
+    for _i in 0..200u32 {
+        let from = v3(q.range(0.0, 16.0), q.range(41.0, 47.0), q.range(0.0, 16.0))
+        let _ = raycast(g.w, g.r, from, look_dir(q.range(-3.0, 3.0), q.range(-1.5, 1.5)), 20.0)
+        let _ = collides(g.w, g.r, from, 0.3, 1.75)
+    }
+    run(mut g, Input { fwd: 1.0, sprint: true, jump: true }, 1.0)
+    assert g.p.body.p.y > 40.0
+}
+
+test "you walk up stairs, a roof and slabs without jumping, but not a fence" {
+    for (shape, up) in [("stairs", true), ("roof", true), ("slab", true), ("fence", false), ("wall", false)] {
+        let g = arena()
+        let _ = shaped(mut g, "t", shape)
+        for i in 0..4i32 { let _ = g.exec("fill -2 ${41 + i} ${-3 - i} 2 ${41 + i} ${-3 - i} t") }
+        if shape == "slab" { let _ = g.exec("fill -2 41 -7 2 44 -4 air"); let _ = g.exec("fill -2 41 -7 2 41 -3 t") }
+        run(mut g, Input { fwd: 1.0 }, 1.2)
+        assert (g.p.body.p.y > 41.4) == up
+        if shape == "fence" || shape == "wall" { assert g.p.body.p.z > -3.0; run(mut g, Input { fwd: 1.0, jump: true }, 1.5); assert g.p.body.p.z > -3.0 }
+    }
+}
+
+test "standing on a slab is half a block up" {
+    let g = arena()
+    let _ = shaped(mut g, "t", "slab")
+    let _ = g.exec("fill -2 41 -2 2 41 2 t")
+    g.p.body.p = v3(0.5, 44.0, 0.5)
+    run(mut g, Input {}, 1.5)
+    assert g.p.body.grounded && (g.p.body.p.y - 41.5).abs() < 0.01
+}
+
+test "stairs turn corners both ways" {
+    let g = arena()
+    let id = shaped(mut g, "t", "stairs")
+    let _ = g.w.set(8, 42, 8, id)
+    assert joins_at(g.w, g.r, id, 8, 42, 8) == 0
+    // A run to the west behind the high side bends it outward to the left.
+    let _ = g.w.set(8, 42, 7, id | (3 << STATE))
+    assert joins_at(g.w, g.r, id, 8, 42, 8) == 1
+    let _ = g.w.set(8, 42, 7, AIR)
+    let _ = g.w.set(8, 42, 9, id | (1 << STATE))
+    assert joins_at(g.w, g.r, id, 8, 42, 8) == 8
+    // Upside down doesn't join right way up.
+    let _ = g.w.set(8, 42, 9, id | (5 << STATE))
+    assert joins_at(g.w, g.r, id, 8, 42, 8) == 0
+}
+
+test "two slabs make a whole, and give both back" {
+    let g = arena()
+    let id = shaped(mut g, "t", "slab")
+    let _ = g.give(id, 3)
+    g.p.pitch = -0.9
+    g.tick(Input { place: true }, 0.016)
+    let h = g.look() ?? Hit { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, d: 0.0 }
+    assert g.w.cell(h.x, h.y, h.z) == id
+    g.tick(Input { place: true }, 0.016)
+    assert g.w.cell(h.x, h.y, h.z) == id | (2 << STATE)
+    assert g.count(id) == 1
+    g.break_block(h.x, h.y, h.z, 9, true)
+    assert g.drops[0].s.n == 2
+}
+
+test "a door opens to let you through, both halves together" {
+    let g = arena()
+    let id = shaped(mut g, "t", "door")
+    let _ = g.exec("fill -3 41 -3 3 44 -3 bonebrick")
+    let _ = g.exec("fill 0 41 -3 0 42 -3 air")
+    let _ = g.give(id, 1)
+    g.p.pitch = -0.485
+    g.p.body.p = v3(0.5, 41.0, 0.5)
+    g.tick(Input { place: true }, 0.016)
+    assert g.w.get(0, 41, -3) == id && g.w.get(0, 42, -3) == id && g.count(id) == 0
+    run(mut g, Input { fwd: 1.0 }, 1.5)
+    assert g.p.body.p.z > -3.0
+    g.p.pitch = 0.0
+    g.tick(Input { place: true }, 0.016)
+    assert (g.w.cell(0, 41, -3) >> STATE) & 4 == 4 && (g.w.cell(0, 42, -3) >> STATE) & 12 == 12
+    run(mut g, Input { fwd: 1.0 }, 1.0)
+    assert g.p.body.p.z < -3.5
+    g.break_block(0, 42, -3, 9, true)
+    assert g.w.get(0, 41, -3) == AIR && g.drops.len() == 1
+}
+
+test "a chair holds you until you move, and never leaves you in a wall" {
+    let g = arena()
+    let id = shaped(mut g, "t", "chair")
+    let _ = g.w.set(0, 41, -2, id)
+    g.p.pitch = -0.6
+    g.tick(Input { place: true }, 0.016)
+    assert g.p.sat
+    let at = g.p.body.p
+    run(mut g, Input {}, 1.0)
+    assert g.p.sat && g.p.body.p.sub(at).len() == 0.0 && g.p.health == 100.0
+    run(mut g, Input { fwd: 1.0 }, 0.1)
+    assert !g.p.sat && !collides(g.w, g.r, g.p.body.p, 0.3, 1.75) && g.p.body.p.y >= 41.0
+    // Breaking the chair gets you up as well.
+    g.p.body.p = v3(0.5, 41.0, 0.5)
+    g.tick(Input { place: true }, 0.016)
+    let _ = g.w.set(0, 41, -2, AIR)
+    run(mut g, Input {}, 0.5)
+    assert !g.p.sat && !collides(g.w, g.r, g.p.body.p, 0.3, 1.75)
+}
+
+test "a ladder is climbed to the top and slows a fall" {
+    let g = arena()
+    let _ = shaped(mut g, "t", "ladder")
+    let _ = g.exec("fill -1 41 -9 1 46 -2 bonebrick")
+    let _ = g.exec("fill 0 41 -1 0 46 -1 t")
+    g.p.body.p = v3(0.5, 41.0, -0.5)
+    run(mut g, Input { fwd: 1.0, jump: true }, 2.0)
+    assert g.p.body.p.y > 46.9 && g.p.body.p.z < -1.0
+}
+
+test "a roof keeps out the sky and a table doesn't" {
+    let g = arena()
+    let s = Scratch.new()
+    let _ = shaped(mut g, "a", "slab")
+    let _ = shaped(mut g, "b", "table")
+    let _ = g.exec("fill 2 44 2 13 44 13 a")
+    let _ = build_mesh(g.w, g.r, 0, 0, mut s)
+    let under = s.sky[at3(8 + PAD, 42, 8 + PAD)]
+    let _ = g.exec("fill 2 44 2 13 44 13 b")
+    let _ = build_mesh(g.w, g.r, 0, 0, mut s)
+    assert under < 14 && s.sky[at3(8 + PAD, 42, 8 + PAD)] == 15
+}
+
+test "a model of your own from one line, edited and turned back into a cube" {
+    let g = arena()
+    assert g.exec("defblock stool boxes=4,8,4,12,10,12t/6,0,6,10,8,10 turns=yes use=sit trim=ff0000 base=00ff00").starts_with("ok")
+    let id = (g.r.find_block("stool") ?? 0).to_u64()
+    assert g.r.blocks[id].made.count == 4 && g.r.models[g.r.blocks[id].made.model.to_u64()].cuts.len() == 2
+    let n = g.r.blocks.len()
+    let t = g.r.texs.len()
+    assert g.exec("defblock stool boxes=0,0,0,16,4,16 trim=0000ff base=00ff00").starts_with("ok")
+    assert g.r.blocks.len() == n && g.r.texs.len() == t && g.r.blocks[id].made.count == 1
+    assert g.exec("defblock stool base=00ff00").starts_with("ok")
+    assert g.r.blocks[id].shape is .Cube && g.r.blocks[id].made.model == 0
+    for bad in ["boxes=1", "boxes=0,0,0,17,1,1", "boxes=5,0,0,5,1,1", "boxes=", "of=nothing", "of=bonebrick shape=cone", "shape=slab trim=zzz", "of=stool"] { assert g.exec("defblock stool $bad").starts_with("error") }
+    // Borrowed textures are never repainted by the borrower.
+    let base = g.r.texs[g.r.blocks[BONEBRICK.to_u64()].top.to_u64()].base
+    assert g.exec("defblock lent of=bonebrick shape=slab").starts_with("ok")
+    assert g.exec("defblock lent base=123456").starts_with("ok")
+    assert g.r.texs[g.r.blocks[BONEBRICK.to_u64()].top.to_u64()].base == base
+}
+
+test "the building palette is whole: every name is found, every block can be made" {
+    let r = Registry.standard()
+    assert r.blocks.len() < 900
+    let made: Vec<bool> = Vec.filled<bool>(70000, false)
+    for q in r.recipes {
+        assert q.out.item != 0 && q.a.item != 0 && q.a.n > 0 && (q.b.n == 0 || q.b.item != 0)
+        made[q.out.item.to_u64()] = true
+    }
+    let missing = ""
+    for k in 0..BUILD_BLOCK_COUNT {
+        let b = r.blocks[(BUILD_BLOCKS + k).to_u64()]
+        if !made[(BUILD_BLOCKS + k).to_u64()] { missing.push("${b.name} ") }
+        assert r.find_block(b.name) == .Some(BUILD_BLOCKS + k)
+    }
+    assert missing == ""
+    assert r.find_item("mason_wand") == .Some(MASON_WAND)
+}

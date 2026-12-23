@@ -1,0 +1,133 @@
+/// Fluids: what they are, the tanks that hold them, the pumps that draw them from the world and the
+/// tubes that share them out. Amounts are whole numbers (1000 fills a block), so none is ever lost
+/// to rounding.
+namespace core
+
+pub fn Factory.fluid_named(f: Factory, name: str) -> Option<u32> {
+    for i in 0..f.fluids.len() { if f.fluids[i].name == name { return .Some(i.to_u32() + 1) } }
+    .None
+}
+pub fn Factory.fluid_name(f: Factory, n: u32) -> str { if n > 0 && n.to_u64() <= f.fluids.len() { f.fluids[n.to_u64() - 1].name.clone() } else { "nothing" } }
+
+/// The tank with at least this much of this fluid that a process may draw on.
+fn Game.holding(g: Game, i: u64, s: Sip) -> Option<u64> {
+    let m = g.f.units[i].m.to_u64()
+    for t in 0..g.f.units[i].tanks.len() { if g.f.machines[m].vats[t].way & 1 != 0 && g.f.units[i].tanks[t].fluid == s.fluid && g.f.units[i].tanks[t].n >= s.n { return .Some(t) } }
+    .None
+}
+
+/// Room for a fluid in the tanks that work the way `way` says: 1 to take in, 2 to leave products in.
+fn Game.vat_room(g: Game, i: u64, fluid: u32, way: u8) -> u32 {
+    let m = g.f.units[i].m.to_u64()
+    let best: u32 = 0
+    for t in 0..g.f.units[i].tanks.len() {
+        if g.f.machines[m].vats[t].way & way == 0 { continue }
+        let q = g.f.units[i].tanks[t]
+        let left = if q.n == 0 || q.fluid == fluid { g.f.machines[m].vats[t].cap - (if q.n < g.f.machines[m].vats[t].cap { q.n } else { g.f.machines[m].vats[t].cap }) } else { 0 }
+        if q.n > 0 && q.fluid == fluid { return left }
+        if left > best { best = left }
+    }
+    best
+}
+
+/// Pours into a tank and returns how much went in.
+fn Game.pour_in(mut g: Game, i: u64, s: Sip, way: u8) -> u32 {
+    let m = g.f.units[i].m.to_u64()
+    for fresh in [false, true] {
+        for t in 0..g.f.units[i].tanks.len() {
+            if g.f.machines[m].vats[t].way & way == 0 { continue }
+            let q = g.f.units[i].tanks[t]
+            if fresh != (q.n == 0) || (!fresh && q.fluid != s.fluid) || q.n >= g.f.machines[m].vats[t].cap { continue }
+            let left = g.f.machines[m].vats[t].cap - q.n
+            let k = if left < s.n { left } else { s.n }
+            g.f.units[i].tanks[t] = Sip { fluid: s.fluid, n: q.n + k }
+            g.rouse(i)
+            return k
+        }
+    }
+    0
+}
+
+/// Whether a machine has any use for a fluid.
+fn Game.thirsts(g: Game, i: u64, fluid: u32) -> bool {
+    let m = g.f.units[i].m.to_u64()
+    if g.f.machines[m].drink.n > 0 { return g.f.machines[m].drink.fluid == fluid }
+    if g.f.units[i].pin >= 0 { return g.f.processes[g.f.units[i].pin.to_u64()].drinks.fluid == fluid }
+    if g.f.machines[m].does.len() == 0 { return true }
+    for q in g.f.machines[m].does { if g.f.processes[q.to_u64()].drinks.fluid == fluid { return true } }
+    false
+}
+
+/// Uses up what a machine drinks in a moment.
+fn Game.drink(mut g: Game, i: u64, m: u64, h: f32) -> bool {
+    let d = g.f.machines[m].drink
+    let n = (d.n.to_f32() * h + 0.5).to_u32()
+    let want = Sip { fluid: d.fluid, n: if n == 0 { 1 } else { n } }
+    let .Some(t) = g.holding(i, want) else { return false }
+    g.f.units[i].tanks[t].n -= want.n
+    true
+}
+
+fn Game.run_pump(mut g: Game, i: u64, m: u64, h: f32) -> bool {
+    let rate = (g.f.machines[m].pump.to_f32() * g.pace_of(i, m) * h).to_u32()
+    if rate == 0 { return false }
+    let k = spot(g.f.units[i].x, g.f.units[i].y, g.f.units[i].z)
+    for d in [3u64, 0, 1, 4, 5] {
+        let (x, y, z) = unspot(beside(k, d))
+        let b = g.w.get(x, y, z)
+        if !(g.r.blocks[b.to_u64()].shape is .Liquid) { continue }
+        for q in 0..g.f.fluids.len() {
+            if g.f.fluids[q].block != b { continue }
+            let fluid = q.to_u32() + 1
+            if g.vat_room(i, fluid, 2) == 0 || !g.use_power(i, m, h) { return false }
+            let _ = g.pour_in(i, Sip { fluid, n: rate }, 2)
+            return true
+        }
+    }
+    false
+}
+
+/// Moves fluid from tanks that give to tanks that take: machines first, then stores.
+fn Game.share_fluid(mut g: Game, n: u64, h: f32) {
+    let taps = std.mem.take(mut g.f.nets[n].taps)
+    let many = taps.len()
+    let budget = (g.f.nets[n].rate * h).to_u32()
+    let moved: u32 = 0
+    let ran = g.f.nets[n].fluid
+    let first = g.f.nets[n].turn.to_u64()
+    g.f.nets[n].turn = if many == 0 { 0 } else { ((first + 1) % many).to_u32() }
+    for pass in 0..2u32 {
+        for a in 0..many {
+            let from = taps[(first + a) % many]
+            if from.gives == 0 || moved >= budget { continue }
+            let u = from.u.to_u64()
+            let m = g.f.units[u].m.to_u64()
+            for t in 0..g.f.units[u].tanks.len() {
+                let way = g.f.machines[m].vats[t].way
+                let q = g.f.units[u].tanks[t]
+                if way & 2 == 0 || q.n == 0 { continue }
+                for b in 0..many {
+                    let to = taps[(first + a + b + 1) % many]
+                    let v = to.u.to_u64()
+                    let have = g.f.units[u].tanks[t].n
+                    if have == 0 || moved >= budget { break }
+                    if to.takes == 0 || v == u { continue }
+                    let store = g.f.machines[g.f.units[v].m.to_u64()].does.len() == 0 && g.f.machines[g.f.units[v].m.to_u64()].drink.n == 0
+                    // A store never fills another store, or the two would trade for ever.
+                    if store != (pass == 1) || (store && way == 3) || !g.thirsts(v, q.fluid) { continue }
+                    let left = if have < budget - moved { have } else { budget - moved }
+                    let room = g.vat_room(v, q.fluid, 1)
+                    let k = if room < left { room } else { left }
+                    if k == 0 { continue }
+                    let went = g.pour_in(v, Sip { fluid: q.fluid, n: k }, 1)
+                    g.f.units[u].tanks[t].n = have - went
+                    moved += went
+                    if went > 0 { ran = q.fluid; g.rouse(u) }
+                }
+            }
+        }
+    }
+    g.f.nets[n].flow = moved.to_f32() / h
+    g.f.nets[n].taps = move taps
+    if ran != g.f.nets[n].fluid { g.f.nets[n].fluid = ran; g.tell_tubes(n) }
+}

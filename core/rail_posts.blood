@@ -1,0 +1,173 @@
+/// Signal posts. A post beside the line ends one stretch of it and begins another, both ways, and only
+/// one train at a time may be in a stretch. That is all there is to setting them up: put one before
+/// every place where trains could meet.
+///
+/// A short stretch where lines meet is no place to wait: whoever stands there shuts everybody else in.
+/// So a train is let into one only when it can go on into the stretch beyond as well.
+///
+/// A click changes what a post has to do with signals. It either gives a pulse while a stretch
+/// beside it is taken, or listens, and a pulse closes it. The arms show which side is taken.
+namespace core
+
+pub struct Arm { pub x: i32, pub y: i32, pub z: i32, at: Option<Rung> = .None, says: u8 = 0 }
+
+/// The state bits of a post: LIVE while either side is taken, one for its manner, one for each side.
+pub const POST_HEARS: u32 = 1 << (STATE + 1)
+pub const POST_ONE: u32 = 1 << (STATE + 2)
+pub const POST_TWO: u32 = 1 << (STATE + 3)
+/// A stretch with a fork or a crossing in it that is longer than this has room to wait in.
+const KNOT_MOST: u64 = 16
+/// Most stretches a train is given at once.
+const BOOK_MOST: u64 = 6
+
+/// Works out the stretches: rails joined to each other with no post between them.
+fn Game.map_zones(mut g: Game) {
+    g.fleet.zones = Map.new()
+    g.fleet.gates = Map.new()
+    g.fleet.knots = Map.new()
+    if g.fleet.posts.len() == 0 { return }
+    for i in 0..g.fleet.posts.len() { if g.fleet.posts[i].at is .Some(r) { g.fleet.gates.insert(spot(r.x, r.y, r.z), i.to_u32()) } }
+    let zone: u32 = 0
+    for i in 0..g.fleet.posts.len() {
+        let .Some(r) = g.fleet.posts[i].at else { continue }
+        for d in 0..6u8 {
+            let .Some(j) = rail_join(g.w, r, d) else { continue }
+            let k = spot(j.at.x, j.at.y, j.at.z)
+            if g.fleet.zones.contains(k) || g.fleet.gates.contains(k) { continue }
+            zone += 1
+            g.fleet.zones.insert(k, zone)
+            let todo: Vec<Rung> = [j.at]
+            while todo.len() > 0 && g.fleet.zones.len() < 60000 {
+                let a = todo.pop() ?? Rung {}
+                let ways: u32 = 0
+                for e in 0..6u8 {
+                    let .Some(n) = rail_join(g.w, a, e) else { continue }
+                    ways += 1
+                    let q = spot(n.at.x, n.at.y, n.at.z)
+                    if g.fleet.zones.contains(q) || g.fleet.gates.contains(q) { continue }
+                    g.fleet.zones.insert(q, zone)
+                    todo.push(n.at)
+                }
+                if ways > 2 { g.fleet.knots.insert(zone, 1) }
+            }
+        }
+    }
+}
+
+/// Which train is in each stretch, or has been let into it.
+fn Game.count_zones(mut g: Game) {
+    if g.fleet.zones.len() == 0 { g.fleet.taken = Map.new(); return }
+    let taken: Map<u32, u32> = Map.new()
+    for k in 0..g.fleet.trains.len() {
+        let t = g.fleet.trains[k]
+        let a = t.find(t.s - t.reach() - 0.5).0
+        let b = t.find(t.s + 0.5).0
+        for q in a..=b { let r = t.path[q].at; let z = g.fleet.zones.lookup(spot(r.x, r.y, r.z)) ?? 0; if z != 0 && !taken.contains(z) { taken.insert(z, t.id) } }
+    }
+    for k in 0..g.fleet.trains.len() {
+        if g.fleet.trains[k].duty.booked.len() == 0 { continue }
+        // What it was promised stays its own while its line still leads there.
+        let on: Vec<u32> = []
+        for q in g.fleet.trains[k].path { let z = g.fleet.zones.lookup(spot(q.at.x, q.at.y, q.at.z)) ?? 0; if z != 0 && !on.contains(z) { on.push(z) } }
+        let still: Vec<(u32, bool)> = []
+        let kept = false
+        for (z, along) in g.fleet.trains[k].duty.booked { kept = on.contains(z) || along && kept; if kept { still.push((z, along)) } }
+        for (z, _a) in still { if !taken.contains(z) { taken.insert(z, g.fleet.trains[k].id) } }
+        g.fleet.trains[k].duty.booked = move still
+    }
+    g.fleet.taken = move taken
+}
+
+/// The stretches a train needs to get through the post it stands before: the one behind the post, and
+/// as long as that is a knot, the next. Empty if one of them is another's.
+fn Game.stretches(g: Game, k: u64, first: u64) -> Vec<u32> {
+    let id = g.fleet.trains[k].id
+    let s = g.fleet.trains[k].path[first]
+    let at = s.at
+    let from = s.from
+    let out: Vec<u32> = [g.fleet.zones.lookup(spot(at.x, at.y, at.z)) ?? 0]
+    let long: u64 = 0
+    let most = KNOT_MOST + g.fleet.trains[k].reach().to_u64()
+    while g.fleet.knots.contains(out[out.len() - 1]) && long < most && out.len() < BOOK_MOST {
+        // It stops in here.
+        if spot(at.x, at.y, at.z) == g.fleet.trains[k].duty.goal { break }
+        let to = g.fleet.trains[k].duty.turn_at(at, from) ?? way_out(g.w, at, from, 0)
+        let .Some(j) = rail_join(g.w, at, to) else { break }
+        if !lets_in(g.w, j.at, j.back) { break }
+        at = j.at
+        from = j.back
+        long += 1
+        let z = g.fleet.zones.lookup(spot(at.x, at.y, at.z)) ?? 0
+        if z == 0 || z == out[out.len() - 1] { continue }
+        if out.contains(z) { break }
+        if (g.fleet.taken.lookup(z) ?? id) != id { return [] }
+        out.push(z)
+        long = 0
+    }
+    out
+}
+
+/// The room before the first post that won't let this train by. Asking books the stretch beyond.
+fn Game.post_room(mut g: Game, k: u64, see: f32) -> f32 {
+    if g.fleet.zones.len() == 0 { return FREE }
+    let nose = g.fleet.trains[k].s + g.fleet.trains[k].cars[0].half
+    let id = g.fleet.trains[k].id
+    let start: f32 = 0.0
+    let n = g.fleet.trains[k].path.len()
+    for i in 0..n {
+        if start - nose > see { break }
+        let r = g.fleet.trains[k].path[i].at
+        let long = g.fleet.trains[k].path[i].long
+        if start - nose > -0.05 && i + 1 < n { if g.fleet.gates.lookup(spot(r.x, r.y, r.z)) is .Some(p) {
+            let q = g.fleet.trains[k].path[i + 1].at
+            let z = g.fleet.zones.lookup(spot(q.x, q.y, q.z)) ?? 0
+            let post = g.fleet.posts[p.to_u64()]
+            let cell = g.w.rail_cell(post.x, post.y, post.z)
+            let shut = cell & POST_HEARS != 0 && g.rail_hears(post.x, post.y, post.z) > 0
+            let whose = if z == 0 { id } else { g.fleet.taken.lookup(z) ?? 0 }
+            let no = clampf(start - nose - 0.12, 0.0, FREE)
+            if shut || (whose != 0 && whose != id) { return no }
+            if z != 0 && whose == 0 {
+                // One that stands and waits needn't look every step.
+                if g.fleet.trains[k].duty.blocked && (g.fleet.t + id) % 6 != 0 { return no }
+                let all = g.stretches(k, i + 1)
+                if all.len() == 0 { return no }
+                for e in 0..all.len() { g.fleet.taken.insert(all[e], id); g.fleet.trains[k].duty.booked.push((all[e], e > 0)) }
+            }
+        } }
+        start += long
+    }
+    FREE
+}
+
+/// Moves the arms of every post and gives its pulse.
+fn Game.set_posts(mut g: Game) {
+    for i in 0..g.fleet.posts.len() {
+        let x = g.fleet.posts[i].x
+        let y = g.fleet.posts[i].y
+        let z = g.fleet.posts[i].z
+        let cell = g.w.rail_cell(x, y, z)
+        if cell & ID != SIGNAL_POST { continue }
+        let want = cell & (ID | POST_HEARS)
+        if g.fleet.posts[i].at is .Some(r) {
+            let side = POST_ONE
+            for d in 0..6u8 {
+                let .Some(j) = rail_join(g.w, r, d) else { continue }
+                let q = g.fleet.zones.lookup(spot(j.at.x, j.at.y, j.at.z)) ?? 0
+                if q != 0 && g.fleet.taken.contains(q) { want |= side | LIVE }
+                side = POST_TWO
+            }
+        }
+        let says: u8 = if want & LIVE != 0 && want & POST_HEARS == 0 { 15 } else { 0 }
+        if says != g.fleet.posts[i].says { g.fleet.posts[i].says = says; g.set_signal(x, y, z, says) }
+        if want != cell { let _ = g.w.write(x, y, z, want, false) }
+    }
+}
+
+/// Keeps stations, posts and stretches right. Laying a long line changes them only once.
+fn Game.tick_lines(mut g: Game) {
+    if g.fleet.relaid && g.fleet.t % 10 == 0 { g.fleet.relaid = false; g.find_rails(); g.map_zones() }
+    if g.fleet.posts.len() == 0 { return }
+    g.count_zones()
+    if g.fleet.t % 6 == 0 { g.set_posts() }
+}

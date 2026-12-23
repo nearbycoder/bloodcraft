@@ -1,0 +1,83 @@
+/// `defblock` for shaped blocks: `shape=` with any name in SHAPE_NAMES, or `boxes=` with a model of your
+/// own. `of=BLOCK` borrows another block's textures, which costs nothing.
+namespace core
+
+/// `x,y,z,x,y,z` in sixteenths, with `/` between boxes and `t` after one that shows the trim.
+fn read_boxes(s: str) -> Option<Vec<Cut>> {
+    let out: Vec<Cut> = []
+    for part in s.split("/") {
+        let trim = part.ends_with("t")
+        let body = if trim { part[0..part.len() - 1].clone() } else { part.clone() }
+        let n: Vec<u8> = []
+        for q in body.split(",") { let v = num(q)?; if v < 0.0 || v > 16.0 { return .None }; n.push(v.to_u8()) }
+        if n.len() != 6 || n[0] >= n[3] || n[1] >= n[4] || n[2] >= n[5] || out.len() >= 48 { return .None }
+        let c = cut(n[0], n[1], n[2], n[3], n[4], n[5])
+        out.push(if trim { c.trim() } else { c })
+    }
+    .Some(out)
+}
+
+fn wants_shape(r: Registry, a: Vec<str>) -> bool { opt(a, "boxes").is_some() || opt(a, "of").is_some() || (if opt(a, "shape") is .Some(s) { r.find_shape(s).is_some() } else { false }) }
+
+fn Game.exec_defshape(mut g: Game, a: Vec<str>) -> str {
+    let name = a[1].clone()
+    let set: u64 = 0
+    if opt(a, "boxes") is .Some(s) {
+        let .Some(cuts) = read_boxes(s) else { return "error: boxes=x,y,z,x,y,z in sixteenths, low corner first, with / between boxes" }
+        let kit: Kit = if optb(a, "turns") { .Facing } else { .Fixed }
+        let solid = !(opt(a, "solid") is .Some(v) && (v == "no" || v == "false"))
+        let act: Act = if opt(a, "use") is .Some(u) { if u == "sit" { .Sit } else { .None } } else { .None }
+        // A model edited again and again must not pile up for ever.
+        if g.r.models.len() > 20000 { return "error: too many models; restart the game" }
+        g.r.shape_set("own:$name", kit, Model { cuts, solid }, Model { cuts: [] }, optb(a, "dim"), act)
+        set = g.r.shapes.len() - 1
+    } else {
+        let want = opt(a, "shape") ?? "full"
+        let .Some(i) = g.r.find_shape(want) else { return "error: no shape named $want; there are $SHAPE_NAMES" }
+        set = i
+    }
+    let from: Option<u32> = if opt(a, "of") is .Some(o) { g.r.find_block(o) } else { .None }
+    if opt(a, "of").is_some() && from.is_none() { return "error: no block named ${opt(a, "of") ?? ""}" }
+    let glow = clampf(optf(a, "glow", 0.0), 0.0, 15.0).to_u8()
+    let id: u32 = 0
+    if from is .Some(f) {
+        let q = f.to_u64()
+        let (top, side, bottom, tier) = (g.r.blocks[q].top, g.r.blocks[q].side, g.r.blocks[q].bottom, g.r.blocks[q].tier)
+        let hard = clampf(optf(a, "hard", g.r.blocks[q].hard), 0.01, 9999.0)
+        if g.r.find_block(name) is .Some(old) { id = old } else {
+            if g.r.full() is .Some(why) { return "error: $why" }
+            g.r.blocks.push(Block { name: name.clone() })
+            id = (g.r.blocks.len() - 1).to_u32()
+        }
+        if id == f { return "error: a block can't borrow from itself" }
+        let i = id.to_u64()
+        g.r.blocks[i].top = top
+        g.r.blocks[i].side = side
+        g.r.blocks[i].bottom = bottom
+        g.r.blocks[i].tier = tier
+        g.r.blocks[i].hard = hard
+        g.r.blocks[i].glow = glow
+    } else {
+        let paint: Paint = if opt(a, "paint") is .Some(s) { paint_named(s) } else { .Stone }
+        let .Some(n) = g.r.define_block(name, paint, optc(a, "base", 0x909090), optc(a, "accent", 0x505050), glow, clampf(optf(a, "hard", 1.0), 0.01, 9999.0), .Cube) else { return "error: the block table is full" }
+        id = n
+    }
+    let trim = g.r.blocks[id.to_u64()].side
+    if opt(a, "trim") is .Some(t) {
+        if g.r.find_block(t) is .Some(b) { trim = g.r.blocks[b.to_u64()].side }
+        else if hex(t) is .Some(c) {
+            let key = "${name}_trim"
+            let at = g.r.texs.find_index { x => x.pack == key }
+            if at is .Some(i) { g.r.texs[i].base = c; trim = i.to_u32() } else { trim = g.r.tex(.Plank, c, shade_of(c), key, false) }
+        } else { return "error: trim= takes a block or a color" }
+    }
+    g.r.reshape(id, set, trim)
+    g.r.blocks[id.to_u64()].made.borrowed = from.is_some()
+    g.r.growth_options(id, a)
+    g.art_dirty = true
+    g.w.touch_all()
+    "ok $id"
+}
+
+/// A darker tone of a color, for accents.
+fn shade_of(c: u32) -> u32 { (c >> 1) & 0x7f7f7f }

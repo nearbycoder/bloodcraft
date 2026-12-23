@@ -1,0 +1,312 @@
+/// The big map: pan, zoom, look into the caves or another realm, and keep waypoints. Everything it
+/// changes goes through the same commands a player could type.
+namespace game
+
+const LILAC: u32 = 0xd8c4e8
+const HONEY: u32 = 0xffd9a0
+
+fn realm_name(k: i32) -> str { if k == 0 { "The surface" } else if k == 1 { "The underworld" } else { "Realm $k" } }
+
+/// Opens the big map over the player.
+fn MapBook.unroll(mut b: MapBook, c: core.Client) {
+    b.follow = true
+    // Caves are narrow, so they open closer.
+    let was = b.layer
+    b.layer = if b.under { CAVES } else { SURFACE }
+    if b.layer != was { b.k = if b.under { 6.0 } else { 2.0 } }
+    b.picked = 0
+    b.naming = .None
+    b.scroll = 0
+    b.drag = false
+    b.x = c.g.p.body.p.x
+    b.z = c.g.p.body.p.z
+}
+
+/// The keys and mouse that belong to the map. Runs each frame after the rest of the controls.
+pub fn MapBook.steer(mut b: MapBook, mut c: core.Client, mut f: Face, keys: [u8], hits: [u8], m: [f32], typed: str, dt: f32) needs { Win, std.sys.Fs } {
+    if b.want is .Some(s) {
+        b.want = .None
+        if s is .Map { b.unroll(c) }
+        f.screen = s
+        Win.grab(if s is .Play { 1 } else { 0 })
+        return
+    }
+    let click = m[6].to_u32()
+    b.wheel = 0.0
+    b.press = false
+    b.alt = false
+    if f.screen is .Play {
+        if hits[16] == 1 { b.want = .Some(.Map) }
+        if hits[61] == 1 { b.want = .Some(.Gallery) }
+        if hits[17] == 1 { b.mini = !b.mini; b.keep() }
+        if hits[46] == 1 || hits[45] == 1 { b.zoom = core.clampf(b.zoom * (if hits[46] == 1 { 1.4142 } else { 0.70711 }), 0.5, 4.0); b.keep() }
+        // B drops a waypoint here; the map can name it properly later.
+        if hits[5] == 1 && !c.g.wields_wand() { let _ = c.ask("waypoint add ${b.fresh_name(c)}") }
+        return
+    }
+    if !(f.screen is .Map) { return }
+    b.wheel = m[2]
+    b.hold = m[5].to_u32() & 2 != 0
+    b.press = click & 2 != 0
+    b.alt = click & 8 != 0
+    f.click = b.press
+    // Arrows move the land, except inside a name.
+    let mine: Vec<u8> = hits.to_vec()
+    if b.naming.is_none() { for k in 79..83u64 { mine[k] = 0 } }
+    b.desk.begin(keys, mine, m, typed, dt)
+    if b.naming.is_some() { if hits[41] == 1 { b.naming = .None }; return }
+    if hits[41] == 1 && b.picked != 0 { b.picked = 0; return }
+    if hits[41] == 1 || hits[16] == 1 { b.want = .Some(.Play) }
+    if hits[76] == 1 { if b.chosen(c) is .Some(i) { if c.marks[i].mine { let _ = c.ask("waypoint remove ${c.marks[i].key}"); b.picked = 0 } } }
+    let step = 60.0 / b.k
+    if hits[79] != 0 { b.x += step; b.follow = false }
+    if hits[80] != 0 { b.x -= step; b.follow = false }
+    if hits[81] != 0 { b.z += step; b.follow = false }
+    if hits[82] != 0 { b.z -= step; b.follow = false }
+    if hits[46] == 1 { b.wheel = 1.0 }
+    if hits[45] == 1 { b.wheel = -1.0 }
+}
+
+fn MapBook.chosen(b: MapBook, c: core.Client) -> Option<u64> { if b.picked == 0 { .None } else { c.marks.find_index { m => m.id == b.picked } } }
+
+fn MapBook.fresh_name(b: MapBook, c: core.Client) -> str {
+    for k in 1..200u32 { if !(c.marks.any { m => m.mine && m.key == "place_$k" }) { return "place_$k" } }
+    "place"
+}
+
+fn MapBook.big(mut b: MapBook, mut u: Ui, mut c: core.Client, mut f: Face, allowed: bool) needs { Gl, Mapper, std.sys.Fs } {
+    let s = u.s
+    let me = c.g.p.body.p
+    if !allowed {
+        u.rect(0.0, 0.0, u.w, u.h, INK, 0.9)
+        let t = "There are no maps in this world"
+        u.shadow_text(u.w * 0.5 - u.text_width(t, 13.0) * 0.5, u.h * 0.45, t, 13.0, BONE, 1.0)
+        return
+    }
+    b.tiles.reads = 3
+    if b.follow && !(core.realm_of(b.x.to_i32()) != core.realm_of(me.x.to_i32())) { b.x = me.x; b.z = me.z }
+    let side = 214.0 * s
+    let l = Lens { x: b.x, z: b.z, k: b.k * s, cx: u.w * 0.5, cy: u.h * 0.5, layer: b.layer }
+    let over = f.mx > u.w - side || f.my < 40.0 * s || f.my > u.h - 28.0 * s
+    // The wheel zooms about the pointer.
+    if b.wheel != 0.0 && !over {
+        let (x, z) = l.back(f.mx, f.my)
+        b.k = core.clampf(b.k * (if b.wheel > 0.0 { 1.25992 } else { 0.7937 }), 0.08, 12.0)
+        l.k = b.k * s
+        if !b.follow { b.x = x - (f.mx - l.cx) / l.k; b.z = z - (f.my - l.cy) / l.k; l.x = b.x; l.z = b.z }
+    } else if b.wheel != 0.0 && f.mx > u.w - side { if b.wheel < 0.0 { b.scroll += 1 } else if b.scroll > 0 { b.scroll -= 1 } }
+    // Dragging pans. A press that never moves is a click.
+    if b.press && !over { b.drag = true; b.moved = 0.0 }
+    let dropped = false
+    if b.drag {
+        let dx = f.mx - b.last_x
+        let dy = f.my - b.last_y
+        if b.hold && !b.press && (dx != 0.0 || dy != 0.0) {
+            b.moved += dx.abs() + dy.abs()
+            if b.moved > 4.0 * s { b.follow = false; b.x -= dx / l.k; b.z -= dy / l.k; l.x = b.x; l.z = b.z }
+        }
+        if !b.hold { b.drag = false; dropped = b.moved <= 4.0 * s }
+    }
+    b.last_x = f.mx
+    b.last_y = f.my
+    // The map ends where the realm does.
+    let realm = core.realm_of(b.x.to_i32())
+    b.land(l, u.w, u.h)
+    b.crowd(c, l, s * 1.2)
+    let (ax, ay) = l.at(me.x, me.z)
+    if realm == core.realm_of(me.x.to_i32()) { b.arrow(ax, ay, 14.0 * s, c.g.p.yaw, 0xfff2dc) }
+    b.show(u, l, 0.0)
+
+    let tip: Option<(f32, f32, str)> = .None
+    for p in b.places {
+        let (x, y) = l.at(p.x.to_f32() + 0.5, p.z.to_f32() + 0.5)
+        if core.realm_of(p.x) != realm || x < 0.0 || y < 0.0 || x > u.w || y > u.h { continue }
+        // Never over the player's own arrow.
+        let clear = (x - ax).abs() + (y - ay).abs() > 16.0 * s
+        if clear { emblem(mut u, p.icon, x, y, 7.0 * s, LILAC, 0.95) }
+        if hover(f, x - 9.0 * s, y - 9.0 * s, 18.0 * s, 18.0 * s) { tip = .Some((x, y, p.name.clone())) }
+    }
+    let hit: u32 = 0
+    for m in c.marks {
+        let (x, y) = l.at(m.p.x, m.p.z)
+        if core.realm_of(m.p.x.to_i32()) != realm || x < 0.0 || y < 0.0 || x > u.w || y > u.h { continue }
+        let on = !over && hover(f, x - 9.0 * s, y - 9.0 * s, 18.0 * s, 18.0 * s)
+        if m.id == b.picked { u.ring(x, y, 14.0 * s, 1.6 * s, 1.0, m.color, 1.0) }
+        emblem(mut u, m.icon, x, y, (if on { 9.0 } else { 7.5 }) * s, m.color, 1.0)
+        if on { hit = m.id; tip = .Some((x, y, if m.mine || m.kind == core.MARK_SIGN { m.title() } else { "${m.title()}  from ${m.by}" })) }
+    }
+    for d in c.dots {
+        if d.kind == core.DOT_TAME || tip.is_some() { continue }
+        let (x, y) = l.at(d.p.x, d.p.z)
+        if hover(f, x - 7.0 * s, y - 7.0 * s, 14.0 * s, 14.0 * s) { tip = .Some((x, y, c.names.lookup(d.id) ?? "someone")) }
+    }
+    if dropped { b.picked = hit; b.naming = .None }
+    if b.alt && !over {
+        let (x, z) = l.back(f.mx, f.my)
+        let gx = x.floor().to_i32()
+        let gz = z.floor().to_i32()
+        let gy = if c.g.w.has(gx >> 4, gz >> 4) { c.g.w.ground(c.g.r, gx, gz) + 1 } else { me.y.to_i32() }
+        let name = b.fresh_name(c)
+        let _ = c.ask("waypoint add $name $gx $gy $gz")
+        b.wait_name = name
+    }
+    // Pick the new waypoint as soon as the server has it, ready to be named.
+    if b.wait_name.len() > 0 { if c.marks.find_index({ m => m.mine && m.key == b.wait_name }) is .Some(i) { b.picked = c.marks[i].id; b.wait_name = ""; b.naming = .Some(""); b.desk.give_focus("name") } }
+    if tip is .Some((x, y, t)) {
+        let w = u.text_width(t, 8.0)
+        let tx = core.clampf(x - w * 0.5, 6.0 * s, u.w - side - w - 10.0 * s)
+        u.panel(tx - 6.0 * s, y - 30.0 * s, w + 12.0 * s, 17.0 * s, 0x0c0508, 0.95)
+        u.text(tx, y - 25.0 * s, t, 8.0, BONE, 1.0)
+    }
+    b.bar(mut u, c, f, l, realm)
+    b.book(mut u, mut c, side)
+    f.click = false
+}
+
+/// Along the top and bottom: where this is, what is shown, and the scale.
+fn MapBook.bar(mut b: MapBook, mut u: Ui, c: core.Client, f: Face, l: Lens, realm: i32) {
+    let s = u.s
+    let me = c.g.p.body.p
+    u.rect(0.0, 0.0, u.w, 40.0 * s, INK, 0.9)
+    u.title(16.0 * s, 13.0 * s, realm_name(realm), 14.0)
+    let x = 200.0 * s
+    let y = 7.0 * s
+    let h = 26.0 * s
+    let at: u64 = if b.layer == CAVES { 1 } else { 0 }
+    if u.choice(mut b.desk, "layer", x, y, 140.0 * s, h, ["Above", "Caves"], mut at) { b.layer = if at == 1 { CAVES } else { SURFACE } }
+    if u.button(mut b.desk, "me", x + 150.0 * s, y, 92.0 * s, h, "Follow me", if b.follow { .Ember } else { .Plain }) { b.follow = true; b.x = me.x; b.z = me.z }
+    let home = core.realm_of(me.x.to_i32())
+    // Another realm can be looked at only once its map has something on it.
+    let other = if realm == home { if home == 0 { 1 } else { 0 } } else { home }
+    if u.button(mut b.desk, "realm", x + 250.0 * s, y, 126.0 * s, h, realm_name(other), .Plain) {
+        b.follow = other == home
+        b.x = if other == home { me.x } else { me.x + ((other - home) * core.REALM_WIDTH).to_f32() }
+        b.z = me.z
+        b.picked = 0
+    }
+    u.rect(0.0, u.h - 26.0 * s, u.w, 26.0 * s, INK, 0.88)
+    let (wx, wz) = l.back(f.mx, f.my)
+    u.text(14.0 * s, u.h - 17.0 * s, "${wx.floor().to_i32()}, ${wz.floor().to_i32()}", 8.0, BONE, 1.0)
+    let hint = "Drag to pan, wheel to zoom, right click to mark a place, M to close"
+    u.text(u.w * 0.5 - u.text_width(hint, 8.0) * 0.5, u.h - 16.5 * s, hint, 8.0, ASH, 0.9)
+    // A round number of blocks that comes to about a hundred pixels.
+    let n: f32 = 1.0
+    for q in [2.0f32, 5.0, 10.0, 20.0, 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0] { if q * l.k < 110.0 * s { n = q } }
+    let t = "${n.to_i32()} blocks"
+    let ex = u.w - 224.0 * s
+    let sy = u.h - 13.0 * s
+    if ex - n * l.k - u.text_width(t, 8.0) > u.w * 0.5 + u.text_width(hint, 8.0) * 0.5 + 16.0 * s {
+        u.stroke(ex - n * l.k, sy, ex, sy, 1.2 * s, BONE, 0.9)
+        for q in [ex - n * l.k, ex] { u.stroke(q, sy - 3.0 * s, q, sy + 3.0 * s, 1.2 * s, BONE, 0.9) }
+        u.text(ex - n * l.k - u.text_width(t, 8.0) - 8.0 * s, sy - 4.0 * s, t, 8.0, BONE, 0.9)
+    }
+}
+
+/// The list of marks down the right side, and the card for the one that is picked.
+fn MapBook.book(mut b: MapBook, mut u: Ui, mut c: core.Client, side: f32) needs { std.sys.Fs } {
+    let s = u.s
+    let x = u.w - side
+    let w = side - 14.0 * s
+    let me = c.g.p.body.p
+    let top = 48.0 * s
+    let end = u.h - 34.0 * s
+    let y = top
+    let row = 30.0 * s
+    // The card comes first, so the list below it only shifts and never hides it.
+    if b.chosen(c) is .Some(i) {
+        let m = c.marks[i]
+        let mine = m.mine
+        let h = (if mine { 246.0 } else { 74.0 }) * s
+        u.sheet(x, y, w, h)
+        emblem(mut u, m.icon, x + 22.0 * s, y + 23.0 * s, 9.0 * s, m.color, 1.0)
+        u.text(x + 44.0 * s, y + 12.0 * s, u.fit(m.title(), 10.0, w - 54.0 * s), 10.0, BONE, 1.0)
+        let away = core.v3(m.p.x - me.x, 0.0, m.p.z - me.z).len()
+        let at = "${m.p.x.floor().to_i32()} ${m.p.y.floor().to_i32()} ${m.p.z.floor().to_i32()}"
+        u.text(x + 44.0 * s, y + 29.0 * s, if near_realm(m, c) { "$at, ${far_text(away)}" } else { at }, 7.8, ASH, 1.0)
+        if !mine {
+            u.text(x + 14.0 * s, y + 52.0 * s, u.fit(if m.kind == core.MARK_SIGN { "A sign for everyone" } else { "Shared by ${m.by}" }, 8.0, w - 24.0 * s), 8.0, ASH, 1.0)
+        } else {
+            let key = m.key.clone()
+            let ix = x + 10.0 * s
+            let iw = w - 20.0 * s
+            if b.naming is .Some(t) {
+                let now = t.clone()
+                let kept = u.field(mut b.desk, "name", ix, y + 44.0 * s, iw, 28.0 * s, "Name it", 24, mut now)
+                b.naming = .Some(plain(now))
+                if kept { b.rename(mut c, key) }
+            } else if u.button(mut b.desk, "rename", ix, y + 44.0 * s, iw, 28.0 * s, "Rename", .Plain) { b.naming = .Some(key.clone()); b.desk.give_focus("name"); b.desk.all = true }
+            let q = iw / 8.0
+            for k in 0..8u64 {
+                let col = core.MARK_COLORS[k]
+                let cx = ix + (k.to_f32() + 0.5) * q
+                let cy = y + 88.0 * s
+                let (on, hit) = u.sense(mut b.desk, "color$k", cx - q * 0.5, cy - 11.0 * s, q, 22.0 * s)
+                u.disc(cx, cy, 7.5 * s, col, 1.0)
+                if m.color == col { u.ring(cx, cy, 10.0 * s, 1.5 * s, 1.0, BONE, 1.0) } else if on { u.ring(cx, cy, 10.0 * s, 1.2 * s, 1.0, BONE, 0.5) }
+                if hit { let _ = c.ask("waypoint color $key ${hex6(col)}") }
+            }
+            let e = iw / 6.0
+            for k in 0..core.MARK_ICONS.len() {
+                let bx = ix + (k % 6).to_f32() * e
+                let by = y + 104.0 * s + (k / 6).to_f32() * 28.0 * s
+                let now = m.icon.to_u64() == k
+                if u.row(mut b.desk, "icon$k", bx + 1.5 * s, by, e - 3.0 * s, 25.0 * s, false) { let _ = c.ask("waypoint icon $key ${core.MARK_ICONS[k]}") }
+                if now { u.edge(bx + 1.5 * s, by, e - 3.0 * s, 25.0 * s, 10.0 * s, 3.0 * s, 1.4 * s, EMBER, 1.0) }
+                glyph_of(mut u, k.to_u8(), bx + e * 0.5, by + 12.5 * s, 8.0 * s, if now { m.color } else { BONE }, if now { 1.0 } else { 0.75 })
+            }
+            let shared = m.shared
+            let lit = !m.quiet
+            let half = (iw - 6.0 * s) / 2.0
+            if u.tick(mut b.desk, "share", ix + 2.0 * s, y + 164.0 * s, "Shared", mut shared) { let _ = c.ask("waypoint ${if shared { "share" } else { "unshare" }} $key") }
+            if u.tick(mut b.desk, "lit", ix + half + 6.0 * s, y + 164.0 * s, "Beacon", mut lit) { let _ = c.ask("waypoint ${if lit { "show" } else { "hide" }} $key") }
+            if u.button(mut b.desk, "look", ix, y + 196.0 * s, half, 28.0 * s, "Go to it", .Plain) { b.follow = false; b.x = m.p.x; b.z = m.p.z }
+            if u.button(mut b.desk, "remove", ix + half + 6.0 * s, y + 196.0 * s, half, 28.0 * s, "Remove", .Danger) { let _ = c.ask("waypoint remove $key"); b.picked = 0; b.naming = .None }
+        }
+        y += h + 8.0 * s
+    }
+    let order: Vec<(i32, u64)> = []
+    for i in 0..c.marks.len() { if c.marks[i].id != b.picked { order.push((core.v3(c.marks[i].p.x - me.x, 0.0, c.marks[i].p.z - me.z).len().to_i32(), i)) } }
+    order.sort()
+    let space = (end - y - 66.0 * s) / row
+    let room = if space > 0.0 { space.to_u64() } else { 0 }
+    if b.scroll + room > order.len() { b.scroll = if order.len() > room { order.len() - room } else { 0 } }
+    for k in 0..room {
+        if b.scroll + k >= order.len() { break }
+        let (d, i) = order[b.scroll + k]
+        let m = c.marks[i]
+        u.leaf(x, y, w, row - 3.0 * s, 10.0 * s, 3.0 * s, INK, 0.88)
+        if u.row(mut b.desk, "mark${m.id}", x, y, w, row - 3.0 * s, false) { b.picked = m.id; b.naming = .None; b.follow = false; b.x = m.p.x; b.z = m.p.z }
+        let a: f32 = if m.quiet { 0.55 } else { 1.0 }
+        emblem(mut u, m.icon, x + 16.0 * s, y + 13.5 * s, 6.5 * s, m.color, a)
+        let dt = if near_realm(m, c) { far_text(d.to_f32()) } else { "elsewhere" }
+        let dw = u.text_width(dt, 7.8)
+        u.text(x + w - 10.0 * s - dw, y + 9.8 * s, dt, 7.8, ASH, 1.0)
+        u.text(x + 32.0 * s, y + 9.0 * s, u.fit(m.title(), 9.0, w - dw - 50.0 * s), 9.0, BONE, a)
+        y += row
+    }
+    if order.len() == 0 && b.picked == 0 { for t in u.wrap("No waypoints yet. Right click the map, or press B while walking.", 9.0, w - 12.0 * s) { u.shadow_text(x + 6.0 * s, y + 6.0 * s, t, 9.0, BONE, 0.9); y += 16.0 * s } }
+    // How the small map behaves.
+    let by = end - 58.0 * s
+    let bx = x + w * 0.5
+    u.leaf(x, by, w, 58.0 * s, 12.0 * s, 3.0 * s, INK, 0.9)
+    let changed = u.tick(mut b.desk, "mini", x + 10.0 * s, by + 5.0 * s, "Minimap", mut b.mini)
+    changed = u.tick(mut b.desk, "turning", bx + 4.0 * s, by + 5.0 * s, "It turns", mut b.turning) || changed
+    changed = u.tick(mut b.desk, "compass", x + 10.0 * s, by + 30.0 * s, "Compass", mut b.compass) || changed
+    changed = u.tick(mut b.desk, "beacons", bx + 4.0 * s, by + 30.0 * s, "Beacons", mut b.beacons) || changed
+    if changed { b.keep() }
+}
+
+/// What a waypoint may be called: small letters, digits and underlines.
+fn plain(s: str) -> str {
+    let out: Vec<u8> = []
+    let raw: [u8] = s
+    for q in raw { let ch = std.text.ascii_lower(q); if ch >= 'a' && ch <= 'z' || ch >= '0' && ch <= '9' || ch == '_' { out.push(ch) } else if ch == ' ' { out.push('_') } }
+    std.text.from_utf8_lossy(out)
+}
+
+fn MapBook.rename(mut b: MapBook, mut c: core.Client, key: str) {
+    if b.naming is .Some(t) { if t.len() > 0 && t != key { let _ = c.ask("waypoint rename $key $t") } }
+    b.naming = .None
+}
+
+fn hex6(c: u32) -> str { let v: Vec<u8> = []; v.push_hex(c.to_u64(), 6, .Lower); std.text.from_utf8_lossy(v) }

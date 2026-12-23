@@ -1,0 +1,1040 @@
+#!/usr/bin/env python3
+"""Goes through every menu by hand: real clicks, keys and typing, with no window.
+
+    tests/play/menus.py [solo|friends|doors|rounds|strangers|plugins|gifts|seeds|keen|wear|display|looks|pictures|sound|tunes|comfort|look|look4k ...]   all of them side by side, or only some
+
+Pictures land in .build/play/menu-*/shots. Exits 1 if anything didn't happen.
+"""
+import os, re, socket, stat, struct, subprocess, sys, threading, time
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../tools"))
+from play import Game, Lost, ROOT, patch
+
+PORT = 26000 + os.getpid() % 3000
+# An address of our own on this machine, so no other run and nobody on the real network hears us.
+HERE = f"127.{40 + os.getpid() % 200}.{1 + os.getpid() // 200 % 250}.7"
+SECRET = "plum-Orchard 41"
+bad = []
+
+
+class Menu(Game):
+    """A game that opened on its main menu, driven the way a person would."""
+
+    def __init__(self, name, **k):
+        super().__init__(f"menu-{name}{os.environ.get('TAG', '')}", "--bind", HERE, menu=True, **k)
+        self.sees("Settings", 20)
+
+    def quit(self):
+        if self.p.poll() is None:
+            super().quit()
+
+    def check(self, ok, what):
+        print("   ok" if ok else "   ! FAILED", f"{self.name}: {what}", flush=True)
+        if not ok:
+            bad.append(f"{self.name}: {what}")
+            try:
+                self.do("words; shot failed")
+            except (Lost, OSError):
+                pass
+            raise Lost(what)
+
+    def sees(self, text, secs=6):
+        self.check(self.do(f"until {secs} see {text}"), f"sees `{text}`")
+
+    def hides(self, text, secs=6):
+        self.check(self.do(f"until {secs} hidden {text}"), f"no longer sees `{text}`")
+
+    def press(self, *texts):
+        for t in texts:
+            self.check(self.do(f"wait 0.1; on {t}; click left; wait 0.15"), f"presses `{t}`")
+
+    def ends(self, text):
+        """Presses something that quits the game."""
+        try:
+            self.do(f"wait 0.1; on {text}; click left; wait 0.15")
+        except (Lost, OSError):
+            pass
+        self.check(self.p.wait(20) == 0, f"`{text}` quits")
+
+    def write(self, field, text):
+        """Clicks a box by what is in it, or by its hint, and replaces what it holds."""
+        self.press(field)
+        self.do("hold ctrl; tap a; free ctrl; wait 0.05", f"type {text}", "wait 0.1")
+
+    def inside(self):
+        """Waits for the ground to arrive after the server has let us in."""
+        self.hides("Add a server", 15)
+        self.do("wait 0.3")
+
+    def clear(self):
+        self.check(self.do("wait 0.1; expect clear"), "no text overlaps")
+
+    def file(self, path):
+        try:
+            return open(f"{self.home}/{path}").read()
+        except FileNotFoundError:
+            return ""
+
+    def plugged(self, want, what, secs):
+        """Waits for the game's own report on plugins to say something."""
+        end = time.time() + secs
+        while want not in self.cmd("plugins") and time.time() < end:
+            time.sleep(0.2)
+        self.check(want in self.cmd("plugins"), what)
+
+    def private(self, path):
+        self.check(stat.S_IMODE(os.stat(f"{self.home}/{path}").st_mode) == 0o600, f"only the player can read {path}")
+
+    def find(self, text, x=0.2, y=0.5):
+        """Turns the wheel until `text` is on the screen, as a person does with a page longer than its window."""
+        for _ in range(12):
+            before = len(self.file("log"))
+            self.do("wait 0.1; words")
+            if any(l.split(" ", 3)[-1].startswith(text) for l in self.file("log")[before:].splitlines() if l.startswith("  ")):
+                return
+            self.do(f"point {x} {y}; wheel -2; wait 0.1")
+        self.check(False, f"finds `{text}` further down")
+
+    def new_world(self, name, creative=False, seed="", shared=False):
+        self.press("New world" if not self.file("settings") or self.fresh_menu else "Worlds")
+        if not self.fresh_menu:
+            self.press("New world")
+        self.fresh_menu = False
+        self.sees("You start here")
+        self.write("#name", name)
+        if creative:
+            self.press("Creative")
+        if seed:
+            self.write("#seed", seed)
+        if shared:
+            self.press("Who can play")
+            self.find("Friends on my network")
+            self.press("Friends on my network")
+
+    fresh_menu = True
+
+
+def solo():
+    """Make worlds, change one, delete one, settings and keys, all kept after quitting."""
+    with Menu("solo") as g:
+        g.new_world("Red Hollow", seed="77")
+        g.sees("A world stays the way it is made")
+        g.check(g.lively("new", 100, 130, 330, 225), "survival is shown by a picture")
+        g.check(g.lively("new", 100, 365, 330, 400), "and the land by a map")
+        g.clear()
+        g.press("Make it and play")
+        g.do("wait 2")
+        g.check("mode=survival" in g.cmd("pos"), "the world is survival")
+        g.check("77" in open(f"{g.home}/worlds/red_hollow.card").read(), "seed 77 was kept")
+        spot = g.pos()
+        g.do("tap escape; wait 0.2")
+        g.sees("Survival, day 1")
+        g.shot("pause")
+        g.clear()
+        for page, words in [("Players", "owner, hosting, you"), ("Character", "Worlds use it"), ("World rules", "Difficulty"), ("How to play", "Dig and strike"), ("Settings", "Mouse speed"), ("Friends", "Who can play")]:
+            g.press(page)
+            if page != "World rules":
+                g.sees(words)
+            g.shot("pause-" + page.split()[0].lower())
+            g.clear()
+        g.press("Save and leave")
+        g.sees("Continue", 10)
+        g.press("Worlds")
+        g.sees("Red Hollow")
+        g.sees("Only you can play here. Under 0.1 MB, no backups yet.")
+        g.check(os.path.exists(f"{g.home}/worlds/red_hollow.png"), "a picture was taken of where it was left")
+        g.press("Rename")
+        g.write("#text", "Quiet Hollow")
+        g.do("tap enter; wait 0.2")
+        g.sees("Quiet Hollow")
+        g.press("Who can play", "Friends on my network")
+        g.find("Nobody needs one")
+        g.write("Nobody needs one", SECRET)
+        g.shot("doors")
+        g.clear()
+        g.press("Save changes")
+        g.sees("Quiet Hollow")
+        g.sees("Saved. It opens this way from now on.")
+        g.private("worlds/red_hollow.card")
+        g.check(SECRET in g.file("worlds/red_hollow.card"), "the card remembers the password")
+        g.press("Back")
+        g.new_world("Sky Yard", creative=True)
+        g.press("Make it and play")
+        g.do("wait 2")
+        g.check("mode=creative" in g.cmd("pos"), "the second world is creative")
+        g.do("tap escape; wait 0.2")
+        g.sees("Creative, day 1")
+        g.press("Save and leave")
+        g.sees("Continue", 10)
+        g.press("Worlds")
+        g.check(g.lively("worlds", 470, 150, 1020, 300), "the picture of a world shows the place")
+        g.clear()
+        # A copy, a backup and the world made from it are worlds of their own.
+        g.press("Copy")
+        g.do("tap enter; wait 0.3")
+        g.sees("Sky Yard copy")
+        g.press("Back up")
+        g.sees("Backed up as it is now")
+        g.press("Delete")
+        g.sees("Delete Sky Yard copy?")
+        g.shot("delete")
+        g.press("Cancel", "Delete", "Delete it")
+        g.sees("Sky Yard copy is under Recently deleted.")
+        g.sees("2 worlds on this computer")
+        g.press("Recently deleted (1)")
+        g.sees("Kept for 7 days")
+        g.shot("deleted")
+        g.press("Bring back")
+        g.sees("Sky Yard copy is back.")
+        g.sees("3 worlds on this computer")
+        g.press("Delete", "Delete it")
+        g.sees("2 worlds on this computer")
+        g.press("Delete")
+        g.sees("Delete Sky Yard?")
+        g.press("Delete it")
+        g.sees("Sky Yard is under Recently deleted.")
+        g.check(not os.path.exists(f"{g.home}/worlds/sky_yard.blood-world"), "its save is gone")
+        g.check(os.path.exists(f"{g.home}/worlds/red_hollow.blood-world"), "the other save is still there")
+        g.press("Back", "Settings", "Keys", "Q")
+        g.sees("Press a key")
+        g.do("tap z; wait 0.1")
+        g.sees("Z")
+        g.press("Play")
+        g.write("player", "Wren")
+        g.press("Back")
+        g.ends("Quit")
+        g.check("toss" in g.file("settings") and "Wren" in g.file("settings"), "settings were written")
+    with Menu("solo", keep=True) as g:
+        g.press("Continue")
+        g.do("wait 2")
+        g.do("run give ribwood 3; wait 0.3")
+        had = g.cmd("query player")
+        g.do("tap q; wait 0.4")
+        g.check('"ribwood"' in had and bag(g) == bag(None, had), "Q no longer drops anything")
+        g.do("tap z")
+        # On a busy machine it may take a moment to leave the hand.
+        end = time.time() + 5
+        while bag(g) == bag(None, had) and time.time() < end:
+            time.sleep(0.05)
+        g.check(bag(g) != bag(None, had), "Z drops what is held")
+        g.check("wren" in g.cmd("who"), "the name was kept")
+        x, y, z = g.pos()
+        g.check(abs(x - spot[0]) < 3 and abs(z - spot[2]) < 3, "Continue goes back to the same spot")
+        g.do("tap escape; wait 0.2")
+        g.sees("Quiet Hollow")
+        card = g.file("worlds/red_hollow.card")
+        g.check(SECRET not in card and "locked yes" in card, "the card forgot the password once the world had it")
+        g.ends("Save and quit")
+        g.check(SECRET not in g.file("log"), "the password is in no log")
+
+
+def friends():
+    """Host with a password on another port; join wrongly, then rightly; kick, ban; change it all while playing."""
+    with Menu("host") as h, Menu("guest") as g:
+        h.new_world("Den", creative=True, shared=True)
+        h.find("Nobody needs one")
+        h.write("Nobody needs one", SECRET)
+        h.hides(SECRET)
+        h.press("Show")
+        h.sees(SECRET)
+        h.press("Hide")
+        h.find("Advanced")
+        h.press("Advanced")
+        h.find("25077")
+        h.write(str(25077), str(PORT))
+        h.shot("host-new")
+        h.clear()
+        h.press("Make it and play")
+        h.do("wait 1")
+        g.press("Settings")
+        g.write("player", "Moth")
+        g.press("Back", "Servers", "Add a server")
+        g.write("192.168.1.20", f"{HERE}:{PORT + 1}")
+        g.press("Save and join")
+        g.sees("Nobody answered", 14)
+        g.shot("nobody")
+        g.clear()
+        g.press("Close")
+        # The other game calls out on the local network.
+        g.sees("Den", 6)
+        g.shot("nearby")
+        g.clear()
+        g.press("Edit")
+        g.write(HERE, f"{HERE}:{PORT}")
+        g.write("Optional.", "The Den")
+        g.shot("edit")
+        g.clear()
+        g.press("Save and join")
+        g.sees("Den asks for a password", 10)
+        g.shot("password")
+        g.clear()
+        g.do("type wrong one; wait 0.1; tap enter")
+        g.sees("wasn't right", 10)
+        g.do(f"type {SECRET}; wait 0.1; tap enter")
+        g.hides("Servers", 10)
+        h.check(h.do("until 10 who = moth"), "the guest came in")
+        g.private("places")
+        h.do("tap escape; wait 0.2")
+        h.press("Players")
+        h.sees("moth")
+        h.shot("players")
+        h.clear()
+        g.inside()
+        g.do("tap escape; wait 0.2")
+        g.sees("Creative, day 1")
+        g.hides("Friends")
+        g.press("World rules")
+        g.sees("Only operators and above")
+        g.shot("guest-rules")
+        g.clear()
+        g.press("Players")
+        g.sees("You are a guest here")
+        g.hides("Kick")
+        g.shot("guest-players")
+        g.clear()
+        h.press("Change role", "Operator")
+        h.shot("role")
+        h.clear()
+        h.press("Give this role")
+        g.sees("You are an operator here")
+        g.hides("Change role")
+        h.press("Change role", "Admin")
+        h.sees("Admins can add plugins and change anything")
+        h.shot("role-admin")
+        h.press("Give this role")
+        g.sees("You are an admin here")
+        # A wrong code changes nothing, and says so.
+        g.press("I run this server")
+        g.do("type AAAAAAA-BBBBBBB; wait 0.1; tap enter")
+        g.sees("not the code")
+        g.shot("claim")
+        g.clear()
+        g.press("Cancel")
+        h.press("Change role", "Guest", "Give this role")
+        g.sees("You are a guest here")
+        # The buttons are gone, and the server would refuse anyway.
+        g.check("only" in g.do_ask("ban x").lower(), "the server refuses a guest who asks anyway")
+        for q in (h, g):
+            said = "\n".join(l for l in q.file("log").splitlines() if not l.startswith("script"))
+            q.check(SECRET not in said and "new words" not in said, "no password is in the log")
+
+
+def doors():
+    """Kick, ban and forgive; close, open and change the password while playing; join from the list of worlds nearby."""
+    with Menu("keeper") as h, Menu("caller") as g:
+        h.new_world("Den", creative=True, shared=True)
+        h.find("Nobody needs one")
+        h.write("Nobody needs one", SECRET)
+        h.find("Advanced")
+        h.press("Advanced")
+        h.find("25077")
+        h.write(str(25077), str(PORT))
+        h.press("Make it and play")
+        h.do("wait 1; tap escape; wait 0.2")
+        h.press("Players")
+        g.press("Settings")
+        g.write("player", "Moth")
+        g.press("Back", "Servers", "Add a server")
+        g.write("192.168.1.20", f"{HERE}:{PORT}")
+        g.write("Optional.", "The Den")
+        g.press("Save and join")
+        g.sees("asks for a password", 10)
+        g.do(f"type {SECRET}; wait 0.1; tap enter")
+        h.check(h.do("until 10 who = moth"), "the guest came in")
+        h.press("Kick")
+        g.sees("You were asked to leave", 10)
+        g.shot("kicked")
+        g.press("Close", "Servers")
+        g.row_press("The Den", "Join")
+        g.hides("Servers", 10)
+        h.check(h.do("until 10 who = moth"), "comes back with the remembered password")
+        g.inside()
+        h.press("Ban")
+        h.sees("Ban moth?")
+        h.shot("ban")
+        h.press("Cancel", "Ban")
+        h.press_last("Ban")
+        g.sees("You can't come in here", 10)
+        g.press("Close", "Servers")
+        g.row_press("The Den", "Join")
+        g.sees("You were banned", 10)
+        g.shot("banned")
+        g.press("Close")
+        h.press("Let back in")
+        h.hides("Let back in")
+        g.row_press("The Den", "Join")
+        h.check(h.do("until 10 who = moth"), "comes back after the ban is lifted")
+        g.inside()
+        # Closing and opening again without leaving.
+        h.press("Friends", "Just me")
+        h.sees("will be sent home")
+        h.press("Close the world")
+        g.sees("The world was closed", 10)
+        g.press("Close")
+        h.press("Friends on my network", "Open the world")
+        h.sees("join with this address")
+        h.shot("open")
+        h.clear()
+        h.write("Keep the one it has", "new words")
+        h.press("Save changes")
+        g.press("Servers")
+        g.row_press("The Den", "Join")
+        g.sees("asks for a password", 10)
+        g.do("type new words; wait 0.1; tap enter")
+        h.check(h.do("until 10 who = moth"), "the new password works")
+        g.inside()
+        g.do("tap escape; wait 0.2")
+        g.press("Leave")
+        g.sees("Quit", 10)
+        g.press("Servers", "Edit", "Remove")
+        g.sees("None saved yet")
+        # Straight from what was heard, without typing any address.
+        g.sees("Den", 6)
+        g.row_press("Den", "Join")
+        g.sees("asks for a password", 10)
+        g.do("type new words; wait 0.1; tap enter")
+        h.check(h.do("until 10 who = moth"), "joins from the list of worlds nearby")
+        h.press("Remove", "Save changes")
+        h.hides("Remove")
+        g.inside()
+        g.do("tap escape; wait 0.2")
+        g.press("Leave")
+        g.sees("Quit", 10)
+        g.press("Servers", "Edit")
+        g.press_last("Remove")
+        g.sees("None saved yet")
+        g.sees("Den", 6)
+        g.row_press("Den", "Join")
+        h.check(h.do("until 10 who = moth"), "no password is asked for once it is removed")
+        for q in (h, g):
+            said = "\n".join(l for l in q.file("log").splitlines() if not l.startswith("script"))
+            q.check(SECRET not in said and "new words" not in said, "no password is in the log")
+
+
+def strangers():
+    """Servers that turn people away: another version, a full one, one that isn't Bloodcraft."""
+    def serve(answer):
+        l = socket.create_server(("127.0.0.1", 0))
+
+        def run():
+            while True:
+                try:
+                    c, _ = l.accept()
+                except OSError:
+                    return
+                c.sendall(answer)
+                time.sleep(2)
+                c.close()
+        threading.Thread(target=run, daemon=True).start()
+        return l.getsockname()[1]
+
+    def const(name):
+        return int(re.search(rf"const {name}: \w+ = (0x[0-9a-f]+|\d+)", source)[1], 0)
+    source = "".join(open(f"{ROOT}/core/{f}").read() for f in os.listdir(f"{ROOT}/core") if f.endswith(".blood"))
+
+    def frame(kind, body):
+        body = bytes([kind]) + body
+        return struct.pack("<I", len(body)) + body
+
+    def says(refusal, text):
+        t = text.encode()
+        return frame(const("BYE"), bytes([refusal]) + struct.pack("<H", len(t)) + t)
+    order = re.search(r"const REFUSALS.*?= \[(.*?)\]", source)[1].replace(".", "").split(", ")
+    other = frame(const("GREETING"), struct.pack("<II", const("MAGIC"), const("PROTOCOL") + 1) + bytes(60))
+    full = says(order.index("Full"), "This world is full.")
+    with Menu("strangers") as g:
+        g.press("Servers")
+        for k, (said, answer) in enumerate([("A different version", other), ("This world is full", full), ("isn't a Bloodcraft world", b"HTTP/1.1 400 Bad Request\r\n\r\n" * 4)]):
+            g.press("Add a server")
+            g.write("192.168.1.20", f"127.0.0.1:{serve(answer)}")
+            g.press("Save and join")
+            g.sees(said, 14)
+            g.shot(f"no-{k}")
+            g.clear()
+            g.press("Close")
+        g.clear()
+        # An address that never answers can be given up on.
+        g.press("Add a server")
+        g.write("192.168.1.20", "10.255.255.1")
+        g.press("Save and join")
+        g.sees("Looking for")
+        g.press("Cancel")
+        g.hides("Looking for")
+
+
+def plugins():
+    """What plugins say about themselves, one that doesn't build, and turning one off and on while playing."""
+    with Menu("plugins") as g:
+        g.press("Plugins")
+        g.sees("No plugins yet")
+        g.clear()
+        for name, text in [("springs", open(f"{ROOT}/plugins/springs.blood").read()), ("crooked", "/// Never quite right.\nnamespace crooked\n\nfn hm() -> i32 { oops }\n\npub fn on_event(e: sdk.Event) needs { sdk.Game } {}\n")]:
+            with open(f"{g.home}/plugins/{name}.blood", "w") as f:
+                f.write(text)
+        g.sees("Spring blocks that throw you into the air. The smallest useful plugin.")
+        g.sees("1 block")
+        g.clear()
+        g.press("Back")
+        g.new_world("Bench")
+        g.press("Make it and play")
+        g.do("wait 1")
+        g.plugged("crooked v1: build error", "one doesn't build", 40)
+        g.plugged("springs v1: running", "the other runs", 40)
+        g.do("tap escape; wait 0.3")
+        g.sees("1 not working")
+        g.press("Plugins")
+        g.sees("Doesn't build")
+        g.sees("crooked.blood, line 4")
+        g.sees("Running")
+        g.shot("plugins")
+        g.clear()
+        g.press("#plug/springs")
+        g.plugged("ok 1 plugins", "turned off, it is gone from the world", 10)
+        g.sees("Off")
+        g.press("#plug/springs")
+        g.plugged("springs v1: running", "and back on", 40)
+        g.press("Make one with a companion")
+        g.sees("What should it do?")
+        g.clear()
+        g.press("Cancel")
+
+
+def keen():
+    """Nothing typed or pressed on New world is lost while the land behind it changes."""
+    with Menu("keen") as g:
+        g.press("New world")
+        g.sees("You start here")
+        for n in range(6):
+            g.write("#name", "Fast")
+            # A letter on every frame, from just before the new land comes into view until after.
+            text = "abcdefghijklmnopqrstuvwxyz0123456789"
+            g.do("; ".join(["on Surprise me", "click", "on #name", "click", *(f"type {l}" for l in text)]))
+            g.sees("Fast" + text)
+            g.do("wait 0.6")
+
+
+def gifts():
+    """A guest sees what a world adds once inside."""
+    with Menu("giver") as h, Menu("taker") as g:
+        with open(f"{h.home}/plugins/springs.blood", "w") as f:
+            f.write(open(f"{ROOT}/plugins/springs.blood").read())
+        h.new_world("Yard", creative=True, shared=True)
+        h.find("Advanced")
+        h.press("Advanced")
+        h.find("25077")
+        h.write(str(25077), str(PORT))
+        h.press("Make it and play")
+        h.do("wait 1")
+        h.plugged("springs v1: running", "the host's plugin runs", 40)
+        # A name to go by, right where it starts to matter.
+        g.press("Servers")
+        g.write("#myname", "mara")
+        g.press("Add a server")
+        g.write("192.168.1.20", f"{HERE}:{PORT}")
+        g.press_last("Save")
+        g.row_press(f"{HERE}:{PORT}", "Join")
+        g.inside()
+        h.do("tap escape; wait 0.3")
+        h.press("Players")
+        h.sees("mara")
+        h.do("tap escape; wait 0.2; tap escape; wait 0.2")
+        g.do("tap escape; wait 0.3")
+        # Added by its address alone, and called by its own name once inside.
+        g.sees("Yard")
+        # A guest is shown the seed only once the host shares it.
+        g.hides("Seed")
+        h.cmd("rule share_seed on")
+        g.sees(f"Seed {h.cmd('seed').split()[1]}")
+        h.cmd("rule share_seed off")
+        g.hides("Seed")
+        g.hides(f"{HERE}:{PORT}")
+        g.hides("Plugins")
+        g.press("What it adds")
+        g.sees("Plugins of this world add 1 block.")
+        g.sees("spring")
+        g.shot("gifts")
+        g.clear()
+        g.press("Leave")
+        g.sees("Quit", 10)
+        g.press("Servers")
+        g.sees("Yard")
+        g.sees(f"{HERE}:{PORT}")
+        g.clear()
+
+
+def seeds():
+    """The same words give the same land wherever they are typed, and the seed is in sight to type and to share."""
+    def land(g, like=None, other=None):
+        """The map as it is once it has been painted, which takes a busy machine a while."""
+        end = time.time() + 30
+        while True:
+            g.do("wait 0.3; shot map")
+            q = patch(f"{g.home}/shots/map.png", 100, 345, 330, 440)
+            # Bare paper is one tone; a whole row of it is still to be painted.
+            done = max(q.count(k) for k in range(10, 22)) < 230
+            if (done and (q == like if like else q != other)) or time.time() > end:
+                return q
+
+    with Menu("seeda") as a, Menu("seedb") as b:
+        for g in (a, b):
+            g.press("New world")
+            g.sees("You start here")
+        x, y = a.words("#seed")[0]
+        a.check(300 < y and y + 34 < 576, f"the seed is in sight without scrolling, at {y}")
+        a.clear()
+        a.write("#seed", "old oak")
+        b.write("#seed", "old oak")
+        one = land(a)
+        a.shot("seed")
+        b.check(land(b, like=one) == one, "the same words give the same map in another game")
+        b.write("#seed", "old oaks")
+        b.check(land(b, other=one) != one, "and other words another")
+        for odd in ("0", "-5", "99999999999999999999", "tall trees " * 60, "赤い森", "червоний ліс"):
+            b.write("#seed", odd)
+            if len(odd) > 100:
+                b.shot("seed-long")
+            # Text slides under the edge while it is edited; at rest it is cut short.
+            b.press("#name")
+            b.sees("You start here")
+            b.clear()
+        a.press("Surprise me")
+        a.hides("old oak")
+        # What is unfolded comes into sight.
+        a.press("Who can play")
+        a.do("wait 0.4")
+        a.check(all(q[1] < 570 for q in a.words("Friends on my network")[:1]) and a.words("Friends on my network"), "who can play is in sight once unfolded")
+        a.shot("unfolded")
+        a.clear()
+        b.write("#seed", "old oak")
+        b.write("#name", "Oak")
+        b.press("Make it and play")
+        b.do("wait 1")
+        n = b.cmd("seed").split()[1]
+        b.do("tap escape; wait 0.2")
+        b.sees(f"Seed {n}")
+        b.shot("seed-pause")
+        b.clear()
+        b.press("Save and leave")
+        b.sees("Continue", 10)
+        b.press("Worlds")
+        b.sees(f"Seed {n}")
+        b.shot("seed-worlds")
+        b.clear()
+        b.press("New world with this seed")
+        b.sees("You start here")
+        b.sees(n)
+        b.check(land(b, like=one) == one, "a world begun with that number lies on the same land")
+        with Game("seedc", "--seed", "old oak") as c:
+            b.check(c.cmd("seed").strip() == f"ok {n}", "--seed takes the same words")
+
+
+def rounds():
+    """Menu to world and back many times in one process: nothing left over, nothing leaking."""
+    with Menu("rounds") as g:
+        g.new_world("One", seed="5")
+        g.press("Make it and play")
+        g.do("wait 1; run give lampbean 7; run rule difficulty harsh")
+        g.do("tap escape; wait 0.1")
+        g.press("Save and leave")
+        g.sees("Continue", 10)
+        g.new_world("Two", creative=True, seed="6")
+        g.press("Make it and play")
+        g.do("wait 1; tap escape; wait 0.1")
+        g.press("Save and leave")
+        g.sees("Continue", 10)
+        rss = []
+        n = int(os.environ.get("ROUNDS", "8"))
+        for k in range(n):
+            one = k % 2 == 0
+            g.press("Worlds")
+            # Whichever was played last is listed first.
+            g.do("wait 0.1; on One; wait 0.1" if one else "wait 0.1; on Two; wait 0.1")
+            g.play_row("One" if one else "Two")
+            g.do("wait 0.7")
+            s, inv = g.cmd("pos"), g.cmd("query player", "rule")
+            g.check(("mode=survival" if one else "mode=creative") in s, f"round {k}: the right mode")
+            g.check(("lampbean" in inv) == one, f"round {k}: what was carried")
+            g.check(("difficulty harsh" in inv) == one, f"round {k}: the world's own rules")
+            g.do("tap escape; wait 0.1")
+            g.sees("One" if one else "Two")
+            g.press("Save and leave")
+            g.sees("Continue", 10)
+            rss.append(g.memory())
+        print("   memory in MB after each round:", rss, flush=True)
+        half = rss[len(rss) // 2:]
+        g.check(half[-1] - half[0] < 12 * len(half), "memory settles")
+        g.check(len(os.listdir(f"/proc/{g.p.pid}/fd")) < 80, "no files left open")
+
+
+def wear():
+    """Quality and shaders by hand, at the menu and in a world, kept for the next run."""
+    with Menu("wear") as g:
+        g.press("Settings", "Picture", "Medium")
+        g.check("preset medium" in g.file("gfx.txt"), "quality is kept")
+        g.press("Shaders", "Neon")
+        g.do("wait 0.6")
+        g.check(g.file("shader.txt").strip() == "neon", "the shader is kept")
+        g.shot("neon")
+        g.press("Back")
+        g.new_world("Bright", seed="3")
+        g.press("Make it and play")
+        g.do("wait 1.5; tap escape; wait 0.3")
+        g.press("Settings", "Shaders")
+        knob = re.search(r"\n  (\w+) ([\d.]+)  \(", g.cmd("shader"))
+        g.check(bool(knob), "it has knobs")
+        before = g.cmd("shader")
+        g.shot("shaders")
+        x, y = g.words("None")[0]
+        g.do(f"point {x / 1280:.4f} {y / 720:.4f}; wheel -30; wait 0.2")
+        g.shot("knobs")
+        x, y = g.words("Brightness of the lines")[0]
+        g.at(x + 260, y + 21)
+        g.check(g.cmd("shader") != before, "a slider turns a knob")
+        g.do("wheel 30; wait 0.2")
+        g.press("None")
+        g.do("wait 0.5")
+        g.check(g.file("shader.txt").strip() == "" and "no shader is on" in g.cmd("shader"), "and off again")
+
+
+def display():
+    """The Display page: each choice takes and is kept, and a mode nobody says yes to goes back by itself.
+    Nobody sees this window, so the screen is never really switched: that part needs a person and a monitor."""
+    with Menu("display") as g:
+        kept = lambda: g.file("display")
+        g.press("Settings", "Display")
+        g.shot("window")
+        g.clear()
+        g.press("Fills the screen")
+        g.check("mode borderless" in kept(), "a window over the whole screen is kept at once")
+        g.press("In a window", "Window size", "1024 \u00d7 600")
+        g.check("size 1024x600" in kept() and "mode window" in kept(), "a window size is kept")
+        g.press("Draw less finely when it would stutter")
+        g.check("hold 60" in kept(), "the automatic scale holds 60 at first")
+        g.press("90")
+        g.check("hold 90" in kept(), "or what one asks for")
+        g.clear()
+        g.shot("auto")
+        g.press("Draw less finely when it would stutter")
+        g.check("hold 0" in kept(), "and off again")
+        g.press("Adaptive")
+        g.check("sync adaptive" in kept(), "V-sync is kept")
+        g.cmd("display scale 150")
+        g.sees("150%")
+        g.sees("finer than the window")
+        g.cmd("display limit 120")
+        g.sees("120 a second")
+        g.cmd("display scale 100")
+        g.press("Full screen")
+        g.sees("Keep this?", 3)
+        g.shot("keep")
+        g.check("mode window" in kept(), "a mode waiting for a yes is not kept yet")
+        g.press("Go back")
+        g.hides("Keep this?", 2)
+        g.press("Full screen")
+        g.sees("Keep this?", 3)
+        g.hides("Keep this?", 14)
+        g.check("mode window" in kept(), "without an answer it goes back by itself")
+        g.press("Full screen", "Keep it")
+        g.check("mode full" in kept(), "with a yes it stays")
+        g.shot("full")
+        g.press("In a window", "Picture", "Every choice")
+        g.sees("How far shadows reach")
+        g.shot("fine")
+        g.clear()
+        g.press("Near")
+        g.check("shadows 1" in g.file("gfx.txt"), "a knob of its own is kept")
+        g.sees("Detail is your own mix.")
+
+
+def looks():
+    """Dark, light and automatic: chosen by hand, by command, and by the sun."""
+    with Menu("looks") as g:
+        g.press("Settings", "Picture")
+        g.shot("dark")
+        g.clear()
+        g.check(g.do("on Light; click left; wait 0.2"), "light is a press away")
+        g.check("appearance light" in g.file("settings"), "and kept")
+        g.shot("light")
+        g.press("Automatic")
+        g.sees("Light by day and dark by night.")
+        g.shot("auto")
+        g.cmd("appearance dark clear")
+        g.do("wait 0.3")
+        g.check("appearance dark\n" in g.file("settings"), "a command does the same and is kept")
+
+
+def pictures(theme="dark"):
+    """Pictures of every kind are really there, not only their words: each kind has its own numbers in the shader
+    (game/picture_numbers.blood), and once two kinds shared some and all icons went grey."""
+    with Menu(f"pictures-{theme}") as g:
+        art = lambda name: open(f"{ROOT}/shaders/pictures/{name}.png", "rb").read()
+        pack = f"{g.home}/packs/Bright"
+        os.makedirs(f"{pack}/assets/minecraft/textures/item")
+        for path, data in [("pack.mcmeta", b'{"pack": {"pack_format": 34, "description": "Two pictures"}}'), ("pack.png", art("neon")), ("assets/minecraft/textures/item/iron_ingot.png", art("planet"))]:
+            with open(f"{pack}/{path}", "wb") as f:
+                f.write(data)
+        with open(f"{g.home}/plugins/springs.blood", "w") as f:
+            f.write(open(f"{ROOT}/plugins/springs.blood").read())
+        g.cmd(f"appearance {theme}")
+
+        def beside(text, x0, y0, x1, y1, what):
+            """Looks at a part of the window told from where a piece of text stands."""
+            boxes = g.words(text)
+            g.check(bool(boxes), f"finds `{text}`")
+            x, y = boxes[0]
+            return look(x + x0, y + y0, x + x1, y + y1, what)
+
+        def look(x0, y0, x1, y1, what):
+            g.check(g.lively("now", x0, y0, x1, y1), what)
+            return patch(f"{g.home}/shots/now.png", x0, y0, x1, y1)
+
+        def apart(all, what):
+            """A picture of the wrong thing is as good as none, and the same one everywhere is how that looks."""
+            far = lambda a, b: sum(abs(p - q) for p, q in zip(a, b)) / len(a)
+            g.check(all and min(far(a, b) for i, a in enumerate(all) for b in all[:i]) > 8, what)
+
+        # Icons first: the view that Settings shows would hide that something else is missing.
+        g.press("Texture packs")
+        beside("Bright", -58, 14, -18, 34, "a pack's own icon")
+        g.press("Bright")
+        g.do("wait 0.6")
+        g.press("Done")
+        g.new_world("Red Hollow", creative=True, seed="77")
+        g.press("Make it and play")
+        g.do("wait 1")
+        g.plugged("springs v1: running", "the plugin runs", 40)
+        g.cmd("give iron_ingot 1", "give raw_copper 1", "give bonestone 1")
+        g.do("wait 0.6")
+        apart([look(430 + 56 * k, 658, 450 + 56 * k, 676, f"{what} on the belt") for k, what in enumerate(["an item's picture from a pack", "an item's own picture", "a block"])], "and each is its own")
+        g.do("tap escape; wait 0.3")
+        g.press("Plugins")
+        beside("1 block and 1 recipe", 4, 23, 20, 40, "what a plugin adds")
+        g.press("Settings", "Shaders")
+        apart([beside(name, 10, -90, 120, -20, f"the picture of {name}") for name in ["Abyss", "Ink", "Neon", "None"]], "and each is its own")
+        g.press("Picture")
+        apart([beside(name, 20, 30, 200, 130, name) for name in ["As it looks now", "Up close"]], "and up close is another view")
+        g.do("tap escape; wait 0.2")
+        g.press("Save and leave")
+        g.sees("Continue", 15)
+        g.press("Worlds")
+        look(110, 150, 660, 330, "the photograph of a world")
+
+
+def sound():
+    """The Sound page. Nothing is played: a hidden game opens no speakers."""
+    with Menu("sound") as g:
+        kept = lambda: g.file("volume")
+        g.press("Settings", "Sound")
+        g.sees("Playing now")
+        g.shot("sound")
+        g.clear()
+        g.press("Rarely")
+        g.check("music_often rarely" in kept(), "how often is kept")
+        g.press("Both")
+        g.check("music_from both" in kept(), "where from is kept")
+        g.cmd("volume interface 35")
+        g.sees("35%")
+        g.check("interface 35" in kept(), "a volume of its own for the interface")
+        x, y = g.words("Everything")[0]
+        g.at(x + 200, y + 21)
+        g.check("master 80" not in kept(), "a slider turns a volume")
+        g.press("Always")
+        g.do("wait 1")
+        g.do("wheel -8; wait 0.2")
+        g.press("Silent while another window is in front")
+        g.check("hush false" in g.file("settings"), "sound can go on behind")
+        g.shot("playing")
+        g.press("Back")
+
+
+def comfort():
+    with Menu("comfort") as g:
+        g.press("Settings", "Comfort")
+        g.shot("comfort")
+        g.clear()
+        g.press("Reduced motion", "Reduced transparency", "Numbers beside health, stamina and the rest", "Name what I look at")
+        kept = g.file("settings")
+        g.check(all(l in kept for l in ["still true", "appearance dark solid", "numbers true", "names false"]), "the switches are kept")
+        g.do("wait 0.2")
+        x, y = g.words("Shaking")[0]
+        g.at(x - 4, y + 21)
+        g.sees("Off")
+        g.check("shake 0" in g.file("feel.txt"), "shaking is off and kept")
+
+
+def tunes():
+    """Make your own, behind the Sound page: a piece made from words by a stand-in for the model, on the main menu and in a world."""
+    with Menu("tunes", env={"BLOODCRAFT_MAKER_MB": "100"}) as g:
+        g.press("Settings", "Sound", "Make your own")
+        g.sees("Back to sound")
+        g.sees("Nothing on this computer")
+        g.clear()
+        g.shot("unable")
+        g.check(g.cmd("sound device 99").startswith("error: no such device"), "choosing speakers is not taken for a sound to make")
+        with open(f"{g.home}/maker.py", "w") as f:
+            f.write("import json, shutil, sys, time\nq = json.load(open(sys.argv[1]))\ntime.sleep(1)\n"
+                    "if 'broken' in q['prompt']: print('the strings broke'); sys.exit(1)\n"
+                    f"open({g.home!r} + '/asked', 'w').write(json.dumps(q))\nshutil.copy({ROOT!r} + '/tests/audio/tone.ogg', q['out'])\n")
+        with open(f"{g.home}/maker", "w") as f:
+            f.write(f"{sys.executable} {g.home}/maker.py\n")
+        g.sees("Make it", 10)
+        g.clear()
+        g.shot("able")
+        g.cmd("appearance light")
+        g.do("wait 0.3")
+        g.shot("able-light")
+        g.cmd("appearance dark")
+        g.write("slow harp", "a broken harp")
+        g.press("Make it")
+        g.sees("the strings broke", 15)
+        g.write("a broken harp", "slow bells $(touch HACKED) &")
+        g.press("Night", "3 minutes", "Make it")
+        g.sees("Give up")
+        g.sees("Ready", 15)
+        g.clear()
+        g.shot("ready")
+        g.check('"mood": "night"' in g.file("asked") and '"seconds": 180' in g.file("asked") and "$(touch HACKED)" in g.file("asked"), "the page's choices reach the program")
+        g.write("a title", "Low bells")
+        g.press("Keep")
+        g.sees("Make it")
+        g.check("Low bells | night" in g.file("music/music.list"), "the piece is kept for its moment")
+        g.press("Back")
+        g.new_world("Bells", seed="5")
+        g.press("Make it and play")
+        g.do("wait 1.5; tap escape; wait 0.3")
+        g.press("Settings", "Sound")
+        g.sees("Which music")
+        g.clear()
+        g.shot("paused")
+        g.press("Make your own", "Back to sound")
+        g.sees("Which music")
+        g.press("Make your own", "Picture", "Sound")
+        g.sees("Which music")
+
+
+def look(size, tag):
+    """Every screen at one size, for people to look at."""
+    with Menu(f"look-{tag}", size=size) as g:
+        g.do("wait 1")
+        g.shot("home")
+        for page in ["Servers", "Companion", "Plugins", "Texture packs", "Settings", "Character"]:
+            g.press(page)
+            g.shot(page.split()[0].lower())
+            g.clear()
+            if page == "Settings":
+                for t in ["Comfort", "Display", "Picture", "Shaders", "Sound", "Keys"]:
+                    g.press(t)
+                    g.shot(t.lower())
+                    g.clear()
+            if page == "Servers":
+                g.press("Add a server")
+                g.shot("add")
+                g.clear()
+                g.write("192.168.1.20", "play.example.org")
+                g.write("Optional.", "The Long Table")
+                g.press_last("Save")
+                g.sees("The Long Table")
+                g.shot("servers")
+                g.clear()
+            g.press("Done" if page == "Texture packs" else "Back")
+        g.new_world("Red Hollow", seed="9", shared=True)
+        g.shot("new")
+        g.clear()
+        g.press("Just me", "Make it and play")
+        g.do("wait 4")
+        g.shot("play")
+        g.do("tap escape; wait 0.3")
+        g.shot("pause")
+        for page in ["Players", "World rules", "How to play", "Friends"]:
+            g.press(page)
+            g.shot("pause-" + page.split()[0].lower())
+            g.clear()
+        g.press("Texture packs", "Done")
+        g.do("tap escape; wait 0.3")
+        g.press("Save and leave")
+        g.sees("Continue", 10)
+        g.shot("home2")
+        g.press("Worlds")
+        g.shot("worlds")
+        g.clear()
+
+
+def bag(g, text=None):
+    return re.search(r'"held":.*"looking', text or g.cmd("query player"))[0]
+
+
+def press_last(g, text):
+    """Presses the lowest, rightmost piece of text that is exactly `text`: the button of a question on top."""
+    boxes = g.words(text)
+    g.check(bool(boxes), f"finds `{text}`")
+    if boxes:
+        x, y = max(boxes, key=lambda b: (b[1], b[0]))
+        g.at(x, y)
+
+
+def words(g, text):
+    before = len(g.file("log"))
+    g.do("wait 0.05; words")
+    got = [re.match(r"  (-?\d+),(-?\d+) (.*)", l) for l in g.file("log")[before:].splitlines()]
+    return [(int(m[1]), int(m[2])) for m in got if m and m[3] == text]
+
+
+def at(g, x, y):
+    w, h = g.w, g.h
+    g.do(f"point {(x + 6) / w:.5f} {(y + 4) / h:.5f}; click left; wait 0.2")
+
+
+def row_press(g, name, button):
+    rows, all = g.words(name), g.words(button)
+    g.check(bool(rows and all), f"finds `{button}` beside `{name}`")
+    if rows and all:
+        g.at(*min(all, key=lambda p: abs(p[1] - rows[0][1])))
+
+
+def play_row(g, name):
+    """A press chooses a world in the list, and Play opens it."""
+    g.press(name, "Play")
+
+
+def do_ask(g, line):
+    """Types a line in the console, as a player elsewhere would, and answers what came back."""
+    g.do(f"tap escape; tap escape; wait 0.2; tap /; wait 0.1; type {line}; wait 0.1; tap enter; wait 0.6")
+    before = len(g.file("log"))
+    g.do("words")
+    said = g.file("log")[before:]
+    g.do("tap escape; wait 0.1; tap escape; wait 0.2")
+    g.press("Players")
+    return said
+
+
+def memory(g):
+    return int(re.search(r"VmRSS:\s+(\d+)", open(f"/proc/{g.p.pid}/status").read())[1]) // 1024
+
+
+for f in (press_last, words, at, row_press, play_row, do_ask, memory):
+    setattr(Menu, f.__name__, f)
+Menu.w, Menu.h = 1280, 720
+
+PARTS = {"solo": solo, "friends": friends, "doors": doors, "rounds": rounds, "plugins": plugins, "gifts": gifts, "seeds": seeds, "keen": keen, "strangers": strangers, "wear": wear, "display": display, "looks": looks, "pictures": pictures, "pictures-light": lambda: pictures("light"), "sound": sound, "tunes": tunes, "comfort": comfort, "look": lambda: look("1280,720", "720"), "look4k": lambda: (setattr(Menu, "w", 3840), setattr(Menu, "h", 2160), look("3840,2160", "4k"))}
+
+if __name__ == "__main__":
+    todo = sys.argv[1:] or ["solo", "friends", "doors", "rounds", "strangers", "plugins", "gifts", "seeds", "keen", "wear", "display", "looks", "pictures", "sound", "tunes", "comfort"]
+    if len(todo) > 1:
+        runs = [(t, subprocess.Popen([sys.executable, __file__, t], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)) for t in todo]
+        code = 0
+        for t, p in runs:
+            out = p.communicate()[0]
+            with open(f"{ROOT}/.build/play/menu-{t}.txt", "w") as f:
+                f.write(out)
+            code |= p.returncode
+            fails = [l for l in out.splitlines() if "!" in l or "Error" in l or "Lost" in l or "memory in" in l]
+            print(f"{t}: {'ok' if p.returncode == 0 else 'FAILED'}, {out.count('   ok ')} checks", *fails, sep="\n", flush=True)
+        sys.exit(code)
+    t = time.time()
+    try:
+        PARTS[todo[0]]()
+    except Lost as e:
+        bad.append(str(e))
+        print("   ! lost:", e)
+    print(f"{todo[0]}: {len(bad)} failed, {time.time() - t:.0f} s")
+    sys.exit(1 if bad else 0)

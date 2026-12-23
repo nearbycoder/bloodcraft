@@ -1,0 +1,177 @@
+/// Drawing for structures. A builder draws its whole building in its own coordinates; the brush
+/// turns it, clips it to one chunk and drops the rest. What a cell becomes depends only on the
+/// building and that cell's own column, so neighbouring chunks always agree at the border.
+///
+/// Coordinates are (u, y, v): u runs along the building, v across it, and y counts from its floor.
+namespace core
+
+/// One building: which plan, where, which way it faces, and its own seed.
+@derive(Copy, Eq) pub struct Ruin { pub kind: u32, pub x: i32, pub y: i32, pub z: i32, pub turn: u32, pub seed: u32, pub half: i32 }
+
+/// What to build with: `a`, with `blend` percent of `b`. Where decay noise rises over `rot` there
+/// is a hole; 9 never decays, 0.2 is badly worn.
+@derive(Copy) pub struct Mat { pub a: u32, pub b: u32 = 0, pub blend: u32 = 0, pub rot: f32 = 9.0 }
+@inline fn only(a: u32) -> Mat { Mat { a } }
+
+pub struct Brush {
+    pub c: Vec<u32>
+    /// World position of the canvas corner, and how wide it is. A chunk is 16; tests use more.
+    pub x0: i32
+    pub z0: i32
+    pub wide: i32
+    pub world: u32
+    pub s: Ruin
+}
+
+fn turned(turn: u32, u: i32, v: i32) -> (i32, i32) { match turn { 0 => (u, v), 1 => (-v, u), 2 => (-u, -v), _ => (v, -u) } }
+
+/// Where a point of the plan stands in the world.
+pub fn Ruin.at(s: Ruin, u: i32, y: i32, v: i32) -> (i32, i32, i32) { let (x, z) = turned(s.turn, u, v); (s.x + x, s.y + y, s.z + z) }
+
+@inline fn Brush.lay(mut b: Brush, x: i32, y: i32, z: i32, m: Mat) {
+    let wx = x + b.x0
+    let wz = z + b.z0
+    if m.rot < 2.0 && noise3(b.s.seed, wx.to_f32() / 5.3, y.to_f32() / 4.7, wz.to_f32() / 5.3) > m.rot { return }
+    let k = m.a
+    // The second material comes in patches with ragged edges, the way damp and moss do.
+    if m.blend > 0 {
+        let patch = noise3(b.s.seed ^ 0x3c, wx.to_f32() / 3.7, y.to_f32() / 3.1, wz.to_f32() / 3.7) + unit(hash3(b.s.seed, wx, y, wz)) * 0.5 - 0.25
+        if patch < (m.blend.to_f32() - 50.0) * 0.011 { k = m.b }
+    }
+    b.c[(x + z * b.wide + y * b.wide * b.wide).to_u64()] = k
+}
+
+/// The part of a box that lies on this canvas and in the building's own bounds, in canvas cells;
+/// empty when x1 < x0.
+fn Brush.clip(b: Brush, u0: i32, y0: i32, v0: i32, u1: i32, y1: i32, v1: i32) -> [i32; 6] {
+    let (ax, az) = turned(b.s.turn, u0, v0)
+    let (bx, bz) = turned(b.s.turn, u1, v1)
+    let ox = b.s.x - b.x0
+    let oz = b.s.z - b.z0
+    let r: [i32; 6] = [ox + upper(lower(ax, bx), -b.s.half), b.s.y + y0, oz + upper(lower(az, bz), -b.s.half), ox + lower(upper(ax, bx), b.s.half), b.s.y + y1, oz + lower(upper(az, bz), b.s.half)]
+    if r[0] < 0 { r[0] = 0 }
+    if r[2] < 0 { r[2] = 0 }
+    if r[1] < 1 { r[1] = 1 }
+    if r[3] > b.wide - 1 { r[3] = b.wide - 1 }
+    if r[5] > b.wide - 1 { r[5] = b.wide - 1 }
+    // The underworld's shell stays whole.
+    let lid = if realm_of(b.s.x) == 1 { U_SHELL - 1 } else { CH - 1 }
+    if r[4] > lid { r[4] = lid }
+    if r[5] < r[2] || r[4] < r[1] || r[3] < r[0] { r[3] = r[0] - 1 }
+    r
+}
+
+@inline fn lower(a: i32, b: i32) -> i32 { if a < b { a } else { b } }
+@inline fn upper(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+/// Whether any of this part of the plan is on the canvas. Skips work, never changes the result.
+pub fn Brush.sees(b: Brush, u0: i32, v0: i32, u1: i32, v1: i32) -> bool { let r = b.clip(u0, 0, v0, u1, 0, v1); r[3] >= r[0] }
+
+pub fn Brush.fill(mut b: Brush, u0: i32, y0: i32, v0: i32, u1: i32, y1: i32, v1: i32, m: Mat) {
+    let r = b.clip(u0, y0, v0, u1, y1, v1)
+    for y in r[1]..=r[4] { for z in r[2]..=r[5] { for x in r[0]..=r[3] { b.lay(x, y, z, m) } } }
+}
+
+pub fn Brush.dot(mut b: Brush, u: i32, y: i32, v: i32, k: u32) { b.fill(u, y, v, u, y, v, only(k)) }
+pub fn Brush.air(mut b: Brush, u0: i32, y0: i32, v0: i32, u1: i32, y1: i32, v1: i32) { b.fill(u0, y0, v0, u1, y1, v1, only(AIR)) }
+
+/// Four walls without floor or roof.
+pub fn Brush.walls(mut b: Brush, u0: i32, y0: i32, v0: i32, u1: i32, y1: i32, v1: i32, m: Mat) {
+    b.fill(u0, y0, v0, u1, y1, v0, m)
+    b.fill(u0, y0, v1, u1, y1, v1, m)
+    b.fill(u0, y0, v0, u0, y1, v1, m)
+    b.fill(u1, y0, v0, u1, y1, v1, m)
+}
+
+/// A closed box of `m` with air inside.
+pub fn Brush.room(mut b: Brush, u0: i32, y0: i32, v0: i32, u1: i32, y1: i32, v1: i32, m: Mat) {
+    b.fill(u0, y0, v0, u1, y1, v1, m)
+    b.air(u0 + 1, y0 + 1, v0 + 1, u1 - 1, y1 - 1, v1 - 1)
+}
+
+/// Fills the cells of a box for which `f(u, y, v)` holds: any shape at all.
+pub fn Brush.shape(mut b: Brush, u0: i32, y0: i32, v0: i32, u1: i32, y1: i32, v1: i32, m: Mat, f: (i32, i32, i32) -> bool) {
+    let r = b.clip(u0, y0, v0, u1, y1, v1)
+    let back = (4 - b.s.turn) & 3
+    for z in r[2]..=r[5] { for x in r[0]..=r[3] {
+        let (u, v) = turned(back, x + b.x0 - b.s.x, z + b.z0 - b.s.z)
+        for y in r[1]..=r[4] { if f(u, y - b.s.y, v) { b.lay(x, y, z, m) } }
+    } }
+}
+
+/// An upright ellipsoid; `thick` over 0 leaves only a shell.
+pub fn Brush.orb(mut b: Brush, c: V3, ru: f32, ry: f32, rv: f32, thick: f32, m: Mat) {
+    b.shape((c.x - ru).floor().to_i32(), (c.y - ry).floor().to_i32(), (c.z - rv).floor().to_i32(), (c.x + ru).ceil().to_i32(), (c.y + ry).ceil().to_i32(), (c.z + rv).ceil().to_i32(), m, { u, y, v =>
+        if sq(u, c.x, ru) + sq(y, c.y, ry) + sq(v, c.z, rv) > 1.0 { return false }
+        thick <= 0.0 || sq(u, c.x, ru - thick) + sq(y, c.y, ry - thick) + sq(v, c.z, rv - thick) > 1.0
+    })
+}
+@inline fn sq(k: i32, c: f32, r: f32) -> f32 { let d = (k.to_f32() - c) / r; d * d }
+
+/// A rounded bar from `p` to `q`, tapering from radius `r0` to `r1`: bones, chains, horns.
+pub fn Brush.bar(mut b: Brush, p: V3, q: V3, r0: f32, r1: f32, m: Mat) {
+    let r = if r0 > r1 { r0 } else { r1 }
+    let d = q.sub(p)
+    let l2 = clampf(d.x * d.x + d.y * d.y + d.z * d.z, 0.0001, 1000000.0)
+    b.shape((minf(p.x, q.x) - r).floor().to_i32(), (minf(p.y, q.y) - r).floor().to_i32(), (minf(p.z, q.z) - r).floor().to_i32(), (maxf(p.x, q.x) + r).ceil().to_i32(), (maxf(p.y, q.y) + r).ceil().to_i32(), (maxf(p.z, q.z) + r).ceil().to_i32(), m, { u, y, v =>
+        let a = v3(u.to_f32(), y.to_f32(), v.to_f32()).sub(p)
+        let t = clampf((a.x * d.x + a.y * d.y + a.z * d.z) / l2, 0.0, 1.0)
+        let e = a.sub(d.mul(t))
+        let k = r0 + (r1 - r0) * t
+        e.x * e.x + e.y * e.y + e.z * e.z <= k * k
+    })
+}
+@inline fn minf(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline fn maxf(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+
+/// A bar through many points.
+pub fn Brush.trail(mut b: Brush, at: [V3], r0: f32, r1: f32, m: Mat) {
+    let n = (at.len() - 1).to_f32()
+    for i in 1..at.len() { b.bar(at[i - 1], at[i], mix(r0, r1, (i - 1).to_f32() / n), mix(r0, r1, i.to_f32() / n), m) }
+}
+
+/// An upright round tower, wall or disc: cells between radius `r - thick` and `r`.
+pub fn Brush.ring(mut b: Brush, u: i32, v: i32, y0: i32, y1: i32, r: f32, thick: f32, m: Mat) {
+    let k = r.ceil().to_i32()
+    let inner = r - thick
+    b.shape(u - k, y0, v - k, u + k, y1, v + k, m, { a, _y, c =>
+        let d = ((a - u) * (a - u) + (c - v) * (c - v)).to_f32()
+        d <= r * r && (thick <= 0.0 || inner <= 0.0 || d > inner * inner)
+    })
+}
+
+/// Carries a floor down to solid ground, so nothing hangs over a slope.
+pub fn Brush.foot(mut b: Brush, u0: i32, v0: i32, u1: i32, v1: i32, from: i32, deep: i32, m: Mat) {
+    let r = b.clip(u0, from - deep, v0, u1, from, v1)
+    let top = b.s.y + from
+    for z in r[2]..=r[5] { for x in r[0]..=r[3] {
+        let y = if top > CH - 1 { CH - 1 } else { top }
+        while y >= r[1] && !is_ground(b.c[(x + z * b.wide + y * b.wide * b.wide).to_u64()]) { b.lay(x, y, z, m); y -= 1 }
+    } }
+}
+
+/// Trees and plants don't hold up a floor.
+fn is_ground(cell: u32) -> bool { let k = cell & ID; !(k == AIR || k == ICHOR || k == GALL || is_pool(k) || is_leaf(k) || is_wood(k) || is_sprig(k) || k == THREADGRASS || k == GLOWCAP || hangs(k)) }
+
+/// The land's own height under a point of the plan, counted from the building's floor.
+pub fn Brush.land(b: Brush, u: i32, v: i32) -> i32 { let (x, _, z) = b.s.at(u, 0, v); ground_at(b.world, x, z) - b.s.y }
+
+/// A path from a door out to the open, one step at a time: cut through a hill that has closed over
+/// the door, or built up where the ground falls away. `y` is the floor at the door.
+pub fn Brush.way(mut b: Brush, u: i32, y: i32, v: i32, du: i32, dv: i32, m: Mat) {
+    if !b.sees(u - 26 * du.abs(), v - 26 * dv.abs(), u + 26 * du.abs(), v + 26 * dv.abs()) { return }
+    let f = y
+    for i in 0..26i32 {
+        let a = u + du * i
+        let c = v + dv * i
+        let g = b.land(a, c)
+        if i > 1 { if g > f { f += 1 } else if g < f { f -= 1 } }
+        b.air(a, f + 1, c, a, f + 4, c)
+        b.foot(a, c, a, c, f - 1, 30, FIRM)
+        b.fill(a, f, c, a, f, c, m)
+        if i > 3 && f == g { return }
+    }
+}
+
+/// A number for this building and `k`, the same in every chunk.
+pub fn Brush.dice(b: Brush, k: i32) -> u32 { hash3(b.s.seed, k, 77, 5) >> 4 }

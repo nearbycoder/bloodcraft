@@ -1,5 +1,89 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# BloodCraft
+# Bloodcraft
+
+A sandbox made of blocks, in a world that is alive. You dig, build, farm, fight and make machines under a red sky, alone or with friends. It is written in [Blood](https://github.com/anomalyco/blood), and its world, creatures, art and sounds are its own.
+
+![A scene from Bloodcraft](docs/shots/qa-readme.png)
+
+**[bloodcraft.app](https://bloodcraft.app)** · [Downloads](https://github.com/nearbycoder/bloodcraft/releases) · [Write a plugin](docs/PLUGINS.md) · [Help out](CONTRIBUTING.md)
+
+## Play
+
+Open a terminal in this folder once and run:
+
+    ./play
+
+It builds the game the first time, then opens it. That first time needs the internet, for two small libraries Blood keeps in its own cache. It never installs anything: if something is missing, it tells you what and stops. After that you can start it like any other program:
+
+- `tools/desktop` adds Bloodcraft to your application menu. `tools/desktop --remove` takes it out.
+- `tools/package` makes a folder and a `.tar.gz` that start with a double-click on another Linux computer, with nothing to build.
+
+Everything else happens in the menus.
+
+**Start a world.** Choose *New world*, give it a name, pick *Survival* or *Creative*, and press *Make it and play*. That choice is for good: a world never changes from one to the other. *Continue* takes you back to the last one you played.
+
+**Play with friends.** Under *Who can play*, choose *Friends on my network*, with a password if you like. You can also open a world while you are in it: press `escape`, then *Open to friends*. That page shows the address to give them. Your friend chooses *Servers*, then *Add a server*, and types it; worlds on the same network are listed there by themselves.
+
+**Friends who live elsewhere** join with an invite code. In your world press `escape`, then *Open to friends*, then *Invite code*, and send them the code. They choose *Servers*, then *Add a server*, and paste it. They need no address and no account, and neither of you changes a router. What you send each other is encrypted from end to end. The code works like a password, so give it only to people you want there. This uses a small helper program, [tailcat](https://github.com/tailscale/tailcat): a packaged copy of the game may have it, and otherwise that page offers to download it. [docs/ONLINE.md](docs/ONLINE.md) says what else is good to know.
+
+### Your first day
+
+You start with nothing, and nights are cold. The corner of the screen says what to try next, and `j` opens the whole journal.
+
+1. Hold the left mouse button on a tree trunk until the ribwood comes loose. Take five or six.
+2. Press `e`. The list on the right grows as you find things, and a click makes one: planks, then splinters, then a rib pick.
+3. Dig into the ground until you reach bonestone, and make a bone pick. Look for dark clots of coal.
+4. Coal and splinters make emberlamps. Put one down before dusk: light keeps you warm and keeps most creatures from appearing.
+5. If you die, your things wait under a cairn where you fell, and a marker shows the way.
+
+The keys are in [docs/CONTROLS.md](docs/CONTROLS.md), and on the pause screen. What can be set, and the commands for it, in [docs/SETTINGS.md](docs/SETTINGS.md).
+
+### Texture packs
+
+Bloodcraft paints its own textures. If you have a texture pack for Minecraft's Java edition, put the folder or `.zip` in `packs/` and press `p` in the game. Textures with no match keep our art. No pack is included, and you need the right to use the ones you bring.
+
+## Where things are kept
+
+When you run it from this folder, worlds, packs, plugins and pictures are beside it, in `worlds/`, `packs/`, `plugins/` and `shots/`. A packaged copy keeps them in `~/.local/share/bloodcraft` instead.
+
+## Make it yours
+
+**Plugins** are single files of Blood. Save one in `plugins/` while you play and it is live within a second, for everyone in your world. They can add blocks, creatures, machines and rules. A plugin that breaks is stopped, and the game goes on. They need the Blood compiler. Start with `.build/bcraft new NAME` and [docs/PLUGINS.md](docs/PLUGINS.md).
+
+**Companions** are AI helpers with a body in the world. Press `c` and tell yours what to build. This runs a coding agent that you have installed and signed in to on your own computer, with your own account and at your own cost. Only the player hosting a world can direct one.
+
+**The command line.** Press `/` in the game, or use `.build/bcraft` from a terminal while it runs:
+
+    .build/bcraft help
+    .build/bcraft fill ~-3 ~-1 ~-3 ~3 ~-1 ~3 ribplank
+    .build/bcraft plugins
+
+**MCP.** `.build/bcraft mcp` lets any MCP client, such as Claude Code, see and change the running world:
+
+    claude mcp add bloodcraft -- "$PWD/.build/bcraft" mcp
+
+## Advanced: options
+
+    ./play --world attic                        open or make a world by name
+    ./play --world attic --creative             make it creative (only when it is new)
+    ./play --password WORD                      open it to others, with a password
+    ./play --far                                open it to friends anywhere, by invite code
+    ./play --join 192.168.1.20 --password WORD  join someone, by address or by invite code
+    ./play --server --world attic               host with no window; Ctrl+C saves and stops
+    ./play --help                               all of them
+
+## Limits
+
+- It runs on Linux, and needs OpenGL 3.3 and SDL3. Nobody has tried it on macOS or Windows.
+- Invite codes meet through Tailscale's free relays, which are slow when busy and not promised to be up. Two homes far apart haven't been tried yet.
+- Players who join by address aren't on an encrypted connection. A password keeps strangers out, but don't reuse one that matters.
+- It is young. It saves by itself every minute and when you leave. See [docs/ISSUES.md](docs/ISSUES.md) for what we know is wrong.
+
+To work on it, read [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/HACKING.md](docs/HACKING.md).
+
+## Licence
+
+Bloodcraft is open source under the [MIT License](LICENSE). [THIRD_PARTY.md](THIRD_PARTY.md) lists what it uses from others. It is an original game, not affiliated with Mojang or Microsoft; Minecraft is a trademark of Microsoft.
 
 Created in [T3 Code](https://t3.codes).

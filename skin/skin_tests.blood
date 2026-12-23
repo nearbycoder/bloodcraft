@@ -1,0 +1,396 @@
+/// Packs are strangers' files, so most of this is about surviving bad ones. Every pack here is made by
+/// the test itself.
+namespace skin
+
+fn dot(w: u32, h: u32, c: [u8; 4]) -> Vec<u8> {
+    let px: Vec<u8> = []
+    for y in 0..h { for x in 0..w { let k = if (x + y) % 2 == 0 { 0u8 } else { 20 }; for i in 0..3u64 { px.push(if c[i] > k { c[i] - k } else { 0 }) }; px.push(c[3]) } }
+    (try image.png_encode(image.Image { w, h, pixels: px })).ok() ?? []
+}
+
+fn put16(mut o: Vec<u8>, v: u64) { o.push((v & 255).to_u8()); o.push((v >> 8 & 255).to_u8()) }
+fn put32(mut o: Vec<u8>, v: u64) { put16(mut o, v & 65_535); put16(mut o, v >> 16) }
+
+struct TestFile { name: str, body: Vec<u8>, says: u64 = 0, packed: bool = false }
+fn file(name: str, body: [u8]) -> TestFile { TestFile { name: name.clone(), body: [x for x in body] } }
+
+/// A plain stored zip. `says` lies about a file's unpacked size when it isn't 0.
+fn zipped(all: Vec<TestFile>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let dir: Vec<u8> = []
+    for f in all {
+        let at = out.len()
+        let crc = std.hash.crc32(f.body).to_u64()
+        let size = if f.says > 0 { f.says } else { f.body.len() }
+        put32(mut out, 0x0403_4b50); put16(mut out, 20); put16(mut out, 0); put16(mut out, if f.packed { 8 } else { 0 }); put32(mut out, 0)
+        put32(mut out, crc); put32(mut out, f.body.len()); put32(mut out, size); put16(mut out, f.name.len()); put16(mut out, 0)
+        out.push_str(f.name); out.append_copy(f.body)
+        put32(mut dir, 0x0201_4b50); put16(mut dir, 20); put16(mut dir, 20); put16(mut dir, 0); put16(mut dir, if f.packed { 8 } else { 0 }); put32(mut dir, 0)
+        put32(mut dir, crc); put32(mut dir, f.body.len()); put32(mut dir, size); put16(mut dir, f.name.len())
+        put16(mut dir, 0); put16(mut dir, 0); put16(mut dir, 0); put16(mut dir, 0); put32(mut dir, 0); put32(mut dir, at)
+        dir.push_str(f.name)
+    }
+    let from = out.len()
+    out.append_copy(dir)
+    put32(mut out, 0x0605_4b50); put32(mut out, 0); put16(mut out, all.len()); put16(mut out, all.len()); put32(mut out, dir.len()); put32(mut out, from); put16(mut out, 0)
+    out
+}
+
+/// Packs lie on a disk in memory: on a busy real one, each write can take a third of a second.
+const SHELF: str = "/packs"
+const T: str = "assets/minecraft/textures"
+fn red() -> [u8; 4] { [200, 30, 30, 255] }
+fn gray() -> [u8; 4] { [150, 150, 150, 255] }
+
+/// Writes bytes to a temporary pack, opens it and runs the body.
+fn with_zip<R>(raw: Vec<u8>, f: |Result<Source, str>| -> R) -> R needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(SHELF)?
+    let path = "$SHELF/pack.zip"
+    std.sys.Fs.write(path, raw)?
+    f(Source.open(path, "pack.zip"))
+}
+
+fn told(raw: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random } fails { std.sys.IoError } {
+    with_zip(raw, { s => if s is .Ok(p) { "${p.about}, ${p.format}" } else { "refused" } })?
+}
+
+fn worn(all: Vec<TestFile>) -> Dressed needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } { worn_as(all, Choices {})? }
+fn worn_as(all: Vec<TestFile>, how: Choices) -> Dressed needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(SHELF)?
+    let path = "$SHELF/pack.zip"
+    std.sys.Fs.write(path, zipped(all))?
+    let packs: Vec<Source> = []
+    if Source.open(path, "pack.zip") is .Ok(s) { packs.push(s) }
+    dress(packs, core.Registry.standard(), how)
+}
+
+fn layer_of(name: str) -> u64 { let r = core.Registry.standard(); r.blocks[(r.find_block(name) ?? 0).to_u64()].side.to_u64() }
+fn Dressed.has(d: Dressed, name: str) -> bool { let l = layer_of(name); d.looks.any({ x => x.layer == l }) }
+fn Dressed.top(d: Dressed, name: str) -> [u8; 4] {
+    let r = core.Registry.standard()
+    let l = r.blocks[(r.find_block(name) ?? 0).to_u64()].top.to_u64()
+    for x in d.looks { if x.layer == l { return [x.px[0], x.px[1], x.px[2], x.px[3]] } }
+    [0; 4]
+}
+/// The last pixel of a picture.
+fn Dressed.last(d: Dressed, name: str) -> [u8; 4] {
+    let l = layer_of(name)
+    for x in d.looks { if x.layer == l { let e = x.px.len(); return [x.px[e - 4], x.px[e - 3], x.px[e - 2], x.px[e - 1]] } }
+    [0; 4]
+}
+fn Dressed.first(d: Dressed, name: str) -> [u8; 4] {
+    let l = layer_of(name)
+    for x in d.looks { if x.layer == l { return [x.px[0], x.px[1], x.px[2], x.px[3]] } }
+    [0; 4]
+}
+
+test "a pack may sit in a wrapping folder, use old names, and describe itself" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let about = "{\"pack\": {\"pack_format\": 1, \"description\": {\"text\": \"\\u00a7cWarm \", \"extra\": [{\"text\": \"stone\"}]}}}"
+        let all: Vec<TestFile> = [file("My Pack/pack.mcmeta", about), file("My Pack/$T/blocks/stone.png", dot(16, 16, red())), file("My Pack/$T/blocks/stonebrick.png", dot(16, 16, gray())), file("My Pack/$T/blocks/log_birch.png", dot(16, 16, gray()))]
+        let said = told(zipped(all))?
+        assert said == "Warm stone, 1"
+        let d = worn(all)?
+        assert d.size == 16
+        assert d.has("bonestone") && d.has("bonebrick") && d.has("ribwood")
+        assert d.first("bonestone") == [200, 30, 30, 128]
+    }
+}
+
+test "models lead to textures under other names" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let d = worn([
+            file("assets/minecraft/blockstates/stone.json", "{\"variants\": {\"\": [{\"model\": \"block/rock/1\"}, {\"model\": \"block/rock/2\"}]}}"),
+            file("assets/minecraft/models/block/rock/1.json", "{\"parent\": \"minecraft:block/cube_all\", \"textures\": {\"all\": \"#a\", \"a\": \"minecraft:block/rock/one\"}}"),
+            file("$T/block/rock/one.png", dot(16, 16, red())),
+            file("$T/block/sorted/dirt.png", dot(16, 16, gray())),
+            // A model that is its own parent must not hang.
+            file("assets/minecraft/blockstates/sand.json", "{\"model\": \"block/loop\"}"),
+            file("assets/minecraft/models/block/loop.json", "{\"parent\": \"block/loop\", \"textures\": {\"all\": \"#side\", \"side\": \"#all\"}}"),
+        ])?
+        assert d.has("bonestone") && d.has("loam")
+        assert !d.has("ashsand")
+    }
+}
+
+/// A model of one full block whose side shows this part of its picture.
+fn full_face(uv: str) -> str { "{\"textures\": {\"all\": \"block/x\"}, \"elements\": [{\"from\": [0,0,0], \"to\": [16,16,16], \"faces\": {\"north\": {\"uv\": $uv, \"texture\": \"#all\"}}}]}" }
+
+test "a block shows the part of a sheet its model asks for" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // Four quarters: red, then green, blue, white.
+        let px: Vec<u8> = []
+        for y in 0..32u64 { for x in 0..32u64 { let c: [u8; 4] = if y < 16 { if x < 16 { [200, 30, 30, 255] } else { [30, 200, 30, 255] } } else if x < 16 { [30, 30, 200, 255] } else { [250, 250, 250, 255] }; for v in c { px.push(v) } } }
+        let sheet = (try image.png_encode(image.Image { w: 32, h: 32, pixels: px })).ok() ?? []
+        let d = worn([
+            file("assets/minecraft/models/block/quarter.json", full_face("[0, 0, 8, 8]")),
+            file("assets/minecraft/models/block/stone.json", "{\"parent\": \"block/quarter\"}"),
+            file("$T/block/stone.png", sheet),
+            // Turned over, it is the same square; anything else is left whole.
+            file("assets/minecraft/models/block/dirt.json", full_face("[8, 16, 0, 8]")),
+            file("$T/block/dirt.png", sheet),
+            file("assets/minecraft/models/block/sand.json", full_face("[4, 0, 16, 1e300]")),
+            file("$T/block/sand.png", sheet),
+        ])?
+        assert d.first("bonestone") == [200, 30, 30, 128] && d.last("bonestone") == [200, 30, 30, 128]
+        assert d.first("loam") == [30, 30, 200, 128] && d.last("loam") == [30, 30, 200, 128]
+        assert d.first("ashsand") == [200, 30, 30, 128] && d.last("ashsand") == [250, 250, 250, 128]
+    }
+}
+
+test "the first pack in a stack wins and the next fills its gaps" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all(SHELF)?
+        let dir = SHELF
+        std.sys.Fs.write("$dir/a.zip", zipped([file("$T/block/stone.png", dot(16, 16, red()))]))?
+        // The second is a folder.
+        std.sys.Fs.make_dir_all("$dir/b/$T/block")?
+        std.sys.Fs.write("$dir/b/$T/block/stone.png", dot(32, 32, gray()))?
+        std.sys.Fs.write("$dir/b/$T/block/dirt.png", dot(32, 32, gray()))?
+        let packs: Vec<Source> = []
+        for n in ["a.zip", "b"] { if Source.open("$dir/$n", n) is .Ok(s) { packs.push(s) } }
+        assert packs.len() == 2
+        let d = dress(packs, core.Registry.standard(), Choices {})
+        assert d.size == 32
+        assert d.first("bonestone") == [200, 30, 30, 128]
+        assert d.first("loam") == [150, 150, 150, 128]
+    }
+}
+
+test "strips play in the order and at the speed their notes give" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let d = worn([
+            file("$T/block/stone.png", dot(16, 64, red())), file("$T/block/stone.png.mcmeta", "{\"animation\": {\"frametime\": 3, \"frames\": [2, {\"index\": 0, \"time\": 5}, 99]}}"),
+            file("$T/block/dirt.png", dot(16, 48, gray())), file("$T/block/dirt.png.mcmeta", "{\"animation\": {\"interpolate\": true}}"),
+            file("$T/block/sand.png", dot(16, 48, gray())), file("$T/block/sand.png.mcmeta", "{broken"),
+        ])?
+        for l in d.looks {
+            if l.layer == layer_of("bonestone") {
+                assert l.play is .Some
+                if l.play is .Some(p) { assert p.ticks == 8 && p.steps.len() == 2; assert p.at(1.0).0 == 2; assert p.at(4.0).0 == 0; assert p.at(9.0).0 == 2 }
+            }
+            if l.layer == layer_of("loam") { assert l.play is .Some; if l.play is .Some(p) { assert p.blend && p.steps.len() == 3 } }
+            if l.layer == layer_of("ashsand") { assert l.play is .None }
+        }
+    }
+}
+
+test "maps become relief, and color maps color the ground" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let d = worn([
+            file("$T/block/stone.png", dot(16, 16, red())), file("$T/block/stone_n.png", dot(16, 16, [200, 100, 255, 255])), file("$T/block/stone_s.png", dot(16, 16, [55, 240, 0, 127])),
+            file("$T/block/grass_block_top.png", dot(16, 16, gray())), file("$T/colormap/grass.png", dot(256, 256, [40, 220, 60, 255])),
+        ])?
+        assert d.relief
+        for l in d.looks { if l.layer == layer_of("bonestone") { assert l.relief[0] == 200 && l.relief[1] == 100 && l.relief[2] == 200 && l.relief[3] == 255; assert l.px[3] == 191 } }
+        let top = core.Registry.standard().blocks[core.VEINMOSS.to_u64()].top.to_u64()
+        for l in d.looks { if l.layer == top { assert l.px[1] > l.px[0] * 2 } }
+    }
+}
+
+fn green(c: [u8; 4]) -> bool { c[1] > c[0] && c[1].to_u32() > c[2].to_u32() + 20 }
+
+test "gray growth without a color map turns green, colored growth is left alone, and our red can be kept" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let leaf = core.Registry.standard()
+        let gray_pack: Vec<TestFile> = [file("$T/block/grass_block_top.png", dot(16, 16, gray())), file("$T/block/short_grass.png", dot(16, 16, gray())), file("$T/block/oak_leaves.png", dot(16, 16, gray()))]
+        for n in ["birch", "spruce", "jungle", "acacia", "dark_oak"] { gray_pack.push(file("$T/block/${n}_leaves.png", dot(16, 16, gray()))) }
+        let a = worn(gray_pack.clone())?
+        for t in wants(leaf) { if t.hue is .Grass | .Foliage && !t.item { for x in a.looks { if x.layer == t.layer { assert green([x.px[0], x.px[1], x.px[2], x.px[3]]) } } } }
+        assert green(a.top("veinmoss"))
+        // Petals stay our pink where a pack has only gray leaves, and its own where it drew some.
+        assert a.first("petal")[0] > a.first("petal")[1] + 30
+        let p = worn([file("$T/block/cherry_leaves.png", dot(16, 16, [90, 90, 220, 255]))])?
+        assert p.first("petal")[2] > 180
+        // A blue meadow is what its author wanted.
+        let b = worn([file("$T/block/grass_block_top.png", dot(16, 16, [40, 60, 200, 255]))])?
+        assert b.top("veinmoss")[2] > 150
+        let c = worn_as(gray_pack, Choices { own_colors: true })?
+        assert !green(c.top("veinmoss"))
+    }
+}
+
+/// Two small pictures in a zip, to be spoiled.
+fn two() -> Vec<u8> { zipped([file("$T/block/stone.png", dot(16, 16, red())), file("$T/block/dirt.png", dot(16, 16, gray()))]) }
+
+test "a zip on a real disk reads the same" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("skin")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let path = "${std.r#test.TempDir.path(tmp)}/p.zip"
+        std.sys.Fs.write(path, two())?
+        let .Ok(s) = Source.open(path, "p") else { assert false; return }
+        assert s.entries.len() == 2 && s.loose.contains("block/stone")
+    }
+}
+
+test "a zip cut short anywhere is refused" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let good = two()
+        std.sys.Fs.make_dir_all(SHELF)?
+        let path = "$SHELF/p.zip"
+        for n in 0..good.len() / 7 { std.sys.Fs.write(path, [good[k] for k in 0..n * 7])?; assert Source.open(path, "p") is .Err }
+    }
+}
+
+test "a zip with any one byte changed neither crashes nor hangs" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let good = two()
+        // A few blocks are enough here: it is the reading that is on trial.
+        let list = wants(core.Registry.standard())
+        list.retain { w => !w.item && (w.names.contains("stone") || w.names.contains("dirt")) }
+        list.truncate(12)
+        assert list.len() > 1
+        std.sys.Fs.make_dir_all(SHELF)?
+        let path = "$SHELF/p.zip"
+        for n in 0..good.len() / 5 {
+            let bad = good.clone()
+            bad[n * 5] ^= 0xff
+            std.sys.Fs.write(path, bad)?
+            if Source.open(path, "p") is .Ok(s) { let packs: Vec<Source> = [s]; let d = dress_all(packs, list, Choices {}); assert d.size <= 16 }
+        }
+    }
+}
+
+test "dishonest names in a zip never leave the pack" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        with_zip(zipped([file("assets/../../../etc/passwd", "x"), file("/assets/minecraft/a", "x"), file("C:/assets/b", "x"), file("assets/ok.txt", "x")]), { s => if s is .Ok(p) { assert p.entries.len() == 1 } })?
+        with_zip(zipped([file("readme.txt", "x")]), { s => assert s is .Err })?
+    }
+}
+
+test "bombs are defused: false sizes, vast pictures and endless streams" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // A picture claiming to be 100000 pixels wide.
+        let vast = dot(16, 16, red())
+        let head: Vec<u8> = ['I', 'H', 'D', 'R', 0, 1, 0x86, 0xa0, 0, 1, 0x86, 0xa0, 8, 6, 0, 0, 0]
+        for k in 0..head.len() { vast[12 + k] = head[k] }
+        let crc = std.hash.crc32(head)
+        for k in 0..4u64 { vast[29 + k] = ((crc >> (24 - k * 8).to_u32()) & 255).to_u8() }
+        // A stream of zeros that would unpack far past what it claims, and past any limit.
+        let zeros: Vec<u8> = Vec.zeroed_u8(48_000_000)
+        let bomb = std.compress.deflate.deflate_level(zeros, 6)
+        let lie = file("$T/block/dirt.png", bomb)
+        lie.says = 4000
+        lie.packed = true
+        let big = file("$T/block/sand.png", bomb)
+        big.says = 48_000_000
+        big.packed = true
+        let start = std.perf.now_ns()
+        let d = worn([file("$T/block/stone.png", vast), lie, big, file("$T/block/bedrock.png", dot(16, 16, gray()))])?
+        assert !d.has("bonestone") && !d.has("loam") && !d.has("ashsand") && d.has("rootbed")
+        assert std.perf.now_ns() - start < 3_000_000_000
+    }
+}
+
+test "deeply nested notes and models end quietly" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let deep = ""
+        for _i in 0..20_000u32 { deep.push("[") }
+        with_zip(zipped([file("pack.mcmeta", "{\"pack\": {\"description\": $deep"), file("assets/minecraft/models/block/stone.json", "{\"textures\": $deep"), file("assets/x", "x")]), { s =>
+            if s is .Ok(p) { assert p.about == ""; assert p.texture("stone", false) is .None }
+        })?
+    }
+}
+
+test "every block and item has somewhere to look" {
+    let r = core.Registry.standard()
+    let unmatched: u64 = 0
+    for w in wants(r) { if !w.item && w.names.len() < 2 { unmatched += 1; dbg(w.names[0].clone()) } }
+    assert unmatched == 0
+    // Machines and crops arrive with names no list foresees; paint still finds them a surface.
+    assert r.define_block("odd_thing", .Brick, 0x204060, 0, 0, 1.0, .Cube) is .Some
+    let list = wants(r)
+    assert list.any({ w => w.names.contains("bloodcraft:odd_thing") && w.names.contains("stone_bricks") && w.hue is .Own })
+}
+
+test "glass a pack draws half there is seen through" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let d = worn([file("$T/block/glass.png", dot(16, 16, [220, 230, 240, 133])), file("$T/block/stone.png", dot(16, 16, [150, 150, 150, 133]))])?
+        // Clear, but not a hole: under half of 128, so the solid pass leaves it to the glass.
+        assert d.first("clearglass")[3] > 20 && d.first("clearglass")[3] < 62
+        let e = worn([file("$T/block/glass.png", dot(16, 16, [220, 230, 240, 0])), file("$T/block/blue_stained_glass.png", dot(16, 16, [40, 60, 200, 255]))])?
+        assert e.first("clearglass")[3] == 0 && e.first("starpane")[3] >= 128
+        assert d.first("bonestone")[3] == 128
+    }
+}
+
+test "a plugin says which pack files its blocks and items wear" {
+    let g = core.Game.new(7)
+    assert g.exec("defblock seafloor pack=prismarine_bricks,../../etc,stone").starts_with("ok")
+    assert g.exec("defitem salve pack=slime_ball").starts_with("ok")
+    let list = wants(g.r)
+    assert list.any({ w => w.names.contains("bloodcraft:seafloor") && w.names.contains("prismarine_bricks") && !w.names.any({ n => n.contains("..") }) })
+    assert list.any({ w => w.item && w.names.contains("slime_ball") && w.names[0] == "bloodcraft:salve" })
+}
+
+test "sun, moon phases, slots and cracks are found, in old packs and new, and broken ones left out" {
+    provide { std.sys.MemFs, std.sys.SystemEnv, std.sys.Random.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let new: Vec<TestFile> = [file("$T/environment/celestial/sun.png", dot(8, 8, red()))]
+        for n in ["full_moon", "waning_gibbous"] { new.push(file("$T/environment/celestial/moon/$n.png", dot(8, 8, if n == "full_moon" { gray() } else { red() }))) }
+        for k in 0..9u32 { new.push(file("$T/block/destroy_stage_$k.png", dot(16, 16, gray()))) }
+        let a = worn(new)?.extras
+        assert a.sun.is_some()
+        let .Some(m) = a.moon else { assert false; return }
+        assert (m.w, m.h) == (32, 16)
+        // The second phase stands beside the first, and one the pack forgot is dark.
+        assert (m.pixels[0], m.pixels[8 * 4], m.pixels[16 * 4 + 3]) == (150, 200, 0)
+        // Nine steps of ten would leave a hole, so ours are used.
+        assert a.cracks.len() == 0
+
+        let half = dot(8, 8, red())
+        let old: Vec<TestFile> = [file("$T/environment/sun.png", half[0..half.len() / 2]), file("$T/environment/moon_phases.png", dot(32, 16, gray())), file("$T/gui/widgets.png", dot(256, 256, gray()))]
+        for k in 0..10u32 { old.push(file("$T/blocks/destroy_stage_$k.png", dot(16, 16, gray()))) }
+        let b = worn(old)?.extras
+        assert b.sun.is_none() && b.moon.is_some() && b.cracks.len() == 10
+        let .Some(s) = b.slot else { assert false; return }
+        assert (s.w, s.h) == (20, 20)
+    }
+}
+
+test "ores and metals go by the names packs use" {
+    let r = core.Registry.standard()
+    let list = wants(r)
+    let missing = ""
+    for (ours, theirs) in [
+        ("copper_ore", "copper_ore"), ("iron_ore", "iron_ore"), ("gold_ore", "gold_ore"), ("coalclot", "coal_ore"), ("hemite_ore", "redstone_ore"), ("sunshard_ore", "diamond_ore"), ("lead_ore", "lapis_ore"), ("quartz_ore", "nether_quartz_ore"),
+        ("deep_copper_ore", "deepslate_copper_ore"), ("deep_iron_ore", "deepslate_iron_ore"), ("deep_gold_ore", "deepslate_gold_ore"), ("deep_lead_ore", "deepslate_lapis_ore"), ("deep_hemite_ore", "deepslate_redstone_ore"), ("deep_sunshard_ore", "deepslate_diamond_ore"),
+        ("obsidian", "obsidian"), ("copper_block", "copper_block"), ("iron_block", "iron_block"), ("gold_block", "gold_block"), ("steel_block", "netherite_block"), ("browned_copper", "exposed_copper"), ("streaked_copper", "weathered_copper"), ("green_copper", "oxidized_copper"),
+        ("sealed_green_copper", "oxidized_copper"), ("copper_tiles", "cut_copper"), ("quartz_tile", "quartz_bricks"), ("amethyst_crystal", "amethyst_block"), ("amethyst_spray", "amethyst_cluster"), ("copper_lamp", "copper_bulb_lit"),
+    ] {
+        let t = r.blocks[(r.find_block(ours) ?? 0).to_u64()].side.to_u64()
+        if !list.any({ w => !w.item && w.layer == t && w.names.contains(theirs) && !(w.hue is .Own) }) { missing = "$missing $ours" }
+    }
+    for (ours, theirs) in [
+        ("raw_copper", "raw_copper"), ("raw_iron", "raw_iron"), ("raw_gold", "raw_gold"), ("copper_ingot", "copper_ingot"), ("iron_ingot", "iron_ingot"), ("gold_ingot", "gold_ingot"), ("steel_ingot", "netherite_ingot"), ("iron_nugget", "iron_nugget"), ("gold_nugget", "gold_nugget"),
+        ("quartz", "quartz"), ("amethyst", "amethyst_shard"), ("iron_pick", "iron_pickaxe"), ("gold_pick", "golden_pickaxe"), ("steel_pick", "netherite_pickaxe"), ("copper_blade", "copper_sword"), ("iron_helm", "iron_helmet"), ("gold_plate", "golden_chestplate"), ("steel_greaves", "netherite_leggings"), ("iron_boots", "iron_boots"),
+    ] {
+        let k = r.texs.len() + ((r.find_item(ours) ?? core.ITEM_BASE) - core.ITEM_BASE).to_u64()
+        if !list.any({ w => w.item && w.layer == k && w.names.contains(theirs) }) { missing = "$missing $ours" }
+    }
+    // Metals that packs don't know keep our own picture. Iron's would only mislead.
+    for ours in ["tin_ore", "silver_ore", "sulfur_ore"] {
+        let t = r.blocks[(r.find_block(ours) ?? 0).to_u64()].side.to_u64()
+        if list.any({ w => !w.item && w.layer == t && w.names.contains("iron_ore") }) { missing = "$missing $ours" }
+    }
+    assert missing == ""
+}
+
+test "plants never wear solid blocks, and signals and crops keep their marks" {
+    let r = core.Registry.standard()
+    let list = wants(r)
+    let solid: [str; 9] = ["stone", "dirt", "gold_block", "packed_ice", "glowstone", "magma", "glass", "oak_log", "acacia_log"]
+    let kept: u32 = 0
+    let bad = ""
+    for w in list {
+        if w.item { continue }
+        for b in r.blocks {
+            if b.side.to_u64() != w.layer { continue }
+            if b.shape is .Plant { for s in solid { if w.names.contains(s) { bad = "$bad ${b.name}=$s" } } }
+            if b.role is .Signal && r.texs[w.layer].pack.len() == 0 { kept += 1; assert w.names.all({ n => n.starts_with("bloodcraft:") }) }
+        }
+    }
+    assert bad == ""
+    assert kept > 10
+    for (name, file) in [("rosestone", "stone"), ("goldtuft", "short_grass"), ("spinerail", "rail"), ("clearglass", "glass")] { let l = layer_of(name); assert list.any({ w => w.layer == l && w.names.contains(file) }) }
+}

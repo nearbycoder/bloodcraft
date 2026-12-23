@@ -1,0 +1,95 @@
+/// Ground for everyone: which chunks the server keeps loaded, and which each client holds.
+namespace core
+
+/// Chunks the server makes in one step, all players together. Each takes a fifth of a millisecond or more.
+const SPADES: u32 = 4
+/// And once this many nanoseconds have gone on it, the rest waits. One is always made, and ground underfoot.
+const SPADE_TIME: u64 = 800000
+/// A client may hold this many chunks.
+const HOLD: u64 = 40000
+
+/// How far around each player the world runs. Creatures come no closer than this needs, and a crowd
+/// spread over the map must still fit in the chunk table.
+fn reach_for(crowd: u64) -> i32 { if crowd <= 8 { 7 } else if crowd <= 16 { 6 } else if crowd <= 24 { 5 } else { 4 } }
+
+/// Makes missing ground, one chunk per player in turn, so somebody racing across the map takes no
+/// more than their share. Whoever has nothing under their feet goes first.
+fn Server.load_ground(mut s: Server, at: Vec<V3>) {
+    if at.len() == 0 { return }
+    let left = SPADES
+    let reach = reach_for(at.len())
+    if s.beat % 120 == 0 { s.g.w.trim(at, reach + 3) }
+    // A crew elsewhere makes it, but nobody may stand on nothing meanwhile.
+    if s.away { for p in at { let _ = s.g.w.stream(s.g.r, p, 0, 1) }; return }
+    s.spade += 1
+    let until = std.perf.now_ns() + SPADE_TIME
+    for pass in 0..2u32 {
+        for k in 0..at.len() {
+            let p = at[(k + s.spade.to_u64()) % at.len()]
+            let bare = !s.g.w.has(p.x.floor().to_i32() >> 4, p.z.floor().to_i32() >> 4)
+            if bare != (pass == 0) { continue }
+            if pass == 1 && left < SPADES && std.perf.now_ns() > until { return }
+            let made = s.g.w.stream(s.g.r, p, if pass == 0 { 0 } else { reach }, 1)
+            if made >= left { return }
+            left -= made
+        }
+    }
+}
+
+/// Drops chunks past `radius` from the world, and lets go of what is known of those past `keep`,
+/// telling the server, so it stops sending their changes. In between, land is only drawn from afar.
+pub fn Client.trim(mut c: Client, radius: i32, keep: i32) {
+    let p = c.g.p.body.p
+    c.g.w.trim([p], radius)
+    let gone: Vec<u64> = []
+    for k in c.known.keys_view() { let (x, z) = key_chunk(k); if far(p, x, z) > (if keep < 0 { -1 } else { keep * keep }) && !c.g.w.has(x, z) { gone.push(k) } }
+    let at: u64 = 0
+    for n in 0..gone.len() {
+        let _ = c.known.remove(gone[n])
+        let _ = c.g.w.edits.remove(gone[n])
+        if n % 500 == 0 { if n > 0 { end(mut c.out, at) }; at = begin(mut c.out, FORGET) }
+        let (x, z) = key_chunk(gone[n])
+        put_i(mut c.out, x)
+        put_i(mut c.out, z)
+    }
+    if gone.len() > 0 { end(mut c.out, at) }
+}
+
+fn Server.take_want(mut s: Server, i: u64, mut r: std.bytes.Reader) -> Option<()> {
+    let cx = get_i(mut r)?
+    let cz = get_i(mut r)?
+    if cx.abs() > 500000 || cz.abs() > 500000 || s.peers[i].holds.len() > HOLD { return .None }
+    let key = chunk_key(cx, cz)
+    if s.peers[i].wants.len() < 512 && !s.peers[i].wants.contains(key) { s.peers[i].wants.push(key) }
+    .Some(())
+}
+
+fn Server.take_forget(mut s: Server, i: u64, mut r: std.bytes.Reader) -> Option<()> {
+    while !r.is_empty() { let cx = get_i(mut r)?; let cz = get_i(mut r)?; if cx.abs() > 500000 || cz.abs() > 500000 { return .None }; let _ = s.peers[i].holds.remove(chunk_key(cx, cz)) }
+    .Some(())
+}
+
+/// Answers requests for chunks, but only while the line has room: what happens now goes first.
+fn Server.serve_chunks(mut s: Server, mut b: Vec<u8>, i: u64, backlog: u64) {
+    let n: u64 = 0
+    while n < s.peers[i].wants.len() && b.len() + backlog < 48000 {
+        let key = s.peers[i].wants[n]
+        n += 1
+        let (cx, cz) = key_chunk(key)
+        s.put_chunk(mut b, cx, cz)
+        s.peers[i].holds.insert(key, 1)
+        s.peers[i].fresh.push(key)
+    }
+    if n > 0 { s.peers[i].wants.drop_front(n) }
+}
+
+fn Server.put_chunk(s: Server, mut b: Vec<u8>, cx: i32, cz: i32) {
+    let at = begin(mut b, CHUNK)
+    put_i(mut b, cx)
+    put_i(mut b, cz)
+    if s.g.w.edits.get_view(chunk_key(cx, cz)) is .Some(m) {
+        b.push_u32_le(m.len().to_u32())
+        for k in 0..m.len() { b.push_u16_le(m.keys_view()[k].to_u16()); put_cell(mut b, m.values_view()[k]) }
+    } else { b.push_u32_le(0) }
+    end(mut b, at)
+}

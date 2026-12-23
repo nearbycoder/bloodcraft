@@ -1,0 +1,133 @@
+namespace core
+
+fn last_heard(c: Client, g: Game, name: str) -> Option<Note> {
+    let .Some(id) = g.sounds.find(name) else { return .None }
+    let at: Option<Note> = .None
+    for n in c.g.notes { if n.kind == id { at = .Some(n) } }
+    at
+}
+
+test "a sound a plugin defines is heard at its place and pitch, by those who join later too" {
+    let (s, cs, ids) = party(1)
+    assert s.command(ids[0], "defsound gong vol=0.8 range=60 | metal f=196>190 d=2 hard=0.4 | noise bp=3000 d=0.02 v=0.3") == "ok"
+    ids.push(s.open(1))
+    let late = Client.new()
+    let token: [u8; 16] = [9; 16]
+    late.hello(token, "Late", "")
+    cs.push(move late)
+    turns(mut s, mut cs, ids, 40, Input {})
+    for c in cs { assert c.g.sounds.find("gong") == s.g.sounds.find("gong") && c.g.sounds.find("gong").is_some() }
+    let p = s.g.seats[0].p.body.p
+    for k in 0..cs.len() { cs[k].g.notes.clear() }
+    assert s.command(ids[0], "sound gong ${p.x + 5.0} ${p.y} ${p.z} 0.5 1.5") == "ok"
+    turns(mut s, mut cs, ids, 3, Input {})
+    for c in cs {
+        let .Some(n) = last_heard(c, s.g, "gong") else { assert false; return }
+        assert (n.pitch - 1.5).abs() < 0.01 && (n.vol - 0.5).abs() < 0.01 && (n.at.x - p.x - 5.0).abs() < 0.1
+    }
+}
+
+test "a bad patch is refused with a reason and changes nothing" {
+    let (s, cs, ids) = party(1)
+    let n = s.g.sounds.list.len()
+    for bad in ["defsound", "defsound x", "defsound x |", "defsound x | tuba f=3", "defsound x | sine f", "defsound x | sine f=abc", "defsound x | sine zz=1", "defsound x | sine d=99", "defsound a|b | "] {
+        let said = s.command(ids[0], bad)
+        assert said.starts_with("error")
+    }
+    assert s.command(ids[0], "sound nothing").starts_with("error")
+    assert s.g.sounds.list.len() == n
+}
+
+test "every block has a material with a sound for being stepped on, struck, broken and placed" {
+    let g = Game.new(3)
+    for b in 1..g.r.blocks.len() {
+        let m = g.r.material(b.to_u32())
+        for what in ["step", "tap", "break", "place"] { assert g.sounds.find("${what}_$m").is_some() }
+    }
+}
+
+test "creatures speak in every mood, with their own voice or one made up for them" {
+    let g = Game.new(3)
+    for mood in 0..4u32 { assert g.voice_id(g.find_kind("loper") ?? 0, mood) < VOICE_BASE }
+    let _ = g.exec("defmob mumbler build=beast hp=5 size=1")
+    let k = (g.kinds.len() - 1).to_u32()
+    for mood in 0..4u32 { assert g.voice_id(k, mood) == VOICE_BASE + k * 4 + mood }
+}
+
+test "a machine at work is known to the client, and one that stops is forgotten" {
+    let (s, cs, ids) = party(1)
+    let p = s.g.seats[0].p.body.p
+    s.g.f.units.push(Unit { x: p.x.to_i32() + 2, y: p.y.to_i32(), z: p.z.to_i32(), block: FORGE, slots: [], busy: true })
+    let b: Vec<u8> = []
+    s.put_hum(mut b, 0)
+    s.g.f.units[s.g.f.units.len() - 1].busy = false
+    cs[0].inb.append_copy(b)
+    assert cs[0].receive()
+    assert cs[0].hums.len() == 1 && cs[0].hums[0].0 == p.x.to_i32() + 2
+    b.clear()
+    s.put_hum(mut b, 0)
+    cs[0].inb.append_copy(b)
+    assert cs[0].receive()
+    assert cs[0].hums.len() == 0
+}
+
+fn said(mut g: Game, name: str) -> Option<Note> {
+    let .Some(id) = g.sounds.find(name) else { return .None }
+    let all = std.mem.take(mut g.notes)
+    for n in all { if n.kind == id { g.notes = all.clone(); return .Some(n) } }
+    g.notes = move all
+    .None
+}
+
+test "a lever clicks, its lamp lights and its door opens where they stand, each way once" {
+    let g = bench()
+    lay(mut g, 4, 41, 5, BONE_LEVER, 0)
+    lay(mut g, 5, 41, 5, PULSE_LAMP, 0)
+    lay(mut g, 3, 41, 5, DOOR_SINEW, 0)
+    lay(mut g, 2, 41, 5, MEMBRANE, 0)
+    beats(mut g, 3)
+    for (lever, lamp, door) in [("lever_on", "lamp_on", "door_open"), ("lever_off", "lamp_off", "door_close")] {
+        g.notes.clear()
+        assert g.signal_click(4, 41, 5)
+        beats(mut g, 6)
+        for (name, x) in [(lever.clone(), 4.5f32), (lamp.clone(), 5.5), (door.clone(), 3.5)] {
+            let .Some(n) = said(mut g, name) else { assert name == "heard"; return }
+            assert (n.at.x - x).abs() < 0.6
+        }
+        assert g.notes.len() == 3
+    }
+}
+
+test "a throat sings a semitone higher for each step" {
+    let g = bench()
+    lay(mut g, 5, 41, 5, THROAT, 0)
+    lay(mut g, 4, 41, 5, BONE_LEVER, 0)
+    beats(mut g, 3)
+    let was: f32 = 0.0
+    for (k, want) in [(0u32, 0.5f32), (1, 0.52973), (12, 1.0), (24, 2.0)] {
+        choose(mut g, 5, 41, 5, k)
+        throw(mut g, 4, 41, 5, 0)
+        beats(mut g, 4)
+        g.notes.clear()
+        throw(mut g, 4, 41, 5, 15)
+        beats(mut g, 4)
+        let n = said(mut g, "throat_ring") ?? said(mut g, "throat_knock") ?? said(mut g, "throat_hum") ?? Note { kind: 0, vol: 0.0 }
+        assert (n.pitch - want).abs() < 0.005 && n.pitch > was
+        was = n.pitch
+    }
+}
+
+test "a door creaks open and thuds shut, and an iron one clangs" {
+    let g = bench()
+    for (door, open, shut) in [("ribplank_gate", "hinge_open", "hinge_shut"), ("greysteel_trapdoor", "gate_open", "gate_shut")] {
+        let id = g.r.find_block(door) ?? 0
+        assert id > 0
+        let _ = g.w.set(4, 41, 5, id)
+        for want in [open.clone(), shut.clone()] {
+            g.notes.clear()
+            g.swing_door(4, 41, 5, true)
+            assert g.notes.len() == 1
+            assert said(mut g, want) is .Some(_)
+        }
+    }
+}

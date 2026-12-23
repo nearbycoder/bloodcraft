@@ -1,0 +1,92 @@
+# Network
+
+The server runs inside `Hall`; everyone else talks to it in frames (`wire.blood`). `core/` moves bytes only, so tests run both ends in one process. Sockets are in `game/native/net.c`.
+
+## Hosting, while a world runs
+
+    hall.hosting() -> Option<u32>          the port, or .None while closed
+    hall.host(port) -> Result<u32, str>    opens, or moves to another port; whoever is here stays
+    hall.host_at("127.0.0.1", 0)           reachable only through a tunnel on this machine, any free port
+    hall.unhost()                          closes, telling guests why
+    hall.invitation(), my_addresses()      what to give a friend
+    hall.s.lock(word)  lock("")            sets, changes or removes the password;  hall.s.locked()
+    hall.s.guests() -> Vec<core.Guest>     id, name, op, host, agent, ping, from
+    hall.out.relay_rate = 200000           bytes a second shared by everyone on a relay; 200000 unless changed
+
+The same as commands: `host on [PORT]`, `host off`, `port N`, `password WORD|off`, `address`, `players`, `kick`, `ban`, `unban`, `bans`, `invite NAME|only|everyone`. Bans, invitations and operators go by key, never by name. Guests by invite code ([ONLINE.md](ONLINE.md)), and any arriving from this machine's own address, count as tunnelled (`core.relayed`): they are always remote, are banned by key alone, and share one count of wrong passwords.
+
+## Joining, apart from what is being played
+
+    let j = Join.start(parse_place(text), me, password)    Place is .At(host, port) or .Code(invite)
+    j.poll(dt) -> Joining      once a frame: Finding, Dialling, Knocking, Settling, Ready, Refused(why)
+    j.progress()               in words, for a screen; an invite code takes a few seconds
+    j.greeting()               title, creative, locked, players, most
+    let (c, line) = j.take()   once Ready; line.leave(mut old, mut hall) first
+    j.cancel()
+
+`core.Refusal` says why not (`PasswordNeeded`, `Full`, `Banned` ...) and `.text()` puts it in words. `enter(mut hall, me)` steps into this process's own world. `Ear` lists worlds heard on the local network.
+
+## Who may do what
+
+`core/roles.blood`. Roles are guest, operator, admin and owner, kept by key and saved with the world. Every check asks one function, at the moment it matters:
+
+    s.may(id, .World) -> bool        Look World Moderate Appoint Extend Companions Host Screen
+    s.role(id) -> core.Rank          c.role, c.roles[id] on a client, for menus only
+    power_of(words) -> Power         what a command needs; name a new one here if it isn't .World
+    s.plugin_command(line)           a plugin's voice: changes the world, never people's roles or hosting
+    s.offer_claim() -> Option<str>   a one-time code for a server nobody owns; print it, never keep it
+
+Commands: `role NAME [ROLE]`, `roles`, `op`, `deop`, `claim CODE`. Nobody gives a role as high as their own or acts on someone as high as they are; the machine's own console stands above owners. `as NAME COMMAND` borrows a place in the world, never rights. A new power is a line in `Power` and one in `needs_role`, not a check of its own.
+
+## Tools over the game connection
+
+`core/asking.blood`. Any client may send a command, or an operator a tool call, and get the whole answer back, apart from chat:
+
+    let id = c.request("query world")        a command
+    let id = c.request_tool(json)            a tool call: any text, usually JSON
+    c.answer_to(id) -> Option<Answer>        id, ok, text, once all of it is here
+    c.answer_progress(id), c.drop_ask(id)
+
+    for q in std.mem.take(mut s.calls) {     on the server, in the program around it
+        if !s.may(q.id, .Extend) { s.reply(q.id, q.ask, false, "error: ..") } else { .. s.reply(q.id, q.ask, true, text) }
+    }
+
+| Frame | Kind | Body |
+| --- | --- | --- |
+| ASK, client | 15 | id u32, flags u8 (1 first, 2 last), if first: kind u8 (0 command, 1 tool), mark u64, seconds since it was first asked u32; bytes |
+| DROP_ASK, client | 16 | id u32 |
+| ANSWER, server | 150 | id u32, flags u8 (1 first, 2 last, 4 failed), length u32 if first, bytes |
+
+Every frame is a u32 length, the kind, then the body, little end first. The client picks ids and must not reuse one that is open. Questions are up to 256 KB, answers 1 MB, 8 open at once and 10 a second after a burst of 20; past that the answer is a failure saying so. Pieces are 4 KB and wait while game traffic does, so a long answer runs at up to 240 KB/s on a good link and pauses on a bad one.
+
+A line may drop before the answer comes. The next session takes the open questions over (`Client.resume`, `core/kept.blood`) and asks them again under the same mark. The server knows a mark it has seen from that player: it carries nothing out twice, and sends the answer it had, or the one still to come. Answers are kept five minutes, 32 to a player. A server that started in between says that it doesn't know. Files on their way (bundles) are not taken over.
+
+## What keeps this honest
+
+A player proves they hold their key by signing the server's one-time number, and proves they know the password without sending it. The right to do things then belongs to the connection, so privileged frames carry no signature of their own. That is only as good as the connection:
+
+- On a plain TCP link, someone on the path can read everything, and can change or add frames after the hello, an admin's commands included. A dishonest server can also pass our signature on to another server while we join it. `veil.blood` (the `security` work) closes both by encrypting and numbering every frame and tying the hello to that one connection; until it is in, give admin roles only to people on a network you trust, or who come by invite code.
+- With the veil, what remains is the first visit: nothing says the server's key is the right one, so someone in the middle that first time stays in the middle. A claim code typed on such a visit is theirs too.
+- An invite code link is encrypted end to end by the tunnel and the code names the machine, so it has neither gap.
+
+## On a real link
+
+`core/hunch.blood` shows digging, placing and satchel clicks at once and settles them when the server has seen the step they belong to. `core/scene.blood` sends what moved since each client was last told, far things less often; `lean.blood` does the same for frames sent over and over, and `squeeze.blood` compresses what is left when it is over 400 bytes. `core/ground.blood` makes four chunks a step for everyone in turn, and changes to blocks go only to clients that hold the chunk. When more than 24 KB is waiting for a line, only blocks and words are sent until it catches up.
+
+A strike is judged against the picture it was aimed at, at most 0.3 seconds old (`rewind.blood`). A line that stalls may catch up half a second of steps; what would leave the player living in the past is dropped.
+
+A program that is held up (a slow disk, a machine with too much to do) still says it is there: a small thread (`native/steady.c`) sends an empty frame, four zero bytes, after each second without a word, for up to thirty seconds. It may do so only between whole frames, so whatever writes to a line calls `Net.rest(f)` once everything it had is sent. Readers skip empty frames (`Frame.Rest`); they carry nothing, and only bytes past a half-sent frame count as a sign of life. The player sees "Waiting for" the server after a while instead of losing it.
+
+When nothing at all has come down the line for eight seconds, or it breaks, `game/again.blood` knocks again with growing pauses while the old picture stays on screen, and swaps the new session in when it is ready. The server keeps the player's place and things. An answer (kicked, banned, wrong password, closed) ends it at once; after nine tries it waits for Enter. Whoever takes the player to another machine sets `again = Again.to(place, password)` along with the new line; `again.stop()` when they come home.
+
+## Talking, and ground of one's own
+
+`core/chat.blood`: `say`, `msg NAME TEXT`, `r TEXT`. Names wear a color made from the player's key (`c.tints`), which chat, name tags and the Tab list share. Private words go to two people and never to plugins. Six lines in a breath, then one every second and a half.
+
+`core/plots.blood`: `plot add NAME [RADIUS]` claims a square of ground from bottom to sky; `trust`, `give`, `remove`. The rules `plots`, `plot_size` and `guests_build` limit guests; operators may change anything anywhere. The check is in `World.write`, through `World.fence`, which is set for as long as a player's turn lasts, so a new tool or block needs no check of its own. What must stop *before* something is dropped or used up asks `g.barred(input)` or `g.w.fence.bars(x, z)`. Anything that changes the world outside a player's turn (a blast, a flame, a flood) should ask `g.warded(x, z)`. Commands and plugins are not fenced. Loose vehicles and creatures in a plot can still be harmed, except that a vehicle standing there can't be hit or opened by others. Arms, pipes and belts just outside still reach one block in, so keep stores off the edge.
+
+## Try it
+
+`--netbench` measures 32 players with 200 creatures; `core/netsim.blood` is the same in tests. `bloodcraft --bot 8 --join 127.0.0.1` sends eight wandering players with no window into a real server and prints how they fare every five seconds.
+
+`tools/x net` plays all of this over real sockets on 127.0.0.1 and counts what is left open.

@@ -1,0 +1,206 @@
+namespace core
+
+/// A line along x = 0 from z = 20 to z = -40 with a station near each end, and somebody far away.
+fn two_stations() -> Game {
+    let g = arena()
+    g.p.body.p = v3(-12.5, 41.0, 12.5)
+    g.p.mode = .Creative
+    g.mode = .Creative
+    say_all(mut g, ["line 0 41 20 0 41 -40 spinerail", "set 1 41 14 station", "station 1 41 14 Mill", "set 1 41 -34 station", "station 1 41 -34 Quarry"])
+    g
+}
+
+test "an engine told to run goes to and fro between two stations with nothing else set up" {
+    let g = two_stations()
+    let _ = string(mut g, [5, 2], 4.5)
+    let id = g.fleet.trains[0].id
+    assert g.exec("run $id") == "ok"
+    let calls: Vec<str> = []
+    let v: f32 = 0.0
+    for i in 0..3600u32 {
+        g.tick(Input {}, STEP)
+        for e in g.events { if e.starts_with("rail arrive") { calls.push(e.clone()) } }
+        g.events = []
+        let now = g.fleet.trains[0].v
+        assert (now.abs() - v.abs()).abs() < 0.7
+        v = now
+        assert i < 10 || g.fleet.trains[0].cars.len() == 2
+    }
+    // A minute is five stops or so, one after the other.
+    assert calls.len() >= 4
+    for i in 1..calls.len() { assert calls[i] != calls[i - 1] }
+}
+
+test "a timetable is kept: until full, then by the clock, in order" {
+    let g = two_stations()
+    say_all(mut g, ["defblock crate", "defmachine crate in=9", "set 0 41 15 loadrail", "set -1 41 15 crate"])
+    let _ = string(mut g, [5, 8], 4.5)
+    let id = g.fleet.trains[0].id
+    let r = g.exec("route $id Mill full, Quarry 3")
+    assert r == "ok Mill full, Quarry 3"
+    assert g.exec("route $id Nowhere 3").starts_with("error")
+    run(mut g, Input {}, 14.0)
+    let t = g.train_line(0)
+    // Its hold is empty and nothing comes: it stays.
+    assert g.fleet.trains[0].duty.rest > 2.0
+    let i = g.fleet.crafts.len()
+    assert i > 0 && t.contains("waiting")
+    for k in 0..g.fleet.list.len() { if g.fleet.craft_of(k).haul == 0.0 { for s in 0..g.fleet.list[k].hold.len() { g.fleet.list[k].hold[s] = Stack { item: COAL, n: 99 } } } }
+    run(mut g, Input {}, 12.0)
+    assert g.fleet.trains[0].duty.seen >= 2 && g.fleet.trains[0].duty.next <= 1
+}
+
+/// A single line with a loop in the middle where trains pass each other, posts at every end of a stretch.
+fn passing_place(mut g: Game) {
+    say_all(mut g, ["line 0 41 40 0 41 -60 spinerail", "set 0 41 0 forkrail", "set 0 41 -20 forkrail", "line 1 41 0 3 41 0 spinerail", "line 3 41 0 3 41 -20 spinerail", "line 3 41 -20 1 41 -20 spinerail",
+        "set 1 41 34 station", "station 1 41 34 Mill", "set 1 41 -54 station", "station 1 41 -54 Quarry",
+        "set -1 41 2 signal_post", "set -1 41 -3 signal_post", "set -1 41 -17 signal_post", "set -1 41 -22 signal_post", "set 4 41 -3 signal_post", "set 4 41 -17 signal_post"])
+}
+
+test "two trains on one line with a siding pass each other for minutes and never touch" {
+    let g = arena()
+    g.p.body.p = v3(-12.5, 41.0, 12.5)
+    g.mode = .Creative
+    passing_place(mut g)
+    let _ = string(mut g, [5, 2, 6], 28.5)
+    let n = g.fleet.trains[0].cars.len()
+    assert g.park(5, v3(0.5, 41.1, -48.5), 0.0) != 0 && g.park(2, v3(0.5, 41.1, -47.0), 0.0) != 0
+    assert g.couple(1, 2) && g.fleet.trains.len() == 2
+    run(mut g, Input {}, 0.5)
+    for k in 0..2u64 { let id = g.fleet.trains[k].id; assert g.exec("run $id") == "ok" }
+    let least: f32 = 99.0
+    for _i in 0..12000u32 {
+        g.tick(Input {}, STEP)
+        g.events = []
+        assert g.fleet.trains.len() == 2
+        for a in g.fleet.list { for b in g.fleet.list { if a.train != b.train { let d = a.m.body.p.sub(b.m.body.p).len(); if d < least { least = d } } } }
+    }
+    assert n == 3
+    // Side by side on the two tracks of the loop is as near as they come.
+    assert least > 2.5
+    assert g.fleet.trains[0].duty.seen >= 6 && g.fleet.trains[1].duty.seen >= 6
+}
+
+test "two trains that start nose to nose on a short line sort themselves out at the siding" {
+    let g = arena()
+    g.p.body.p = v3(-12.5, 41.0, 12.5)
+    g.mode = .Creative
+    say_all(mut g, ["rail 0 41 24 to 0 41 -24", "set 0 41 8 forkrail", "set 0 41 -8 forkrail", "rail 1 41 8 to 3 41 8", "rail 3 41 7 to 3 41 -8", "rail 2 41 -8 to 1 41 -8",
+        "set 1 41 21 station", "station 1 41 21 Mill", "set 1 41 -21 station", "station 1 41 -21 Quarry",
+        "set -1 41 10 signal_post", "set -1 41 5 signal_post", "set -1 41 -5 signal_post", "set -1 41 -10 signal_post", "set 4 41 5 signal_post", "set 4 41 -5 signal_post"])
+    assert g.park(5, v3(0.5, 41.1, 19.5), 0.0) != 0 && g.park(5, v3(0.5, 41.1, -18.5), 0.0) != 0
+    run(mut g, Input {}, 0.5)
+    for k in 0..2u64 { let id = g.fleet.trains[k].id; assert g.exec("run $id") == "ok" }
+    let least: f32 = 99.0
+    for _i in 0..7200u32 {
+        g.tick(Input {}, STEP)
+        g.events = []
+        let d = g.fleet.list[0].m.body.p.sub(g.fleet.list[1].m.body.p).len()
+        if d < least { least = d }
+    }
+    assert least > 2.5
+    assert g.fleet.trains[0].duty.seen >= 5 && g.fleet.trains[1].duty.seen >= 5
+}
+
+test "a post keeps a ridden train and a loose cart out of a taken stretch, and a pulse closes one" {
+    let g = arena()
+    g.p.body.p = v3(-12.5, 41.0, 12.5)
+    say_all(mut g, ["line 0 41 30 0 41 -30 spinerail", "set 1 41 0 signal_post", "set 1 41 -20 signal_post"])
+    let _ = g.park(2, v3(0.5, 41.1, -10.5), 0.0)
+    run(mut g, Input {}, 0.5)
+    let _ = g.park(2, v3(0.5, 41.1, 9.5), 0.0)
+    g.fleet.trains[1].v = 9.0
+    run(mut g, Input {}, 4.0)
+    let z = g.fleet.list[1].m.body.p.z
+    assert z > 1.4 && z < 2.2
+    assert g.w.cell(1, 41, 0) & LIVE != 0 && g.given(1, 41, 0) == 15
+    // The other one leaves, and it rolls on.
+    g.fleet.trains[0].v = -10.0
+    g.fleet.trains[0].calm = 0
+    run(mut g, Input {}, 0.2)
+    g.wreck(0, false)
+    run(mut g, Input {}, 3.0)
+    assert g.fleet.list[0].m.body.p.z < -1.0
+    assert g.rail_click(1, 41, -20)
+    g.set_signal(2, 41, -20, 15)
+    g.fleet.trains[0].v = -8.0 * (if g.fleet.trains[0].path[0].head(0.5).z > 0.0 { 1.0 } else { -1.0 })
+    g.fleet.trains[0].calm = 0
+    run(mut g, Input {}, 5.0)
+    let y = g.fleet.list[0].m.body.p.z
+    assert y > -19.6 && y < -17.5
+}
+
+test "a line that runs itself goes on after a save: names, lists, posts, holds and pulses" {
+    let (s, _cs, _ids) = party(1)
+    let p = s.g.seats[0].p.body.p
+    let x = p.x.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    say_all(mut s.g, ["fill ${x - 2} 100 ${z - 32} ${x + 2} 100 ${z + 30} bonestone", "line $x 101 ${z + 24} $x 101 ${z - 26} spinerail",
+        "set ${x + 1} 101 ${z + 16} station", "station ${x + 1} 101 ${z + 16} Mill", "set ${x + 1} 101 ${z - 18} station", "station ${x + 1} 101 ${z - 18} Quarry",
+        "set ${x - 1} 101 $z signal_post", "set ${x + 2} 101 $z pulserail", "set ${x + 2} 100 $z thrumstone"])
+    assert s.g.park(5, v3(x.to_f32() + 0.5, 101.1, z.to_f32() + 8.5), 0.0) != 0
+    s.g.fleet.list[0].hold[0] = Stack { item: COAL, n: 9 }
+    let id = s.g.fleet.trains[0].id
+    let said = s.g.exec("route $id Mill 2, Quarry 5")
+    assert said == "ok Mill 2, Quarry 5"
+    for _i in 0..500u32 { s.step() }
+    let raw = s.save()
+    let .Some(t) = Server.load(raw) else { assert false; return }
+    assert t.g.fleet.stops.len() == 2 && t.g.fleet.posts.len() == 1
+    assert t.g.fleet.stops.find_index({ q => q.name == "Quarry" }).is_some()
+    assert t.g.fleet.trains[0].duty.auto && t.g.fleet.trains[0].duty.plan.len() == 2
+    assert t.g.given(x + 2, 100, z) == 15
+    let seen = t.g.fleet.trains[0].duty.seen
+    for _i in 0..1500u32 { t.step() }
+    assert t.g.fleet.trains[0].duty.seen >= seen + 2
+    assert t.g.w.rail_cell(x + 2, 101, z) & LIVE != 0
+}
+
+test "an engine's screen makes a list, runs it and stops it, and players learn the stations' names" {
+    let (s, cs, ids) = party(1)
+    let p = s.g.seats[0].p.body.p
+    let x = p.x.floor().to_i32()
+    let y = p.y.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    say_all(mut s.g, ["fill ${x - 2} ${y - 1} ${z - 14} ${x + 2} ${y - 1} ${z + 14} bonestone", "line $x $y ${z + 12} $x $y ${z - 12} spinerail",
+        "set ${x + 1} $y ${z + 9} station", "station ${x + 1} $y ${z + 9} Mill", "set ${x + 1} $y ${z - 9} station", "station ${x + 1} $y ${z - 9} Quarry"])
+    let id = s.g.park(5, v3(x.to_f32() + 0.5, y.to_f32() + 0.1, z.to_f32() + 0.5), 0.0)
+    s.g.fleet.list[0].hold[0] = Stack { item: COAL, n: 9 }
+    s.g.seats[0].p.open_ride = id
+    let (_t, names) = s.g.engine_talk(0)
+    assert names.len() == 5
+    s.g.engine_press(0, 3)
+    s.g.engine_press(0, 6)
+    assert s.g.fleet.trains[0].duty.plan.len() == 2
+    s.g.engine_press(0, 4)
+    assert s.g.fleet.trains[0].duty.plan[1].secs == 20.0
+    s.g.engine_press(0, 1)
+    for _i in 0..400u32 { s.step() }
+    assert s.g.fleet.trains[0].duty.seen > 0
+    s.g.engine_press(0, 1)
+    assert !s.g.fleet.trains[0].duty.auto
+    s.g.engine_press(0, 3)
+    assert s.g.fleet.trains[0].duty.plan.len() == 0
+    for _i in 0..30u32 { exchange(mut s, mut cs, ids) }
+    assert cs[0].g.stop_named(x + 1, y, z + 9) == "Mill"
+}
+
+test "a line laid by hand, a coupling and a train coming in are goals met" {
+    let (s, _cs, _ids) = party(1)
+    s.g.sit(0)
+    s.g.p.mode = .Survival
+    let p = s.g.p.body.p
+    let (x, y, z) = (fi(p.x), 100i32, fi(p.z))
+    say_all(mut s.g, ["fill ${x - 2} $y ${z - 12} ${x + 2} $y ${z + 12} bonestone"])
+    s.g.p.bag[0] = Stack { item: SPINERAIL, n: 40 }
+    let had = s.g.p.journal.done.len()
+    let said = s.g.lay_line((x, y + 1, z + 10), (x, y + 1, z - 10), 0, true)
+    assert said.starts_with("ok") || said == ""
+    s.g.hear_events()
+    assert s.g.p.journal.has("line_drawn") && s.g.p.journal.done.len() > had
+    s.g.events.push("rail couple 1 $x ${y + 1} $z")
+    s.g.events.push("rail arrive 1 Mill $x ${y + 1} $z")
+    s.g.hear_events()
+    s.g.sit(0)
+    assert s.g.p.journal.progress("couple") == 1 && s.g.p.journal.progress("by_itself") == 1
+}

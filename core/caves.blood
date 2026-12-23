@@ -1,0 +1,313 @@
+/// Everything hollow under the ground: worms that wander, wide caverns, lakes of lymph, mouths in
+/// hillsides, the deep stone, and what grows down there. `carve` runs once per chunk, after the
+/// ground is laid and before ores. It is a pure function of seed and place: a worm that starts in a
+/// neighbour is walked again here, so tunnels meet at chunk borders.
+namespace core
+
+/// A worm never gets further than this many chunks from where it starts.
+const WORM_REACH: i32 = 4
+/// The highest cell an underground lake fills, and the highest an ichor pool does.
+pub const LAKE_LEVEL: i32 = 19
+pub const EMBER_LEVEL: i32 = 8
+/// Caverns stay under this.
+const CAVERN_TOP: i32 = 52
+/// Noise above this is cavern: higher means fewer and smaller.
+const WIDE_ENOUGH: f32 = 0.32
+
+/// What digging needs to know about the chunk's 256 columns.
+struct Hollow {
+    seed: u32
+    x0: i32
+    z0: i32
+    /// Height of the ground, and the lowest height among a column and its neighbours.
+    top: Vec<i32>
+    low: Vec<i32>
+    /// 0 dry, 1 rock that dams a lake, 2 lake.
+    wet: Vec<u8>
+    /// Where things glow (high) and where loose stone lies (low).
+    lush: Vec<f32>
+}
+
+/// Smooth noise over the chunk's columns, from a 5 by 5 lattice.
+fn sheet(seed: u32, x0: i32, z0: i32, wide: f32) -> Vec<f32> {
+    let p: Vec<f32> = Vec.with_capacity<f32>(25)
+    for j in 0..5i32 { for i in 0..5i32 { p.push(noise3(seed, (x0 + i * 4).to_f32() / wide, 0.5, (z0 + j * 4).to_f32() / wide)) } }
+    let out: Vec<f32> = Vec.with_capacity<f32>(256)
+    for z in 0..16u64 {
+        for x in 0..16u64 {
+            let o = (z >> 2) * 5 + (x >> 2)
+            let tx = (x & 3).to_f32() * 0.25
+            out.push(mix(mix(p[o], p[o + 1], tx), mix(p[o + 5], p[o + 6], tx), (z & 3).to_f32() * 0.25))
+        }
+    }
+    out
+}
+
+/// `tops` is the ground's height over 18 by 18 columns: the chunk and a ring around it, x first.
+pub fn carve(mut c: Vec<u32>, seed: u32, cx: i32, cz: i32, tops: Vec<i32>, mouths: Vec<Mouth>) {
+    let x0 = cx * 16
+    let z0 = cz * 16
+    let k = Hollow { seed, x0, z0, top: Vec.with_capacity<i32>(256), low: Vec.with_capacity<i32>(256), wet: Vec.with_capacity<u8>(256), lush: sheet(seed ^ 0x91, x0, z0, 37.0) }
+    let pools = sheet(seed ^ 0x1a4e, x0, z0, 96.0)
+    let seams = sheet(seed ^ 0x5ea3, x0, z0, 44.0)
+    for z in 0..16u64 {
+        for x in 0..16u64 {
+            let at = (z + 1) * 18 + x + 1
+            let lo = tops[at]
+            for n in [at - 19, at - 18, at - 17, at - 1, at + 1, at + 17, at + 18, at + 19] { if tops[n] < lo { lo = tops[n] } }
+            k.top.push(tops[at])
+            k.low.push(lo)
+            let w = pools[z * 16 + x]
+            k.wet.push(if w > 0.08 { 2 } else if w > -0.02 { 1 } else { 0 })
+            // The deep stone, under a boundary that rolls.
+            let seam = 25 + (seams[z * 16 + x] * 9.0).to_i32()
+            for y in 1..seam { let i = cell_at(x.to_i32(), y, z.to_i32()); if c[i] == BONESTONE { c[i] = NIGHTSHALE } }
+        }
+    }
+    k.caverns(mut c)
+    k.worms(mut c, cx, cz)
+    k.mouths(mut c, mouths)
+    k.adorn(mut c)
+}
+
+/// Empties one cell, or fills it if it lies in a lake or an ichor pool. Only `bold` diggers
+/// break the surface. Nothing is dug next to a sea or a pond, so none of them hangs in the air.
+fn Hollow.dig(k: Hollow, mut c: Vec<u32>, x: i32, y: i32, z: i32, bold: bool) {
+    let at = (z * 16 + x).to_u64()
+    if y < 2 || y > k.top[at] || (k.wet[at] == 1 && y <= LAKE_LEVEL) { return }
+    let i = cell_at(x, y, z)
+    if c[i] == AIR { return }
+    if y > k.low[at] - 4 {
+        if k.low[at] <= SEA + 2 || !bold || k.by_liquid(c, x, y, z) { return }
+        if y == k.top[at] && y + 1 < CH { c[cell_at(x, y + 1, z)] = AIR }
+    }
+    c[i] = if k.wet[at] == 2 && y <= LAKE_LEVEL { LYMPH } else if y <= EMBER_LEVEL { ICHOR } else { AIR }
+}
+
+fn Hollow.by_liquid(k: Hollow, c: Vec<u32>, x: i32, y: i32, z: i32) -> bool {
+    // A pond is two cells deep and may end just over the border, where this chunk can't look.
+    for (a, b, d) in [(0i32, 0i32, 0i32), (0, 1, 0), (0, 2, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)] {
+        let (p, q, r) = (x + a, y + b, z + d)
+        if p < 0 || r < 0 || p > 15 || r > 15 || q >= CH { continue }
+        let t = c[cell_at(p, q, r)]
+        if t != AIR && y > LAKE_LEVEL && is_wet(t) { return true }
+    }
+    false
+}
+
+/// High where lakes are. The same noise as the `wet` sheet, at one column.
+fn Hollow.pool_noise(k: Hollow, x: i32, z: i32) -> f32 { noise3(k.seed ^ 0x1a4e, (k.x0 + x).to_f32() / 96.0, 0.5, (k.z0 + z).to_f32() / 96.0) }
+
+/// Wide rooms where slow noise runs high, roughened a little. Widest around the lakes.
+fn Hollow.caverns(k: Hollow, mut c: Vec<u32>) {
+    let lat: Vec<f32> = Vec.with_capacity<f32>(25 * 15)
+    // Over the middle of a lake the rock opens, so there is a lake to see and not only wet tunnels.
+    let lift: Vec<f32> = Vec.with_capacity<f32>(25)
+    for n in 0..5i32 { for i in 0..5i32 { lift.push(clampf(k.pool_noise(i * 4, n * 4) * 1.7 - 0.2, 0.0, 0.42)) } }
+    for j in 0..=(CAVERN_TOP >> 2) {
+        let y = (j * 4).to_f32()
+        let off = (y - 24.0).abs() / 28.0
+        let near = clampf(1.0 - (y - LAKE_LEVEL.to_f32() - 2.0).abs() / 11.0, 0.0, 1.0)
+        for n in 0..5i32 {
+            for i in 0..5i32 {
+                let x = (k.x0 + i * 4).to_f32()
+                let z = (k.z0 + n * 4).to_f32()
+                let v = noise3(k.seed ^ 0xca, x / 52.0, y / 27.0, z / 52.0) - off * off * 0.34 + lift[(n * 5 + i).to_u64()] * near
+                lat.push(if v < 0.08 { v } else { v + noise3(k.seed ^ 0xcb, x / 13.0, y / 9.0, z / 13.0) * 0.13 })
+            }
+        }
+    }
+    for j in 0..(CAVERN_TOP >> 2).to_u64() {
+        for n in 0..4u64 {
+            for i in 0..4u64 {
+                let o = j * 25 + n * 5 + i
+                let most: f32 = -9.0
+                for q in [o, o + 1, o + 5, o + 6, o + 25, o + 26, o + 30, o + 31] { if lat[q] > most { most = lat[q] } }
+                if most <= WIDE_ENOUGH { continue }
+                for b in 0..4u64 {
+                    let ty = b.to_f32() * 0.25
+                    for d in 0..4u64 {
+                        let tz = d.to_f32() * 0.25
+                        for a in 0..4u64 {
+                            let tx = a.to_f32() * 0.25
+                            let v0 = mix(mix(lat[o], lat[o + 1], tx), mix(lat[o + 5], lat[o + 6], tx), tz)
+                            let v1 = mix(mix(lat[o + 25], lat[o + 26], tx), mix(lat[o + 30], lat[o + 31], tx), tz)
+                            if mix(v0, v1, ty) > WIDE_ENOUGH { k.dig(mut c, (i * 4 + a).to_i32(), (j * 4 + b).to_i32(), (n * 4 + d).to_i32(), false) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A round bite with a flattish floor, clipped to this chunk.
+fn Hollow.bite(k: Hollow, mut c: Vec<u32>, p: V3, r: f32, bold: bool) {
+    let x = p.x - k.x0.to_f32()
+    let z = p.z - k.z0.to_f32()
+    if x < -r || z < -r || x > 16.0 + r || z > 16.0 + r { return }
+    let n = r.to_i32() + 1
+    let ix = x.floor().to_i32()
+    let iy = p.y.floor().to_i32()
+    let iz = z.floor().to_i32()
+    for b in -n..=n {
+        let dy = (iy + b).to_f32() + 0.5 - p.y
+        if dy < -r * 0.72 { continue }
+        for d in -n..=n {
+            let cz = iz + d
+            if cz < 0 || cz > 15 { continue }
+            let dz = cz.to_f32() + 0.5 - z
+            for a in -n..=n {
+                let cx = ix + a
+                if cx < 0 || cx > 15 { continue }
+                let dx = cx.to_f32() + 0.5 - x
+                if dx * dx + dy * dy + dz * dz < r * r { k.dig(mut c, cx, iy + b, cz, bold) }
+            }
+        }
+    }
+}
+
+/// Walks a worm from `p` heading along `d`, biting as it goes. Only square roots, no sines: those
+/// round the same on every machine, and both ends of the wire build this ground for themselves. It
+/// may break the surface in its first `open` steps.
+fn Hollow.worm(k: Hollow, mut c: Vec<u32>, start: V3, along: V3, wide: f32, steps: i32, seed: u32, open: i32) {
+    let r = Rng { s: seed | 1 }
+    let p = start
+    let d = along
+    let (tx, ty, tz): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    let swell: f32 = 0.5
+    for i in 0..steps {
+        // The turn itself drifts, which makes long bends rather than a jitter.
+        tx = tx * 0.86 + (r.f() - 0.5) * 0.16
+        ty = ty * 0.80 + (r.f() - 0.5) * 0.10
+        tz = tz * 0.86 + (r.f() - 0.5) * 0.16
+        d = v3(d.x + tx, clampf(d.y * 0.96 + ty, -0.6, 0.6), d.z + tz)
+        let far = (d.x * d.x + d.y * d.y + d.z * d.z).sqrt()
+        if far < 0.05 { d = along } else { d = v3(d.x / far, d.y / far, d.z / far) }
+        p = v3(p.x + d.x * 1.2, clampf(p.y + d.y * 1.2, 5.0, 110.0), p.z + d.z * 1.2)
+        swell = clampf(swell + (r.f() - 0.5) * 0.34, 0.0, 1.0)
+        // Both ends taper off.
+        let left = steps - i
+        let end = if left < 6 { left.to_f32() / 6.0 } else { 1.0 }
+        k.bite(mut c, p, (wide * (0.72 + swell * 0.62)) * (0.5 + end * 0.5), i < open)
+    }
+}
+
+fn Hollow.worms(k: Hollow, mut c: Vec<u32>, cx: i32, cz: i32) {
+    for nz in -WORM_REACH..=WORM_REACH {
+        for nx in -WORM_REACH..=WORM_REACH {
+            let h = hash3(k.seed ^ 0x3073, cx + nx, 0, cz + nz)
+            for n in 0..(h % 3).to_i32() {
+                let q = hash3(k.seed ^ 0x3074, cx + nx, n, cz + nz)
+                let x = ((cx + nx) * 16 + (q & 15).to_i32()).to_f32()
+                let z = ((cz + nz) * 16 + ((q >> 4) & 15).to_i32()).to_f32()
+                let y = if (q >> 8) & 7 == 0 { 40.0 + unit(q ^ 0x55aa) * 50.0 } else { 8.0 + unit(q ^ 0x55aa) * 36.0 }
+                let r = Rng { s: q | 1 }
+                let (dx, dy, dz) = (r.f() - 0.5, (r.f() - 0.5) * 0.5, r.f() - 0.5)
+                let wide = 1.4 + r.f() * r.f() * 1.6
+                k.worm(mut c, v3(x, y, z), v3(dx, dy, dz), wide, 26 + (q >> 27).to_i32() * 3 / 4, q ^ 0x77, 0)
+            }
+        }
+    }
+}
+
+/// A cave mouth: where it opens, and which way it goes into the hill.
+@derive(Copy) pub struct Mouth { x: i32, h: i32, z: i32, dx: f32, dz: f32, q: u32 }
+
+/// Every mouth that could reach this chunk, or a tree that does. They open on slopes.
+pub fn mouths_near(seed: u32, cx: i32, cz: i32) -> Vec<Mouth> {
+    let x0 = cx * 16
+    let z0 = cz * 16
+    let out: Vec<Mouth> = []
+    // Slopes are asked for all around, so the climate is worked out once.
+    let far = Chart.new(seed, x0 - 59, z0 - 59, x0 + 74, z0 + 74)
+    for nz in -WORM_REACH..=WORM_REACH {
+        for nx in -WORM_REACH..=WORM_REACH {
+            let q = hash3(seed ^ 0x60b, cx + nx, 0, cz + nz)
+            if q & 1 != 0 { continue }
+            let x = (cx + nx) * 16 + ((q >> 8) & 15).to_i32()
+            let z = (cz + nz) * 16 + ((q >> 12) & 15).to_i32()
+            // Too far off to reach this chunk at all.
+            if x < x0 - 54 || z < z0 - 54 || x > x0 + 69 || z > z0 + 69 { continue }
+            let h = far.column(x, z).h
+            if h < SEA + 5 { continue }
+            let ax = (far.column(x + 5, z).h - far.column(x - 5, z).h).to_f32()
+            let az = (far.column(x, z + 5).h - far.column(x, z - 5).h).to_f32()
+            let up = (ax * ax + az * az).sqrt()
+            if up < 3.2 { continue }
+            out.push(Mouth { x, h, z, dx: ax / up, dz: az / up, q })
+        }
+    }
+    out
+}
+
+/// Whether the ground here may have been opened by a mouth. Nothing that needs footing should stand
+/// on it. Every chunk answers the same, so a tree isn't cut at a border.
+pub fn by_mouth(all: Vec<Mouth>, x: i32, z: i32) -> bool {
+    for m in all {
+        // Only the first steps break the surface: a stretch about nine long, this far to each side.
+        let dx = (x - m.x).to_f32()
+        let dz = (z - m.z).to_f32()
+        let on = clampf(dx * m.dx + dz * m.dz, 0.0, 9.0)
+        let (ex, ez) = (dx - m.dx * on, dz - m.dz * on)
+        if ex * ex + ez * ez < 36.0 { return true }
+    }
+    false
+}
+
+/// Each mouth is a worm that starts on its slope and sinks as it goes.
+fn Hollow.mouths(k: Hollow, mut c: Vec<u32>, all: Vec<Mouth>) {
+    for m in all { k.worm(mut c, v3(m.x.to_f32() + 0.5, m.h.to_f32() + 1.2, m.z.to_f32() + 0.5), v3(m.dx, -0.42, m.dz), 3.2 + unit(m.q ^ 0x99) * 1.2, 40, m.q ^ 0x1234, 9) }
+}
+
+/// Every liquid the surface may hold. Add new seas and ponds here, or a cave mouth may open beside one.
+@inline fn is_wet(b: u32) -> bool { b == ICHOR || b == LYMPH || is_pool(b) }
+
+@inline fn deep_rock(b: u32) -> bool { b == BONESTONE || b == NIGHTSHALE || b == MARROW }
+
+/// Moss, roots, caps, loose stone and spires on whatever was dug.
+fn Hollow.adorn(k: Hollow, mut c: Vec<u32>) {
+    for z in 0..16i32 {
+        for x in 0..16i32 {
+            let at = (z * 16 + x).to_u64()
+            let g = k.lush[at]
+            let end = if k.top[at] - 5 < 76 { k.top[at] - 5 } else { 76 }
+            let below = c[cell_at(x, 1, z)]
+            for y in 2..end {
+                let i = cell_at(x, y, z)
+                let b = c[i]
+                let under = below
+                below = b
+                if b == LYMPH {
+                    // Lake beds glow here and there, which lights the lake from inside.
+                    if deep_rock(under) && hash3(k.seed ^ 0xbed, k.x0 + x, y, k.z0 + z) % 100 < (if g > 0.0 { 24 } else { 5 }) { c[cell_at(x, y - 1, z)] = LUMENMOSS }
+                    continue
+                }
+                if b != AIR { continue }
+                let over = c[cell_at(x, y + 1, z)]
+                let floor = deep_rock(under)
+                let roof = deep_rock(over)
+                if !floor && !roof { continue }
+                let q = hash3(k.seed ^ 0x6109, k.x0 + x, y, k.z0 + z)
+                let u = q % 1000
+                if floor {
+                    let moss = g > 0.16 && u < 620
+                    if moss { c[cell_at(x, y - 1, z)] = LUMENMOSS } else if g < -0.24 && u < 700 { c[cell_at(x, y - 1, z)] = RATTLESTONE }
+                    let v = (q >> 12) % 1000
+                    if !roof && v < (if g > 0.1 { 70 } else { 9 }) { c[i] = GLOWCAP; continue }
+                    // A spire needs headroom, or it would close the tunnel.
+                    if v > 978 && g < 0.1 && g >= -0.24 && y + 5 < end && c[cell_at(x, y + 3, z)] == AIR && c[cell_at(x, y + 4, z)] == AIR {
+                        c[i] = under
+                        if v > 988 && c[cell_at(x, y + 1, z)] == AIR { c[cell_at(x, y + 1, z)] = under }
+                        below = c[i]
+                        continue
+                    }
+                }
+                if roof && !floor {
+                    let v = (q >> 12) % 1000
+                    if v < (if g > 0.02 { 120 } else { 7 }) { c[i] = GLIMROOT } else if v > 975 && c[cell_at(x, y - 1, z)] == AIR && c[cell_at(x, y - 2, z)] == AIR && c[cell_at(x, y - 3, z)] == AIR { c[i] = over; if v > 988 { c[cell_at(x, y - 1, z)] = over } }
+                }
+            }
+        }
+    }
+}

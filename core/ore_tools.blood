@@ -1,0 +1,137 @@
+/// What metals and stones do beyond being tougher: the fork that hums toward ore, amber that seals
+/// copper, silver against the night. And the commands that let a plugin add ores of its own.
+namespace core
+
+/// How far the fork feels, in blocks.
+const FORK_REACH: i32 = 18
+
+/// Right-clicking with something that came out of the ground. True if that is what the player holds.
+fn Game.use_ore(mut g: Game) -> bool {
+    let h = g.held()
+    if h.n == 0 { return false }
+    if h.item == LODE_FORK { g.hum(); return true }
+    if h.item != AMBER { return false }
+    let .Some(t) = g.look() else { return false }
+    let b = g.w.get(t.x, t.y, t.z)
+    let to: u32 = if b == COPPER_BLOCK { SEALED_COPPER } else if b >= BROWNED_COPPER && b <= GREEN_COPPER { SEALED_COPPER + 1 + b - BROWNED_COPPER } else { return false }
+    if !g.w.set(t.x, t.y, t.z, to) { return true }
+    if g.p.mode is .Survival { g.p.bag[g.p.held] = if h.n <= 1 { Stack {} } else { Stack { item: h.item, n: h.n - 1, wear: h.wear, brand: h.brand } } }
+    g.burst(v3(t.x.to_f32() + 0.5, t.y.to_f32() + 0.5, t.z.to_f32() + 0.5), 0xff9a1f, 12, 1.2, 0.2)
+    g.told_use(1, t.x, t.y, t.z)
+    true
+}
+
+/// Whether a block is ore of some kind, a plugin's included. Coal is too common to be worth a hum.
+pub fn Registry.is_lode(r: Registry, b: u32) -> bool {
+    if b == COALCLOT || b == AIR { return false }
+    if b == HEMITE_ORE || b == SUNSHARD_ORE || b == STARMETAL_ORE || (b >= ORE_BLOCKS && b <= PAYDIRT) || b == QUARTZ_CRYSTAL || b == AMETHYST_CRYSTAL { return true }
+    for v in r.veins { if v.block == b || (v.deep != 0 && v.deep == b) { return true } }
+    false
+}
+
+/// The nearest ore the fork can feel from here, if any.
+pub fn Game.nearest_ore(g: Game, from: V3) -> Option<(i32, i32, i32)> {
+    let lode: Vec<bool> = Vec.with_capacity<bool>(g.r.blocks.len())
+    for b in 0..g.r.blocks.len() { lode.push(g.r.is_lode(b.to_u32())) }
+    let x = fi(from.x)
+    let y = fi(from.y)
+    let z = fi(from.z)
+    let best: Option<(i32, i32, i32)> = .None
+    let near = FORK_REACH * FORK_REACH + 1
+    for dy in -FORK_REACH..=FORK_REACH {
+        if y + dy < 1 || y + dy >= CH || dy * dy >= near { continue }
+        for dz in -FORK_REACH..=FORK_REACH {
+            if dy * dy + dz * dz >= near { continue }
+            for dx in -FORK_REACH..=FORK_REACH {
+                let d = dx * dx + dy * dy + dz * dz
+                if d >= near || !lode[(g.w.get(x + dx, y + dy, z + dz) & ID).to_u64()] { continue }
+                near = d
+                best = .Some((x + dx, y + dy, z + dz))
+            }
+        }
+    }
+    best
+}
+
+fn Game.hum(mut g: Game) {
+    if g.p.swing > 0.15 { return }
+    g.act_out(DEED_USE)
+    let eye = g.eye()
+    let .Some((x, y, z)) = g.nearest_ore(eye) else { g.sound_at("fork", eye, 0.5, 0.5); g.tell("The fork is silent. No ore within $FORK_REACH blocks."); g.wear_held(1); return }
+    let to = v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5)
+    let way = to.sub(eye)
+    let far = way.len()
+    // Which way, as the player faces.
+    let d = look_dir(g.p.yaw, 0.0)
+    let ahead = way.x * d.x + way.z * d.z
+    let right = way.z * d.x - way.x * d.z
+    let flat = (way.x * way.x + way.z * way.z).sqrt()
+    let side = if flat < 1.5 { "right here" } else if ahead > flat * 0.8 { "ahead" } else if ahead < flat * -0.8 { "behind you" } else if right > 0.0 { "to the right" } else { "to the left" }
+    let tall = if way.y < -2.5 { ", below" } else if way.y > 2.5 { ", above" } else { "" }
+    g.show(Show { shine: .Flow, a: eye.add(v3(0.0, -0.35, 0.0)).add(way.mul(0.6 / far)), b: eye.add(way.mul((if far < 5.0 { far } else { 5.0 }) / far)), color: 0xc88aff, size: 0.03, secs: 1.4 })
+    // Louder and higher the nearer it is.
+    let near = clampf(1.0 - far / FORK_REACH.to_f32(), 0.0, 1.0)
+    g.sound_at("fork", eye, 0.6 + 0.4 * near, 0.84 + 0.42 * near)
+    let name = g.r.blocks[g.w.get(x, y, z).to_u64()].name.clone()
+    g.tell("The fork hums: ${label_of(if name.starts_with("deep_") { name[5..name.len()].clone() } else { name })}, ${far.round().to_i32()} blocks, $side$tall.")
+    g.events.push("fork ${g.actor()} $name $x $y $z")
+    g.wear_held(1)
+}
+
+/// What a blow does with this weapon in hand. Silver bites deeper into whatever belongs to the night.
+fn Game.silvered(g: Game, i: u64, power: f32) -> f32 {
+    if g.held().n > 0 && g.held().item == SILVER_BLADE && i < g.mobs.len() && g.kinds[g.mobs[i].kind.to_u64()].hours is .Night { power * 1.7 } else { power }
+}
+
+const LAYS: [str; 7] = ["clump", "winding", "sheet", "pipe", "lump", "soil", "bed"]
+const COUNTRIES: [str; 4] = ["moor", "goldwood", "ash", "rime"]
+const FLECKS: [str; 14] = ["plain", "lump", "diamond", "star", "bubble", "needle", "band", "branch", "cube", "thread", "prism", "ring", "drop", "grain"]
+
+fn list_of(names: [str]) -> str { std.text.join([n.clone() for n in names], " ") }
+
+/// `defblock NAME paint=ore fleck=ring`: which shape its flecks have.
+fn Game.fleck_option(mut g: Game, id: u32, a: Vec<str>) -> bool {
+    let .Some(s) = opt(a, "fleck") else { return true }
+    let .Some(k) = FLECKS.find_index({ f => f == s }) else { return false }
+    for t in [g.r.blocks[id.to_u64()].top, g.r.blocks[id.to_u64()].side, g.r.blocks[id.to_u64()].bottom] { g.r.texs[t.to_u64()].form = k.to_u32() }
+    true
+}
+
+/// Puts ore in the ground, everywhere or in some kinds of country, in the shape asked for.
+fn Game.exec_defvein(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 { return "error: defvein BLOCK count=8 low=4 high=60 size=7 shape=clump biome=ash,rime deep=BLOCK patchy=0..1" }
+    let .Some(b) = g.r.find_block(a[1]) else { return "error: no block named ${a[1]}; defblock it first" }
+    let low = clampf(optf(a, "low", 4.0), 1.0, 120.0).to_i32()
+    let v = Vein { block: b, count: clampf(optf(a, "count", 8.0), 0.0, 64.0), low, high: clampf(optf(a, "high", 60.0), low.to_f32(), 126.0).to_i32(), size: clampf(optf(a, "size", 7.0), 1.0, 27.0).to_u32(), moody: clampf(optf(a, "patchy", 0.0), 0.0, 1.0) }
+    if opt(a, "shape") is .Some(s) {
+        let all: [Lay; 7] = [.Clump, .Winding, .Sheet, .Pipe, .Lump, .Soil, .Bed]
+        let .Some(k) = LAYS.find_index({ n => n == s }) else { return "error: no shape named $s; try ${list_of(LAYS)}" }
+        v.lay = all[k]
+        if v.lay is .Sheet | .Bed && v.size > 8 { v.size = 8 }
+    }
+    if opt(a, "deep") is .Some(s) { let .Some(d) = g.r.find_block(s) else { return "error: no block named $s; defblock it first" }; v.deep = d }
+    if opt(a, "biome") is .Some(s) {
+        v.rich = [0.0, 0.0, 0.0, 0.0]
+        for w in s.split(",") {
+            if COUNTRIES.find_index({ n => n == w }) is .Some(k) { v.rich[k] = 1.0; continue }
+            let .Some(k) = biome_named(w) else { return "error: no biome named $w; try ${list_of(COUNTRIES)}, or one that `biome` lists, with _ for spaces" }
+            v.lands |= 1u32 << k.to_u32()
+        }
+    }
+    if g.r.veins.find_index({ o => o.block == b }) is .Some(i) {
+        let o = g.r.veins[i]
+        if o.count == v.count && o.low == v.low && o.high == v.high && o.size == v.size && o.lay == v.lay && o.deep == v.deep && o.moody == v.moody && o.lands == v.lands && o.rich[0] == v.rich[0] && o.rich[1] == v.rich[1] && o.rich[2] == v.rich[2] && o.rich[3] == v.rich[3] { return "ok unchanged" }
+        g.r.veins[i] = v
+        g.w.forget()
+        return "ok"
+    }
+    if g.r.veins.len() >= 64 { return "error: too many veins" }
+    g.r.veins.push(v)
+    // Terrain already on screen grows the new ore too; what players built stays.
+    g.w.forget()
+    "ok"
+}
+
+/// Definitions that old saves carry and that the game has had of its own since: tin came with a plugin once.
+const RETIRED: [str; 3] = ["defblock tin_ore paint=ore base=cfc3b4 accent=9fd0e8 hard=2.8", "defvein tin_ore count=10 low=8 high=70 size=8", "defitem tin_ingot color=c8ecff"]
+fn retired(line: str) -> bool { for r in RETIRED { if r == line { return true } }; false }

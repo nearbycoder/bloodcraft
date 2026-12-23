@@ -1,0 +1,139 @@
+/// Gifts: what worn, held or carried things let a body do that bodies can't, such as fly or walk on
+/// liquid. A plugin says which item has which (`defitem wings gifts=fly,soft`) or lends one for a time
+/// (`as ada gift fly 5`). The list is fixed and each has a limit, because the client runs this same
+/// code to predict its own player: a server can switch gifts on, but never send new ones.
+namespace core
+
+pub const GIFTS: [str; 9] = ["fly", "fast", "step", "tread", "spring", "soft", "breathe", "pull", "ward"]
+/// The most each can be. `fly` and `fast` multiply speed, `step` is in blocks, `spring` multiplies the
+/// height of a jump, `pull` and `ward` reach that many blocks. The rest are on or off.
+pub const GIFT_MOST: [f32; 9] = [3.0, 3.0, 2.05, 1.0, 6.0, 1.0, 1.0, 16.0, 12.0]
+const GIFT_USUAL: [f32; 9] = [1.0, 1.5, 1.02, 1.0, 2.0, 1.0, 1.0, 5.0, 4.0]
+pub const G_FLY: u64 = 0
+pub const G_FAST: u64 = 1
+pub const G_STEP: u64 = 2
+pub const G_TREAD: u64 = 3
+pub const G_SPRING: u64 = 4
+pub const G_SOFT: u64 = 5
+pub const G_BREATHE: u64 = 6
+pub const G_PULL: u64 = 7
+pub const G_WARD: u64 = 8
+
+/// How strong each gift is; 0 is not having it.
+@derive(Copy) pub struct Gifts { pub k: [f32; 9] = [0.0; 9] }
+
+/// Gifts lent for a time, by whatever a plugin decides.
+@derive(Copy) pub struct Lent { pub k: [f32; 9] = [0.0; 9], pub t: [f32; 9] = [0.0; 9] }
+
+/// Where an item must be to give what it has.
+@derive(Copy, Eq) pub enum Where { Held, Worn, Carried }
+
+/// Reads `fly,step:1.5`.
+pub fn gifts_from(s: str) -> Option<Gifts> {
+    let g = Gifts {}
+    for w in s.split(",") {
+        let p = w.split(":")
+        let i = GIFTS.find_index({ q => q == p[0] })?
+        g.k[i] = clampf(if p.len() > 1 { num(p[1])? } else { GIFT_USUAL[i] }, 0.0, GIFT_MOST[i])
+    }
+    .Some(g)
+}
+
+fn Gifts.any(g: Gifts) -> bool { for i in 0..9u64 { if g.k[i] > 0.0 { return true } }; false }
+fn Gifts.add(mut g: Gifts, o: Gifts) { for i in 0..9u64 { if o.k[i] > g.k[i] { g.k[i] = o.k[i] } } }
+pub fn Gifts.said(g: Gifts) -> str { std.text.join(["${GIFTS[i]}:${g.k[i]}" for i in 0..9u64 if g.k[i] > 0.0], " ") }
+
+/// All that a player has now. The strongest of each kind counts; they don't add up.
+pub fn Game.gifts_of(g: Game, p: Player) -> Gifts {
+    let all = Gifts {}
+    for i in 0..9u64 { if p.lent.t[i] > 0.0 { all.k[i] = p.lent.k[i] } }
+    if g.r.gifted {
+        for k in 0..4u64 { if p.worn[k].n > 0 && g.r.item(p.worn[k].item) is .Some(it) { if it.when is .Worn { all.add(it.gifts) } } }
+        for k in 0..p.bag.len() {
+            if p.bag[k].n == 0 { continue }
+            let .Some(it) = g.r.item(p.bag[k].item) else { continue }
+            if it.when is .Carried || (it.when is .Held && k == p.held) { all.add(it.gifts) }
+        }
+    }
+    if all.any() && !g.rule_on("gifts") { Gifts {} } else { all }
+}
+pub fn Game.gifts(g: Game) -> Gifts { g.gifts_of(g.p) }
+
+pub fn Game.may_fly(g: Game) -> bool { g.p.mode is .Creative || g.gifts().k[G_FLY] > 0.0 }
+
+fn Lent.pass(mut l: Lent, dt: f32) { for i in 0..9u64 { if l.t[i] > 0.0 { l.t[i] -= dt } } }
+
+/// The top of the liquid that a body coming down to `y` would walk on.
+fn afloat(w: World, r: Registry, p: V3, y: f32) -> Option<f32> {
+    let x = p.x.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    for k in [p.y.floor().to_i32(), y.floor().to_i32()] {
+        let h = level_at(w, r, x, k, z)
+        if h <= 0.0 || (h >= 1.0 && level_at(w, r, x, k + 1, z) > 0.0) { continue }
+        let top = k.to_f32() + h + 0.01
+        if p.y > top - 0.3 && y <= top { return .Some(top) }
+    }
+    .None
+}
+
+fn Player.has_room(p: Player, r: Registry, s: Stack) -> bool {
+    for q in p.bag { if q.n == 0 || (q.item == s.item && q.wear == s.wear && q.brand == s.brand && q.n < r.most(s.item)) { return true } }
+    false
+}
+
+/// Draws loose things to whoever has `pull`, and keeps hostile creatures out of a `ward`.
+fn Game.tick_gifts(mut g: Game, dt: f32) {
+    if g.seats.len() == 0 { g.p.lent.pass(dt); let own = g.gifts(); let p = g.p.body.p; if g.p.health > 0.0 { g.lure(own.k[G_PULL], p, -1); g.fend(own.k[G_WARD], p) }; return }
+    for k in 0..g.seats.len() {
+        g.seats[k].p.lent.pass(dt)
+        if g.seats[k].p.health <= 0.0 { continue }
+        let own = g.gifts_of(g.seats[k].p)
+        let p = g.seats[k].p.body.p
+        g.lure(own.k[G_PULL], p, k.to_i32())
+        g.fend(own.k[G_WARD], p)
+    }
+}
+
+fn Game.lure(mut g: Game, reach: f32, p: V3, seat: i32) {
+    if reach <= 0.0 { return }
+    for i in 0..g.drops.len() {
+        let d = v3(p.x, p.y + 0.8, p.z).sub(g.drops[i].body.p)
+        let far = d.len()
+        if g.drops[i].age < 0.7 || far > reach || far < 0.3 { continue }
+        if !(if seat < 0 { g.p.has_room(g.r, g.drops[i].s) } else { g.seats[seat.to_u64()].p.has_room(g.r, g.drops[i].s) }) { continue }
+        g.drops[i].body.v = d.mul(clampf(4.0 + 12.0 / far, 4.0, 12.0) / far)
+    }
+}
+
+fn Game.fend(mut g: Game, reach: f32, p: V3) {
+    if reach <= 0.0 { return }
+    for i in 0..g.mobs.len() {
+        let x = g.mobs[i].body.p.x - p.x
+        let z = g.mobs[i].body.p.z - p.z
+        let far = (x * x + z * z).sqrt()
+        if far > reach || far < 0.01 || (g.mobs[i].body.p.y - p.y).abs() > reach || g.mobs[i].tame || !g.kinds[g.mobs[i].kind.to_u64()].hostile { continue }
+        // Firm near the middle, soft at the rim, so they pace along it.
+        let k = (9.0 * (1.0 - far / reach) + 1.5) / far
+        g.mobs[i].body.v.x = x * k
+        g.mobs[i].body.v.z = z * k
+    }
+}
+
+fn put_gifts(mut b: Vec<u8>, l: Lent) { for i in 0..9u64 { put_f(mut b, if l.t[i] > 0.0 { l.k[i] } else { 0.0 }) } }
+
+/// The client is told what it has, not for how long: the server says when it ends.
+fn get_gifts(mut r: std.bytes.Reader) -> Option<Lent> {
+    let l = Lent {}
+    for i in 0..9u64 { l.k[i] = clampf(get_f(mut r)?, 0.0, GIFT_MOST[i]); if l.k[i] > 0.0 { l.t[i] = 3600.0 } }
+    .Some(l)
+}
+
+/// gift NAME[:STRENGTH],.. SECS | gift none | gift      Lends the player gifts, takes them back, or lists all they have.
+fn Game.exec_gift(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 { let w = g.gifts().said(); return if w.len() == 0 { "ok" } else { "ok $w" } }
+    if a[1] == "none" { g.p.lent = Lent {}; return "ok" }
+    let .Some(q) = gifts_from(a[1]) else { return "error: gift ${std.text.join([n.clone() for n in GIFTS], "|")}[:STRENGTH],.. SECS" }
+    let secs = clampf(if a.len() > 2 { num(a[2]) ?? 0.0 } else { 10.0 }, 0.0, 3600.0)
+    for i in 0..9u64 { if q.k[i] > 0.0 { g.p.lent.k[i] = q.k[i]; g.p.lent.t[i] = secs } }
+    "ok"
+}

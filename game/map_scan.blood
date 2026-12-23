@@ -1,0 +1,236 @@
+/// Turning loaded chunks into map pixels: the land from above, and caves as far as air joins them to
+/// where the player stands. Ore is painted as the
+/// rock it lies on, so a map never gives any away.
+namespace game
+
+/// What a block looks like from above. `kind`: 0 nothing, 1 solid, 2 liquid, 3 a plant.
+@derive(Copy) struct Hue { kind: u8 = 0, r: f32 = 0.0, g: f32 = 0.0, b: f32 = 0.0, ore: bool = false, id: u32 = 0 }
+
+fn tone_of(kind: u8, base: u32, accent: u32, part: f32) -> Hue {
+    Hue { kind, r: core.mix(channel(base, 0), channel(accent, 0), part), g: core.mix(channel(base, 1), channel(accent, 1), part), b: core.mix(channel(base, 2), channel(accent, 2), part) }
+}
+
+pub fn tones_of(r: core.Registry) -> Vec<Hue> {
+    let stone = tone_of(1, r.texs[r.blocks[core.BONESTONE.to_u64()].top.to_u64()].base, 0, 0.0)
+    let out: Vec<Hue> = []
+    for i in 0..r.blocks.len() {
+        let b = r.blocks[i]
+        let kind: u8 = match b.shape { .Air => 0, .Liquid => 2, .Plant => 3, _ => 1 }
+        if kind == 0 { out.push(Hue {}); continue }
+        let t = r.texs[b.top.to_u64()]
+        let ore = t.paint is .Ore || r.veins.any { v => v.block.to_u64() == i }
+        let part: f32 = match t.paint { .Leaf => 0.3, .Ore => 0.0, _ => 0.18 }
+        let c = if ore { Hue { kind: 1, r: stone.r, g: stone.g, b: stone.b, ore: true, id: core.BONESTONE } } else { tone_of(kind, t.base, t.accent, part) }
+        if !ore { c.id = i.to_u32() }
+        out.push(c)
+    }
+    out
+}
+
+/// A light wash of color over each biome, so borders show even where the soil is the same.
+fn wash(seed: u32, x: i32, z: i32) -> Hue {
+    let b = core.biome_at(seed, x, z)
+    let c = if b == core.MOOR { 0xb03048 } else { core.BIOMES[b].low_air }
+    tone_of(1, c, 0, 0.0)
+}
+
+/// The color of a block, given its place in `w.cells`.
+@inline
+fn rock(w: core.World, tones: Vec<Hue>, at: u64) -> Hue {
+    let c = tones[(w.cells[at] & core.ID).to_u64()]
+    if !c.ore { return c }
+    let k = at
+    while k % core.CELLS >= 256 {
+        k -= 256
+        let q = tones[(w.cells[k] & core.ID).to_u64()]
+        if q.kind == 1 && !q.ore { return q }
+    }
+    c
+}
+
+/// The top of a column and what lies there: (height, block, depth of liquid over it, plant above it).
+@inline
+fn top_of(w: core.World, tones: Vec<Hue>, at: u64, high: i32) -> (i32, u32, i32, u32) {
+    let y = high
+    let deep: i32 = 0
+    let plant: u32 = 0
+    // A realm with a roof is drawn as it looks from just under that roof.
+    if high > 124 && (tones[(w.cells[at + 125 * 256] & core.ID).to_u64()].kind == 1 || tones[(w.cells[at + 127 * 256] & core.ID).to_u64()].kind == 1) {
+        while y > 0 && tones[(w.cells[at + y.to_u64() * 256] & core.ID).to_u64()].kind == 1 { y -= 1 }
+    }
+    let wet: u32 = 0
+    while y > 0 {
+        let b = w.cells[at + y.to_u64() * 256] & core.ID
+        let k = tones[b.to_u64()].kind
+        if k == 1 { return (y + deep, if deep > 0 { wet } else { b }, deep, plant) }
+        if k == 2 { deep += 1; wet = b } else if k == 3 && deep == 0 { plant = b }
+        y -= 1
+    }
+    (deep, if deep > 0 { wet } else { w.cells[at] & core.ID }, deep, plant)
+}
+
+@inline fn to_px(x: f32) -> u8 { core.clampf(x, 1.0, 255.0).to_u8() }
+
+/// Draws one chunk. The chunks north and west must be loaded: slopes are lit from there.
+fn Tiles.scan(mut t: Tiles, w: core.World, tones: Vec<Hue>, cx: i32, cz: i32) needs { std.sys.Fs } {
+    let s = w.find(cx, cz)
+    let north = w.find(cx, cz - 1)
+    let west = w.find(cx - 1, cz)
+    if s == core.TABLE || north == core.TABLE || west == core.TABLE { return }
+    let .Some(i) = t.get(tile_key(SURFACE, cx >> 3, cz >> 3), true) else { return }
+    let base = w.base(s)
+    // Only the surface has regions.
+    let home = core.realm_of(cx * 16) == 0
+    let up: [i32; 16] = [0; 16]
+    for x in 0..16u64 { up[x] = top_of(w, tones, w.base(north) + 240 + x, w.slots[north].top).0 }
+    for z in 0..16u64 {
+        let left = top_of(w, tones, w.base(west) + z * 16 + 15, w.slots[west].top).0
+        let tint = Hue {}
+        for x in 0..16u64 {
+            if x & 3 == 0 && home { tint = wash(w.seed, cx * 16 + x.to_i32() + 2, cz * 16 + (z.to_i32() & ~3) + 2) }
+            let (h, b, deep, plant) = top_of(w, tones, base + z * 16 + x, w.slots[s].top)
+            let c = tones[b.to_u64()]
+            if c.ore { c = rock(w, tones, base + z * 16 + x + h.to_u64() * 256) }
+            if plant != 0 { let p = tones[plant.to_u64()]; c.r = core.mix(c.r, p.r, 0.4); c.g = core.mix(c.g, p.g, 0.4); c.b = core.mix(c.b, p.b, 0.4) }
+            let light: f32 = 1.0
+            if deep > 0 {
+                // Deeper is darker, and the surface itself is flat.
+                light = 1.05 - core.clampf(deep.to_f32() / 16.0, 0.0, 1.0).sqrt() * 0.55
+            } else {
+                let slope = core.clampf((h - up[x]).to_f32() + (h - left).to_f32() * 0.7, -4.0, 4.0)
+                light = 0.88 + core.clampf((h - 40).to_f32() / 80.0, -0.25, 1.0) * 0.30 + slope * 0.075
+                if home { c.r = core.mix(c.r, tint.r, 0.10); c.g = core.mix(c.g, tint.g, 0.10); c.b = core.mix(c.b, tint.b, 0.10) }
+            }
+            up[x] = h
+            left = h
+            let o = ((((cz & 7) * 16).to_u64() + z) * 128 + ((cx & 7) * 16).to_u64() + x) * 4
+            t.list[i].px[o] = to_px(c.r * light)
+            t.list[i].px[o + 1] = to_px(c.g * light)
+            t.list[i].px[o + 2] = to_px(c.b * light)
+            t.list[i].px[o + 3] = 255
+            t.list[i].ids[o / 4] = c.id.to_u16()
+        }
+    }
+    t.spoil(i, (cx & 7) * 16, (cz & 7) * 16, 16, 16)
+}
+
+// ---- caves ----
+const AIR_REACH: i32 = 28
+const WIDE: i32 = 64
+const TALL: i32 = 40
+
+/// Air spreading out from the player, a few hundred cells a frame. Each round it finds is one picture
+/// of the caves joined to this spot; rock nobody has been beside stays blank.
+pub struct Flood {
+    x: i32 = 0
+    y: i32 = 0
+    z: i32 = 0
+    live: bool = false
+    queue: Vec<u32> = []
+    next: u64 = 0
+    seen: Vec<u32> = []
+    round: u32 = 0
+    /// For each column: 0 unknown, else the floor's height plus 2, or 1 for rock beside air.
+    floor: Vec<i32> = []
+    row: i32 = 0
+    rest: f32 = 0.0
+}
+
+fn Flood.start(mut f: Flood, x: i32, y: i32, z: i32) {
+    if f.seen.len() == 0 { f.seen = Vec.filled<u32>((WIDE * WIDE * TALL).to_u64(), 0) }
+    f.x = x
+    f.y = y
+    f.z = z
+    f.live = true
+    f.round += 1
+    f.next = 0
+    f.row = 0
+    f.queue.clear()
+    f.floor = Vec.filled<i32>((WIDE * WIDE).to_u64(), 0)
+    let k = (WIDE / 2 + WIDE / 2 * WIDE + TALL / 2 * WIDE * WIDE).to_u32()
+    f.queue.push(k)
+    f.seen[k.to_u64()] = f.round
+}
+
+/// Up to `n` cells. True when the air has all been found.
+fn Flood.spread(mut f: Flood, w: core.World, tones: Vec<Hue>, n: u32) -> bool {
+    let steps: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (0, -1, 0), (0, 1, 0)]
+    for _i in 0..n {
+        if f.next >= f.queue.len() { return true }
+        let k = f.queue[f.next].to_i32()
+        f.next += 1
+        let lx = k % WIDE
+        let lz = k / WIDE % WIDE
+        let ly = k / (WIDE * WIDE)
+        for (dx, dy, dz) in steps {
+            let ax = lx + dx
+            let ay = ly + dy
+            let az = lz + dz
+            if ax < 0 || az < 0 || ay < 0 || ax >= WIDE || az >= WIDE || ay >= TALL { continue }
+            let ox = ax - WIDE / 2
+            let oz = az - WIDE / 2
+            if ox * ox + oz * oz > AIR_REACH * AIR_REACH { continue }
+            let q = (ax + az * WIDE + ay * WIDE * WIDE).to_u64()
+            let col = (ax + az * WIDE).to_u64()
+            let wy = f.y + ay - TALL / 2
+            if tones[w.get(f.x + ox, wy, f.z + oz).to_u64()].kind == 1 {
+                if dy < 0 {
+                    // The floor nearest the player's own level wins.
+                    let old = f.floor[col] - 2
+                    if f.floor[col] < 2 || (wy - f.y).abs() < (old - f.y).abs() { f.floor[col] = wy + 2 }
+                } else if dy == 0 && f.floor[col] == 0 { f.floor[col] = 1 }
+                continue
+            }
+            if f.seen[q] == f.round { continue }
+            f.seen[q] = f.round
+            f.queue.push(q.to_u32())
+        }
+    }
+    false
+}
+
+/// Paints one row of what was found. True when all are done.
+fn Flood.paint(mut f: Flood, mut t: Tiles, w: core.World, tones: Vec<Hue>) -> bool needs { std.sys.Fs } {
+    let z = f.z + f.row - WIDE / 2
+    let tile: Option<u64> = .None
+    let have: i32 = -1000000
+    for lx in 0..WIDE {
+        let v = f.floor[(lx + f.row * WIDE).to_u64()]
+        if v == 0 { continue }
+        let x = f.x + lx - WIDE / 2
+        if x >> 7 != have { have = x >> 7; tile = t.get(tile_key(CAVES, x >> 7, z >> 7), true) }
+        let .Some(i) = tile else { continue }
+        let o = (((z & 127) * 128 + (x & 127)) * 4).to_u64()
+        // Rock beside air never covers a floor seen from another level.
+        if v == 1 { if t.list[i].px[o + 3] == 0 { t.list[i].px[o] = 104; t.list[i].px[o + 1] = 66; t.list[i].px[o + 2] = 80; t.list[i].ids[o / 4] = 0; t.list[i].px[o + 3] = 255; t.spoil(i, x & 127, z & 127, 1, 1) }; continue }
+        let y = v - 2
+        if y < 0 || !w.has(x >> 4, z >> 4) { continue }
+        let above = w.get(x, y + 1, z)
+        let c = if tones[above.to_u64()].kind == 2 { tones[above.to_u64()] } else { rock(w, tones, w.base(w.find(x >> 4, z >> 4)) + core.cell_at(x & 15, y, z & 15)) }
+        let light: f32 = 0.92 + (y % 32).to_f32() / 32.0 * 0.12 + y.to_f32() / 127.0 * 0.30
+        for (dx, dz) in [(-1i32, 0i32), (0, -1)] {
+            let ax = lx + dx
+            let az = f.row + dz
+            if ax < 0 || az < 0 { continue }
+            let n = f.floor[(ax + az * WIDE).to_u64()]
+            if n == 1 { light -= 0.12 } else if n > 1 { light += core.clampf((v - n).to_f32(), -3.0, 3.0) * 0.05 }
+        }
+        t.list[i].px[o] = to_px(c.r * light)
+        t.list[i].px[o + 1] = to_px(c.g * light)
+        t.list[i].px[o + 2] = to_px(c.b * light)
+        t.list[i].px[o + 3] = 255
+        t.list[i].ids[o / 4] = c.id.to_u16()
+        t.spoil(i, x & 127, z & 127, 1, 1)
+    }
+    f.row += 1
+    f.row >= WIDE
+}
+
+/// How deep the player is: solid blocks straight overhead, counted up to six.
+fn buried(w: core.World, tones: Vec<Hue>, p: core.V3) -> i32 {
+    let n: i32 = 0
+    let x = p.x.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    for y in (p.y.floor().to_i32() + 2)..core.CH { if tones[w.get(x, y, z).to_u64()].kind == 1 { n += 1; if n > 5 { break } } }
+    n
+}

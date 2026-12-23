@@ -1,0 +1,185 @@
+/// Pictures of a skin without a screen: a small painter of boxes, straight on, with a plain light. The
+/// `bcraft skin picture` tool, the docs and the menus' cards use it, so an agent can see what it made.
+/// It poses a body of its own from the same table of parts the game draws.
+namespace core
+
+/// Four bytes to a pixel, and how near what is painted there is.
+pub struct Canvas { pub w: i32, pub h: i32, pub px: Vec<u8>, near: Vec<f32> }
+
+pub fn Canvas.new(w: i32, h: i32, back: u32) -> Canvas {
+    let n = (w * h).to_u64()
+    let c = Canvas { w, h, px: Vec.filled<u8>(n * 4, 255), near: Vec.filled<f32>(n, -1000000.0) }
+    for i in 0..n { for k in 0..3u64 { c.px[i * 4 + k] = ((back >> (16 - k * 8).to_u32()) & 255).to_u8() } }
+    c
+}
+
+/// Where to look from and where it goes on the canvas. `yaw` 0 looks the character in the face, and
+/// `at` is the height in metres that lies in the middle, `cy`.
+@derive(Copy) pub struct Angle { pub yaw: f32 = 0.0, pub pitch: f32 = 8.0, pub cx: f32, pub cy: f32, pub scale: f32, pub at: f32 = 0.9 }
+
+/// A body in mid stride. `phase` runs round once every two steps and `go` is how far it strides.
+pub fn Figure.striding(b: Figure, phase: f32, go: f32) -> [Pose3; 16] {
+    let f = b.standing()
+    let sw = phase.sin() * 34.0 * go
+    for (top, side) in [(PART_ARM_L, 1.0f32), (PART_ARM_R, -1.0)] {
+        // Arms hang a little away from the body and swing against the legs.
+        b.hang(mut f, [top, top + 1, top + 2], v3(sw * side, 0.0, -4.0 * side), v3(12.0 + 22.0 * go, 0.0, 0.0), 0.0)
+    }
+    for (top, side) in [(PART_THIGH_L, -1.0f32), (PART_THIGH_R, 1.0)] {
+        let bend = std.num.max(0.0f32, (phase + side * 1.2).cos() * side) * 40.0 * go
+        b.hang(mut f, [top, top + 1, top + 2], v3(sw * side, 0.0, 0.0), v3(-bend, 0.0, 0.0), PARTS[top + 2].z * PX)
+    }
+    let up = (phase * 2.0).cos().abs() * 0.03 * go
+    for i in 0..16u64 { f[i].o.y += up }
+    f
+}
+
+/// Hangs three parts from the top of the first: the first turned by `a`, the rest further by `bend`.
+fn Figure.hang(b: Figure, mut f: [Pose3; 16], part: [u64; 3], a: V3, bend: V3, toe: f32) {
+    // Turning a hanging limb forward tips its top back.
+    let j = b.rest(part[0])
+    let q = Pose3 { o: v3(j.x, j.y + b.half(part[0]).y, j.z) }.turned(v3(-a.x, a.y, a.z))
+    for i in 0..3u64 {
+        if i == 1 { q = q.turned(v3(-bend.x, bend.y, bend.z)) }
+        let h = b.half(part[i]).y
+        f[part[i]] = Pose3 { o: q.p(v3(0.0, -h, if i == 2 { toe } else { 0.0 })), ..q }
+        q = Pose3 { o: q.p(v3(0.0, -h * 2.0, 0.0)), ..q }
+    }
+}
+
+pub fn Canvas.skin(mut c: Canvas, s: Skin, parts: [Pose3; 16], go: f32, clock: f32, k: Angle) {
+    for part in 0..16u64 {
+        let half = s.build.half(part)
+        for layer in 0..2u64 {
+            let h = if layer == 0 { half } else { half.add(v3(OUTER * PX, OUTER * PX, OUTER * PX)) }
+            for side in 0..6u64 { c.wall(s, parts[part], h, side, .Some(face(part, layer, side)), 0xffffff, 0.0, 0.0, V3 {}, k) }
+        }
+    }
+    let at = s.place(parts, go, clock)
+    for i in 0..at.len() {
+        let e = s.extras[i]
+        for side in 0..6u64 { let r: Option<Rect> = if e.wears(side) { .Some(e.rect) } else { .None }; c.wall(s, at[i], e.size.mul(PX * 0.5), side, r, e.color, e.glow, e.taper, e.lean(), k) }
+    }
+}
+
+/// How much a tapered box has narrowed at a point `v` of it, each -1..1, away from its fixed end.
+pub fn narrowed(v: V3, taper: f32, lean: V3) -> V3 {
+    if taper <= 0.0 { return v }
+    let far = (v.x * lean.x + v.y * lean.y + v.z * lean.z + 1.0) * 0.5
+    let t = 1.0 - taper * far
+    v3(if lean.x == 0.0 { v.x * t } else { v.x }, if lean.y == 0.0 { v.y * t } else { v.y }, if lean.z == 0.0 { v.z * t } else { v.z })
+}
+
+/// One side of a box, a small flat piece for each pixel of its picture.
+fn Canvas.wall(mut c: Canvas, s: Skin, f: Pose3, h: V3, side: u64, r: Option<Rect>, color: u32, glow: f32, taper: f32, lean: V3, k: Angle) {
+    let n = NORMALS[side]
+    let out = f.x.mul(n.x).add(f.y.mul(n.y)).add(f.z.mul(n.z))
+    let face_on = k.turn(out)
+    if face_on.z <= 0.0 && taper <= 0.0 { return }
+    // Light from above and a little to the left, so sides differ.
+    let lit = 0.62 + 0.30 * std.num.max(0.0f32, face_on.y * 0.75 + face_on.z * 0.55 - face_on.x * 0.35) + 0.08 * face_on.y
+    let (nx, ny) = if r is .Some(q) { (q.w, q.h) } else { (1i32, 1i32) }
+    for y in 0..ny { for x in 0..nx {
+        let (ink, shine) = if r is .Some(q) {
+            let at = ((q.y + y) * 128 + q.x + x).to_u64() * 4
+            if s.px[at + 3] < 128 { continue }
+            ((s.px[at].to_u32() << 16) | (s.px[at + 1].to_u32() << 8) | s.px[at + 2].to_u32(), std.num.max(glow, glow_of(s.px[at + 3])))
+        } else { (color, glow) }
+        let p: [V3; 4] = [V3 {}; 4]
+        for i in 0..4u64 {
+            let u = (x + (if i == 1 || i == 2 { 1 } else { 0 })).to_f32() / nx.to_f32()
+            let v = (y + (if i >= 2 { 1 } else { 0 })).to_f32() / ny.to_f32()
+            let q = narrowed(corner(side, u, v), taper, lean)
+            p[i] = k.see(f.p(v3(q.x * h.x, q.y * h.y, q.z * h.z)))
+        }
+        let up = tone(ink, lit)
+        let shown = if shine > 0.0 { blend_dye(up, tone(ink, 1.35), shine) } else { up }
+        c.tri(p[0], p[1], p[2], shown)
+        c.tri(p[0], p[2], p[3], shown)
+    } }
+}
+
+/// A direction as the viewer has it: x to the right, y up, z toward them.
+fn Angle.turn(k: Angle, d: V3) -> V3 {
+    let a = k.yaw * 0.017453293
+    let b = k.pitch * 0.017453293
+    // Facing the character, their right is on the left.
+    let x = -d.x * a.cos() + d.z * a.sin()
+    let z = d.z * a.cos() + d.x * a.sin()
+    v3(x, d.y * b.cos() - z * b.sin(), z * b.cos() + d.y * b.sin())
+}
+
+fn Angle.see(k: Angle, p: V3) -> V3 { let q = k.turn(v3(p.x, p.y - k.at, p.z)); v3(k.cx + q.x * k.scale, k.cy - q.y * k.scale, q.z) }
+
+fn Canvas.tri(mut c: Canvas, a: V3, b: V3, d: V3, color: u32) {
+    let area = (b.x - a.x) * (d.y - a.y) - (b.y - a.y) * (d.x - a.x)
+    if area.abs() < 0.0001 { return }
+    let x0 = std.num.max(std.num.min(a.x, std.num.min(b.x, d.x)).floor().to_i32(), 0)
+    let x1 = std.num.min(std.num.max(a.x, std.num.max(b.x, d.x)).ceil().to_i32(), c.w)
+    let y0 = std.num.max(std.num.min(a.y, std.num.min(b.y, d.y)).floor().to_i32(), 0)
+    let y1 = std.num.min(std.num.max(a.y, std.num.max(b.y, d.y)).ceil().to_i32(), c.h)
+    for y in y0..y1 { for x in x0..x1 {
+        let (px, py) = (x.to_f32() + 0.5, y.to_f32() + 0.5)
+        let u = ((px - a.x) * (d.y - a.y) - (py - a.y) * (d.x - a.x)) / area
+        let v = ((b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x)) / area
+        if u < -0.0001 || v < -0.0001 || u + v > 1.0001 { continue }
+        let z = a.z + (b.z - a.z) * u + (d.z - a.z) * v
+        let i = (y * c.w + x).to_u64()
+        if z <= c.near[i] { continue }
+        c.near[i] = z
+        for k in 0..3u64 { c.px[i * 4 + k] = ((color >> (16 - k * 8).to_u32()) & 255).to_u8() }
+    } }
+}
+
+/// Half the size, each pixel the mean of four, which smooths the edges.
+pub fn Canvas.halved(c: Canvas) -> Canvas {
+    let o = Canvas.new(c.w / 2, c.h / 2, 0)
+    for y in 0..o.h { for x in 0..o.w { for k in 0..4u64 {
+        let sum: u32 = 2
+        for (u, v) in [(0i32, 0i32), (1, 0), (0, 1), (1, 1)] { sum += c.px[((y * 2 + v) * c.w + x * 2 + u).to_u64() * 4 + k].to_u32() }
+        o.px[(y * o.w + x).to_u64() * 4 + k] = (sum / 4).to_u8()
+    } } }
+    o
+}
+
+pub fn Canvas.put(mut c: Canvas, o: Canvas, x: i32, y: i32) {
+    for v in 0..o.h { for u in 0..o.w { if x + u >= 0 && x + u < c.w && y + v >= 0 && y + v < c.h { for k in 0..4u64 { c.px[((y + v) * c.w + x + u).to_u64() * 4 + k] = o.px[(v * o.w + u).to_u64() * 4 + k] } } } }
+}
+
+/// Front, back, side and face, side by side.
+pub fn portrait(s: Skin, w: i32, h: i32) -> Canvas {
+    let c = Canvas.new(w * 2, h * 2, 0x2b2430)
+    let step = w.to_f32() * 2.0 / 4.0
+    let scale = std.num.min(h.to_f32() * 2.0 / 2.35, step / 1.25)
+    let parts = s.build.striding(0.6, 0.22)
+    for (i, yaw) in [(0u32, 24.0f32), (1, 204.0), (2, 90.0)] { c.skin(s, parts, 0.0, 1.0, Angle { yaw, cx: step * (i.to_f32() + 0.5), cy: h.to_f32(), scale, at: 0.98 }) }
+    c.skin(s, parts, 0.0, 1.0, Angle { yaw: 6.0, pitch: 4.0, cx: step * 3.5, cy: h.to_f32(), scale: scale * 2.1, at: 1.52 })
+    c.halved()
+}
+
+/// Several characters together, `across` to a row. `turns` are the sides each is seen from, side by side.
+pub fn lineup(all: Vec<Skin>, turns: Vec<f32>, across: i32, w: i32, h: i32) -> Canvas {
+    let c = Canvas.new(w * 2, h * 2, 0x2b2430)
+    let n = all.len().to_i32()
+    if n == 0 || turns.len() == 0 || across < 1 { return c.halved() }
+    let rows = (n + across - 1) / across
+    let cell = w.to_f32() * 2.0 / across.to_f32()
+    let tall = h.to_f32() * 2.0 / rows.to_f32()
+    let step = cell / turns.len().to_f32()
+    let scale = std.num.min(tall / 2.5, step / 1.15)
+    for i in 0..n {
+        let s = all[i.to_u64()].clone()
+        let parts = s.build.striding(0.6, 0.22)
+        for t in 0..turns.len() { c.skin(s, parts, 0.0, 1.0, Angle { yaw: turns[t], cx: (i % across).to_f32() * cell + step * (t.to_f32() + 0.5), cy: ((i / across).to_f32() + 0.5) * tall, scale, at: 1.05 }) }
+    }
+    c.halved()
+}
+
+/// Whether a side shows `rect`: the broadest two, and any at least half as large. A picture squeezed
+/// onto the edge of a wing would only be noise.
+pub fn Extra.wears(e: Extra, side: u64) -> bool {
+    if e.rect.w == 0 { return false }
+    let (x, y, z) = (e.size.y * e.size.z, e.size.x * e.size.z, e.size.x * e.size.y)
+    let big = std.num.max(x, std.num.max(y, z))
+    (if side < 2 { z } else if side < 4 { x } else { y }) >= big * 0.5
+}

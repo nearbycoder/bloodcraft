@@ -1,0 +1,352 @@
+/// Turns a stack of packs into pictures ready for the texture arrays.
+///
+/// Each layer is `size` square, RGBA. Color alpha is 0 for a hole, 128 for solid and up to 255 for
+/// glowing. Relief, when a pack has normal or specular maps, is (normal x, normal y, roughness, metal).
+namespace skin
+
+/// Largest texture used, and the memory all layers together may take.
+pub const MAX_SIZE: u64 = 512
+const MAX_BYTES: u64 = 402_653_184
+const MAX_MOTION_BYTES: u64 = 100_663_296
+const WORKERS: u64 = 8
+
+pub struct Play { pub frames: Vec<Vec<u8>>, pub steps: Vec<(u64, u32)>, pub blend: bool, pub ticks: u32 }
+
+pub struct Look { pub layer: u64, pub px: Vec<u8>, pub relief: Vec<u8> = [], pub play: Option<Play> = .None }
+
+pub struct Dressed {
+    /// 0 when no pack gave anything.
+    pub size: u64 = 0
+    pub looks: Vec<Look>
+    pub relief: bool = false
+    pub extras: Extras
+    /// Makes the pictures that joined, repeated and random blocks choose from. See joined.blood.
+    pub tailor: Tailor
+    /// Layers no pack had a picture for.
+    pub bare: Vec<u64> = []
+}
+
+@derive(Copy) pub struct Choices {
+    /// Use Bloodcraft's colors for grass and leaves even when a pack has its own color maps.
+    pub own_colors: bool = false
+    /// Show liquids as a pack draws them instead of as ours, which only take its color.
+    pub drawn_liquids: bool = false
+    pub max_size: u64 = MAX_SIZE
+}
+
+/// A picture to decode, and every layer that wears it.
+struct Job { from: u64, file: u64, normal: Option<u64>, shine: Option<u64>, bright: Option<u64>, over: Option<(u64, u64)>, motion: str, drawn: bool, uses: Vec<u64>, block: str = "" }
+
+/// A decoded picture with its companions, cut down to a usable size.
+struct Raw { job: u64, w: u64, frames: u64, px: Vec<u8>, normal: Vec<u8>, shine: Vec<u8>, bright: Vec<u8>, over: Vec<u8>, motion: Option<Motion>, drawn: bool = false }
+
+/// Finds, decodes and fits everything the packs offer. The first pack listed wins.
+pub fn dress(packs: Vec<Source>, r: core.Registry, how: Choices) -> Dressed needs { std.sys.Fs, std.tasks.Tasks } { dress_all(packs, wants(r), how) }
+
+fn dress_all(packs: Vec<Source>, list: Vec<Want>, how: Choices) -> Dressed needs { std.sys.Fs, std.tasks.Tasks } {
+    let bare: Vec<u64> = []
+    let p = plan(packs, list, mut bare)
+    let extras = Extras.gather(packs)
+    let tailor = Tailor.plan(packs, p, list)
+    let jobs = p.jobs
+    if jobs.len() == 0 { return Dressed { looks: [], extras, bare, tailor } }
+    let maps = jobs.any({ j => j.normal.is_some() || j.shine.is_some() })
+    let top = ceiling(list.len(), maps, how.max_size)
+    let raws = std.tasks.for_n_bounded(jobs.len(), WORKERS, { k => load(packs, jobs[k], k, top) })
+    let size = common_size(raws, top)
+    let grass = color_map(packs, "grass")
+    let leaves = color_map(packs, "foliage")
+    let work: Vec<(u64, u64)> = []
+    for k in 0..raws.len() { for w in jobs[raws[k].job].uses { if raws[k].w > 0 { work.push((k, w)) } else { bare.push(list[w].layer) } } }
+    // Moving pictures are dear. Past the budget they stand still.
+    let spent: u64 = 0
+    let still: Vec<bool> = []
+    for p in work { let cost = raws[p.0].frames * size * size * 4; let moves = raws[p.0].motion.is_some() && raws[p.0].frames > 1 && spent + cost <= MAX_MOTION_BYTES; if moves { spent += cost }; still.push(!moves) }
+    let looks = std.tasks.for_n_bounded(work.len(), WORKERS, { k => fit(raws[work[k].0], list[work[k].1], size, maps, still[k], grass, leaves, how.own_colors) })
+    tailor.size = size
+    tailor.maps = maps
+    tailor.own_colors = how.own_colors
+    tailor.grass = grass
+    tailor.leaves = leaves
+    Dressed { size, looks, relief: maps, extras, bare, tailor }
+}
+
+/// Every picture to decode. `known` finds the one for a file.
+struct Plan { jobs: Vec<Job>, known: Map<u64, u64> }
+
+fn plan(packs: Vec<Source>, list: Vec<Want>, mut bare: Vec<u64>) -> Plan needs { std.sys.Fs } {
+    let out = Plan { jobs: [], known: Map.new() }
+    for w in 0..list.len() {
+        let hit: Option<(u64, u64)> = .None
+        let by = ""
+        for n in list[w].names {
+            for p in 0..packs.len() { if hit.is_none() { if packs[p].texture(n, list[w].item) is .Some(i) { hit = .Some((p, i)) } } }
+            if hit.is_some() { by = n.clone(); break }
+        }
+        let .Some((p, i)) = hit else { bare.push(list[w].layer); continue }
+        let fresh = out.jobs.len()
+        let _ = out.wear(packs, p, i, w, list[w].hue)
+        if out.jobs.len() > fresh && !list[w].item { out.jobs[fresh].block = model_of(by).0 }
+    }
+    out
+}
+
+/// Has want `w` wear file `i` of pack `p`, and says which job that is.
+fn Plan.wear(mut o: Plan, packs: Vec<Source>, p: u64, i: u64, w: u64, hue: Hue) -> u64 needs { std.sys.Fs } {
+    let key = p * 1_000_000 + i
+    if o.known.lookup(key) is .Some(j) { o.jobs[j].uses.push(w); return j }
+    let s = packs[p]
+    let whole = s.entries[i].path
+    let stem = s.inside(whole[0..whole.len() - 4].clone())
+    let over: Option<(u64, u64)> = .None
+    if hue is .Grass && stem.ends_with("side") {
+        for n in older("grass_block_side_overlay") { for q in 0..packs.len() { if over.is_none() { if packs[q].texture(n, false) is .Some(t) { over = .Some((q, t)) } } } }
+    }
+    let note = if s.index.get_view("$stem.png.mcmeta") is .Some(m) { s.text(m.to_owned()) } else { "" }
+    o.known.insert(key, o.jobs.len())
+    o.jobs.push(Job { from: p, file: i, normal: s.beside(stem, "_n"), shine: s.beside(stem, "_s"), bright: s.beside(stem, "_e"), over, motion: note, drawn: colored_leaf(stem), uses: [w] })
+    o.jobs.len() - 1
+}
+
+/// A path as the index knows it: lowercase, without any wrapping folder.
+fn Source.inside(s: Source, p: str) -> str { let q = p.lower(); q[s.cut..q.len()].clone() }
+fn Source.beside(s: Source, stem: str, tail: str) -> Option<u64> { if s.index.get_view("$stem$tail.png") is .Some(i) { .Some(i.to_owned()) } else { .None } }
+
+/// The largest power of two that keeps all layers within the memory allowed.
+fn ceiling(layers: u64, maps: bool, most: u64) -> u64 {
+    let size: u64 = 16
+    while size * 2 <= most && size * 2 <= MAX_SIZE && layers * size * size * 16 * (if maps { 2 } else { 1 }) <= MAX_BYTES { size *= 2 }
+    size
+}
+
+/// The size most pictures want. One oversized picture shouldn't swell every layer.
+fn common_size(raws: Vec<Raw>, top: u64) -> u64 {
+    let size: u64 = top
+    while size > 16 {
+        let n: u64 = 0
+        let of: u64 = 0
+        for r in raws { if r.w > 0 { of += 1; if r.w > size / 2 { n += 1 } } }
+        if n * 4 > of { break }
+        size /= 2
+    }
+    size
+}
+
+fn load(packs: Vec<Source>, j: Job, k: u64, top: u64) -> Raw needs { std.sys.Fs } {
+    let none = Raw { job: k, w: 0, frames: 0, px: [], normal: [], shine: [], bright: [], over: [], motion: .None }
+    let s = packs[j.from]
+    let .Some(img) = picture(s.read(j.file, MAX_IMAGE_FILE), 4096, 65_536) else { return none }
+    if img.w.to_u64() * img.h.to_u64() > 33_554_432 { return none }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    let play: Option<Motion> = if j.motion.len() > 0 && j.motion.len() <= 65_536 { motion(j.motion) } else { .None }
+    let fh = if h > w { w } else { h }
+    let fw = w
+    if play is .Some(m) { if m.w > 0 && m.w <= w { fw = m.w }; if m.h > 0 && m.h <= h { fh = m.h } }
+    let count = core.clampf((h / fh).to_f32(), 1.0, 256.0).to_u64()
+    if play is .None { count = 1 }
+    let part = if j.block.len() > 0 && fw >= 16 { s.part(j.block) } else { Part {} }
+    let sheet = move img.pixels
+    if part.w < 16 { if part.cut(sheet, w, fw, fh, count) is .Some((px, nw, nh)) { sheet = px; w = nw; fw = nw; fh = nh } else { part = Part {} } }
+    let side = if fw > top { top } else { fw }
+    let out = Raw { job: k, w: side, frames: count, px: squares(sheet, w, fw, fh, count, side), normal: [], shine: [], bright: [], over: [], motion: move play, drawn: j.drawn }
+    out.normal = s.companion(j.normal, side, part)
+    out.shine = s.companion(j.shine, side, part)
+    out.bright = s.companion(j.bright, side, part)
+    if j.over is .Some(o) { out.over = packs[o.0].companion(.Some(o.1), side, Part {}) }
+    out
+}
+
+/// A map that goes with a picture, at the same size. Only its first frame is used.
+fn Source.companion(s: Source, i: Option<u64>, side: u64, part: Part) -> Vec<u8> needs { std.sys.Fs } {
+    let .Some(k) = i else { return [] }
+    let .Some(img) = picture(s.read(k, MAX_IMAGE_FILE), 4096, 65_536) else { return [] }
+    let w = img.w.to_u64()
+    let h = img.h.to_u64()
+    if w * h > 33_554_432 { return [] }
+    let fh = if h > w { w } else { h }
+    if part.w < 16 { if part.cut(img.pixels, w, w, fh, 1) is .Some((px, nw, nh)) { return squares(px, nw, nw, nh, 1, side) } }
+    squares(img.pixels, w, w, fh, 1, side)
+}
+
+/// Cuts frames of `fw` by `fh` from a sheet and makes each `side` square. Enlarging keeps hard pixels;
+/// shrinking averages, with see-through pixels counting for less.
+fn squares(px: Vec<u8>, w: u64, fw: u64, fh: u64, count: u64, side: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(side * side * 4 * count)
+    let step = if fw > side { fw / side } else { 1 }
+    for f in 0..count {
+        for y in 0..side {
+            let sy = f * fh + y * fh / side
+            for x in 0..side {
+                let sx = x * fw / side
+                let d = ((f * side + y) * side + x) * 4
+                let s = (sy * w + sx) * 4
+                if step == 1 { for c in 0..4u64 { out[d + c] = px[s + c] }; continue }
+                let sum: [u32; 4] = [0; 4]
+                let n: u32 = 0
+                for b in 0..step { for a in 0..step {
+                    let q = s + (b * w + a) * 4
+                    if sx + a >= w || q + 3 >= px.len() { continue }
+                    let al = px[q + 3].to_u32()
+                    for c in 0..3u64 { sum[c] += px[q + c].to_u32() * (al + 1) }
+                    sum[3] += al
+                    n += 1
+                } }
+                let weight = sum[3] + n
+                if n == 0 { continue }
+                for c in 0..3u64 { out[d + c] = (sum[c] / weight).to_u8() }
+                out[d + 3] = (sum[3] / n).to_u8()
+            }
+        }
+    }
+    out
+}
+
+struct ColorMap { w: u64, h: u64, px: Vec<u8> }
+
+fn color_map(packs: Vec<Source>, name: str) -> ColorMap needs { std.sys.Fs } {
+    for s in packs {
+        let .Some(i) = s.find("assets/minecraft/textures/colormap/$name.png") else { continue }
+        let .Some(img) = picture(s.read(i, MAX_IMAGE_FILE), 1024, 1024) else { continue }
+        return ColorMap { w: img.w.to_u64(), h: img.h.to_u64(), px: img.pixels.clone() }
+    }
+    ColorMap { w: 0, h: 0, px: [] }
+}
+
+/// Color maps are triangles: warm to the left, wet upward, and never wetter than it is warm.
+fn ColorMap.at(m: ColorMap, warm: f32, wet: f32) -> Option<u32> {
+    if m.w == 0 { return .None }
+    let x = ((1.0 - warm) * (m.w - 1).to_f32()).to_u64()
+    let y = ((1.0 - wet * warm) * (m.h - 1).to_f32()).to_u64()
+    let k = (y * m.w + x) * 4
+    if m.px[k + 3] < 128 { return .None }
+    .Some((m.px[k].to_u32() << 16) | (m.px[k + 1].to_u32() << 8) | m.px[k + 2].to_u32())
+}
+
+fn luma(px: [u8], k: u64) -> f32 { px[k].to_f32() * 0.30 + px[k + 1].to_f32() * 0.59 + px[k + 2].to_f32() * 0.11 }
+fn byte(v: f32) -> u8 { core.clampf(v, 0.0, 255.0).to_u8() }
+
+/// Our own greens for packs that ship gray growth and no color map.
+const GRASS_GREEN: u32 = 0x8cc65a
+const LEAF_GREEN: u32 = 0x72ac4a
+
+/// Whether a picture has next to no color of its own.
+fn is_gray(px: Vec<u8>) -> bool {
+    let color: u64 = 0
+    let light: u64 = 0
+    for i in 0..px.len() / 4 {
+        let k = i * 4
+        if px[k + 3] < 100 { continue }
+        let a = px[k].to_u64(); let b = px[k + 1].to_u64(); let c = px[k + 2].to_u64()
+        let hi = if a > b { if a > c { a } else { c } } else if b > c { b } else { c }
+        let lo = if a < b { if a < c { a } else { c } } else if b < c { b } else { c }
+        color += hi - lo
+        light += hi
+    }
+    light > 0 && color * 6 < light
+}
+
+fn fit(r: Raw, w: Want, size: u64, maps: bool, still: bool, grass: ColorMap, leaves: ColorMap, own: bool) -> Look {
+    let n = r.w * r.w
+    let grown = !own && w.hue is .Grass | .Foliage
+    let gray = is_gray(if r.over.len() > 0 { r.over } else { r.px })
+    let mapped: Option<u32> = if own { .None } else if w.hue is .Grass { warm, wet } { grass.at(warm, wet) } else if w.hue is .Foliage { warm, wet } { leaves.at(warm, wet) } else { .None }
+    // Gray growth with no color map counts on the game for its green. Growth drawn in color stays as it is.
+    if r.drawn && !gray { mapped = .None }
+    if grown && mapped is .None && gray { mapped = .Some(if w.hue is .Grass { GRASS_GREEN } else { LEAF_GREEN }) }
+    let as_is = grown && mapped is .None || w.hue is .Bloom && !gray
+    let side = r.over.len() > 0 || (w.hue is .Grass && w.names.any({ x => x.ends_with("_side") }))
+    let sum: f32 = 0.0
+    let count: f32 = 0.0
+    for i in 0..n { if r.px[i * 4 + 3] > 99 { sum += luma(r.px, i * 4); count += 1.0 } }
+    let mean = if count > 0.0 && sum > count { sum / count } else { 128.0 }
+    let out = Look { layer: w.layer, px: paint_one(r, w, size, 0, mapped, side, mean, as_is) }
+    if maps { out.relief = relief(r, size) }
+    if !still {
+        if r.motion is .Some(m) {
+            let frames: Vec<Vec<u8>> = []
+            for f in 0..r.frames { frames.push(paint_one(r, w, size, f, mapped, side, mean, as_is)) }
+            let steps: Vec<(u64, u32)> = []
+            let ticks: u32 = 0
+            for s in m.steps { if s.0 < r.frames { steps.push(s); ticks += s.1 } }
+            if m.steps.len() == 0 { for f in 0..r.frames { steps.push((f, m.time)); ticks += m.time } }
+            if steps.len() > 1 { out.play = .Some(Play { frames, steps, blend: m.blend, ticks }) }
+        }
+    }
+    out
+}
+
+/// The most a half-clear pixel is stored as. Half of 128, which is solid, would not be clear any more.
+const PANE_MOST: u32 = 60
+
+/// A color made lighter or darker. Pale colors approach white slowly, so their detail survives.
+fn shaded(tone: f32, k: f32) -> f32 { if k <= 1.0 { tone * k } else { let lit = tone * k; let soft = tone + (255.0 - tone) * core.clampf((k - 1.0) * 0.6, 0.0, 0.9); if lit < soft { lit } else { soft } } }
+
+/// Colors one frame and lays it out at the final size.
+fn paint_one(r: Raw, w: Want, size: u64, frame: u64, mapped: Option<u32>, side: bool, mean: f32, as_is: bool) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(size * size * 4)
+    let m = r.w
+    let from = frame * m * m * 4
+    let tone: [f32; 3] = [chan(w.base, 0), chan(w.base, 1), chan(w.base, 2)]
+    let map: [f32; 3] = if mapped is .Some(c) { [chan(c, 0), chan(c, 1), chan(c, 2)] } else { [0.0; 3] }
+    let tinted = !(w.hue is .Keep) && !as_is
+    for y in 0..size { for x in 0..size {
+        let s = (y * m / size * m + x * m / size) * 4
+        let p = from + s
+        let d = (y * size + x) * 4
+        let lum = luma(r.px, p)
+        let rgb: [f32; 3] = [r.px[p].to_f32(), r.px[p + 1].to_f32(), r.px[p + 2].to_f32()]
+        if side {
+            // The lip of growth: from the overlay if there is one, else whatever is green.
+            let a: f32 = if r.over.len() > 0 { r.over[s + 3].to_f32() / 255.0 } else if rgb[1] > rgb[0] * 1.04 && rgb[1] > rgb[2] * 1.15 { 1.0 } else { 0.0 }
+            if a > 0.0 {
+                let l = if r.over.len() > 0 { luma(r.over, s) } else { lum }
+                for c in 0..3u64 { let v = if as_is && r.over.len() > 0 { r.over[s + c].to_f32() } else if as_is { rgb[c] } else if mapped.is_some() && r.over.len() > 0 { r.over[s + c].to_f32() * map[c] / 255.0 } else if mapped.is_some() { map[c] * l / 150.0 } else { tone[c] * l / 160.0 }; rgb[c] = core.mix(rgb[c], v, a) }
+            }
+        } else if tinted {
+            for c in 0..3u64 { rgb[c] = if mapped.is_some() { rgb[c] * map[c] / 255.0 } else { shaded(tone[c], lum / mean) } }
+        }
+        for c in 0..3u64 { out[d + c] = byte(rgb[c]) }
+        if w.pane && r.px[p + 3] < 240 {
+            // Half clear: kept below what counts as solid, for the pass that draws glass.
+            out[d + 3] = (r.px[p + 3].to_u32() * PANE_MOST / 240).to_u8()
+            continue
+        }
+        if w.holes && !w.pane && r.px[p + 3] < 100 { continue }
+        let glow: f32 = 0.0
+        if r.shine.len() > 0 { let e = r.shine[s + 3]; if e < 255 { glow = e.to_f32() / 254.0 } }
+        else if r.bright.len() == 0 { glow = w.glow * lum / 255.0 }
+        if r.bright.len() > 0 && r.bright[s + 3] > 25 { glow = luma(r.bright, s) / 255.0; for c in 0..3u64 { out[d + c] = r.bright[s + c] } }
+        if r.normal.len() > 0 { let ao = 0.35 + 0.65 * r.normal[s + 2].to_f32() / 255.0; for c in 0..3u64 { out[d + c] = byte(out[d + c].to_f32() * ao) } }
+        out[d + 3] = (128.0 + 127.0 * core.clampf(glow, 0.0, 1.0)).to_u8()
+    } }
+    out
+}
+
+/// LabPBR maps to what the shader reads. Its green points down the picture, as ours does.
+fn relief(r: Raw, size: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.zeroed_u8(size * size * 4)
+    let m = r.w
+    for y in 0..size { for x in 0..size {
+        let s = (y * m / size * m + x * m / size) * 4
+        let d = (y * size + x) * 4
+        out[d] = 128
+        out[d + 1] = 128
+        out[d + 2] = 217
+        if r.normal.len() > 0 && r.normal[s].to_u32() + r.normal[s + 1].to_u32() > 0 { out[d] = r.normal[s]; out[d + 1] = r.normal[s + 1] }
+        // Smoothness to roughness. Reflectance codes from 230 up are metals.
+        if r.shine.len() > 0 { out[d + 2] = 255 - r.shine[s]; out[d + 3] = if r.shine[s + 1] >= 230 { 255 } else { 0 } }
+    } }
+    out
+}
+
+/// The frame showing at a time, in twentieths of a second: which frame, which comes next, how far between.
+pub fn Play.at(p: Play, tick: f32) -> (u64, u64, f32) {
+    let t = tick % p.ticks.to_f32()
+    for i in 0..p.steps.len() {
+        let len = p.steps[i].1.to_f32()
+        if t < len { return (p.steps[i].0, p.steps[(i + 1) % p.steps.len()].0, if p.blend { t / len } else { 0.0 }) }
+        t -= len
+    }
+    (p.steps[0].0, p.steps[0].0, 0.0)
+}

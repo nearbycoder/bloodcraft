@@ -1,0 +1,196 @@
+/// Block names from other games and tools, turned into ours. A schematic may name a block after
+/// anything; what matters here is which of our blocks stands in for it best.
+namespace cli
+
+/// A piece of a foreign name, and ours. The first line that matches wins, so narrow ones come first.
+const STAND_INS: str = """
+    =air air
+    =cave_air air
+    =void_air air
+    =structure_void air
+    =barrier air
+    =light air
+    =water water
+    =lava ichor
+    =snow frostloam
+    =grass threadgrass
+    =short_grass threadgrass
+    =fern threadgrass
+    grass_block veinmoss
+    =moss_block veinmoss
+    podzol loam
+    mycelium veinmoss
+    farmland loam
+    dirt loam
+    mud loam
+    path loam
+    sandstone ashsand
+    sand ashsand
+    gravel ashsand
+    bedrock rootbed
+    crying_obsidian obsidian
+    tinted_glass obsidian
+    glass clearglass
+    torch glowcap
+    lantern emberlamp
+    glowstone emberlamp
+    shroomlight emberlamp
+    froglight emberlamp
+    lamp emberlamp
+    campfire emberlamp
+    candle glowcap
+    furnace forge
+    smoker forge
+    coal_ore coalclot
+    redstone_ore hemite_ore
+    iron_ore iron_ore
+    copper_ore copper_ore
+    gold_ore gold_ore
+    quartz_ore quartz_ore
+    lapis_ore amethyst_crystal
+    _ore sunshard_ore
+    redstone_block hemite_block
+    blackstone_brick obsidian_brick
+    quartz_brick quartz_tile
+    nether_brick marrow
+    netherrack marrow
+    brick bonebrick
+    planks ribplank
+    _log ribwood
+    _wood ribwood
+    _stem ribwood
+    bookshelf ribplank
+    crafting_table ribplank
+    barrel ribplank
+    chest ribplank
+    door air
+    ladder air
+    rail air
+    carpet air
+    button air
+    lever air
+    pressure_plate air
+    sign air
+    banner air
+    flower_pot air
+    painting air
+    raw_iron iron_block
+    raw_copper copper_block
+    raw_gold gold_block
+    netherite_block steel_block
+    diamond_block quartz_crystal
+    cut_copper copper_tiles
+    exposed_copper browned_copper
+    weathered_copper streaked_copper
+    oxidized_copper green_copper
+    copper_block copper_block
+    amethyst amethyst_crystal
+    basalt geode_rind
+    calcite geode_rind
+    end_stone driftstone
+    azalea goldpetal
+    leaves petal
+    vine air
+    sapling threadgrass
+    flower threadgrass
+    tulip threadgrass
+    mushroom glowcap
+    ice clearglass
+    quartz quartz_tile
+    deepslate bonestone
+    cobble bonestone
+    andesite bonestone
+    diorite bonestone
+    granite bonestone
+    stone bonestone
+    oak ribplank
+    birch ribplank
+    spruce ribplank
+    """
+
+const DYES: str = "white=f0f0f0 light_gray=a0a0a0 gray=505458 black=1a1a20 brown=7a4a2a red=b02a28 orange=f0801c yellow=f8c830 lime=78c018 green=58781a cyan=169a9a light_blue=3ab0dc blue=3a44a8 purple=8a30b8 magenta=c84ebc pink=f08cac"
+
+pub struct BlockInfo { pub name: str, pub shape: str, pub color: u32, pub glow: i64, pub clear: bool, pub role: str }
+
+/// The running game's blocks.
+fn all_blocks() -> Option<Vec<BlockInfo>> needs { std.sys.Host, std.os.Libc } {
+    let r = send("query registry blocks\n")?
+    if !r.starts_with("ok ") { return .None }
+    let out: Vec<BlockInfo> = []
+    let ok = try {
+        let c = std.json.Cursor.new(r[3..r.len()]).field("blocks")?
+        while c.next_elem()? is .Some(b) {
+            out.push(BlockInfo { name: b.str_or("name", "")?, shape: b.str_or("shape", "")?, color: hex_color(b.str_or("color", "")?) ?? 0, glow: b.i64_or("glow", 0)?, clear: b.bool_or("clear", false)?, role: b.str_or("role", "")? })
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if ok { .Some(out) } else { .None }
+}
+
+pub fn hex_color(s: str) -> Option<u32> {
+    let b: [u8] = s
+    if b.len() != 6 { return .None }
+    let v: u32 = 0
+    for c in b { v = v * 16 + (if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }).to_u32() }
+    .Some(v)
+}
+
+/// How different two colors look. Eyes weigh green most and blue least.
+pub fn apart(a: u32, b: u32) -> i64 {
+    let r = (a >> 16 & 255).to_i64() - (b >> 16 & 255).to_i64()
+    let g = (a >> 8 & 255).to_i64() - (b >> 8 & 255).to_i64()
+    let u = (a & 255).to_i64() - (b & 255).to_i64()
+    r * r * 3 + g * g * 6 + u * u
+}
+
+/// The plain solid block closest to a color.
+pub fn by_color(all: Vec<BlockInfo>, c: u32) -> Option<u64> {
+    let best: i64 = 1000000000
+    let got: Option<u64> = .None
+    for i in 0..all.len() {
+        if all[i].shape != "cube" || all[i].clear || all[i].role != "plain" || all[i].name == "rootbed" { continue }
+        let d = apart(all[i].color, c)
+        if d < best { best = d; got = .Some(i) }
+    }
+    got
+}
+
+/// Our name for a foreign one. `own` holds the reader's lines, `from = to`, which come first. `known` is
+/// false when nothing fits and plain stone stands in.
+pub fn translate(raw: str, all: Vec<BlockInfo>, own: Vec<(str, str)>, mut known: bool) -> str {
+    let cut: u64 = raw.find("[") ?? raw.len()
+    let s = raw[0..cut].clone()
+    let colon: Option<u64> = try s.find(":")
+    let short = if colon is .Some(k) { s[k + 1..s.len()].clone() } else { s.clone() }
+    for (a, b) in own { if a == s || a == short { return b.clone() } }
+    for b in all { if b.name == short { return short } }
+    for d in DYES.split(" ") {
+        let p = d.split("=")
+        if !short.starts_with("${p[0]}_") { continue }
+        for part in ["wool", "concrete", "terracotta", "glazed", "shulker"] {
+            if short.contains(part) { if by_color(all, hex_color(p[1]) ?? 0) is .Some(i) { return all[i].name.clone() } }
+        }
+    }
+    for l in STAND_INS.lines() {
+        let p = l.trim().split(" ")
+        if p.len() != 2 { continue }
+        let hit = if p[0].starts_with("=") { short == p[0][1..p[0].len()] } else { short.contains(p[0]) }
+        if hit && all.any({ b => b.name == p[1] }) { return p[1].clone() }
+    }
+    known = false
+    "bonestone"
+}
+
+/// Names other tools know, for a file that should look right in them.
+pub fn abroad(ours: str) -> str {
+    for p in ["bonestone stone", "loam dirt", "veinmoss grass_block", "ashsand sand", "ichor lava", "ribwood birch_log", "petal cherry_leaves", "coalclot coal_ore", "hemite_ore redstone_ore", "sunshard_ore diamond_ore", "obsidian obsidian", "polished_obsidian obsidian", "obsidian_brick polished_blackstone_bricks",
+        "copper_ore copper_ore", "iron_ore iron_ore", "gold_ore gold_ore", "tin_ore iron_ore", "silver_ore iron_ore", "lead_ore coal_ore", "quartz_ore nether_quartz_ore", "sulfur_ore gold_ore",
+        "deep_copper_ore deepslate_copper_ore", "deep_iron_ore deepslate_iron_ore", "deep_gold_ore deepslate_gold_ore", "deep_hemite_ore deepslate_redstone_ore", "deep_sunshard_ore deepslate_diamond_ore",
+        "copper_block copper_block", "browned_copper exposed_copper", "streaked_copper weathered_copper", "green_copper oxidized_copper", "copper_tiles cut_copper", "bronze_block copper_block",
+        "iron_block iron_block", "tin_block iron_block", "silver_block iron_block", "iron_plate iron_block", "iron_bars iron_bars", "gold_block gold_block", "gold_tiles gold_block", "steel_block netherite_block", "steel_plate netherite_block", "lead_block netherite_block",
+        "quartz_crystal quartz_block", "quartz_tile quartz_bricks", "amethyst_crystal amethyst_block", "geode_rind smooth_basalt", "driftstone end_stone", "ribplank birch_planks", "bonebrick stone_bricks", "emberlamp glowstone", "forge furnace", "frostloam snow_block", "threadgrass short_grass", "glowcap torch", "rootbed bedrock", "goldpetal azalea_leaves", "clearglass glass", "hemite_block redstone_block", "marrow netherrack", "air air"] {
+        let w = p.split(" ")
+        if w[0] == ours { return "minecraft:${w[1]}" }
+    }
+    "minecraft:stone"
+}

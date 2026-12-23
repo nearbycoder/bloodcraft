@@ -1,0 +1,204 @@
+/// A machine's screen: what goes in, what comes out, its tanks, power and turning, its upgrades,
+/// which sides give and take, and for a desk the shelves of a whole store.
+namespace game
+
+const DIM: u32 = 0xd9b9a8
+const GOLD: u32 = 0xffd9a0
+
+/// A push button. True when it is clicked with the left hand.
+fn button(mut u: Ui, f: Face, x: f32, y: f32, w: f32, h: f32, t: str, lit: bool) -> bool {
+    let on = hover(f, x, y, w, h)
+    u.panel(x, y, w, h, if on { ROSE } else if lit { 0x7a2a3c } else { INK }, 0.88)
+    let size: f32 = 7.0
+    let tw = u.text_width(t, size)
+    u.text(x + w * 0.5 - tw * 0.5, y + h * 0.5 - size * 0.5 * u.s, t, size, BONE, 1.0)
+    on && f.click
+}
+
+fn gauge(mut u: Ui, x: f32, y: f32, w: f32, k: f32, c: u32, t: str) {
+    let s = u.s
+    u.panel(x, y, w, 17.0 * s, INK, 0.8)
+    if k > 0.0 { u.panel(x + 2.0 * s, y + 2.0 * s, (w - 4.0 * s) * core.clampf(k, 0.02, 1.0), 13.0 * s, c, 1.0) }
+    u.shadow_text(x + 8.0 * s, y + 5.0 * s, t, 7.0, BONE, 1.0)
+}
+
+fn count(n: u32) -> str { if n >= 10000 { "${n / 1000}k" } else { "$n" } }
+
+fn slot_row(mut u: Ui, r: core.Registry, f: Face, x: f32, y: f32, z: f32, items: Vec<core.Stack>, spare: bool, mut tip: Option<core.Stack>) -> Option<u32> {
+    let hit: Option<u32> = .None
+    let n = items.len() + (if spare { 1u64 } else { 0 })
+    for i in 0..n {
+        let px = x + i.to_f32() * (z + 3.0 * u.s)
+        let on = hover(f, px, y, z, z)
+        let st = if i < items.len() { items[i] } else { core.Stack {} }
+        cell(mut u, r, px, y, z, st, on)
+        if on && st.n > 0 { tip = .Some(st) }
+        if on && (f.click || f.alt) { hit = .Some(i.to_u32()) }
+    }
+    hit
+}
+
+fn works_screen(mut u: Ui, c: core.Client, mut f: Face, rx: f32, y0: f32, mut tip: Option<core.Stack>) -> Option<(u8, u32, bool)> {
+    let .Some(p) = c.panel else { return .None }
+    let s = u.s
+    let w = 306.0 * s
+    let ask: Option<(u8, u32, bool)> = .None
+    let q = c.works
+    u.title(rx, y0 - 31.0 * s, capital(p.title), 19.0)
+    if q.kind & 4 != 0 { return shelves(mut u, c, mut f, rx, y0, mut tip) }
+    let y = y0
+    let half = !f.click
+    let many = p.slots.len() > 14
+    let z = (if many { 31.0 } else { 38.0 }) * s
+    let step = z + 3.0 * s
+    let per: u64 = if many { 9 } else { 7 }
+    for i in 0..p.slots.len() {
+        let out = i >= p.ins
+        let k = if out { i - p.ins } else { i }
+        if out && i == p.ins && p.ins > 0 { y += ((p.ins - 1) / per + 1).to_f32() * step + 16.0 * s; u.text(rx, y - 11.0 * s, "made", 7.0, DIM, 1.0) }
+        let x = rx + (k % per).to_f32() * step
+        let yy = y + (k / per).to_f32() * step
+        let on = hover(f, x, yy, z, z)
+        cell(mut u, c.g.r, x, yy, z, p.slots[i], on)
+        if !on { continue }
+        if p.slots[i].n > 0 { tip = .Some(p.slots[i]) }
+        if f.click || f.alt { ask = .Some((core.ACT_UNIT, i.to_u32(), half)) }
+    }
+    let left = if p.slots.len() > p.ins { p.slots.len() - p.ins } else { p.slots.len() }
+    if left > 0 { y += ((left - 1) / per + 1).to_f32() * step + 6.0 * s }
+    if q.makes.len() > 0 || p.done > 0.0 {
+        let k = q.rate
+        gauge(mut u, rx, y, w, p.done, 0xd07a30, "${(p.done * 100.0).to_i32()} percent${if k >= 0.5 { "   ${k.to_i32()} a minute" } else { "" }}")
+        y += 21.0 * s
+    }
+    if p.store > 0.0 { gauge(mut u, rx, y, w, p.power / p.store, 0xc02848, "power ${p.power.to_i64()} of ${p.store.to_i64()}${if p.busy { "   running" } else { "" }}"); y += 21.0 * s }
+    for t in q.tanks {
+        let (name, color) = if t.fluid > 0 { (label(c.g.f.fluid_name(t.fluid)), c.g.f.fluids[t.fluid.to_u64() - 1].color) } else { ("empty", 0x303030u32) }
+        gauge(mut u, rx, y, w, t.n.to_f32() / t.cap.to_f32(), blend(color, 0x000000, 0.25), "$name ${t.n} of ${t.cap}${if t.way == 1 { "   in" } else if t.way == 2 { "   out" } else { "" }}")
+        y += 21.0 * s
+    }
+    if q.line > 0 {
+        let k = if q.force > 0.0 { q.strain / q.force } else { 0.0 }
+        gauge(mut u, rx, y, w, k, if q.line == 2 { 0xe0303c } else { 0x3f8a7a }, if q.line == 2 { "stuck   strain ${q.strain.to_i32()} on force ${q.force.to_i32()}" } else { "turning ${q.spin.to_i32()}   strain ${q.strain.to_i32()} of ${q.force.to_i32()}" })
+        y += 21.0 * s
+    }
+    let small = 27.0 * s
+    if q.plugs.len() > 0 {
+        u.text(rx, y + 9.0 * s, "upgrades", 7.0, DIM, 1.0)
+        if slot_row(mut u, c.g.r, f, rx + 72.0 * s, y, small, q.plugs, false, mut tip) is .Some(i) { ask = .Some((core.ACT_PLUG, i, half)) }
+        u.text(rx + 176.0 * s, y + 4.0 * s, "speed x${tenth(q.speed)}", 6.6, DIM, 1.0)
+        u.text(rx + 176.0 * s, y + 15.0 * s, "power x${tenth(q.thrift)}", 6.6, DIM, 1.0)
+        y += small + 5.0 * s
+    }
+    if q.kind & 1 != 0 {
+        u.text(rx, y + 9.0 * s, "only", 7.0, DIM, 1.0)
+        if slot_row(mut u, c.g.r, f, rx + 40.0 * s, y, small, [core.Stack { item: i, n: 1 } for i in q.sieve], q.sieve.len() < 8, mut tip) is .Some(i) { ask = .Some((core.ACT_SIEVE, i, half)) }
+        y += small + 5.0 * s
+    }
+    if q.kind & 2 != 0 {
+        u.text(rx, y, "knows how to make", 7.0, DIM, 1.0)
+        y += 12.0 * s
+        let list = [core.Stack { item: i, n: 1 } for i in q.knows]
+        for row in 0..=(list.len() / 9) {
+            let some = [list[i] for i in (row * 9)..list.len() if i < row * 9 + 9]
+            if slot_row(mut u, c.g.r, f, rx, y, small, some, row == list.len() / 9, mut tip) is .Some(i) { ask = .Some((core.ACT_LEARN, row.to_u32() * 9 + i, half)) }
+            y += small + 3.0 * s
+        }
+    }
+    if q.makes.len() > 1 {
+        // Click one to hold the machine to it; click again to let it choose.
+        u.text(rx, y, "make only", 7.0, DIM, 1.0)
+        y += 12.0 * s
+        for i in 0..q.makes.len() {
+            if i >= 30 { break }
+            let x = rx + (i % 10).to_f32() * (small + 3.0 * s)
+            let yy = y + (i / 10).to_f32() * (small + 3.0 * s)
+            let st = core.Stack { item: q.makes[i], n: 1 }
+            let on = hover(f, x, yy, small, small)
+            cell(mut u, c.g.r, x, yy, small, st, on || q.pin == q.makes[i])
+            if on { tip = .Some(st); if f.click { ask = .Some((core.ACT_PIN, if q.pin == q.makes[i] { 0 } else { q.makes[i] }, false)) } }
+        }
+        y += ((if q.makes.len() > 30 { 29 } else { q.makes.len() - 1 }) / 10 + 1).to_f32() * (small + 3.0 * s) + 2.0 * s
+    }
+    if q.most > 0 { u.text(rx, y, "store ${count(q.have)} of ${count(q.most)}${if q.live { "" } else { "   asleep" }}", 7.5, if q.live { GOLD } else { 0xff7a6a }, 1.0); y += 15.0 * s }
+    for l in u.wrap(p.note, 8.0, w) { u.text(rx, y, l, 8.0, GOLD, 1.0); y += 13.0 * s }
+    for i in 0..p.buttons.len() {
+        if button(mut u, f, rx + (i % 3).to_f32() * 102.0 * s, y + (i / 3).to_f32() * 27.0 * s, 98.0 * s, 23.0 * s, label(p.buttons[i]), false) { ask = .Some((core.ACT_BUTTON, i.to_u32(), false)) }
+    }
+    if p.buttons.len() > 0 { y += ((p.buttons.len() - 1) / 3 + 1).to_f32() * 27.0 * s }
+    // A cart has no sides to set and heeds no signal.
+    if p.block == core.AIR { return ask }
+    // The foot of the panel: which sides give and take, and what may stop it.
+    let foot = y0 + 330.0 * s
+    if y > foot - 4.0 * s { foot = y + 4.0 * s }
+    let names = ["east", "west", "top", "under", "south", "north"]
+    let modes = ["both", "in", "out", "shut"]
+    if p.slots.len() + q.tanks.len() > 0 {
+        for d in 0..6u64 {
+            let m = ((q.sides >> (d * 2).to_u32()) & 3).to_u64()
+            if button(mut u, f, rx + (d % 3).to_f32() * 102.0 * s, foot + (d / 3).to_f32() * 20.0 * s, 98.0 * s, 17.0 * s, "${names[d]} ${modes[m]}", m != 0) { ask = .Some((core.ACT_SIDE, d.to_u32(), false)) }
+        }
+        foot += 40.0 * s
+    }
+    let gates = ["runs always", "runs with a signal", "runs without a signal"]
+    if button(mut u, f, rx, foot, 200.0 * s, 17.0 * s, gates[(q.gate % 3).to_u64()], q.gate != 0) { ask = .Some((core.ACT_GATE, 0, false)) }
+    if q.lit { u.text(rx + 210.0 * s, foot + 5.0 * s, "signal", 7.0, 0xff5a50, 1.0) }
+    ask
+}
+
+fn tenth(x: f32) -> str { let n = (x * 10.0 + 0.5).to_u32(); "${n / 10}.${n % 10}" }
+
+/// A desk: every shelf of the store, a search over it, and what its scribes can make.
+fn shelves(mut u: Ui, c: core.Client, mut f: Face, rx: f32, y0: f32, mut tip: Option<core.Stack>) -> Option<(u8, u32, bool)> {
+    let s = u.s
+    let q = c.works
+    let ask: Option<(u8, u32, bool)> = .None
+    let w = 306.0 * s
+    u.panel(rx, y0 - 6.0 * s, w, 20.0 * s, INK, 0.85)
+    u.text(rx + 8.0 * s, y0, if f.find.len() > 0 { "${f.find}_" } else { "type to search" }, 8.0, if f.find.len() > 0 { BONE } else { 0x8a7068 }, 1.0)
+    let list = [i for i in q.shelf if f.find.len() == 0 || label(c.g.r.item_name(i.item)).contains(f.find)]
+    // What could be made is shown too, with nothing on the shelf.
+    for i in q.can { if !q.shelf.any({ x => x.item == i }) && (f.find.len() == 0 || label(c.g.r.item_name(i)).contains(f.find)) { list.push(core.Stack { item: i, n: 0 }) } }
+    let z = 35.5 * s
+    let step = z + 3.0 * s
+    let rows = (list.len() + 7) / 8
+    if f.scroll + 6 > rows { f.scroll = if rows > 6 { rows - 6 } else { 0 } }
+    let top = y0 + 20.0 * s
+    for k in 0..48u64 {
+        let i = k + f.scroll * 8
+        let x = rx + (k % 8).to_f32() * step
+        let y = top + (k / 8).to_f32() * step
+        let on = hover(f, x, y, z, z)
+        if i >= list.len() {
+            cell(mut u, c.g.r, x, y, z, core.Stack {}, on)
+            if on && f.click && c.g.p.carried.n > 0 { ask = .Some((core.ACT_SHELF, 0, false)) }
+            continue
+        }
+        let st = list[i]
+        let can = q.can.contains(st.item)
+        cell(mut u, c.g.r, x, y, z, core.Stack { item: st.item, n: 1, wear: st.wear, brand: st.brand }, on)
+        let t = if st.n == 0 { "make" } else { count(st.n) }
+        let tw = u.text_width(t, 7.0)
+        u.shadow_text(x + z - tw - 3.0 * s, y + z - 10.0 * s, t, 7.0, if st.n == 0 { GOLD } else { BONE }, 1.0)
+        if can { u.rect(x + 3.0 * s, y + 3.0 * s, 4.0 * s, 4.0 * s, GOLD, 1.0) }
+        if !on { continue }
+        tip = .Some(core.Stack { item: st.item, n: 1, wear: st.wear, brand: st.brand })
+        if !f.click && !f.alt { continue }
+        ask = if (st.n == 0 || f.making) && can && c.g.p.carried.n == 0 { .Some((core.ACT_ORDER, core.order_code(st.item, f.amount), false)) } else { .Some((core.ACT_SHELF, core.shelf_code(st), !f.click)) }
+    }
+    let y = top + 6.0 * step + 6.0 * s
+    if button(mut u, f, rx, y, 98.0 * s, 20.0 * s, if f.making { "click makes" } else { "click takes" }, f.making) { f.making = !f.making }
+    for i in 0..3u64 { let n = [1u32, 8, 64][i]; if button(mut u, f, rx + 110.0 * s + i.to_f32() * 46.0 * s, y, 42.0 * s, 20.0 * s, "x$n", f.amount == n) { f.amount = n } }
+    let yy = y + 28.0 * s
+    u.text(rx, yy, if q.most == 0 { "not linked to a store" } else { "${q.have} of ${q.most} kept${if q.live { "" } else { "   asleep: its heart needs power" }}" }, 7.5, if q.live { GOLD } else { 0xff7a6a }, 1.0)
+    if c.panel is .Some(p) { let row: f32 = 0.0; for l in u.wrap(p.note, 7.5, w) { u.text(rx, yy + (16.0 + row * 13.0) * s, l, 7.5, BONE, 1.0); row += 1.0 } }
+    ask
+}
+
+/// Item names are all small letters, so a search is too.
+fn small_letters(s: str) -> str {
+    let out: Vec<u8> = []
+    let b: [u8] = s
+    for c in b { out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    std.text.from_utf8_lossy(out)
+}

@@ -1,0 +1,173 @@
+/// Chat, protected ground, and guests who don't play fair.
+namespace core
+
+fn lines_of(c: Client) -> str { std.text.join([m.text.clone() for m in c.g.msgs], "\n") }
+
+/// Three people close together: 0 owns the world, the others are guests.
+fn company() -> Sim {
+    let n = Sim { s: Server.new(7) }
+    n.s.g.spawn_t = 1000000.0
+    for (k, name) in [(1u8, "ruth"), (2, "anna"), (3, "mal")] { let _ = n.add(Road {}, k, name) }
+    n.run(60)
+    let i = n.s.peer(n.all[0].id) ?? 0
+    let token = n.s.peers[i].token.clone()
+    n.s.set_role(token, "ruth", .Owner)
+    n.run(4)
+    n
+}
+
+fn Sim.says(mut n: Sim, i: u64, line: str) -> str {
+    let tag = n.all[i].c.ask(line)
+    n.run(6)
+    for (t, r) in n.all[i].c.replies { if t == tag { return r.clone() } }
+    "nothing"
+}
+
+test "private words reach one player and nobody else" {
+    let n = company()
+    n.s.g.events.clear()
+    assert n.says(1, "/msg ruth the vault is open") == "ok"
+    assert lines_of(n.all[0].c).contains("anna to you: the vault is open")
+    assert lines_of(n.all[1].c).contains("you to ruth: the vault is open")
+    assert !lines_of(n.all[2].c).contains("vault") && !std.text.join(n.s.g.events, "\n").contains("vault")
+    assert n.says(0, "r on my way") == "ok" && lines_of(n.all[1].c).contains("ruth to you: on my way")
+    assert n.says(2, "r who?").contains("nobody has written") && n.says(2, "msg nobody hi").contains("isn't here")
+    let _ = n.says(2, "say hello all")
+    for i in 0..3u64 { assert lines_of(n.all[i].c).contains("mal: hello all") }
+    let m = n.all[0].c.g.msgs[n.all[0].c.g.msgs.len() - 1]
+    assert m.lead == 4 && m.tint == (n.all[1].c.tints.lookup(n.all[2].id) ?? 0) && m.tint != 0
+}
+
+test "chat can't be flooded, faked or used to drive a terminal" {
+    let n = company()
+    for k in 0..60u32 { let _ = n.all[2].c.ask("say spam$k") }
+    n.run(30)
+    let heard: u64 = 0
+    for m in n.all[0].c.g.msgs { if m.text.contains("spam") { heard += 1 } }
+    assert heard > 0 && heard <= 7
+    n.run(300)
+    assert n.says(2, "say \u{1b}[2J hi\u{202e}") == "ok"
+    let all: [u8] = lines_of(n.all[0].c)
+    for b in all { assert b >= 32 || b == 10 }
+    assert !lines_of(n.all[0].c).contains("\u{202e}")
+}
+
+/// Points a player at the block under their feet and works on it with `input`.
+fn Sim.dig_down(mut n: Sim, i: u64, steps: u32) {
+    n.all[i].c.g.p.pitch = -1.5
+    n.all[i].input = Input { mine: true, hit: true }
+    n.run(steps)
+    n.all[i].input = Input {}
+    n.run(4)
+}
+
+test "nobody digs, builds or blasts in someone else's ground, and the owner's friends can" {
+    let n = company()
+    n.s.g.mode = .Creative
+    for q in 0..3u64 { n.s.g.seats[q].p.mode = .Creative; n.s.g.seats[q].p.bag[0] = Stack { item: BONEBRICK, n: 9 } }
+    // A floor far from where newcomers land.
+    n.s.g.p.spawn = v3(8.5, 90.0, 8.5)
+    let y: i32 = 100
+    let _ = n.s.g.w.stream(n.s.g.r, v3(100.0, 100.0, 100.0), 2, 99)
+    for z in 90..111i32 { for x in 90..111i32 { let _ = n.s.g.w.set(x, y, z, BONEBRICK) } }
+    for q in 0..3u64 { n.s.g.seats[q].p.body.p = v3(98.5 + q.to_f32() * 2.0, 101.0, 100.5) }
+    n.run(60)
+    assert n.says(1, "plot add hearth 6").starts_with("ok") && n.s.plots.len() == 1
+    assert n.says(2, "plot add mine 4").contains("reach into hearth")
+    n.run(4)
+    let floor = n.s.g.w.edits.len()
+    let before: u32 = 0
+    for z in 90..111i32 { for x in 90..111i32 { if n.s.g.w.get(x, y, z) == BONEBRICK { before += 1 } } }
+    n.dig_down(2, 40)
+    n.all[2].input = Input { place: true }
+    n.all[2].c.g.p.pitch = -0.7
+    n.run(10)
+    n.all[2].input = Input {}
+    n.run(4)
+    let after: u32 = 0
+    for z in 90..111i32 { for x in 90..111i32 { for h in 99..104i32 { if n.s.g.w.get(x, h, z) == BONEBRICK { after += 1 } } } }
+    assert after == before && floor > 0
+    assert lines_of(n.all[2].c).contains("This ground is anna's.")
+    // Nor did the guest's own game show it gone.
+    assert n.all[2].c.g.w.get(102, y, 100) == BONEBRICK
+    n.s.g.explode(v3(100.5, 101.0, 100.5), 5.0)
+    assert n.s.g.w.get(100, y, 100) == BONEBRICK && !n.s.g.ignite(100, 200, 100, 0)
+    // A borer beside it digs its own side only, and liquid stops at the line.
+    assert n.s.g.ward_lets(100, 100, 101, 100) && !n.s.g.ward_lets(110, 100, 101, 100) && n.s.g.ward_lets(100, 100, 110, 100)
+    let _ = n.s.g.w.set(108, 101, 100, ICHOR)
+    n.run(240)
+    let wet: u32 = 0
+    for z in 94..107i32 { for x in 94..107i32 { if n.s.g.w.get(x, 101, z) == ICHOR { wet += 1 } } }
+    assert wet == 0 && n.s.g.w.get(109, 101, 100) == ICHOR
+    let _ = n.s.g.w.set(108, 101, 100, AIR)
+    n.run(240)
+    assert n.says(2, "plot trust hearth mal").contains("anna's") && n.says(1, "plot trust hearth mal") == "ok mal may build in hearth"
+    n.run(4)
+    n.dig_down(2, 10)
+    assert n.s.g.w.get(102, y, 100) == AIR
+    n.dig_down(1, 10)
+    assert n.s.g.w.get(100, y, 100) == AIR
+    assert n.says(1, "plot untrust hearth mal") == "ok"
+}
+
+test "a world can keep guests from building except on ground they were given" {
+    let n = company()
+    for q in 0..3u64 { n.s.g.seats[q].p.mode = .Creative }
+    let _ = n.s.g.w.stream(n.s.g.r, v3(100.0, 100.0, 100.0), 2, 99)
+    for z in 90..111i32 { for x in 90..111i32 { let _ = n.s.g.w.set(x, 100, z, BONEBRICK) } }
+    for q in 0..3u64 { n.s.g.seats[q].p.body.p = v3(94.5 + q.to_f32() * 6.0, 101.0, 100.5) }
+    n.run(60)
+    assert n.says(2, "rule guests_build off").contains("only operators")
+    assert n.says(0, "rule guests_build off") == "ok"
+    n.dig_down(2, 10)
+    assert n.s.g.w.get(106, 100, 100) == BONEBRICK && n.says(2, "plot add mine 2").contains("guests can't claim")
+    // The owner stands there, claims it and hands it over.
+    n.s.g.seats[0].p.body.p = v3(106.5, 101.0, 102.5)
+    n.run(4)
+    assert n.says(0, "plot add corner 3").starts_with("ok") && n.says(0, "plot give corner mal").starts_with("ok")
+    n.dig_down(2, 10)
+    assert n.s.g.w.get(106, 100, 100) == AIR
+    n.dig_down(1, 10)
+    assert n.s.g.w.get(100, 100, 100) == BONEBRICK
+    n.dig_down(0, 10)
+    assert n.s.g.w.get(106, 100, 102) == AIR
+}
+
+test "a guest who falls where they may not build still gets their things back" {
+    let n = company()
+    assert n.says(0, "rule guests_build off") == "ok" && n.says(0, "rule cairn on").starts_with("ok")
+    let me = n.all[2].id
+    n.s.g.seats[2].p.bag[3] = Stack { item: BONEBRICK, n: 7 }
+    let i = n.s.peer(me) ?? 0
+    // As if they fell in their own turn, fence and all.
+    n.s.g.w.fence = std.mem.take(mut n.s.peers[i].fence)
+    assert n.s.g.w.fence.all
+    n.s.g.sit(2)
+    n.s.g.hurt_player(500.0, "a test")
+    assert n.s.g.p.graves.len() == 1 && n.s.g.p.bag[3].n == 0
+    let (x, y, z) = n.s.g.p.graves[0]
+    assert n.s.g.w.get(x, y, z) == CAIRN && !n.s.g.w.set(x, y + 1, z, BONEBRICK)
+    assert n.s.g.reach_for(x, y, z)
+    assert n.s.g.p.bag[3].n == 7 && n.s.g.w.get(x, y, z) == AIR
+    n.s.g.sit(-1)
+}
+
+test "plots are kept with the world, and a guest can't have more than their share" {
+    let n = company()
+    n.s.g.seats[2].p.body.p = v3(300.5, 120.0, 0.5)
+    for k in 0..4u32 {
+        n.s.g.seats[2].p.flying = true
+        n.s.g.seats[2].p.mode = .Creative
+        n.s.g.seats[2].p.body.p = v3(300.5 + k.to_f32() * 60.0, 120.0, 0.5)
+        n.run(3)
+        let r = n.says(2, "plot add p$k 5")
+        assert if k < 3 { r.starts_with("ok") } else { r.contains("all the plots") }
+    }
+    assert n.says(2, "plot add huge 90").contains("reaches 1 to 16") && n.says(1, "plot remove p1").contains("is mal's")
+    assert n.says(0, "plot remove p1") == "ok p1 is anyone's again"
+    let b = n.s.save_plots()
+    let s = Server.new(7)
+    let r = std.bytes.Reader.new(b)
+    assert s.load_plots(mut r) is .Some(_)
+    assert s.plots.len() == 2 && s.plots[1].name == "p2" && s.plots[1].token == n.s.plots[1].token && s.plots[1].area == n.s.plots[1].area && s.g.wards.len() == 2
+}

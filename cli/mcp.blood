@@ -1,0 +1,154 @@
+/// The Model Context Protocol over standard input and output: one JSON message per line.
+///
+/// Two generations of clients exist and both are served. Older ones open with `initialize`; since
+/// 2026-07-28 there is no handshake and every request says its version in `_meta`. The tools live in
+/// mcp_*.blood: to add some, write `my_tools()` and `call_my(..)` in a file of your own and name
+/// them in `tools_all` and `call_any` below. Resources and prompts are in mcp_read.blood.
+namespace cli
+
+const MODERN: str = "2026-07-28"
+const LEGACY: [str; 3] = ["2025-11-25", "2025-06-18", "2024-11-05"]
+const SELF: str = "{\"name\":\"bloodcraft\",\"title\":\"Bloodcraft\",\"version\":\"0.2.0\"}"
+const HOW_TO: str = "These tools act on a running Bloodcraft world while someone may be playing in it. Look first (look_around, query), then act (build, run), then check with screenshot. Coordinates: x east, y up, z south; ~N is relative to the player's feet and ^N to the block they are looking at."
+const BIGGEST: u64 = 8000000
+
+/// Every tool, always in the same order.
+fn tools_all() -> Vec<Tool> {
+    let t = base_tools()
+    for x in world_tools() { t.push(x.clone()) }
+    t
+}
+
+fn call_any(name: str, a: Args, who: str) -> str needs { std.sys.Host, std.os.Libc } {
+    if call_base(name, a, who) is .Some(r) { return r }
+    if call_world(name, a, who) is .Some(r) { return r }
+    text("no such tool", true)
+}
+
+struct Wants { modern: bool, id: str }
+
+fn quote(s: str) -> str { std.json.encode(s.clone()) }
+
+fn serve(who: str) needs { std.sys.Host, std.os.Libc } {
+    let line: Vec<u8> = []
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let shook = false
+    let long = false
+    loop {
+        b.clear()
+        let n: u64 = (try std.sys.Stdio.read_in_max(mut b, 65536)).ok() ?? 0
+        if n == 0 { if line.len() > 0 { hear(line, long, mut shook, who) }; return }
+        for i in 0..n {
+            let c = b.view_of()[i]
+            if c != '\n' { if line.len() < BIGGEST { line.push(c) } else { long = true }; continue }
+            hear(line, long, mut shook, who)
+            line.clear()
+            long = false
+        }
+    }
+}
+
+fn hear(raw: Vec<u8>, long: bool, mut shook: bool, who: str) needs { std.sys.Host, std.os.Libc } {
+    if long { out("${oops("", -32600, "a message may be at most $BIGGEST bytes")}\n"); return }
+    let line = std.text.from_utf8_lossy(raw)
+    if line.trim().len() == 0 { return }
+    let r = answer(line, mut shook, who)
+    if r.len() > 0 { out("$r\n") }
+}
+
+fn oops(id: str, code: i32, why: str) -> str { oops_with(id, code, why, "") }
+fn oops_with(id: str, code: i32, why: str, data: str) -> str {
+    "{\"jsonrpc\":\"2.0\",${if id.len() > 0 { "\"id\":$id," } else { "" }}\"error\":{\"code\":$code,\"message\":${quote(why)}${if data.len() > 0 { ",\"data\":$data" } else { "" }}}}"
+}
+
+/// A successful reply. `body` is the inside of the result object.
+fn done(q: Wants, body: str, cached: bool) -> str {
+    let extra = if q.modern { "\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":$SELF}${if cached { ",\"ttlMs\":0,\"cacheScope\":\"private\"" } else { "" }}${if body.len() > 0 { "," } else { "" }}" } else { "" }
+    "{\"jsonrpc\":\"2.0\",\"id\":${q.id},\"result\":{$extra$body}}"
+}
+
+/// A request id is text or a whole number. Anything else, null included, is refused.
+fn id_of(raw: str) -> str {
+    let s = raw.trim()
+    if s.starts_with("\"") { return s.clone() }
+    if whole_number(s) { s.clone() } else { "" }
+}
+
+fn whole(line: str) -> bool {
+    try { let c = std.json.Cursor.new(line); c.skip_value()?; c.at_end() } catch { std.json.Bad { .. } => false }
+}
+
+fn is_kind(c: std.json.Cursor, k: std.json.Kind) -> bool { let got: Option<std.json.Kind> = (try c.kind()).ok(); if got is .Some(g) { g == k } else { false } }
+
+fn answer(line: str, mut shook: bool, who: str) -> str needs { std.sys.Host, std.os.Libc } {
+    if !whole(line) { return oops("", -32700, "not valid JSON") }
+    let id = ""
+    try {
+        let c = std.json.Cursor.new(line)
+        if is_kind(c, .Array) { return oops("", -32600, "batches are not supported; send one message per line") }
+        if !is_kind(c, .Object) { return oops("", -32600, "a message is a JSON object") }
+        let has_id = false
+        if c.get_field("id")? is .Some(v) { has_id = true; id = id_of(std.text.from_utf8_lossy(v.raw()?)) }
+        let has_method = false
+        if c.get_field("method")? is .Some(m) { has_method = is_kind(m, .Str) }
+        // Answers to questions we never ask are nothing to act on.
+        if !has_method && (c.get_field("result")?.is_some() || c.get_field("error")?.is_some()) { return "" }
+        if has_id && id.len() == 0 { return oops("", -32600, "an id is text or a whole number") }
+        let v2 = false
+        if c.get_field("jsonrpc")? is .Some(j) { v2 = std.text.from_utf8_lossy(j.raw()?).trim() == "\"2.0\"" }
+        if !v2 || !has_method { return oops(id, -32600, "a request needs \"jsonrpc\":\"2.0\" and a method") }
+        // Notifications have no id and get no reply.
+        if !has_id { return "" }
+        let method = c.str_or("method", "")?
+        let p = std.json.Cursor.new("{}")
+        if c.get_field("params")? is .Some(v) { if !is_kind(v, .Object) { return oops(id, -32602, "params must be an object") }; p = v }
+        let q = Wants { modern: false, id: id.clone() }
+        if p.get_field("_meta")? is .Some(m) {
+            if !is_kind(m, .Object) { return oops(id, -32602, "_meta must be an object") }
+            if m.get_field("io.modelcontextprotocol/protocolVersion")? is .Some(v) {
+                q.modern = true
+                let want = v.as_str()?
+                if want != MODERN { return oops_with(id, -32022, "Unsupported protocol version", "{\"supported\":[\"$MODERN\"],\"requested\":${quote(want)}}") }
+                let caps = false
+                if m.get_field("io.modelcontextprotocol/clientCapabilities")? is .Some(k) { caps = is_kind(k, .Object) }
+                if !caps { return oops(id, -32602, "_meta needs io.modelcontextprotocol/clientCapabilities") }
+            }
+        }
+        if method == "initialize" && !q.modern {
+            let want = p.str_or("protocolVersion", "")?
+            shook = true
+            let v = LEGACY[0].clone()
+            for k in LEGACY { if k == want { v = want.clone() } }
+            return done(q, "\"protocolVersion\":\"$v\",\"capabilities\":$CAN,\"serverInfo\":$SELF,\"instructions\":${quote(HOW_TO)}", false)
+        }
+        if method == "ping" && !q.modern { return done(q, "", false) }
+        if !q.modern && !shook { return oops(id, -32602, "start with initialize, or put io.modelcontextprotocol/protocolVersion ($MODERN) in every request's _meta") }
+        respond(q, method, p, who)?
+    } catch { std.json.Bad { .. } => oops(id, -32602, "the parameters do not have the expected shape") }
+}
+
+const CAN: str = "{\"tools\":{},\"resources\":{},\"prompts\":{}}"
+
+fn respond(q: Wants, method: str, p: std.json.Cursor, who: str) -> str needs { std.sys.Host, std.os.Libc } fails { std.json.Bad } {
+    if method == "server/discover" && q.modern { return done(q, "\"supportedVersions\":[\"$MODERN\"],\"capabilities\":$CAN,\"instructions\":${quote(HOW_TO)}", true) }
+    if method == "tools/list" {
+        // Everything fits on one page, so no cursor of ours exists.
+        if p.get_field("cursor")?.is_some() { return oops(q.id, -32602, "unknown cursor") }
+        return done(q, "\"tools\":[${std.text.join([t.json() for t in tools_all()], ",")}]", true)
+    }
+    if respond_pages(q, method, p)? is .Some(r) { return r }
+    if method == "tools/call" {
+        let name = p.field("name")?.as_str()?
+        for t in tools_all() {
+            if t.name != name { continue }
+            let got = std.json.Cursor.new("{}")
+            if p.get_field("arguments")? is .Some(v) { got = v }
+            if !is_kind(got, .Object) { return oops(q.id, -32602, "arguments must be an object") }
+            let a = Args { all: [] }
+            let wrong = t.read(got, mut a)?
+            return done(q, if wrong.len() > 0 { text("$name: $wrong", true) } else { call_any(name, a, who) }, false)
+        }
+        return oops(q.id, -32602, "Unknown tool: $name")
+    }
+    oops(q.id, -32601, "Unknown method: $method")
+}

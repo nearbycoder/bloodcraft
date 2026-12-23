@@ -1,0 +1,139 @@
+namespace core
+
+test "far chunks keep their heights and shed most of their faces" {
+    let g = Game.new(77)
+    let s = Scratch.new()
+    let near: u64 = 0
+    let far: [u64; 2] = [0, 0]
+    for cz in 0..4i32 { for cx in 0..4i32 {
+        for z in -1..=1i32 { for x in -1..=1i32 { if !g.w.has(cx + x, cz + z) { let _ = g.w.install(cx + x, cz + z, generate_with(77, cx + x, cz + z, g.r)) } } }
+        near += build_mesh(g.w, g.r, cx, cz, mut s).solid.len()
+        for k in 0..2u64 {
+            let step: i32 = if k == 0 { 2 } else { 4 }
+            let cells = generate_with(77, cx, cz, g.r)
+            // A tower nobody could miss.
+            for y in 100..120i32 { for z in 4..8i32 { for x in 8..12i32 { cells[cell_at(x, y, z)] = BONEBRICK } } }
+            let m = mesh_far(cells, g.r, step, far_edges(77, cx, cz, step, [false; 4], false))
+            far[k] += m.solid.len()
+            assert m.solid.len() % 8 == 0 && m.liquid.len() % 8 == 0 && m.cuts[8] == m.solid.len().to_u32()
+            // Every quad lies in the section it is counted in.
+            for p in 0..8u64 {
+                assert m.cuts[p] <= m.cuts[p + 1]
+                for i in m.cuts[p].to_u64() / 2..m.cuts[p + 1].to_u64() / 2 { let y = (m.solid[i * 2] >> 5) & 255; assert y >= p.to_u32() * 16 && y <= p.to_u32() * 16 + 16 }
+            }
+            let peak: u32 = 0
+            let roof: [bool; 16] = [false; 16]
+            for i in 0..m.solid.len() / 8 {
+                let a = m.solid[i * 8]
+                let y = (a >> 5) & 255
+                if y > peak { peak = y }
+                if y == 120 && (a >> 18) & 7 == 0 { roof[0] = true }
+            }
+            assert peak == 120 && roof[0]
+        }
+    } }
+    // Rough, wooded ground sheds less than smooth ground does.
+    assert far[0] * 4 < near && far[1] * 8 < near
+}
+
+/// Whether a line that goes steeply down through a chunk meets a face of its mesh.
+fn ends_here(m: Mesh, from: V3, d: V3) -> bool {
+    for part in 0..2u64 {
+        let v = if part == 0 { m.solid.view_of() } else { m.liquid.view_of() }
+        for i in 0..v.len / 8 {
+            let lo = v3(99.0, 999.0, 99.0)
+            let hi = v3(-1.0, -1.0, -1.0)
+            for c in 0..4u64 {
+                let a = v[i * 8 + c * 2]
+                let p = v3((a & 31).to_f32(), ((a >> 5) & 255).to_f32(), ((a >> 13) & 31).to_f32())
+                lo = v3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z))
+                hi = v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z))
+            }
+            let t = if hi.y == lo.y { (lo.y - from.y) / d.y } else if hi.x == lo.x { (lo.x - from.x) / d.x } else { (lo.z - from.z) / d.z }
+            let q = from.add(d.mul(t))
+            let e: f32 = 0.002
+            if t > 0.0 && q.x >= lo.x - e && q.x <= hi.x + e && q.y >= lo.y - e && q.y <= hi.y + e && q.z >= lo.z - e && q.z <= hi.z + e { return true }
+        }
+    }
+    false
+}
+
+/// Whether a spot is in or under the rock of its far column, which is solid wherever half of it is.
+/// By a cliff that can be so where the real ground is open, and then nobody looks from there.
+fn buried(cells: [u32], r: Registry, at: V3, step: i32) -> bool {
+    let x = at.x.to_i32() / step * step
+    let z = at.z.to_i32() / step * step
+    for y in at.y.to_i32()..CH {
+        let n: i32 = 0
+        for j in 0..step { for i in 0..step { if r.blocks[(cells[cell_at(x + i, y, z + j)] & ID).to_u64()].shape is .Cube { n += 1 } } }
+        if n >= (step * step + 1) / 2 { return true }
+    }
+    false
+}
+
+test "nobody looks through far land, down a cave or anywhere else" {
+    let g = Game.new(77)
+    let mouths: u32 = 0
+    for n in 0..60i32 {
+        let cx = n * 7 - 30
+        let cz = 11 - n * 5
+        let cells = generate_with(77, cx, cz, g.r)
+        let at: Vec<V3> = []
+        for z in 0..16i32 { for x in 0..16i32 {
+            let h = height_at(77, cx * 16 + x, cz * 16 + z)
+            if h > SEA + 2 && cells[cell_at(x, h, z)] == AIR && cells[cell_at(x, h - 3, z)] == AIR { at.push(v3(x.to_f32() + 0.503, h.to_f32() + 3.003, z.to_f32() + 0.503)) }
+        } }
+        if at.len() == 0 && n > 8 { continue }
+        for step in [2i32, 4] {
+            let m = mesh_far(cells, g.r, step, far_edges(77, cx, cz, step, [false; 4], false))
+            // From anywhere above to anywhere below, never leaving the chunk.
+            for k in 0..30u32 {
+                let h = hash3(k, n, step, 9)
+                let from = v3((h & 1023).to_f32() / 64.0 + 0.003, 127.9, ((h >> 10) & 1023).to_f32() / 64.0 + 0.003)
+                let to = v3(((h >> 4) & 1023).to_f32() / 64.0 + 0.001, 0.0, ((h >> 20) & 1023).to_f32() / 64.0 + 0.001)
+                assert ends_here(m, from, to.sub(from))
+            }
+            // Into a cave mouth at a slant, wherever that leaves the chunk well under the ground.
+            for k in 0..at.len() * 4 {
+                let from = at[k / 4]
+                if buried(cells, g.r, from, step) { continue }
+                let h = hash3(k.to_u32(), n, step, 10)
+                let d = v3(unit(h) * 3.0 - 1.503, -1.0, unit(hash3(h, 1, 2, 3)) * 3.0 - 1.503)
+                let tx = if d.x > 0.0 { (16.0 - from.x) / d.x } else { -from.x / d.x }
+                let tz = if d.z > 0.0 { (16.0 - from.z) / d.z } else { -from.z / d.z }
+                let out = from.add(d.mul(tx.min(tz)))
+                let deep = height_at(77, cx * 16 + out.x.floor().to_i32(), cz * 16 + out.z.floor().to_i32()).to_f32() - 9.0
+                if out.y > deep { continue }
+                mouths += 1
+                assert ends_here(m, from, d)
+            }
+        }
+    }
+    assert mouths > 100
+}
+
+test "a far cavern ends in rock where daylight does" {
+    let r = Registry.standard()
+    let cells: Vec<u32> = Vec.filled<u32>(CELLS, AIR)
+    for y in 0..=60i32 { for z in 0..16i32 { for x in 0..16i32 {
+        let shaft = x < 4 && z < 4 && y >= 40
+        if !shaft && !(y >= 40 && y < 45) { cells[cell_at(x, y, z)] = BONESTONE }
+    } } }
+    for step in [2i32, 4] {
+        let edges: Vec<i32> = []
+        for _k in 0..32 / step { edges.push(58); edges.push(58); edges.push(58); edges.push(58) }
+        let m = mesh_far(cells, r, step, edges)
+        // From the foot of the shaft to the far corner's floor, and level into the dark.
+        assert ends_here(m, v3(1.0, 44.0, 1.0), v3(13.5, -5.0, 13.3))
+        assert ends_here(m, v3(1.0, 44.0, 1.0), v3(13.5, -0.4, 13.3))
+        assert ends_here(m, v3(3.0, 43.0, 3.0), v3(1.0, -0.1, 0.02))
+    }
+}
+
+test "between whole chunks and far land no chunk is left out" {
+    for near in 2..=NEAR_RING { for z in -14..=14i32 { for x in -14..=14i32 {
+        let ripe = true
+        for (a, b) in [(x, z), (x + 1, z), (x - 1, z), (x, z + 1), (x, z - 1)] { if a * a + b * b > near * near + 2 { ripe = false } }
+        assert whole(x, z, near) == ripe
+    } } }
+}

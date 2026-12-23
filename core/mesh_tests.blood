@@ -1,0 +1,129 @@
+/// The mesher takes shortcuts. These tests redo its work the slow, obvious way and compare.
+namespace core
+
+fn land(seed: u32, cx: i32, cz: i32) -> Game {
+    let g = Game.new(seed)
+    for z in -1..=1i32 { for x in -1..=1i32 { let _ = g.w.install(cx + x, cz + z, generate_with(seed, cx + x, cz + z, g.r)) } }
+    g
+}
+
+/// Scatters blocks of every kind so odd neighbours meet.
+fn litter(mut g: Game, cx: i32, cz: i32, mut q: Rng, n: u32) {
+    for _i in 0..n {
+        let x = cx * 16 + (q.next() % 48).to_i32() - 16
+        let z = cz * 16 + (q.next() % 48).to_i32() - 16
+        let b = (q.next().to_u64() % g.r.blocks.len()).to_u32()
+        let _ = g.w.set(x, (q.next() % 90).to_i32() + 1, z, b)
+    }
+}
+
+/// Light by repeated relaxation: each open cell takes its brightest neighbour less one, until still.
+/// Shaped blocks stop light, then borrow it for themselves, which is not looked at here.
+fn clear_at(s: Scratch, i: u64) -> bool { s.open[s.b[i].to_u64()] && !s.dim[s.b[i].to_u64()] }
+
+fn slow_light(s: Scratch, top: i32, sky: bool) -> Vec<u8> {
+    let layer = (SPAN * SPAN).to_u64()
+    let o: Vec<u8> = Vec.zeroed_u8(layer * top.to_u64())
+    for i in 0..o.len() { o[i] = if sky { 0 } else { s.glow[s.b[i].to_u64()] } }
+    if sky { for z in 0..SPAN { for x in 0..SPAN { let y = top - 1; while y >= 0 && clear_at(s, at3(x, y, z)) { o[at3(x, y, z)] = 15; y -= 1 } } } }
+    let moved = true
+    while moved {
+        moved = false
+        for y in 0..top { for z in 0..SPAN { for x in 0..SPAN {
+            let i = at3(x, y, z)
+            if !clear_at(s, i) { continue }
+            let best: u8 = 0
+            if x > 0 && o[i - 1] > best { best = o[i - 1] }
+            if x + 1 < SPAN && o[i + 1] > best { best = o[i + 1] }
+            if z > 0 && o[at3(x, y, z - 1)] > best { best = o[at3(x, y, z - 1)] }
+            if z + 1 < SPAN && o[at3(x, y, z + 1)] > best { best = o[at3(x, y, z + 1)] }
+            if y > 0 && o[at3(x, y - 1, z)] > best { best = o[at3(x, y - 1, z)] }
+            if y + 1 < top && o[at3(x, y + 1, z)] > best { best = o[at3(x, y + 1, z)] }
+            if best > o[i] + 1 { o[i] = best - 1; moved = true }
+        } } }
+    }
+    o
+}
+
+test "quick meshing gives exactly what slow meshing gives" {
+    let q = Rng { s: 99 }
+    let s = Scratch.new()
+    for (seed, cx, cz, mess) in [(2026u32, 0i32, 0i32, 0u32), (7, -3, 12, 400), (31, 40, -9, 3000)] {
+        let g = land(seed, cx, cz)
+        litter(mut g, cx, cz, mut q, mess)
+        let fast = build_mesh(g.w, g.r, cx, cz, mut s)
+        let top = s.nine.tall
+        let sky = slow_light(s, top, true)
+        let lamp = slow_light(s, top, false)
+        for i in 0..sky.len() { if !s.dim[s.b[i].to_u64()] { assert s.sky[i] == sky[i] && s.lamp[i] == lamp[i] } }
+        for y in 0..top { for z in 0..SPAN { for x in 0..SPAN { assert s.b[at3(x, y, z)] == g.w.get(cx * 16 + x - PAD, y, cz * 16 + z - PAD) } } }
+        s.plain = true
+        let slow = build_mesh(g.w, g.r, cx, cz, mut s)
+        s.plain = false
+        assert fast.solid == slow.solid && fast.liquid == slow.liquid && fast.shaped == slow.shaped && fast.tint == slow.tint
+        // Every vertex lies in the section its place in the list claims.
+        for k in 0..8u64 { for i in fast.cuts[k]..fast.cuts[k + 1] { if i & 1 == 0 {
+            let y = (fast.solid[i.to_u64()] >> 5) & 255
+            assert y >= k.to_u32() * 16 && y <= k.to_u32() * 16 + 16
+        } } }
+        for y in 0..CH { let n = Nine { cells: [] }; if y % 9 == 0 { g.w.nine(cx, cz, mut n); for z in -16..32i32 { for x in -16..32i32 { assert n.cell(x, y, z) == g.w.cell(cx * 16 + x, y, cz * 16 + z) } } } }
+    }
+}
+
+test "a section's sides are linked only through open space" {
+    let g = Game.new(1)
+    let rock: Vec<u32> = Vec.filled<u32>(CELLS, BONESTONE)
+    let _ = g.w.install(0, 0, rock)
+    let s = Scratch.new()
+    assert build_mesh(g.w, g.r, 0, 0, mut s).links[2] == 0
+    // A tunnel along x, and a shaft that stops inside.
+    for x in 0..16i32 { let _ = g.w.set(x, 40, 5, AIR) }
+    for y in 60..64i32 { let _ = g.w.set(9, y, 9, AIR) }
+    let m = build_mesh(g.w, g.r, 0, 0, mut s)
+    assert m.links[2] == (12u64 << 12) | (12u64 << 18)
+    assert m.links[3] == 1
+    assert m.links[4] == 0
+    let _ = g.w.set(9, 40, 5, BONESTONE)
+    assert build_mesh(g.w, g.r, 0, 0, mut s).links[2] == (4u64 << 12) | (8u64 << 18)
+}
+
+test "glass is in both lists, marked, and liquid is not" {
+    let g = Game.new(1)
+    let rock: Vec<u32> = Vec.filled<u32>(CELLS, AIR)
+    let _ = g.w.install(0, 0, rock)
+    let s = Scratch.new()
+    let glass = g.r.find_block("clearglass").unwrap_or(AIR)
+    let _ = g.w.set(4, 20, 4, glass)
+    let _ = g.w.set(5, 20, 4, glass)
+    let m = build_mesh(g.w, g.r, 0, 0, mut s)
+    // Two blocks side by side show ten faces; the two between them are left out.
+    assert m.solid.len() == 80 && m.liquid.len() == 80
+    for i in 0..40u64 { assert m.liquid[i * 2 + 1] >> 28 == PANE && m.solid[i * 2 + 1] >> 28 == 0 && m.liquid[i * 2] == m.solid[i * 2] }
+    let _ = g.w.set(10, 20, 10, ICHOR)
+    let wet = build_mesh(g.w, g.r, 0, 0, mut s)
+    let plain: u64 = 0
+    for i in 0..wet.liquid.len() / 2 { if wet.liquid[i * 2 + 1] >> 28 != PANE { plain += 1 } }
+    assert plain > 0 && plain + 40 == wet.liquid.len() / 2
+}
+
+test "only faces one can't see through or behind are marked as rock, near and far" {
+    let g = land(31, 40, -9)
+    let q = Rng { s: 5 }
+    litter(mut g, 40, -9, mut q, 2000)
+    let s = Scratch.new()
+    let sure: Vec<bool> = [t.paint.whole() for t in g.r.texs]
+    let near = build_mesh(g.w, g.r, 40, -9, mut s)
+    let far = mesh_far(generate_with(7, 3, 3, g.r), g.r, 2, far_edges(7, 3, 3, 2, [false; 4], false))
+    for m in [near, far] {
+        let rock: u64 = 0
+        for i in 0..m.solid.len() / 2 {
+            if m.solid[i * 2 + 1] & ROCK == 0 { continue }
+            assert (m.solid[i * 2] >> 18) & 7 < 6 && sure[pic_of(m.solid[i * 2], m.solid[i * 2 + 1]).to_u64()]
+            rock += 1
+        }
+        assert rock * 2 > m.solid.len() / 2
+    }
+    let leaf = g.r.find_block("petal") ?? AIR
+    let glass = g.r.find_block("clearglass") ?? AIR
+    assert g.r.rock(BONESTONE) && leaf != AIR && !g.r.rock(leaf) && glass != AIR && !g.r.rock(glass) && !g.r.rock(AIR)
+}

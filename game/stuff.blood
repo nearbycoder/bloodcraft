@@ -1,0 +1,174 @@
+/// Round and textured shapes for things seen up close: the hand, what it holds, what lies on the
+/// ground, and the cracks in a block. A vertex is place, normal, color with glow, uv and layer.
+/// A layer from 0 up is a block picture's number (see stock.blood); below 0 it names a stuff the shader draws by itself.
+namespace game
+
+const LEATHER: f32 = -1.0
+const CLOTH: f32 = -2.0
+const METAL: f32 = -3.0
+const WRAP: f32 = -4.0
+const SOFT: f32 = -5.0
+const CRACK: f32 = -6.0
+const HORN: f32 = -7.0
+
+/// One ring of a tube: its middle and half widths along the tube's side and up directions.
+@derive(Copy) struct Ring { p: core.V3, x: f32, y: f32 }
+/// What a surface is made of.
+@derive(Copy) struct Stuff { color: u32, layer: f32 = -1.0, glow: f32 = 0.0, n: u32 = 8, flat: bool = false }
+
+fn stuff_point(mut g: Vec<f32>, p: core.V3, n: core.V3, c: core.V3, glow: f32, u: f32, v: f32, layer: f32) {
+    for q in [p.x, p.y, p.z, n.x, n.y, n.z, c.x, c.y, c.z, glow, u, v, layer] { g.push(q) }
+}
+
+/// A tube through rings. `side` is roughly which way its x half width points.
+fn tube_shape(mut g: Vec<f32>, rings: Vec<Ring>, side: core.V3, s: Stuff) {
+    let k = rings.len()
+    if k < 2 { return }
+    let c = rgb(s.color)
+    let ps: Vec<core.V3> = []
+    let ns: Vec<core.V3> = []
+    let along: Vec<f32> = []
+    let run: f32 = 0.0
+    for i in 0..k {
+        let a = rings[if i == 0 { 0 } else { i - 1 }]
+        let b = rings[if i + 1 == k { i } else { i + 1 }]
+        let d = b.p.sub(a.p)
+        let far = d.len() + 0.00001
+        let t = d.mul(1.0 / far)
+        let y = norm(cross(t, side))
+        let x = cross(y, t)
+        let q = rings[i]
+        if i > 0 { run += q.p.sub(rings[i - 1].p).len() }
+        along.push(run)
+        // How fast the tube narrows leans its normals toward the thin end.
+        let lean = ((a.x + a.y) - (b.x + b.y)) * 0.5 / far
+        for j in 0..=s.n {
+            let w = j.to_f32() / s.n.to_f32() * 6.2831853
+            let (cs, sn) = (w.cos(), w.sin())
+            ps.push(q.p.add(x.mul(cs * q.x)).add(y.mul(sn * q.y)))
+            ns.push(norm(x.mul(cs * (q.y + 0.0001)).add(y.mul(sn * (q.x + 0.0001))).mul(1.0 / (q.x + q.y + 0.0002)).add(t.mul(core.clampf(lean, -4.0, 4.0) * 0.5))))
+        }
+    }
+    let row = s.n.to_u64() + 1
+    for i in 0..k - 1 { for j in 0..row - 1 {
+        let at = [i * row + j, i * row + j + 1, (i + 1) * row + j + 1, (i + 1) * row + j]
+        let f = norm(cross(ps[at[2]].sub(ps[at[0]]), ps[at[3]].sub(ps[at[1]])))
+        if dot(f, ns[at[0]]) + dot(f, ns[at[2]]) < 0.0 { f = f.mul(-1.0) }
+        for m in 0..4u64 {
+            let q = at[m]
+            let uu = (q % row).to_f32() / s.n.to_f32()
+            stuff_point(mut g, ps[q], if s.flat { f } else { ns[q] }, c, s.glow, uu, along[q / row], s.layer)
+        }
+    } }
+}
+
+/// A smooth ball, or an egg when the half sizes differ.
+fn egg_shape(mut g: Vec<f32>, f: Frame, at: core.V3, h: core.V3, s: Stuff) {
+    let rings: Vec<Ring> = []
+    for i in 0..=6u32 {
+        let w = i.to_f32() / 6.0 * 3.14159265
+        let r = w.sin()
+        rings.push(Ring { p: f.p(at.x, at.y - w.cos() * h.y, at.z), x: r * h.x + 0.0002, y: r * h.z + 0.0002 })
+    }
+    tube_shape(mut g, rings, f.x, s)
+}
+
+/// A box with a texture on each side: `layers` are top, bottom and side.
+fn textured_box(mut g: Vec<f32>, f: Frame, at: core.V3, h: core.V3, layers: [f32; 3], glow: f32) {
+    let q: [[f32; 3]; 8] = [[-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [1.0, -1.0, 1.0], [-1.0, -1.0, 1.0], [-1.0, 1.0, -1.0], [1.0, 1.0, -1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0]]
+    let sides: [[u64; 4]; 6] = [[7, 6, 5, 4], [0, 1, 2, 3], [2, 1, 5, 6], [0, 3, 7, 4], [3, 2, 6, 7], [1, 0, 4, 5]]
+    let ns = [f.y, f.y.mul(-1.0), f.x, f.x.mul(-1.0), f.z, f.z.mul(-1.0)]
+    let uv: [[f32; 2]; 4] = [[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]]
+    for s in 0..6u64 {
+        let layer = layers[if s < 2 { s } else { 2 }]
+        for k in 0..4u64 {
+            let v = q[sides[s][k]]
+            stuff_point(mut g, f.p(at.x + v[0] * h.x, at.y + v[1] * h.y, at.z + v[2] * h.z), norm(ns[s]), core.v3(1.0, 1.0, 1.0), glow, uv[k][0], uv[k][1], layer)
+        }
+    }
+}
+
+/// Two crossed cards, for plants.
+fn leaf_cards(mut g: Vec<f32>, f: Frame, at: core.V3, r: f32, layer: f32, glow: f32) {
+    for w in [0.785f32, -0.785] {
+        let (x, z) = (w.cos() * r, w.sin() * r)
+        for q in [(-1.0f32, -1.0f32, 0.0f32, 1.0f32), (1.0, -1.0, 1.0, 1.0), (1.0, 1.0, 1.0, 0.0), (-1.0, 1.0, 0.0, 0.0)] {
+            stuff_point(mut g, f.p(at.x + q.0 * x, at.y + q.1 * r, at.z + q.0 * z), norm(f.y), core.v3(1.0, 1.0, 1.0), glow, q.2, q.3, layer)
+        }
+    }
+}
+
+const STUFF_VS: str = """
+    layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec4 c; layout(location=3) in vec2 t; layout(location=4) in float l;
+    uniform mat4 vp; uniform vec4 close; uniform usampler2D book;
+    out vec3 world; out vec3 nn; out vec4 col; out vec2 uv; flat out float layer;
+    void main() {
+        world = p + eye.xyz; nn = n; col = c; uv = t; layer = l; vec3 at = p;
+        if (l > -0.5) { int k = int(l + 0.5); layer = float(texelFetch(book, ivec2(k & 255, k >> 8), 0).r & 65535u); }
+    #ifdef HAS_SHAPE
+        if (close.x < 0.5) at += shape(world) - world;
+    #endif
+        gl_Position = vp * vec4(at, 1.0);
+        // What is in the hand keeps to the front of the depth range, so it never sinks into a wall.
+        if (close.x > 0.5) gl_Position.z = gl_Position.z * 0.05 - 0.95 * gl_Position.w;
+    }
+    """
+
+const STUFF_FS: str = """
+    in vec3 world; in vec3 nn; in vec4 col; in vec2 uv; flat in float layer; out vec4 o;
+    uniform sampler2DArray atlas;
+    float hs(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+    float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(hs(i), hs(i + vec2(1, 0)), f.x), mix(hs(i + vec2(0, 1)), hs(i + vec2(1, 1)), f.x), f.y); }
+    // How close to a wall between scattered cells, for cracks.
+    float wall(vec2 p) {
+        vec2 i = floor(p), f = fract(p); float a = 9.0, b = 9.0;
+        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+            vec2 g = vec2(x, y); vec2 r = g + vec2(hs(i + g), hs(i + g + 71.0)) - f; float d = dot(r, r);
+            if (d < a) { b = a; a = d; } else if (d < b) b = d;
+        }
+        return sqrt(b) - sqrt(a);
+    }
+    void main() {
+        vec3 n = normalize(nn); vec3 c = col.rgb * col.rgb; float glow = col.a, shine = 0.0, rough = 24.0;
+        if (layer < -5.5 && layer > -6.5) {
+            // Cracks run out from where the tool lands: col is that point on the face and how far along it is.
+            float r = length(uv - col.rg * 1.0); float reach = glow * 1.5 - r * 0.55;
+            float w = wall(uv * 3.3 + col.b * 57.0 + (vn(uv * 14.0) - 0.5) * 0.35), w2 = wall(uv * 8.0 + col.b * 23.0);
+            float a = smoothstep(0.13 * clamp(reach * 1.6, 0.0, 1.0), 0.0, w - 0.03) * step(0.03, reach);
+            a = max(a, smoothstep(0.17 * clamp(reach - 0.30, 0.0, 1.0), 0.0, w2 - 0.03) * step(0.38, reach) * 0.8);
+            // Edges dither, and the blend over frames smooths them.
+            if (a < 0.15 + 0.7 * ign(gl_FragCoord.xy)) discard;
+            o = vec4(haze(vec3(0.012, 0.008, 0.010), world), 0.0); return;
+        }
+        if (layer >= -0.5) {
+            vec4 q = texture(atlas, vec3(uv, layer)); if (q.a < 0.4) discard;
+            c *= q.rgb; glow = max(glow, clamp((q.a - 0.52) * 2.1, 0.0, 1.0) * 0.8);
+            vec2 e = abs(uv - 0.5) * 2.0; c *= 1.0 - 0.16 * smoothstep(0.88, 1.0, max(e.x, e.y));
+        } else if (layer > -1.5) {
+            vec2 q = vec2(uv.x * 9.0, uv.y * 130.0); float g = vn(q * 1.7) * 0.6 + vn(q * 5.0) * 0.4;
+            c *= 0.72 + g * 0.5; float seam = abs(fract(uv.x + 0.02) - 0.02) * 30.0;
+            if (seam < 0.6) c = mix(c * 0.45, vec3(0.42, 0.30, 0.17), step(0.5, fract(uv.y * 130.0)) * step(seam, 0.28));
+            shine = 0.10 * g; rough = 14.0;
+        } else if (layer > -2.5) {
+            float a = sin(uv.x * 220.0) * sin(uv.y * 900.0); c *= 0.86 + 0.10 * a + 0.20 * vn(vec2(uv.x * 7.0, uv.y * 24.0));
+        } else if (layer > -3.5) {
+            c *= 0.80 + 0.3 * vn(vec2(uv.x * 40.0, uv.y * 14.0)); shine = 0.75; rough = 46.0;
+        } else if (layer > -4.5) {
+            float b = fract(uv.y * 62.0 + uv.x * 2.0); c *= 0.55 + 0.55 * smoothstep(0.0, 0.22, b) * smoothstep(1.0, 0.8, b) + 0.14 * vn(vec2(uv.x * 30.0, uv.y * 300.0));
+        } else if (layer > -5.5) {
+            c *= 0.86 + 0.24 * vn(vec2(uv.x * 12.0, uv.y * 110.0)); shine = 0.35; rough = 30.0;
+        } else { c *= 0.74 + 0.40 * vn(vec2(uv.x * 22.0, uv.y * 26.0)); shine = 0.22; rough = 20.0; }
+    #ifdef HAS_PAINT
+        c = paint(c, n, world, uv);
+    #endif
+        vec2 lit = lit_here(world, n); vec3 l = light(n, lit, 1.0, vec4(world, 1.0));
+        vec3 v = normalize(eye.xyz - world), r = reflect(-v, n); float up = pow(1.0 - clamp(dot(n, v), 0.0, 1.0), 4.0);
+        vec3 s = key.rgb * caught * pow(max(dot(r, sun.xyz), 0.0), rough) * 1.4 + l * up * 0.4 + mix(down_l.rgb * 0.5, sky(vec3(r.x, abs(r.y), r.z)), smoothstep(-0.35, 0.25, r.y)) * lit.x * 0.5;
+        vec3 wet = soak(c, n, lit, world);
+        vec3 k = c * l + wet * 0.22 + s * shine * mix(vec3(0.30), c * 2.4, 0.70) + c * glow * 2.6;
+    #ifdef HAS_LIGHT
+        k = shade(k, c, n, world);
+    #endif
+        o = vec4(haze(k, world), 1.0); o.a = soften() * (1.0 - min(glow, 1.0));
+    }
+    """

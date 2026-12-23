@@ -1,0 +1,170 @@
+/// The quicker ways of moving things about: a whole stack across, onto the belt by number, sorted,
+/// spread over several slots or gathered up again. Each is one request, and the server does it all.
+namespace core
+
+/// To the other side: 0 to 31 a satchel slot, 100 on a worn one, 200 on a slot of the open machine or cart.
+pub const ACT_SWIFT: u8 = 90
+/// Slot times 8 plus a place on the belt: the two change places.
+pub const ACT_NUMBER: u8 = 91
+pub const ACT_SORT: u8 = 92
+/// A bit for every slot to share the cursor's stack between; `half` leaves one in each.
+pub const ACT_SPREAD: u8 = 93
+pub const ACT_GATHER: u8 = 94
+/// Lets the cursor's stack fall in front of the player; `half` only one of it.
+pub const ACT_LET_GO: u8 = 95
+/// Makes the cursor's stack vanish, where things cost nothing.
+pub const ACT_BIN: u8 = 96
+
+/// True if `what` was one of these.
+fn Game.satchel_act(mut g: Game, what: u8, a: u32, half: bool) -> bool {
+    match what {
+        ACT_SWIFT => g.swift(a),
+        ACT_NUMBER => g.belt_swap((a / 8).to_u64(), (a % 8).to_u64()),
+        ACT_SORT => g.sort_bag(),
+        ACT_SPREAD => g.spread(a, half),
+        ACT_GATHER => g.gather(),
+        ACT_LET_GO => g.drop_carried(half),
+        ACT_BIN => if g.p.mode is .Creative { g.p.carried = Stack {} },
+        _ => return false,
+    }
+    true
+}
+
+/// Pours into slots `from..to` of the satchel, first onto what is there and then into empty ones.
+fn Game.pour_into(mut g: Game, mut s: Stack, from: u64, to: u64) {
+    for fresh in [false, true] { for i in from..to {
+        if s.n == 0 { return }
+        if fresh == (g.p.bag[i].n > 0) { continue }
+        let q = g.p.bag[i]
+        g.r.pour(mut q, mut s, 99)
+        g.p.bag[i] = q
+    } }
+}
+
+fn Game.swift(mut g: Game, a: u32) {
+    let k = a.to_u64()
+    if a >= 200 { g.swift_out(k - 200); return }
+    if a >= 100 {
+        if k - 100 >= 4 { return }
+        let s = g.p.worn[k - 100]
+        g.stash(mut s)
+        g.p.worn[k - 100] = s
+        let at = g.p.body.p; g.sound_at("equip", at, 0.8, 1.2)
+        return
+    }
+    if k >= g.p.bag.len() || g.p.bag[k].n == 0 { return }
+    let s = g.p.bag[k]
+    let had = s.n
+    if g.p.open_ride != 0 {
+        if g.fleet.find(g.p.open_ride) is .Some(i) {
+            for fresh in [false, true] { for q in 0..g.fleet.list[i].hold.len() {
+                let t = g.fleet.list[i].hold[q]
+                if fresh == (t.n > 0) { continue }
+                g.r.pour(mut t, mut s, 99)
+                g.fleet.list[i].hold[q] = t
+            } }
+        }
+        g.p.bag[k] = s
+        return
+    }
+    if g.p.open is .Some((x, y, z)) { if g.unit_at(x, y, z) is .Some(u) {
+        let ins = g.f.machines[g.f.units[u].m.to_u64()].ins.to_u64()
+        // Fuel goes under the fire rather than on it.
+        if g.f.units[u].block == FORGE && ins > 3 && g.fuel_of(s.item) > 0.0 { let t = g.f.units[u].slots[3]; g.r.pour(mut t, mut s, 99); g.f.units[u].slots[3] = t }
+        else { for fresh in [false, true] { for q in 0..ins {
+            let t = g.f.units[u].slots[q]
+            if fresh == (t.n > 0) || (g.f.units[u].block == FORGE && q == 3) { continue }
+            g.r.pour(mut t, mut s, 99)
+            g.f.units[u].slots[q] = t
+        } } }
+        if s.n != had { g.rouse(u); g.p.bag[k] = s; return }
+    } }
+    if g.r.item(s.item) is .Some(it) {
+        let w = it.slot.to_u64()
+        if it.kind is .Armor && w < 4 && s.n == 1 && g.p.worn[w].n == 0 { g.p.worn[w] = s; g.p.bag[k] = Stack {}; let at = g.p.body.p; g.sound_at("equip", at, 1.0, 1.0); return }
+    }
+    g.p.bag[k] = Stack {}
+    if k < 8 { g.pour_into(mut s, 8, g.p.bag.len()) } else { g.pour_into(mut s, 0, 8) }
+    // What found no room stays where it was.
+    if s.n > 0 { g.p.bag[k] = s }
+}
+
+fn Game.swift_out(mut g: Game, q: u64) {
+    if g.p.open_ride != 0 {
+        let .Some(i) = g.fleet.find(g.p.open_ride) else { return }
+        if q >= g.fleet.list[i].hold.len() { return }
+        let s = g.fleet.list[i].hold[q]
+        g.stash(mut s)
+        g.fleet.list[i].hold[q] = s
+        return
+    }
+    let .Some((x, y, z)) = g.p.open else { return }
+    let .Some(u) = g.unit_at(x, y, z) else { return }
+    if q >= g.f.units[u].slots.len() { return }
+    let s = g.f.units[u].slots[q]
+    g.stash(mut s)
+    g.f.units[u].slots[q] = s
+    g.rouse(u)
+}
+
+fn Game.belt_swap(mut g: Game, slot: u64, k: u64) {
+    if slot >= g.p.bag.len() || k >= 8 || g.p.carried.n > 0 { return }
+    let s = g.p.bag[slot]
+    g.p.bag[slot] = g.p.bag[k]
+    g.p.bag[k] = s
+}
+
+/// Where a kind of thing belongs in a sorted satchel: tools first, then what is worn and eaten, then the rest.
+pub fn Game.shelf_of(g: Game, item: u32) -> u32 {
+    if g.r.item(item) is .Some(it) { return match it.kind { .Tool => 0, .Blade => 1, .Bow => 2, .Throw => 3, .Armor => 4, .Food => 5, .Material => 6 } }
+    7
+}
+
+/// Joins what can be joined and puts it in order. The belt keeps its places.
+fn Game.sort_bag(mut g: Game) {
+    let all: Vec<Stack> = []
+    for i in 8..g.p.bag.len() {
+        let s = g.p.bag[i]
+        for k in 0..all.len() { let t = all[k]; g.r.pour(mut t, mut s, 99); all[k] = t }
+        if s.n > 0 { all.push(s) }
+    }
+    let order: Vec<((u32, str, u32), (u32, u32, u64))> = []
+    for k in 0..all.len() { order.push(((g.shelf_of(all[k].item), g.r.item_name(all[k].item).clone(), all[k].brand), (all[k].wear, 1000000 - all[k].n, k))) }
+    order.sort()
+    for i in 8..g.p.bag.len() { g.p.bag[i] = if i - 8 < order.len() { all[order[i - 8].1.2] } else { Stack {} } }
+}
+
+fn Game.spread(mut g: Game, mask: u32, one: bool) {
+    let c = g.p.carried
+    if c.n == 0 { return }
+    let into: Vec<u64> = []
+    for i in 0..g.p.bag.len() {
+        let t = g.p.bag[i]
+        if (mask >> i.to_u32()) & 1 == 1 && (t.n == 0 || (t.item == c.item && t.brand == c.brand)) { into.push(i) }
+    }
+    if into.len() == 0 { return }
+    let each = if one { 1u32 } else { c.n / into.len().to_u32() }
+    if each == 0 { each = 1 }
+    for i in into { let t = g.p.bag[i]; g.r.pour(mut t, mut c, t.n + each); g.p.bag[i] = t }
+    g.p.carried = c
+}
+
+/// Pulls every loose bit of what the cursor holds onto it, smallest first.
+fn Game.gather(mut g: Game) {
+    let c = g.p.carried
+    if c.n == 0 { return }
+    let order: Vec<(u32, u64)> = []
+    for i in 0..g.p.bag.len() { if g.p.bag[i].n > 0 && g.p.bag[i].item == c.item { order.push((g.p.bag[i].n, i)) } }
+    order.sort()
+    for (_n, i) in order { let s = g.p.bag[i]; g.r.pour(mut c, mut s, 99); g.p.bag[i] = s }
+    g.p.carried = c
+}
+
+fn Game.drop_carried(mut g: Game, one: bool) {
+    let c = g.p.carried
+    if c.n == 0 { return }
+    let at = g.eye().add(look_dir(g.p.yaw, g.p.pitch).mul(1.6))
+    let s = split(mut c, if one { 1 } else { c.n })
+    g.p.carried = c
+    g.toss(at, s)
+}

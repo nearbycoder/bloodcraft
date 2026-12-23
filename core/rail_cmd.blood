@@ -1,0 +1,107 @@
+/// Railways by word: commands, and what the screens of engines and stations say and do.
+namespace core
+
+/// Sounds for the railway, by number. Their names and patches are the `rail_` lines in sound_bank.blood.
+pub const NOTE_WHISTLE: u32 = 70
+pub const NOTE_BELL: u32 = 71
+pub const NOTE_BRAKE: u32 = 72
+pub const NOTE_COUPLE: u32 = 73
+pub const NOTE_BUMP: u32 = 74
+/// A wheel over a joint. Never sent: each client hears it from what it sees roll by.
+pub const NOTE_JOINT: u32 = 75
+
+fn Game.greet_stop(mut g: Game, x: i32, y: i32, z: i32) -> bool {
+    let .Some(i) = g.fleet.stops.find_index({ q => q.x == x && q.y == y && q.z == z }) else { return false }
+    let name = g.fleet.stops[i].name.clone()
+    g.tell(if g.fleet.stops[i].at.is_none() { "$name has no rail beside it yet." } else { "This is $name. Say /station and a new name here to change it." })
+    g.act_out(DEED_USE)
+    true
+}
+
+/// The station nearest a place, within `far`.
+fn Game.near_stop(g: Game, p: V3, far: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = far
+    for i in 0..g.fleet.stops.len() { let q = g.fleet.stops[i]; let d = v3(q.x.to_f32() + 0.5, q.y.to_f32() + 0.5, q.z.to_f32() + 0.5).sub(p).len(); if d < least { least = d; best = .Some(i) } }
+    best
+}
+
+fn Game.train_line(g: Game, k: u64) -> str {
+    let t = g.fleet.trains[k]
+    let p = t.point(t.s)
+    let what = std.text.join([g.fleet.crafts[c.craft.to_u64()].name.clone() for c in t.cars], "+")
+    let doing = if t.hand != 0 { "driven" } else if t.duty.rest >= 0.0 { "waiting" } else if t.duty.held != 0 { "held" } else if t.duty.busy { "loading" } else if t.duty.blocked { "blocked" } else if t.duty.auto && t.duty.goal == 0 { "lost" } else if t.duty.auto { "running" } else if t.v != 0.0 { "rolling" } else { "still" }
+    "${t.id} ${fi(p.x)} ${fi(p.y)} ${fi(p.z)} v=${(t.v * 10.0).round() / 10.0} $doing stops=${t.duty.seen} $what${if t.duty.plan.len() > 0 { " list=${write_calls(t.duty.plan)}" } else { "" }}"
+}
+
+/// trains | stations | station [X Y Z] NAME | run TRAIN [off] | route TRAIN A 10, B full | couple TRAIN | uncouple VEHICLE | throttle TRAIN N | whistle TRAIN
+fn Game.exec_rail(mut g: Game, c: str, a: Vec<str>) -> str {
+    // What was built a moment ago counts already.
+    if g.w.railed.len() > 0 { g.heed_rails(); g.fleet.relaid = false; g.find_rails(); g.map_zones() }
+    if c == "trains" { let out = "ok"; for k in 0..g.fleet.trains.len() { out.push("\n${g.train_line(k)}") }; return out }
+    if c == "stations" { let out = "ok"; for s in g.fleet.stops { out.push("\n${s.x} ${s.y} ${s.z} ${if s.at.is_some() { "" } else { "(no rail) " }}${s.name}") }; return out }
+    if c == "station" {
+        let from: u64 = 1
+        let at = g.p.body.p
+        if a.len() > 4 { if g.point(a, 1) is .Some(p) { at = p.add(v3(0.5, 0.5, 0.5)); from = 4 } }
+        let name = std.text.join([a[i].clone() for i in from..a.len()], " ").replace(",", "")
+        if name.len() == 0 || name.len() > 40 { return "error: station [X Y Z] NAME names the station there, or the nearest one" }
+        let .Some(i) = g.near_stop(at, if from == 4 { 1.0 } else { 16.0 }) else { return "error: no station there; put down a station block beside a rail" }
+        let old = g.fleet.stops[i].name.clone()
+        g.fleet.stops[i].name = name.clone()
+        g.fleet.stops_rev += 1
+        if g.fleet.stops.find_index({ s => s.name == old }).is_none() { for k in 0..g.fleet.trains.len() { for q in 0..g.fleet.trains[k].duty.plan.len() { if g.fleet.trains[k].duty.plan[q].stop == old { g.fleet.trains[k].duty.plan[q].stop = name.clone() } } } }
+        return "ok $old is now $name"
+    }
+    let id = if a.len() > 1 { (num(a[1]) ?? 0.0).to_u32() } else { 0 }
+    if c == "uncouple" {
+        let .Some(i) = g.fleet.find(id) else { return "error: uncouple VEHICLE takes a cart off the one before it; `vehicles` lists them" }
+        let .Some((k, n)) = g.fleet.on_rail(i) else { return "error: that isn't on a rail" }
+        if g.fleet.trains[k].cars.len() < 2 { return "error: that cart is by itself" }
+        let b = g.part_train(k, if n == 0 { 1 } else { n })
+        return "ok ${g.fleet.trains[b].id}"
+    }
+    // An engine or any cart of the train will do for its number too.
+    let .Some(k) = (if g.fleet.train(id) is .Some(k) { .Some(k) } else { .None }) else { return "error: $c TRAIN; `trains` lists them" }
+    match c {
+        "run" => {
+            if g.fleet.trains[k].engine().is_none() { return "error: that train has no engine" }
+            g.run_train(k, a.len() < 3 || a[2] != "off")
+            "ok"
+        }
+        "route" => {
+            if g.fleet.trains[k].engine().is_none() { return "error: that train has no engine" }
+            match read_calls(std.text.join([a[i].clone() for i in 2..a.len()], " ")) {
+                .Err(e) => "error: $e"
+                .Ok(list) => {
+                    for q in list { let n = q.stop.clone(); if g.fleet.stops.find_index({ s => s.name == n }).is_none() { return "error: no station named $n; `stations` lists them" } }
+                    g.fleet.trains[k].duty.plan = move list
+                    g.fleet.trains[k].duty.next = 0
+                    g.run_train(k, true)
+                    "ok ${write_calls(g.fleet.trains[k].duty.plan)}"
+                }
+            }
+        }
+        "couple" => {
+            let p = g.fleet.trains[k].point(g.fleet.trains[k].s)
+            let back = g.fleet.trains[k].car_pose(g.fleet.trains[k].cars.len() - 1, 0.0).p
+            let cart = g.fleet.trains[k].cars[0].id
+            for q in 0..g.fleet.trains.len() {
+                if q == k { continue }
+                let near = false
+                for e in [0u64, g.fleet.trains[q].cars.len() - 1] { let o = g.fleet.trains[q].car_pose(e, 0.0).p; if o.sub(p).len() < 2.8 || o.sub(back).len() < 2.8 { near = true } }
+                if near && g.couple(k, q) { return "ok ${if g.fleet.find(cart) is .Some(i) { g.fleet.list[i].train } else { 0 }}" }
+            }
+            "error: nothing close enough to couple to"
+        }
+        "throttle" => {
+            if g.fleet.trains[k].engine().is_none() { return "error: that train has no engine" }
+            g.fleet.trains[k].duty.auto = false
+            g.fleet.trains[k].throttle = clampf(if a.len() > 2 { num(a[2]) ?? 0.0 } else { 0.0 }, -1.0, 1.0)
+            g.fleet.trains[k].calm = 0
+            g.fleet.trains[k].rev += 1
+            "ok"
+        }
+        _ => { g.whistle(k); "ok" }
+    }
+}

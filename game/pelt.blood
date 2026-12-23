@@ -1,0 +1,332 @@
+/// Smooth living bodies: shapes drawn through a few ribs, covered in fur, wool, feathers, scales, skin
+/// or horn that the shader draws hair by hair. Corners are shared, so a body costs a fourth of what
+/// separate facets do. What stands near also gets a real coat: a few shells of hair above the skin.
+///
+/// Only the ribs are worked out here. The graphics card places the corners around them: see
+/// herd_shaders.blood. A part is seven places of four numbers, (origin, count), (x axis, steps between
+/// ribs), (y axis, sides), (z axis, what it is), (side, hair length), (top, under, tip and mark color, one
+/// number each), (hide, pattern, glow, scale), and then two places a rib. Along the hide everything is
+/// in blocks, so hair keeps its thickness on big and small ones alike and stays put when the body bends.
+namespace game
+
+/// What a body is covered with. `COAT` is fur, `FLEECE` curls, `HORNY` is horn, hoof, beak and claw, `WETS`
+/// noses and mouths, `LAMP` whatever glows by itself.
+const COAT: f32 = 0.0
+const FLEECE: f32 = 1.0
+const PLUMES: f32 = 2.0
+const SCALES: f32 = 3.0
+const BARE: f32 = 4.0
+const HORNY: f32 = 5.0
+const WOVEN: f32 = 6.0
+const EYEBALL: f32 = 7.0
+const WETS: f32 = 8.0
+const LAMP: f32 = 9.0
+
+/// Marks drawn in the mark color, each with how strong it is in place of the fraction, up to 0.99.
+const NO_MARK: f32 = 0.0
+const BANDS: f32 = 1.0
+const DAPPLES: f32 = 2.0
+const PATCHES: f32 = 3.0
+const FRECKLES: f32 = 4.0
+const EDGES: f32 = 5.0
+/// Along the back only, fading down the sides.
+const RIDGE: f32 = 6.0
+
+/// Numbers for the graphics card, in fours. Rooms are handed out ahead of being filled, which costs a
+/// small part of pushing each number.
+struct Sheaf { v: Vec<f32> = [], n: u64 = 0 }
+fn Sheaf.room(mut s: Sheaf, k: u64) -> u64 {
+    let at = s.n
+    s.n += k
+    while s.n > s.v.len() { for _i in 0..4096u32 { s.v.push(0.0) } }
+    at
+}
+@inline(always) fn Sheaf.four(mut s: Sheaf, at: u64, a: f32, b: f32, c: f32, d: f32) { std.simd.f32x4.store_slice(std.simd.f32x4.from_array([a, b, c, d]), mut s.v, at) }
+@inline(always) fn Sheaf.vec(mut s: Sheaf, at: u64, v: core.V3, w: f32) { s.four(at, v.x, v.y, v.z, w) }
+
+/// `bones` is what the card reads, `orders` one draw a part: corners, 1, where in the shared list of
+/// corners, what to add to each, 0.
+struct Pelt { bones: Sheaf, orders: Vec<u32> }
+fn Pelt.new() -> Pelt { Pelt { bones: Sheaf {}, orders: [] } }
+fn Pelt.wipe(mut p: Pelt) { p.bones.n = 0; p.orders.clear() }
+
+/// How many corners the card places for all of it, about.
+fn Pelt.corners(p: Pelt) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < p.orders.len() { n += (p.orders[i] / 6).to_u64(); i += 5 }
+    n
+}
+
+const PART: u64 = 28
+/// Rings on one part at most, which is what its corners have numbers for.
+const RINGS: u32 = 128
+/// The numbers of sides anything has, and the corners any part with that many is drawn from: two
+/// triangles a side between each ring and the next, so fewer rings are just a shorter piece of the list.
+const ROUND: [u32; 6] = [2, 5, 6, 8, 12, 13]
+fn round_at(sides: u32) -> u32 {
+    let at: u32 = 0
+    for s in ROUND { if s == sides { return at }; at += s * 6 * (RINGS - 1) }
+    at
+}
+/// All of those lists, then the one for a crystal's face.
+fn pelt_corners() -> Vec<u32> {
+    let o: Vec<u32> = []
+    for s in ROUND { for i in 0..RINGS - 1 { for j in 0..s {
+        let a = i * 16 + j
+        for q in [a, a + 1, a + 17, a, a + 17, a + 16] { o.push(q) }
+    } } }
+    for q in [0u32, 1, 2, 0, 2, 3, 3, 2, 4] { o.push(q) }
+    o
+}
+/// Begins a part with `more` numbers after its first `PART`, and says where they go.
+fn Pelt.part(mut g: Pelt, f: Frame, side: core.V3, k: Dye, what: f32, n: u64, cut: f32, sides: f32, more: u64) -> u64 {
+    let at = g.bones.room(PART + more)
+    let scale = f.x.len()
+    g.bones.vec(at, f.o, n.to_f32())
+    g.bones.vec(at + 4, f.x, cut)
+    g.bones.vec(at + 8, f.y, sides)
+    g.bones.vec(at + 12, f.z, what)
+    g.bones.vec(at + 16, side, k.fur * scale)
+    g.bones.four(at + 20, packed(k.top), packed(k.under), packed(k.tip), packed(k.mark))
+    g.bones.four(at + 24, k.hide, k.marks, k.glow, scale)
+    at
+}
+/// Draws `rings` rings of the part at `at`, starting with ring `from`.
+fn Pelt.order(mut g: Pelt, at: u64, first: u32, from: u32, rings: u32, sides: u32) {
+    let c = (rings - 1) * sides * 6
+    let b = ((at / 4) << 11).to_u32()
+    g.orders.push(c)
+    g.orders.push(1)
+    g.orders.push(first + from * sides * 6)
+    g.orders.push(b)
+    g.orders.push(0)
+}
+
+/// The paint for one part. `under` is the belly, `tip` where a rib's `c` says so: muzzles, socks, ends.
+@derive(Copy) struct Dye {
+    top: core.V3
+    under: core.V3
+    tip: core.V3
+    mark: core.V3
+    hide: f32 = 0.0
+    /// Hair length in blocks, before the creature's own size.
+    fur: f32 = 0.0
+    /// One of the marks above plus its strength, as in `BANDS + 0.8`.
+    marks: f32 = 0.0
+    glow: f32 = 0.0
+}
+/// One plain color all over.
+fn one_dye(c: core.V3, hide: f32) -> Dye { Dye { top: c, under: c, tip: c, mark: c, hide } }
+
+/// A cross section: its middle, half width, height above the middle and below it, and how much of
+/// the tip color it has. All in the lengths of the frame it is drawn in.
+@derive(Copy) struct Rib { p: core.V3, x: f32, y: f32, d: f32, c: f32 = 0.0 }
+fn rib(x: f32, y: f32, z: f32, w: f32, h: f32) -> Rib { Rib { p: core.v3(x, y, z), x: w, y: h, d: h } }
+/// The same with a belly of its own depth and some of the tip color.
+fn ribs(x: f32, y: f32, z: f32, w: f32, h: f32, d: f32, c: f32) -> Rib { Rib { p: core.v3(x, y, z), x: w, y: h, d, c } }
+
+@inline(always) fn byte_of(x: f32) -> u32 { if x <= 0.0 { 0 } else if x >= 1.0 { 255 } else { (x * 255.0).to_u32() } }
+fn packed(c: core.V3) -> f32 { (byte_of(c.x) * 65536 + byte_of(c.y) * 256 + byte_of(c.z)).to_f32() }
+fn Frame.spot(f: Frame, q: core.V3) -> core.V3 { f.p(q.x, q.y, q.z) }
+
+/// A body through ribs, first to last, rounded off at both ends. `fine` is 0 far away to 2 close by.
+/// `side` is roughly which way half widths point: the frame's x unless the shape itself runs that way.
+fn Pelt.loft(mut g: Pelt, f: Frame, all: [Rib], k: Dye, fine: u32, side: core.V3) {
+    let m = all.len()
+    if m < 2 || m > 60 { return }
+    // Thin things need fewer sides.
+    let thick: f32 = 0.0
+    for q in all { if q.x > thick { thick = q.x } }
+    let big = thick * f.x.len() > 0.16
+    let sides: u32 = if fine >= 2 { if big { 13 } else { 8 } } else if fine == 1 && big { 8 } else { 5 }
+    let cut: u64 = if fine >= 1 { 2 } else { 1 }
+    let at = g.part(f, side, k, 0.0, m, cut.to_f32(), sides.to_f32(), m * 8)
+    g.order(at, round_at(sides), 0, ((m - 1) * cut + 1 + cut * 2).to_u32(), sides)
+    // How far along the hide each rib is, which is where its hair grows.
+    let (rx, ry, rz) = (dot(f.x, f.x), dot(f.y, f.y), dot(f.z, f.z))
+    let along: f32 = 0.0
+    for i in 0..m {
+        let b = all[i]
+        g.bones.vec(at + PART + i * 8, b.p, b.x)
+        g.bones.four(at + PART + i * 8 + 4, b.y, b.d, b.c, along)
+        if i + 1 == m { break }
+        let c = all[i + 1]
+        if cut == 1 { along += span(c.p.sub(b.p), rx, ry, rz); continue }
+        // The ring halfway to the next is a little off the straight line.
+        let a = all[if i == 0 { 0 } else { i - 1 }]
+        let d = all[if i + 2 < m { i + 2 } else { m - 1 }]
+        let half = b.p.add(c.p).mul(0.5625).sub(a.p.add(d.p).mul(0.0625))
+        along += span(half.sub(b.p), rx, ry, rz) + span(c.p.sub(half), rx, ry, rz)
+    }
+}
+/// How long a step is in the world, for a frame whose axes are square to each other.
+@inline(always) fn span(d: core.V3, x: f32, y: f32, z: f32) -> f32 { (d.x * d.x * x + d.y * d.y * y + d.z * d.z * z).sqrt() }
+
+/// A ball or an egg. `r` is its half sizes along the frame's axes.
+fn Pelt.egg(mut g: Pelt, f: Frame, at: core.V3, r: core.V3, k: Dye, fine: u32) {
+    let e = r.z * 0.62
+    g.loft(f, [rib(at.x, at.y, at.z - e, r.x * 0.72, r.y * 0.72), rib(at.x, at.y, at.z, r.x, r.y), rib(at.x, at.y, at.z + e, r.x * 0.72, r.y * 0.72)], k, fine, f.x)
+}
+
+/// A rib on the bow from `a` over `b` to `c`.
+fn bow(a: core.V3, b: core.V3, c: core.V3, t: f32, x: f32, y: f32, tip: f32) -> Rib { Rib { p: tint(tint(a, b, t), tint(b, c, t), t), x, y, d: y, c: tip } }
+
+/// A run of even taper through three points: tails, ears, horns, whiskers, stalks.
+fn Pelt.whip(mut g: Pelt, f: Frame, a: core.V3, b: core.V3, c: core.V3, ra: f32, rc: f32, k: Dye, fine: u32) {
+    let run = c.sub(a)
+    let side = if run.x.abs() > run.y.abs() && run.x.abs() > run.z.abs() { f.y } else { f.x }
+    g.loft(f, [bow(a, b, c, 0.0, ra, ra, 0.0), bow(a, b, c, 0.33, core.mix(ra, rc, 0.33), core.mix(ra, rc, 0.33), 0.33), bow(a, b, c, 0.67, core.mix(ra, rc, 0.67), core.mix(ra, rc, 0.67), 0.67), bow(a, b, c, 1.0, rc, rc, 1.0)], k, if fine > 0 { fine - 1 } else { 0 }, side)
+}
+
+/// Something flat: an ear, a fin, a leaf-shaped tail. `wide` points across it. `tip` colors its inside.
+fn Pelt.flap(mut g: Pelt, f: Frame, a: core.V3, b: core.V3, c: core.V3, wide: core.V3, w: f32, thick: f32, k: Dye, fine: u32) {
+    let side = norm(f.x.mul(wide.x).add(f.y.mul(wide.y)).add(f.z.mul(wide.z)))
+    g.loft(f, [bow(a, b, c, 0.0, w * 0.5, thick, 0.0), bow(a, b, c, 0.35, w, thick, 0.0), bow(a, b, c, 0.7, w * 0.8, thick, 0.0), bow(a, b, c, 1.0, w * 0.18, thick, 0.0)], k, if fine > 0 { fine - 1 } else { 0 }, side)
+}
+
+/// A flap whose back faces `out` and whose hollow, painted with `under`, faces the other way: an ear.
+fn Pelt.ear(mut g: Pelt, f: Frame, a: core.V3, b: core.V3, c: core.V3, wide: core.V3, out: core.V3, w: f32, thick: f32, k: Dye, fine: u32) {
+    let up = cross(wide, c.sub(a))
+    // The frame is a mirrored one, so what is up in it is down in its own numbers.
+    g.flap(f, a, b, c, if dot(up, out) > 0.0 { wide.mul(-1.0) } else { wide }, w, thick, k, fine)
+}
+
+/// An eye: a ball looking along `out` from `at`, both in the frame. `open` is 0 shut to 1; `slit` is 0 for
+/// a round pupil, 1 for a bar like a goat's, 2 for an upright slit.
+fn Pelt.eye(mut g: Pelt, f: Frame, at: core.V3, out: core.V3, r: f32, iris: core.V3, lid: core.V3, open: f32, slit: f32, fine: u32) {
+    let z = norm(f.x.mul(out.x).add(f.y.mul(out.y)).add(f.z.mul(out.z)))
+    let x = norm(cross(f.y, z))
+    let (rows, cols) = if fine >= 2 { (5u32, 12u32) } else if fine == 1 { (3u32, 8u32) } else { (2u32, 6u32) }
+    let ball = Frame { o: f.p(at.x, at.y, at.z), x, y: cross(z, x), z }
+    let k = Dye { mark: lid, marks: slit + core.clampf(open, 0.0, 0.98), ..one_dye(iris, EYEBALL) }
+    let to = g.part(ball, core.v3(r * f.x.len(), 0.0, 0.0), k, 1.0, rows.to_u64(), 1.0, cols.to_f32(), 0)
+    g.order(to, round_at(cols), 0, rows + 1, cols)
+}
+
+/// A flat sheet between two edges of the same number of points, seen from both sides: wings, webs, sails.
+/// `across` runs over it from the first edge to the second.
+fn Pelt.sheet(mut g: Pelt, f: Frame, a: [core.V3], b: [core.V3], k: Dye) {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    if n < 2 || n > 64 { return }
+    let at = g.part(f, core.V3 {}, k, 2.0, n, 1.0, 2.0, n * 8)
+    let along: f32 = 0.0
+    let was = f.spot(a[0])
+    for i in 0..n {
+        let p = f.spot(a[i])
+        along += p.sub(was).len()
+        was = p
+        g.bones.vec(at + PART + i * 8, p, along)
+        g.bones.vec(at + PART + i * 8 + 4, f.spot(b[i]), 0.0)
+    }
+    // Its other side, painted with `under`, is the same rows again.
+    for back in 0..2u32 { g.order(at, 0, back * 64, n.to_u32(), 2) }
+}
+
+/// A crystal's face: a four-cornered side and the point above it, with hard edges. `c` holds place and
+/// `across`, normal and `along`, glow and color for each corner.
+fn Pelt.face(mut g: Pelt, f: Frame, k: Dye, c: [f32; 60]) {
+    let at = g.part(f, core.V3 {}, Dye { fur: 0.0, ..k }, 3.0, 5, 1.0, 5.0, 60)
+    for i in 0..15u64 { g.bones.four(at + PART + i * 4, c[i * 4], c[i * 4 + 1], c[i * 4 + 2], c[i * 4 + 3]) }
+    g.orders.append_copy([9u32, 1, 46 * 6 * (RINGS - 1), ((at / 4) << 11).to_u32(), 0])
+}
+
+const PELT_FS: str = """
+    uniform vec4 coat;
+    in vec3 world; in vec3 nn; in vec3 col; flat in vec3 mark; in vec4 hair; flat in vec2 kind; flat in float shell; out vec4 o;
+    float hs(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+    float vn(vec2 p) { vec2 i = floor(p), f = fract(p); f = f * f * (3.0 - 2.0 * f); return mix(mix(hs(i), hs(i + vec2(1, 0)), f.x), mix(hs(i + vec2(0, 1)), hs(i + vec2(1, 1)), f.x), f.y); }
+    // How high the hair stands at a place on the hide, 0 to 1, for each kind of cover.
+    float pile(vec2 p, float id) {
+        if (id < 0.5) return vn(p * vec2(95.0, 21.0) + vn(p * 9.0) * 3.0) * 0.65 + vn(p * vec2(210.0, 46.0)) * 0.35;
+        if (id < 1.5) {
+            // Curls: each a small whorl of its own.
+            vec2 q = p * 17.0 + vec2(vn(p * 7.0), vn(p * 7.0 + 31.0)) * 1.6, i = floor(q), f = fract(q); float best = 9.0, turn = 0.0;
+            for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) { vec2 g = vec2(x, y), c = g + 0.5 + 0.35 * (vec2(hs(i + g), hs(i + g + 57.0)) - 0.5) - f; float d = dot(c, c); if (d < best) { best = d; turn = atan(c.y, c.x) + hs(i + g + 9.0) * 6.28; } }
+            float r = sqrt(best); return clamp(1.0 - r * 1.15, 0.0, 1.0) * 0.72 + 0.28 * (0.5 + 0.5 * sin(turn + r * 21.0));
+        }
+        if (id < 2.5) {
+            vec2 q = vec2(p.x * 13.0, p.y * 9.0); q.x += 0.5 * mod(floor(q.y), 2.0); vec2 f = fract(q) - vec2(0.5, 0.0);
+            float edge = 1.0 - smoothstep(0.30, 0.5, length(vec2(f.x, max(0.0, f.y - 0.45)))); return edge * (0.55 + 0.45 * f.y) + 0.12 * sin((abs(f.x) * 9.0 - f.y * 5.0) * 6.28);
+        }
+        if (id < 3.5) { vec2 q = vec2(p.x * 21.0, p.y * 17.0); q.x += 0.5 * mod(floor(q.y), 2.0); vec2 f = fract(q) - vec2(0.5, 0.35); return clamp(1.0 - dot(f, f) * 3.0, 0.0, 1.0); }
+        if (id < 4.5) return vn(p * 46.0) * 0.5 + vn(p * vec2(17.0, 60.0)) * 0.35 + vn(p * 130.0) * 0.15;
+        if (id < 5.5) return 0.5 + 0.5 * sin(p.y * 150.0 + vn(p * 20.0) * 4.0) * (0.5 + 0.5 * vn(p * 12.0));
+        if (id < 6.5) { vec2 q = p * 70.0; return 0.5 + 0.25 * sin(q.x * 6.28) * sin(q.y * 6.28) + 0.25 * sin((q.x + q.y) * 3.14); }
+        return 0.5;
+    }
+    float marks(vec2 p, float id, float up) {
+        float w = vn(p * 5.0) - 0.5;
+        if (id < 1.5) return smoothstep(0.05, 0.35, sin(p.y * 24.0 + w * 3.0 + abs(p.x) * 5.0));
+        if (id < 2.5) { vec2 q = p * 7.0 + w, i = floor(q), f = fract(q) - 0.5; float r = 0.16 + 0.22 * hs(i); return smoothstep(r, r - 0.09, length(f - 0.25 * (vec2(hs(i + 3.0), hs(i + 8.0)) - 0.5))) * step(0.25, hs(i + 5.0)); }
+        if (id < 3.5) return smoothstep(0.50, 0.58, vn(p * 3.1 + 7.0) + w * 0.25);
+        if (id < 4.5) return smoothstep(0.62, 0.8, vn(p * 38.0)) * smoothstep(0.35, 0.6, vn(p * 4.0));
+        if (id < 5.5) return 1.0 - smoothstep(0.1, 0.5, pile(p, kind.x));
+        return smoothstep(0.62, 0.92, up + w * 0.35);
+    }
+    void main() {
+        float id = kind.x, fur = hair.z, glow = hair.w; vec2 uv = hair.xy; vec3 n = normalize(nn), v = normalize(eye.xyz - world);
+        // Hair lies back: what is higher grew from further forward.
+        if (shell > 0.0) uv.y += fur * shell * 0.75;
+        vec2 dx = dFdx(uv), dy = dFdy(uv); float px = max(length(dx), length(dy));
+        vec3 c = col * col, m = mark * mark; float shine = 0.0, rough = 18.0, dark = 1.0;
+        float far = clamp(1.6 - px * 90.0, 0.0, 1.0);
+        if (id > 6.5 && id < 7.5) {
+            // uv is the place on the ball as seen from ahead; the rest is how far it is open and the pupil's shape.
+            float shape = floor(kind.y), open = fract(kind.y) * 1.02; float r = length(uv);
+            float lid = uv.y - mix(-0.9, 0.95, open); float low = -uv.y - mix(0.55, 1.0, open);
+            vec2 q = shape < 0.5 ? uv * vec2(1.0) : shape < 1.5 ? uv * vec2(0.62, 1.7) : uv * vec2(2.2, 0.62);
+            float pupil = smoothstep(0.40, 0.34, length(q)); float ring = smoothstep(0.98, 0.78, r);
+            float ray = vn(vec2(atan(uv.y, uv.x) * 9.0, r * 3.0));
+            vec3 e = c * (0.55 + 0.7 * ray) * (0.75 + 0.7 * smoothstep(0.1, -0.7, uv.y)) * mix(0.18, 1.0, ring); e = mix(e, vec3(0.006, 0.004, 0.008), pupil);
+            float shut = smoothstep(-0.05, 0.03, max(lid, low));
+            c = mix(e, m * 0.75, shut); glow = 0.0; shine = 1.6 * (1.0 - shut); rough = 90.0;
+            // The spark of the sky in it is there in any light.
+            vec2 g = uv - vec2(-0.30, 0.38); glow += smoothstep(0.17, 0.10, length(g)) * (1.0 - shut) * 0.9; if (glow > 0.05) c = mix(c, vec3(0.9), min(glow, 1.0));
+        } else {
+            float h = pile(uv, id);
+            if (shell > 0.0) { if (h < shell * 0.92 + 0.05 || fur <= 0.0) discard; }
+            float pat = floor(kind.y + 0.004), some = fract(kind.y + 0.004);
+            if (pat > 0.5) c = mix(c, m, marks(hair.xy, pat, n.y) * some);
+            // A tilt from the relief, while single hairs are wider than a pixel.
+            if (far > 0.02 && id < 8.5) {
+                float e = 0.004; float hx = pile(uv + vec2(e, 0.0), id) - h, hy = pile(uv + vec2(0.0, e), id) - h;
+                vec3 wx = dFdx(world), wy = dFdy(world); float det = dx.x * dy.y - dx.y * dy.x;
+                if (abs(det) > 1e-12) {
+                    vec3 t = (wx * dy.y - wy * dx.y) / det, b = (wy * dx.x - wx * dy.x) / det; float lt = length(t), lb = length(b);
+                    if (lt > 0.0 && lb > 0.0 && lt < 100.0 && lb < 100.0) n = normalize(n - (t / lt * hx + b / lb * hy) * far * (id < 0.5 ? 0.55 : id < 1.5 ? 0.9 : id > 4.5 && id < 5.5 ? 0.35 : 0.7));
+                }
+            }
+            float deep = mix(0.5, h, far);
+            if (id < 0.5) { c *= (0.70 + 0.55 * deep) * (0.90 + 0.22 * vn(uv * vec2(11.0, 4.0))); shine = 0.10; rough = 9.0; }
+            else if (id < 1.5) { c *= 0.52 + 0.80 * deep; }
+            else if (id < 2.5) { c *= 0.62 + 0.62 * deep; shine = 0.22; rough = 16.0; }
+            else if (id < 3.5) { c *= 0.50 + 0.75 * deep; shine = 0.55; rough = 34.0; }
+            else if (id < 4.5) { c *= 0.80 + 0.38 * deep; shine = 0.18; rough = 14.0; }
+            else if (id < 5.5) { c *= 0.70 + 0.5 * deep; shine = 0.40; rough = 30.0; }
+            else if (id < 6.5) { c *= 0.70 + 0.55 * deep; }
+            else if (id < 8.5) { shine = 1.1; rough = 40.0; }
+            // Roots are dark and tips catch the light, which is what makes a coat look deep.
+            if (coat.x > 1.0 && fur > 0.0) c *= 0.62 + 0.62 * shell;
+        }
+        vec2 lit = lit_here(world, n);
+    #ifdef HAS_PAINT
+        c = paint(c, n, world, uv);
+    #endif
+        vec3 l = light(n, lit, 1.0, vec4(world, 1.0)); float edge = 1.0 - clamp(dot(n, v), 0.0, 1.0);
+        vec3 r = reflect(-v, n); vec3 s = key.rgb * caught * pow(max(dot(r, sun.xyz), 0.0), rough) * 1.3 + mix(down_l.rgb * 0.5, sky(vec3(r.x, abs(r.y), r.z)), smoothstep(-0.35, 0.25, r.y)) * lit.x * 0.42;
+        // Light runs along the edge of anything soft.
+        float down = id < 2.5 ? 1.0 : 0.35;
+        vec3 k = c * l + soak(c, n, lit, world) + s * shine * mix(vec3(0.25), c * 2.2, 0.6) + c * glow * 2.8 + (up_l.rgb * lit.x * 0.12 * down + c * l * 0.35 * down) * pow(edge, 2.6);
+    #ifdef HAS_LIGHT
+        k = shade(k, c, n, world);
+    #endif
+        o = vec4(haze(k, world), 1.0); o.a = soften() * (1.0 - min(glow, 1.0) * 0.5);
+    }
+    """
+
+/// In a shadow map only the shape matters.
+const DEPTH_PELT_FS: str = """
+#version 330 core
+void main() { }
+"""

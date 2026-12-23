@@ -1,0 +1,103 @@
+/// What signs say. Text lives beside the world by place, since a cell has no room for it.
+namespace core
+
+pub struct Sign { pub x: i32, pub y: i32, pub z: i32, pub text: str }
+
+const SIGNS: u64 = 4000
+pub const SIGN_TEXT: u64 = 96
+
+pub fn Game.sign_at(g: Game, x: i32, y: i32, z: i32) -> Option<u64> { g.signs.find_index { s => s.x == x && s.y == y && s.z == z } }
+
+fn Game.is_sign(g: Game, x: i32, y: i32, z: i32) -> bool { form_at(g, x, y, z).act is .Write }
+
+/// Sets, or with nothing to say clears, a sign's text.
+fn Game.write_sign(mut g: Game, x: i32, y: i32, z: i32, text: str) {
+    let at = g.sign_at(x, y, z)
+    let cut = if text.len() > SIGN_TEXT { text[0..text.floor_char_boundary(SIGN_TEXT)].clone() } else { text.clone() }
+    if at is .Some(i) { if cut.len() == 0 { let _ = g.signs.swap_remove(i) ?? Sign { x, y, z, text: "" } } else { g.signs[i].text = cut.clone() } }
+    else if cut.len() > 0 {
+        // Signs that were dug up or blown away give their place back first.
+        if g.signs.len() >= SIGNS { let keep = std.mem.take(mut g.signs); for s in keep { if !g.w.has(s.x >> 4, s.z >> 4) || g.is_sign(s.x, s.y, s.z) { g.signs.push(Sign { x: s.x, y: s.y, z: s.z, text: s.text.clone() }) } } }
+        if g.signs.len() >= SIGNS { return }
+        g.signs.push(Sign { x, y, z, text: cut.clone() })
+    } else { return }
+    g.signs_new.push(Sign { x, y, z, text: cut })
+}
+
+/// Drops the text of signs that are gone. A sign in a place nobody is near is left alone.
+fn Game.clear_signs(mut g: Game) {
+    let k: u64 = 0
+    while k < g.signs.len() {
+        let (x, y, z) = (g.signs[k].x, g.signs[k].y, g.signs[k].z)
+        if g.w.has(x >> 4, z >> 4) && !g.is_sign(x, y, z) { g.write_sign(x, y, z, "") } else { k += 1 }
+    }
+}
+
+/// `sign X Y Z TEXT`: anyone may write on a sign within reach; `boss` may from anywhere.
+pub fn Game.exec_sign(mut g: Game, a: Vec<str>, boss: bool) -> str {
+    let .Some(p) = g.point(a, 1) else { return "error: sign X Y Z TEXT, with | between lines" }
+    let (x, y, z) = (fi(p.x), fi(p.y), fi(p.z))
+    if !boss && g.p.body.p.sub(p).len() > 9.0 { return "error: that sign is out of reach" }
+    if !g.is_sign(x, y, z) { return "error: there is no sign there" }
+    if g.w.fence.bars(x, z) { return "error: ${g.w.fence.why(x, z)}" }
+    let text = std.text.join([a[k].clone() for k in 4..a.len()], " ")
+    g.write_sign(x, y, z, text)
+    "ok"
+}
+
+/// Someone without the power to change the world writes: only nearby, and not on ground closed to them.
+fn Server.pen_sign(mut s: Server, id: u32, a: Vec<str>) -> str {
+    let at = s.peer(id)
+    if at is .Some(i) { s.refence(i); s.g.w.fence = std.mem.take(mut s.peers[i].fence) }
+    s.g.sit(s.seat(id))
+    let said = s.g.exec_sign(a, false)
+    s.g.sit(-1)
+    if at is .Some(i) { s.peers[i].fence = std.mem.take(mut s.g.w.fence) }
+    said
+}
+
+fn put_sign(mut b: Vec<u8>, s: Sign) {
+    let at = begin(mut b, SIGN)
+    put_i(mut b, s.x)
+    put_i(mut b, s.y)
+    put_i(mut b, s.z)
+    put_s(mut b, s.text)
+    end(mut b, at)
+}
+
+fn Game.get_sign(mut g: Game, mut r: std.bytes.Reader) -> Option<()> {
+    let x = get_i(mut r)?
+    let y = get_i(mut r)?
+    let z = get_i(mut r)?
+    let text = get_s(mut r)?
+    g.write_sign(x, y, z, text)
+    g.signs_new.clear()
+    .Some(())
+}
+
+fn Game.save_signs(g: Game) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(g.signs.len().to_u32())
+    for s in g.signs { put_i(mut b, s.x); put_i(mut b, s.y); put_i(mut b, s.z); put_s(mut b, s.text) }
+    b
+}
+
+fn Game.load_signs(mut g: Game, mut r: std.bytes.Reader) -> Option<()> {
+    for _i in 0..r.u32_le()? { let x = get_i(mut r)?; let y = get_i(mut r)?; let z = get_i(mut r)?; let text = get_s(mut r)?; g.write_sign(x, y, z, text) }
+    g.signs_new.clear()
+    .Some(())
+}
+
+/// A sign's text as lines: `|` breaks one, and long ones wrap between words.
+pub fn sign_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in text.split("|") {
+        let now = ""
+        for w in part.trim().split(" ") {
+            if now.len() > 0 && now.len() + 1 + w.len() > 16 { out.push(now.clone()); now = w.clone() } else if now.len() > 0 { now.push(" "); now.push(w) } else { now = w.clone() }
+        }
+        out.push(now)
+    }
+    if out.len() > 5 { return [out[k].clone() for k in 0..5u64] }
+    out
+}

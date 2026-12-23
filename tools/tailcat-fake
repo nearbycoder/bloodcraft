@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+# A stand-in for tailcat 0.8.0 that never touches the network, for tools/far-check. It takes the few
+# commands game/tunnel.blood gives and prints the lines it reads. "Tunnels" are sockets in the folder
+# FAKE beside this file; `FAKE/mode` holds words that change how it behaves:
+#   old       another version       offline   can't fetch the relay list    norelay   relay never answers
+#   relay     never goes direct     slow      adds a relay's delay          crash     dies after a while
+# Everything it was started with is written to FAKE/calls, so a test can see that nothing personal is in it.
+import base64, glob, hashlib, os, re, socket, sys, threading, time
+at = os.path.join(os.path.dirname(os.path.abspath(sys.argv[0] if '/' in sys.argv[0] else __file__)), 'FAKE')
+os.makedirs(at, exist_ok=True)
+mode = open(at + '/mode').read().split() if os.path.exists(at + '/mode') else []
+args = sys.argv[1:]
+with open(at + '/calls', 'a') as f: f.write(repr((os.getpid(), args, sorted(k + '=' + v for k, v in os.environ.items() if k != 'LC_CTYPE'))) + '\n')
+def say(t): print(t, file=sys.stderr, flush=True)
+def log(t): say(time.strftime('%Y/%m/%d %H:%M:%S ') + t)
+def die(t): log(t); sys.exit(1)
+flag = lambda n: next((a.split('=', 1)[1] for a in args if a.startswith('--' + n + '=')), '')
+words = [a for a in args if not a.startswith('--')]
+def text(t): return bytes([0x60 + len(t)]) + t.encode() if len(t) < 24 else bytes([0x78, len(t)]) + t.encode()
+def code(key):
+    b = b''.join(b'\x61' + k + b'\x58\x20' + hashlib.sha256(k + key).digest() for k in (b'p', b'k', b'q'))
+    host = key.decode().split(' ')[1]
+    end = b'\x61i\x19\x01\x2d' if not host else b'\x61r\x81\xa1\x61N\x81\xa1\x61h' + text(host)
+    return 'tc' + base64.urlsafe_b64encode(b'\xa4' + b + end).decode().rstrip('=')
+def pump(a, b):
+    try:
+        while (d := a.recv(65536)):
+            if 'slow' in mode: time.sleep(.05)
+            b.sendall(d)
+    except OSError: pass
+    for s, how in ((b, socket.SHUT_WR), (a, socket.SHUT_RD)):
+        try: s.shutdown(how)
+        except OSError: pass
+def join(a, b):
+    t = threading.Thread(target=pump, args=(a, b), daemon=True); t.start(); pump(b, a); t.join(); a.close(); b.close()
+def meet():
+    if 'norelay' in mode: time.sleep(3600)
+    time.sleep(.05); log('magicsock: derp-301 connected; connGen=1')
+
+if words == ['version']: print('v0.7.0' if 'old' in mode else 'v0.8.0'); sys.exit()
+if words == ['genkey']:
+    if 'offline' in mode: die('derpmap fetch: Get "https://tailcat.dev/derpmap.json": dial tcp: lookup tailcat.dev: no such host')
+    with os.fdopen(os.open(flag('key'), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'w') as f: f.write(os.urandom(16).hex() + ' ' + flag('region'))
+    sys.exit()
+if words[0] == 'serve':
+    key = open(flag('key'), 'rb').read(); c = code(key); port, _, door = words[1].partition(':unix:')
+    if not os.path.exists(door): die('invalid Unix socket to serve: stat door: no such file or directory')
+    s = socket.create_server(('127.0.0.1', 0)); mark = at + '/' + hashlib.sha256(c.encode()).hexdigest()
+    say('# Selected bootstrap relay region 301, Nowhere'); say(f'# Proxying port {port} to unix:{door}')
+    with open(mark + '.new', 'w') as f: f.write(f'{s.getsockname()[1]} {port}')
+    os.rename(mark + '.new', mark); say(f'# 🐈 Server listening with saved key "{flag("key")}": {c}')
+    threading.Thread(target=meet, daemon=True).start()
+    if 'crash' in mode: threading.Timer(4, lambda: os._exit(2)).start()
+    def serve(q):
+        who = q.recv(32); k = who.hex(); short = '[' + base64.b64encode(who).decode()[:5] + ']'
+        log(f'[peer] allowed key=nodekey:{k}'); log(f'[conn] open peer=nodekey:{k} proto=tcp port={port} service=forward via=' + ('derp:fake' if 'relay' in mode else 'unknown'))
+        if 'relay' not in mode: threading.Timer(.3, lambda: log(f'magicsock: disco: node {short} d:00 now using 192.0.2.7:4000 mtu=1360 tx=0')).start()
+        d = socket.socket(socket.AF_UNIX)
+        try: d.connect(door)
+        except OSError: q.close(); return
+        join(q, d)
+    while True: threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()
+if words[0] == 'forward':
+    c, (local, port) = words[1], words[2].split(':'); s = socket.create_server(('127.0.0.1', int(local)))
+    say(f'# forwarding 127.0.0.1:{s.getsockname()[1]} -> remote localhost:{port}'); seen = False
+    def carry(q):
+        global seen
+        if not seen: meet()
+        seen = True
+        try: to, there = open(at + '/' + hashlib.sha256(c.encode()).hexdigest()).read().split(); r = socket.create_connection(('127.0.0.1', int(to))); assert there == port
+        except (OSError, AssertionError): time.sleep(1); log(f'dial remote target localhost:{port}: context deadline exceeded'); q.close(); return
+        r.sendall(os.urandom(32))
+        if 'relay' not in mode: log('magicsock: disco: node [Fake0] d:00 now using 192.0.2.9:4000 mtu=1360 tx=0')
+        join(q, r)
+    while True: threading.Thread(target=carry, args=(s.accept()[0],), daemon=True).start()
+die('the fake does not know ' + repr(args))

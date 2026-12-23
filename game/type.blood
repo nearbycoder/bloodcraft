@@ -1,0 +1,86 @@
+/// The two faces the interface is set in, drawn from distance fields so they stay sharp at any size.
+/// The atlas is made by tools/type/make.c and compiled in.
+namespace game
+
+/// Text is for reading. Display is for names of places and screens, at 18 or larger.
+@derive(Copy, Eq) pub enum Type { Text, Display }
+
+/// Lengths are in ten-thousandths of the font size.
+@derive(Copy) struct Glyph { adv: f32 = 0.0, left: f32 = 0.0, top: f32 = 0.0, x: f32 = 0.0, y: f32 = 0.0, w: f32 = 0.0, h: f32 = 0.0 }
+
+pub struct Fonts {
+    glyphs: Vec<Glyph>
+    /// Glyph number plus one, by face and character. The third face holds the icons; see signs.blood.
+    at: Vec<u16>
+    /// Thousandths to add between two ASCII letters.
+    kern: Vec<i8>
+    cap: [f32; 2] = [0.7; 2]
+    low: [f32; 2] = [0.5; 2]
+    em: [f32; 2] = [42.0; 2]
+    w: f32 = 1.0
+    h: f32 = 1.0
+}
+
+const REACH: u32 = 0x2800
+
+pub fn Fonts.none() -> Fonts { Fonts { glyphs: [], at: Vec.filled<u16>(REACH.to_u64() * 3, 0), kern: Vec.filled<i8>(32768, 0) } }
+
+/// Unpacks the faces and hands the atlas to the graphics card.
+pub fn Fonts.new() -> Fonts needs { Win, Gl } {
+    let raw: Vec<u8> = Vec.zeroed_u8(600000)
+    let n = Win.typeface(mut raw)
+    let b: Vec<u8> = (try std.compress.gzip.decompress(raw.view_of()[0..n.to_u64()], 16000000)).ok() ?? []
+    let f = Fonts.none()
+    let r = std.bytes.Reader.new(b)
+    let size = f.read(mut r)
+    if size is .Some((w, h)) {
+        let px: Vec<u8> = Vec.zeroed_u8(w * h)
+        let from = b.len() - w * h
+        // Each row was stored as differences, which pack smaller.
+        for y in 0..h {
+            let was: u8 = 0
+            for x in 0..w { was = ((was.to_u32() + b[from + y * w + x].to_u32()) & 255).to_u8(); px[y * w + x] = was }
+        }
+        Gl.typeface(w.to_i32(), h.to_i32(), px)
+    }
+    f
+}
+
+fn Fonts.read(mut f: Fonts, mut r: std.bytes.Reader) -> Option<(u64, u64)> {
+    let n = r.u16_le()?.to_u64()
+    let kn = r.u16_le()?.to_u64()
+    let w = r.u16_le()?.to_u64()
+    let h = r.u16_le()?.to_u64()
+    f.w = w.to_f32()
+    f.h = h.to_f32()
+    for k in 0..2u64 { f.cap[k] = r.u16_le()?.to_f32() / 10000.0; f.low[k] = r.u16_le()?.to_f32() / 10000.0; f.em[k] = r.u16_le()?.to_f32(); let _ = r.u16_le()? }
+    for i in 0..n {
+        let face = r.u8()?.to_u64()
+        if face > 2 { return .None }
+        let _ = r.u8()?
+        let code = r.u16_le()?.to_u64()
+        f.glyphs.push(Glyph { adv: short(mut r)? / 10000.0, left: short(mut r)? / 10000.0, top: short(mut r)? / 10000.0, x: short(mut r)?, y: short(mut r)?, w: short(mut r)?, h: short(mut r)? })
+        if code < REACH.to_u64() { f.at[face * REACH.to_u64() + code] = (i + 1).to_u16() }
+    }
+    for _i in 0..kn {
+        let face = r.u8()?.to_u64() & 1
+        let a = r.u8()?.to_u64() & 127
+        let b = r.u8()?.to_u64() & 127
+        f.kern[face * 16384 + a * 128 + b] = r.u8()?.to_i8()
+    }
+    .Some((w, h))
+}
+
+fn short(mut r: std.bytes.Reader) -> Option<f32> { let v = r.u16_le()?.to_i32(); .Some((if v > 32767 { v - 65536 } else { v }).to_f32()) }
+
+fn Fonts.find(f: Fonts, face: u64, c: u32) -> Option<Glyph> {
+    let i = if c < REACH { f.at[face * REACH.to_u64() + c.to_u64()] } else { 0 }
+    // What the reading face doesn't have either is a question mark.
+    let j = if i == 0 && face == 0 { f.at[63] } else { i }
+    if j == 0 { .None } else { .Some(f.glyphs[j.to_u64() - 1]) }
+}
+
+/// The same character in the reading face, for a face that lacks it.
+fn Fonts.other(f: Fonts, face: u64, c: u32) -> Option<Glyph> { if face == 1 { f.find(0, c) } else { .None } }
+
+fn Fonts.gap(f: Fonts, face: u64, a: u32, b: u32) -> f32 { if a < 128 && b < 128 && face < 2 { f.kern[face * 16384 + (a * 128 + b).to_u64()].to_f32() / 1000.0 } else { 0.0 } }

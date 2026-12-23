@@ -1,0 +1,174 @@
+/// Plugins in the world the running game is in, wherever that world runs: the game carries these commands
+/// to its server, which looks up our role there before it does anything.
+namespace cli
+
+/// Where commands go: this computer's own world, or somebody's server.
+struct Place { world: str, server: str, role: str }
+
+fn place() -> Option<Place> needs { std.sys.Env, std.os.Libc } {
+    let r = send("place\n")?
+    if !r.starts_with("ok {") { return .None }
+    try { let c = std.json.Cursor.new(r.trim()[3..r.trim().len()]); .Some(Place { world: c.str_or("world", "")?, server: c.str_or("server", "")?, role: c.str_or("role", "")? }) } catch { std.json.Bad { .. } => .None }
+}
+
+/// Said after every change, since a mistaken world is worse than a mistaken plugin.
+fn Place.text(p: Place) -> str { if p.server.len() == 0 { "in ${p.world}, on this computer" } else { "in ${p.world} on ${p.server}, as its ${p.role}" } }
+fn where_now() -> str needs { std.sys.Env, std.os.Libc } { if place() is .Some(p) { p.text() } else { "in the running world" } }
+
+fn ask_line(l: str, who: str) -> str needs { std.sys.Env, std.os.Libc } { (send(as_who(l, who)) ?? "error: ${nobody_home()}").trim().clone() }
+
+/// What a command came to, once anything it started has finished building.
+fn settled(first: str, name: str, who: str) -> Report needs { std.sys.Host, std.os.Libc } {
+    let r = first.clone()
+    for _k in 0..2400u32 {
+        if r != "later" && !r.starts_with("ok building") { break }
+        std.sys.Clock.sleep(std.time.millis(50))
+        r = ask_line("plugin outcome $name", who)
+    }
+    Report { ok: r.starts_with("ok"), text: if r.starts_with("ok ") { r[3..r.len()].clone() } else { r } }
+}
+
+/// Sends a plugin. `from` is the version it was made from: the world refuses it if someone has changed
+/// the plugin since. With `some`, files not sent stay as they are.
+fn send_plugin(name: str, files: Vec<PlugFile>, from: str, some: bool, note: str, who: str) -> Report needs { std.sys.Host, std.os.Libc } {
+    let r = ask_line("plugin ${if some { "edit" } else { "put" }} $name${if from.len() > 0 { " from=$from" } else { "" }}", who)
+    if r.starts_with("error") { return no(r) }
+    for f in files {
+        let at: u64 = 0
+        loop {
+            let to = std.num.min(at + 5700, f.data.len())
+            r = ask_line("plugin file $name ${f.path} ${std.enc.base64_str(f.data.view_of()[at..to], .Standard)}", who)
+            if r.starts_with("error") { let _ = ask_line("plugin abort $name", who); return no(r) }
+            at = to
+            if at >= f.data.len() { break }
+        }
+    }
+    settled(ask_line("plugin commit $name ${one_line(note)}", who), name, who)
+}
+
+/// A plugin's version and the names of its files. `why` is filled when there is none.
+struct Held { rev: str, paths: Vec<str> }
+fn held(name: str, who: str, mut why: str) -> Option<Held> needs { std.sys.Env, std.os.Libc } {
+    let r = ask_line("plugin get $name", who)
+    if !r.starts_with("ok {") { why = r; return .None }
+    let got: Option<Held> = try {
+        let c = std.json.Cursor.new(r[3..r.len()])
+        let h = Held { rev: "${c.i64_or("rev", 0)?}", paths: [] }
+        let l = c.field("files")?
+        while l.next_elem()? is .Some(f) { h.paths.push(f.str_or("path", "")?) }
+        .Some(h)
+    } catch { std.json.Bad { .. } => .None }
+    if got is .None { why = "error: the game gave a strange answer" }
+    got
+}
+
+/// One file of a plugin, whole.
+fn fetch_file(name: str, path: str, who: str, mut why: str) -> Option<Vec<u8>> needs { std.sys.Env, std.os.Libc } {
+    let all: Vec<u8> = []
+    loop {
+        let r = ask_line("plugin get $name $path ${all.len()}", who)
+        if !r.starts_with("ok {") { why = r; return .None }
+        let size: i64 = try {
+            let c = std.json.Cursor.new(r[3..r.len()])
+            let part: Vec<u8> = (try std.enc.base64_decode_vec(c.str_or("base64", "")?, .Standard)).ok() ?? []
+            all.append_copy(part)
+            if part.len() == 0 { 0 } else { c.i64_or("bytes", 0)? }
+        } catch { std.json.Bad { .. } => -1 }
+        if size < 0 { why = "error: the game gave a strange answer"; return .None }
+        if all.len().to_i64() >= size { return .Some(all) }
+    }
+}
+
+/// A plugin's version and all its text. Several files each come under their name.
+fn whole_plugin(name: str, who: str, mut why: str) -> Option<(str, str)> needs { std.sys.Env, std.os.Libc } {
+    let h = held(name, who, mut why)?
+    let all = ""
+    for p in h.paths {
+        if p.ends_with(".png") || p.ends_with(".wav") { all.push("==== $p\n"); continue }
+        let d = fetch_file(name, p, who, mut why)?
+        let t = std.text.from_utf8_lossy(d)
+        all.push(if h.paths.len() > 1 { "==== $p\n$t\n" } else { t })
+    }
+    .Some((h.rev.clone(), all))
+}
+
+/// Where the version someone started from is noted: inside the folder, or beside the file.
+fn note_file(path: str, name: str) -> str { if is_dir_like(path) { "$path/.rev" } else { let k: u64 = path.rfind("/") ?? 0; "${if k > 0 { path[0..k + 1].clone() } else { "" }}.$name.rev" } }
+fn is_dir_like(p: str) -> bool { !p.ends_with(".blood") }
+fn noted(path: str, name: str) -> str needs { std.sys.Host } { ((try std.sys.Fs.read_text(note_file(path, name))).ok() ?? "").trim().clone() }
+fn note_down(path: str, name: str, said: str) -> str needs { std.sys.Host } {
+    let k: Option<u64> = try said.rfind("version ")
+    let .Some(i) = k else { return "" }
+    let rev = ""
+    for c in said[i + 8..said.len()].chars() { if c >= '0' && c <= '9' { rev.push_char(c) } else { break } }
+    if rev.len() > 0 { let _ = try { std.sys.write_text(note_file(path, name), rev)?; 0u8 } catch { std.sys.IoError { .. } => 1 } }
+    rev
+}
+
+/// `bcraft plugin push PATH [--from REV] [--note WORDS]`
+fn plugin_push(a: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
+    if a.len() < 2 { return sorry("plugin push PATH [--from REV] [--note WORDS]") }
+    let name = ""
+    let why = ""
+    let files = pack_of(a[1], mut name, mut why)
+    if why.len() > 0 { return sorry(why) }
+    let from = noted(a[1], name)
+    let note = ""
+    for k in 2..a.len() { if a[k] == "--from" && k + 1 < a.len() { from = a[k + 1].clone() } else if a[k] == "--note" { note = std.text.join(tail(a, k + 1), " "); break } }
+    let r = send_plugin(name, files, from, false, note, "")
+    if !r.ok { return sorry(r.text) }
+    let _ = note_down(a[1], name, r.text)
+    out("${r.text}, ${where_now()}\n")
+    0
+}
+
+/// `bcraft plugin pull NAME [DIR]`
+fn plugin_pull(a: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
+    if a.len() < 2 || !name_ok(a[1]) { return sorry("plugin pull NAME [DIR]") }
+    let name = a[1].clone()
+    let base = if a.len() > 2 { a[2].clone() } else { "." }
+    let why = ""
+    let h_ = held(name, "", mut why)
+    let .Some(h) = h_ else { return sorry(why) }
+    let one = h.paths.len() == 1 && h.paths[0] == "$name.blood"
+    let to = if one { "$base/$name.blood" } else { "$base/$name" }
+    if there(to) && !a.contains("--force") { return sorry("$to is there already; add --force to write over it") }
+    for p in h.paths {
+        // These names come from another machine, so only plain ones, at most one folder deep, are written.
+        let w = p.split("/")
+        if w.len() > 2 || !w.all({ q => file_ok(q) }) { return sorry("the server names a file `$p`, which I won't write") }
+        let d_ = fetch_file(name, p, "", mut why)
+        let .Some(d) = d_ else { return sorry(why) }
+        let ok = try { std.sys.Fs.make_dir_all(if one { base.clone() } else if w.len() == 2 { "$to/${w[0]}" } else { to.clone() })?; std.sys.Fs.write(if one { to.clone() } else { "$to/$p" }, d)?; true } catch { std.sys.IoError { .. } => false }
+        if !ok { return sorry("I could not write $to") }
+    }
+    let _ = note_down(to, name, "version ${h.rev}")
+    out("$to, version ${h.rev}, as it is ${where_now()}\n")
+    0
+}
+
+/// `bcraft plugin watch PATH`: sends the plugin at every save and prints how it went, so any editor will do.
+fn plugin_watch(path: str) -> u8 needs { std.sys.Host, std.os.Libc } {
+    let last = ""
+    std.sys.Stdio.eprintln("Watching $path, for the plugins ${where_now()}; Ctrl-C stops.")
+    while true {
+        let name = ""
+        let why = ""
+        let files = pack_of(path, mut name, mut why)
+        let now = if why.len() > 0 { why.clone() } else { seal(files) }
+        if now == last { std.sys.Clock.sleep(std.time.millis(150)); continue }
+        // Editors write in steps; wait until it stays the same.
+        std.sys.Clock.sleep(std.time.millis(80))
+        let (n2, w2) = ("", "")
+        let again = pack_of(path, mut n2, mut w2)
+        if now != (if w2.len() > 0 { w2.clone() } else { seal(again) }) { continue }
+        last = now
+        if why.len() > 0 { let _ = sorry(why); continue }
+        let r = send_plugin(name, files, noted(path, name), false, "watched", "")
+        out("${r.text}\n")
+        if r.ok { let _ = note_down(path, name, r.text) }
+    }
+    0
+}
+
+fn seal(files: Vec<PlugFile>) -> str { let b: Vec<u8> = []; for f in files { b.push_str("${f.path} ${f.data.len()} "); b.push_bytes(f.data) }; std.enc.base64_str(std.crypto.sha256(b), .Standard) }

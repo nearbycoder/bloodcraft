@@ -1,0 +1,85 @@
+/// The railway in the save file: stations and their names, posts, what rails hear, and what each
+/// train is up to. Trains themselves are in "trains"; this comes after.
+namespace core
+
+fn Server.save_railway(s: Server) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push(1)
+    b.push_u32_le(s.g.fleet.stops.len().to_u32())
+    for q in s.g.fleet.stops { put_i(mut b, q.x); put_i(mut b, q.y); put_i(mut b, q.z); put_s(mut b, q.name) }
+    b.push_u32_le(s.g.fleet.posts.len().to_u32())
+    for q in s.g.fleet.posts { put_i(mut b, q.x); put_i(mut b, q.y); put_i(mut b, q.z) }
+    b.push_u32_le(s.g.fleet.minds.len().to_u32())
+    for k in s.g.fleet.minds.keys() { let m = s.g.rail_mind(k); b.push_u64_le(k); b.push(m.heard); b.push(m.says) }
+    b.push_u32_le(s.g.fleet.fed.len().to_u32())
+    for k in s.g.fleet.fed.keys() { b.push_u64_le(k) }
+    b.push_u32_le(s.g.fleet.stones.len().to_u32())
+    for k in s.g.fleet.stones.keys() { b.push_u64_le(k) }
+    b.push_u32_le(s.g.fleet.trains.len().to_u32())
+    for t in s.g.fleet.trains {
+        b.push_u32_le((s.g.fleet.find(t.cars[0].id) ?? 0).to_u32())
+        b.push(if t.duty.auto { 1 } else { 0 })
+        put_s(mut b, write_calls(t.duty.plan))
+        b.push_u32_le(t.duty.next.to_u32())
+        put_f(mut b, t.duty.rest)
+        b.push_u64_le(t.duty.held)
+        b.push_u32_le(t.duty.seen)
+        b.push(t.duty.passed.len().to_u8())
+        for k in t.duty.passed { b.push_u64_le(k) }
+    }
+    b
+}
+
+fn Server.load_railway(mut s: Server, mut r: std.bytes.Reader) -> Option<()> {
+    if r.u8()? != 1 { return .Some(()) }
+    for _i in 0..r.u32_le()? {
+        let x = get_i(mut r)?
+        let y = get_i(mut r)?
+        let z = get_i(mut r)?
+        let name = get_s(mut r)?
+        if s.g.w.rail_cell(x, y, z) & ID == STATION { s.g.fleet.stops.push(Stop { x, y, z, name }) }
+    }
+    for _i in 0..r.u32_le()? {
+        let x = get_i(mut r)?
+        let y = get_i(mut r)?
+        let z = get_i(mut r)?
+        if s.g.w.rail_cell(x, y, z) & ID == SIGNAL_POST { s.g.fleet.posts.push(Arm { x, y, z }) }
+    }
+    let says: Vec<(u64, u8)> = []
+    for _i in 0..r.u32_le()? {
+        let k = r.u64_le()?
+        let (mx, my, mz) = unspot(k)
+        let m = RailMind { of: s.g.w.rail_cell(mx, my, mz) & ID, heard: r.u8()?, says: r.u8()?, until: s.g.fleet.t + 20 }
+        s.g.fleet.minds.insert(k, m)
+        if m.says > 0 { says.push((k, m.says)); s.g.fleet.speaking.push(k) }
+    }
+    for _i in 0..r.u32_le()? { s.g.fleet.fed.insert(r.u64_le()?, 1) }
+    for _i in 0..r.u32_le()? { let k = r.u64_le()?; s.g.fleet.stones.insert(k, 1); says.push((k, 15)) }
+    for (k, v) in says { let (x, y, z) = unspot(k); s.g.set_signal(x, y, z, v) }
+    for _i in 0..r.u32_le()? {
+        let at = r.u32_le()?.to_u64()
+        let auto = r.u8()? == 1
+        let plan = get_s(mut r)?
+        let next = r.u32_le()?.to_u64()
+        let rest = clampf(get_f(mut r)?, -1.0, 100000.0)
+        let held = r.u64_le()?
+        let seen = r.u32_le()?
+        let passed: Vec<u64> = []
+        for _k in 0..r.u8()? { passed.push(r.u64_le()?) }
+        if at >= s.g.fleet.loaded.len() { continue }
+        let id = s.g.fleet.loaded[at]
+        let .Some(k) = s.g.fleet.trains.find_index({ t => t.cars.len() > 0 && t.cars[0].id == id }) else { continue }
+        s.g.fleet.trains[k].duty.auto = auto
+        if read_calls(plan) is .Ok(list) { s.g.fleet.trains[k].duty.plan = list }
+        s.g.fleet.trains[k].duty.next = if next < s.g.fleet.trains[k].duty.plan.len() { next } else { 0 }
+        s.g.fleet.trains[k].duty.rest = rest
+        s.g.fleet.trains[k].duty.held = held
+        s.g.fleet.trains[k].duty.seen = seen
+        s.g.fleet.trains[k].duty.passed = move passed
+        s.g.fleet.trains[k].calm = 0
+    }
+    s.g.fleet.stops_rev += 1
+    s.g.find_rails()
+    s.g.map_zones()
+    .Some(())
+}

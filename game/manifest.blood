@@ -1,0 +1,111 @@
+/// What a plugin says about itself in `mod.blood`: who it is, what it needs, what can be set.
+///
+///     Mod {
+///         name: "Tall trees"
+///         version: "1.2.0"
+///         about: "Trees that take an axe and an afternoon"
+///         needs: ["foundry 1.1"]      // must be running first; the number is the least version
+///         after: ["springs"]          // only the order, if it is there at all
+///         options: ["height 4..40 12 how tall they grow", "fruit on|off on"]
+///     }
+namespace game
+
+pub struct Need { pub name: str, pub least: str = "" }
+
+/// Something a player can set: a range (`1..20`), a choice (`a|b`) or, with `text`, any words.
+pub struct Setting { pub name: str, pub choices: str, pub value: str, pub about: str = "" }
+
+pub struct Manifest {
+    pub title: str = ""
+    pub version: str = ""
+    pub about: str = ""
+    pub author: str = ""
+    pub needs: Vec<Need> = []
+    pub after: Vec<str> = []
+    pub options: Vec<Setting> = []
+    /// Why the file makes no sense, if it doesn't.
+    pub fault: str = ""
+}
+
+/// Reads the file. Unknown fields are skipped, so older games can load newer plugins.
+pub fn read_manifest(src: str) -> Manifest {
+    let m = Manifest {}
+    let b: [u8] = src
+    let words: Vec<str> = []
+    let quoted: Vec<bool> = []
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        if c == '/' && i + 1 < b.len() && b[i + 1] == '/' { while i < b.len() && b[i] != '\n' { i += 1 }; continue }
+        if c == '"' {
+            let from = i + 1
+            i += 1
+            while i < b.len() && b[i] != '"' && b[i] != '\n' { i += 1 }
+            if i >= b.len() || b[i] != '"' { m.fault = "mod.blood has a quote that never ends"; return m }
+            words.push(src[from..i].clone())
+            quoted.push(true)
+            i += 1
+            continue
+        }
+        if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' {
+            let from = i
+            while i < b.len() && ((b[i] >= 'a' && b[i] <= 'z') || (b[i] >= 'A' && b[i] <= 'Z') || b[i] == '_') { i += 1 }
+            words.push(src[from..i].clone())
+            quoted.push(false)
+            continue
+        }
+        i += 1
+    }
+    let field = ""
+    for k in 0..words.len() {
+        if !quoted[k] { field = words[k].clone(); continue }
+        let v = words[k].clone()
+        if field == "name" { m.title = v } else if field == "version" { m.version = v } else if field == "about" { m.about = v } else if field == "author" { m.author = v }
+        else if field == "after" { m.after.push(v) }
+        else if field == "needs" { let a = core.words(v); if a.len() > 0 { m.needs.push(Need { name: a[0].clone(), least: if a.len() > 1 { a[a.len() - 1].clone() } else { "" } }) } }
+        else if field == "options" {
+            let a = core.words(v)
+            if a.len() < 3 { m.fault = "an option is NAME CHOICES VALUE WHAT IT DOES, not \"$v\""; continue }
+            let s = Setting { name: a[0].clone(), choices: a[1].clone(), value: a[2].clone(), about: std.text.join([a[q].clone() for q in 3..a.len()], " ") }
+            if !s.takes(a[2]) { m.fault = "option ${a[0]}: ${a[2]} is not one of ${a[1]}"; continue }
+            m.options.push(move s)
+        }
+    }
+    m
+}
+
+pub fn Setting.takes(q: Setting, v: str) -> bool {
+    if v.len() == 0 || v.len() > 200 { return false }
+    if q.choices == "text" { return true }
+    let ends = q.choices.split("..")
+    if ends.len() == 2 {
+        let x = std.num.parse_f64(v) ?? std.f64.NAN
+        return x >= (std.num.parse_f64(ends[0]) ?? 0.0) && x <= (std.num.parse_f64(ends[1]) ?? 0.0)
+    }
+    for c in q.choices.split("|") { if c == v { return true } }
+    false
+}
+
+/// Whether version `a` is at least `b`, comparing dotted numbers.
+pub fn at_least(a: str, b: str) -> bool {
+    let x = a.split(".")
+    let y = b.split(".")
+    for i in 0..y.len() {
+        let p = if i < x.len() { std.num.parse_u64(x[i]) ?? 0 } else { 0 }
+        let q = std.num.parse_u64(y[i]) ?? 0
+        if p != q { return p > q }
+    }
+    true
+}
+
+test "a manifest is read, comments and unknown fields and all" {
+    let m = read_manifest("Mod {\n  name: \"Tall\" // hi \"no\"\n  version: \"1.2\"\n  color: \"red\"\n  needs: [\"foundry 1.1\", \"springs\"]\n  options: [\"height 4..40 12 how tall\", \"mode a|b b\"]\n}")
+    assert m.fault == "" && m.title == "Tall" && m.version == "1.2" && m.needs.len() == 2 && m.needs[0].least == "1.1" && m.needs[1].least == ""
+    assert m.options.len() == 2 && m.options[0].about == "how tall" && m.options[0].takes("40") && !m.options[0].takes("41") && !m.options[1].takes("c")
+    assert read_manifest("Mod { options: [\"height 4..40 99\"] }").fault.len() > 0
+    assert read_manifest("Mod { name: \"oops }").fault.len() > 0
+}
+
+test "versions compare by number" {
+    assert at_least("1.10", "1.9") && at_least("2", "1.9.9") && !at_least("1.2", "1.2.1") && at_least("", "")
+}

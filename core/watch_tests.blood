@@ -1,0 +1,185 @@
+namespace core
+
+/// Someone runs the course and someone else watches them. Returns the body as the runner has it, the
+/// one the watcher sees, and the two paths.
+fn watched(road: Road) -> (Trial, Trial, Path, Path, f32) {
+    let s = Server.make(7, .Creative)
+    s.g.time = 0.25
+    s.g.spawn_t = 1000000.0
+    let n = Sim { s: move s }
+    let _ = n.add(road, 1, "runner")
+    let _ = n.add(road, 2, "watcher")
+    n.run(200)
+    assert n.all[0].c.joined && n.all[1].c.joined
+    // Whoever's greeting got through first sits first.
+    let me = n.s.seat(n.all[0].id).to_u64()
+    let q = n.s.g.seats[me].p.body.p
+    let from = n.s.lay_course(q.x.floor().to_i32(), 60, q.z.floor().to_i32())
+    n.s.g.seats[me].p.body.p = from
+    n.s.g.seats[1 - me].p.body.p = from.add(v3(6.0, 6.0, -8.0))
+    n.s.g.seats[1 - me].p.flying = true
+    n.run(200)
+    let mine = trial()
+    let theirs = trial()
+    // Both walk on the ground they each see.
+    let a = Path {}
+    let b = Path {}
+    let far: f32 = 0.0
+    let past: Vec<V3> = []
+    for k in 0..(COURSE * 60.0).to_u32() {
+        let t = k.to_f32() * STEP
+        let (input, yaw, pitch) = on_course(t)
+        n.all[0].input = input
+        n.all[0].c.g.p.yaw = yaw
+        n.all[0].c.g.p.pitch = pitch
+        n.step()
+        let _ = std.mem.swap(mut mine.g.w, mut n.all[0].c.g.w)
+        mine.look_at(n.all[0].c.g.cue())
+        let _ = std.mem.swap(mut mine.g.w, mut n.all[0].c.g.w)
+        a.add(n.all[0].c.g.p.body.p, t)
+        let o = n.all[1].c.others[0]
+        let _ = std.mem.swap(mut theirs.g.w, mut n.all[1].c.g.w)
+        theirs.look_at(o.cue(n.all[1].c.g))
+        let _ = std.mem.swap(mut theirs.g.w, mut n.all[1].c.g.w)
+        b.add(o.p, t)
+        if k == 40 { mine.clear(); theirs.clear() }
+        // Near the path they really took, a moment ago.
+        past.push(n.all[0].c.g.p.body.p)
+        let off: f32 = 100.0
+        for i in 0..(if past.len() < 100 { past.len() } else { 100u64 }) { off = std.f32.min(off, past[past.len() - 1 - i].sub(o.p).len()) }
+        far = std.f32.max(far, off)
+    }
+    let lag = n.all[1].c.watch.all[0].rate
+    let e = n.s.g.seats[me].p.body.p.sub(from)
+    assert (e.x + 12.3).abs() < 0.5 && e.y.abs() < 0.1
+    (move mine, move theirs, move a, move b, far)
+}
+
+fn tell(name: str, m: Trial, t: Trial, a: Path, b: Path, far: f32) {
+    let _ = dbg("$name: rough ${a.rough()} -> ${b.rough()} cm, worst jolt ${a.worst * 100.0} -> ${b.worst * 100.0} at ${b.when}, over 3 cm ${a.bad} -> ${b.bad}, slide ${m.k.worst * 100.0} -> ${t.k.worst * 100.0} cm, turn ${m.k.snap} -> ${t.k.snap} ${t.k.snapped}, moved ${a.moved} -> ${b.moved}, off the path $far")
+}
+
+test "someone watched over a good link moves as they really did" {
+    let (m, t, a, b, far) = watched(Road { delay: 0.02, jitter: 0.004 })
+    tell("good", m, t, a, b, far)
+    assert b.rough() < a.rough() + 0.1 && b.worst < 0.06 && far < 0.12
+    assert (a.moved - b.moved).abs() < 0.4 && t.k.worst < m.k.worst + 0.01 && t.k.snap < 62.0
+}
+
+test "someone watched over a bad link still walks and does not skate or jump" {
+    let (m, t, a, b, far) = watched(Road { delay: 0.06, jitter: 0.02, loss: 0.03 })
+    tell("bad", m, t, a, b, far)
+    assert b.rough() < 0.9 && b.worst < 0.13 && far < 0.35
+    assert (a.moved - b.moved).abs() < 1.5 && t.k.worst < 0.06 && t.k.snap < 62.0
+}
+
+test "someone watched over a very bad link hurries and waits but keeps to the way they went" {
+    let (m, t, a, b, far) = watched(Road { delay: 0.12, jitter: 0.04, loss: 0.03 })
+    tell("awful", m, t, a, b, far)
+    assert b.rough() < 1.2 && b.worst < 0.16 && far < 0.6 && t.k.snap < 75.0
+}
+
+test "anyone may wave, everyone sees it, and a plugin's own emote reaches them too" {
+    let s = Server.make(7, .Creative)
+    s.g.spawn_t = 1000000.0
+    let n = Sim { s: move s }
+    let _ = n.add(Road {}, 1, "owner")
+    let _ = n.add(Road {}, 2, "guest")
+    n.run(120)
+    let id = n.all[1].id
+    assert n.s.command(id, "/emote wave") == "ok"
+    n.run(30)
+    let wave = (find_emote(n.all[0].c.g.moves, "wave") ?? 0).to_u8()
+    assert wave > 0 && n.all[0].c.others[0].deed.emote == wave && n.all[1].c.g.p.deed.emote == wave
+    // Only those who may change the world can add one.
+    assert n.s.command(id, "defemote nod secs=1 keys=0:head=0,0,0|0.5:head=30,0,0|1:head=0,0,0").starts_with("error")
+    assert n.s.plugin_command("defemote nod secs=1 keys=0:head=0,0,0|0.5:head=30,0,0|1:head=0,0,0") == "ok added"
+    n.run(30)
+    assert n.s.command(id, "emote nod") == "ok"
+    n.run(30)
+    let nod = (find_emote(n.all[0].c.g.moves, "nod") ?? 0).to_u8()
+    assert nod > wave && n.all[0].c.others[0].deed.emote == nod
+    // Someone who comes later knows the emote, and sees who is still at it.
+    let late = n.add(Road {}, 3, "late")
+    assert n.s.command(id, "emote dance") == "ok"
+    n.run(120)
+    let dance = (find_emote(n.all[late].c.g.moves, "dance") ?? 0).to_u8()
+    assert find_emote(n.all[late].c.g.moves, "nod") is .Some(_) && n.all[late].c.others.any { o => o.deed.emote == dance }
+    // Walking off ends it.
+    n.all[1].input = Input { fwd: 1.0 }
+    n.run(60)
+    assert n.all[0].c.others.all { o => o.deed.emote == 0 }
+}
+
+/// Walks someone north at 5 m/s and, after a second, through a gate that turns them `turn` quarters
+/// and is `far` away. `each` is how many steps lie between two tellings, and `thin` that number beyond.
+fn gated(turn: i32, far: V3, each: i64, thin: i64) -> (Poser, V3, f32, f32, u32) {
+    let k = Trail { id: 1 }
+    let t = trial()
+    let (from, gate) = (v3(0.5, 41.0, 5.5), v3(0.5, 41.0, 0.5))
+    let out = gate.add(far)
+    let step: f32 = 5.0 / 60.0
+    let was = from
+    let shown: u32 = 0
+    let worst: f32 = 0.0
+    let near: f32 = 100.0
+    let phase: f32 = 0.0
+    for i in 0..150i64 {
+        let on = i.to_f32() * step
+        let p = if on < 5.0 { from.add(v3(0.0, 0.0, -on)) } else { out.add(quarter_turned(v3(0.0, 0.0, -(on - 5.0)), turn)) }
+        let yaw = if on < 5.0 { 0.0 } else { turn.to_f32() * 1.5707964 }
+        let here = i.to_f64() / 60.0
+        if i % (if on < 5.0 { each } else { thin }) == 0 || i == 60 {
+            k.hear(i, here)
+            let s = Glimpse { t: here, p, yaw, pitch: 0.0 }
+            if k.seen.len() == 0 { k.now = s.t - 0.1; k.seen.push(s) } else { k.moving = true; k.file(s) }
+        }
+        let s = k.show(each.to_f32() / 60.0, here, STEP)
+        if i > 20 {
+            let by = s.p.sub(was)
+            if by.len() > 4.0 { shown += 1; near = std.f32.min(near, was.sub(gate).len()) } else { worst = std.f32.max(worst, (by.len() - step).abs()) }
+        }
+        was = s.p
+        let c = Cue { p: s.p, yaw: s.yaw }
+        t.m.step(c, t.g.w, t.g.r, t.g.moves, STEP)
+        if i > 30 && i < 110 {
+            let d = frac((t.m.phase - phase) * 0.5) * 2.0
+            assert d < 0.08
+            // Both feet stay by them, and they keep their pace.
+            for f in 0..2u64 { let off = t.m.foot[f].at.sub(s.p); assert v3(off.x, 0.0, off.z).len() < 0.95 }
+            assert t.m.v.len() > 3.6
+            assert wrap(t.m.hips - s.yaw).abs() < 0.1
+        }
+        phase = t.m.phase
+    }
+    (t.m, was, worst, near, shown)
+}
+
+test "someone watched through a gate walks into it and out of the other, and never across the map" {
+    for turn in 0..4i32 {
+        for far in [v3(3000.0, 0.0, 12.0), v3(9.0, 0.0, 7.0)] {
+            let (_m, _at, worst, near, shown) = gated(turn, far, 2, 2)
+            dbg("gate turned $turn: unevenness ${worst * 100.0} cm a frame, last seen ${near * 100.0} cm from it")
+            assert shown == 1 && near < 0.3 && worst < 0.035
+        }
+    }
+}
+
+test "whoever goes through a gate is told of at once, however far it leads" {
+    let s = Server.make(7, .Creative)
+    s.g.time = 0.25
+    s.g.spawn_t = 1000000.0
+    let n = Sim { s: move s }
+    let road = Road { delay: 0.02, jitter: 0.0 }
+    let _ = n.add(road, 1, "walker")
+    let _ = n.add(road, 2, "watcher")
+    n.run(200)
+    let me = n.s.seat(n.all[0].id).to_u64()
+    for far in [2000.0f32, -2000.0] {
+        n.s.g.seats[me].p.body.p.x += far
+        n.run(12)
+        assert (n.all[1].c.others[0].goal.x - n.s.g.seats[me].p.body.p.x).abs() < 1.0
+        n.run(20)
+        assert (n.all[1].c.others[0].p.x - n.s.g.seats[me].p.body.p.x).abs() < 1.0
+    }
+}

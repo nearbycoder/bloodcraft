@@ -1,0 +1,184 @@
+/// What plugins offer players directly: commands and keys of their own, screens and pinned panels.
+/// The rules know only names and text. What a page looks like is written in the small language that
+/// `game/pages.blood` draws, and what a press means is up to the plugin that showed it.
+///
+///     keys      server: how many, then id, usual key and what it does
+///     page      server: owner, name, where, text; empty text takes it away
+///     key       client: id of a plugin's key that was pressed
+///     deed      client: owner, name, what was done, to which control, its value, and every field's value
+///
+/// A client may only speak of the page it was shown, and everything it sends is capped.
+namespace core
+
+const PLUG_KEYS: u8 = 170
+const PLUG_PAGE: u8 = 171
+const PLUG_KEY: u8 = 172
+const PLUG_DEED: u8 = 173
+
+pub const PAGE_MOST: u64 = 60000
+
+/// A command that a plugin carries out.
+pub struct Verb { pub name: str, pub least: Rank, pub about: str }
+/// A key a plugin listens for. `id` is `PLUGIN:NAME`.
+pub struct PlugKey { pub id: str, pub key: str, pub about: str }
+/// A screen (`at` is empty) or a panel pinned to a corner or side.
+pub struct Page { pub owner: str, pub name: str, pub at: str, pub text: str }
+
+pub struct Offers {
+    pub verbs: Vec<Verb> = []
+    pub keys: Vec<PlugKey> = []
+    keys_rev: u32 = 1
+    /// What players did, as (plugin, event).
+    pub deeds: Vec<(str, str)> = []
+}
+
+/// What the client holds. `fresh` is set when a page came or went.
+pub struct Leaflets { pub keys: Vec<PlugKey> = [], pub screen: Option<Page> = .None, pub pins: Vec<Page> = [], pub fresh: bool = false }
+
+const PAGE_GAP: str = "\u{1f}"
+const PLACES: str = " top-left top top-right left right bottom-left bottom bottom-right "
+
+/// Sets what plugins offer. Players hear of new keys at once.
+pub fn Server.offer_all(mut s: Server, verbs: Vec<Verb>, keys: Vec<PlugKey>) {
+    let same = keys.len() == s.offers.keys.len()
+    if same { for i in 0..keys.len() { if keys[i].id != s.offers.keys[i].id || keys[i].key != s.offers.keys[i].key || keys[i].about != s.offers.keys[i].about { same = false } } }
+    s.offers.verbs = [Verb { name: v.name.clone(), least: v.least, about: v.about.clone() } for v in verbs]
+    if same { return }
+    s.offers.keys = [PlugKey { id: k.id.clone(), key: k.key.clone(), about: k.about.clone() } for k in keys]
+    s.offers.keys_rev += 1
+}
+
+/// Hands a plugin's command to the program around the server, or says why not.
+fn Server.exec_verb(mut s: Server, by: Speaker, id: u32, a: Vec<str>, line: str) -> Option<str> {
+    let k = s.offers.verbs.find_index({ v => v.name == a[0] })?
+    if by.role.level() < s.offers.verbs[k].least.level() { return .Some("error: only ${s.offers.verbs[k].least.name()}s can use ${a[0]} here") }
+    s.errands.push(Errand { id, line: line.clone() })
+    .Some("host")
+}
+
+fn Server.help_verbs(s: Server) -> str {
+    if s.offers.verbs.len() == 0 { return "" }
+    "\nFrom plugins:\n${std.text.join(["${v.name}  ${v.about}" for v in s.offers.verbs], "\n")}"
+}
+
+/// Shows someone a page, replaces the one of that name, or with empty text takes it away.
+pub fn Server.show_page(mut s: Server, to: str, p: Page) -> str {
+    if p.text.len() > PAGE_MOST { return "error: a page is up to $PAGE_MOST letters" }
+    if !valid_name(p.name) { return "error: a page's name is lowercase letters, digits and _" }
+    if p.at.len() > 0 && !PLACES.contains(" ${p.at} ") { return "error: a panel goes to top-left, top, top-right, left, right, bottom-left, bottom or bottom-right" }
+    let .Some(i) = s.named(to) else { return "error: no player named $to" }
+    let id = "${p.owner}/${p.name}"
+    if p.at.len() == 0 { if p.text.len() > 0 { s.peers[i].page = id } else if s.peers[i].page == id { s.peers[i].page = "" } else { return "ok" } }
+    let b = std.mem.take(mut s.peers[i].out)
+    let at = begin(mut b, PLUG_PAGE)
+    put_s(mut b, p.owner)
+    put_s(mut b, p.name)
+    put_s(mut b, p.at)
+    b.push_str(p.text)
+    end(mut b, at)
+    s.peers[i].out = move b
+    "ok"
+}
+
+/// Takes away everything a plugin showed, when it is gone for good.
+pub fn Server.clear_pages(mut s: Server, owner: str) {
+    for i in 0..s.peers.len() {
+        if !s.peers[i].joined { continue }
+        if s.peers[i].page.starts_with("$owner/") { s.peers[i].page = "" }
+        let b = std.mem.take(mut s.peers[i].out)
+        let at = begin(mut b, PLUG_PAGE)
+        put_s(mut b, owner)
+        put_s(mut b, "")
+        put_s(mut b, "")
+        end(mut b, at)
+        s.peers[i].out = move b
+    }
+}
+
+fn Server.put_offers(mut s: Server, mut b: Vec<u8>, i: u64) {
+    if s.peers[i].keys_rev == s.offers.keys_rev { return }
+    s.peers[i].keys_rev = s.offers.keys_rev
+    let at = begin(mut b, PLUG_KEYS)
+    b.push_u16_le(s.offers.keys.len().to_u16())
+    for k in s.offers.keys { put_s(mut b, k.id); put_s(mut b, k.key); put_s(mut b, k.about) }
+    end(mut b, at)
+}
+
+fn Server.take_offer(mut s: Server, i: u64, kind: u8, mut r: std.bytes.Reader) -> Option<()> {
+    let who = s.name_of(s.peers[i].id)
+    // Whoever hammers a key only drowns their own.
+    if s.peers[i].clicks < 1.0 || s.offers.deeds.len() > 2000 { return .Some(()) }
+    s.peers[i].clicks -= 1.0
+    if kind == PLUG_KEY {
+        let id = get_s(mut r)?
+        if s.offers.keys.any({ k => k.id == id }) { let p = id.splitn(":", 2); s.offers.deeds.push((p[0].clone(), "key${PAGE_GAP}${p[1]}${PAGE_GAP}$who")) }
+        return .Some(())
+    }
+    let owner = get_s(mut r)?
+    let name = get_s(mut r)?
+    // It may have been closed or replaced while this was on its way.
+    if s.peers[i].page != "$owner/$name" { return .Some(()) }
+    let text = "screen${PAGE_GAP}$name${PAGE_GAP}$who"
+    let act = get_s(mut r)?
+    if !" press pick change enter close ".contains(" $act ") { return .None }
+    if act == "close" { s.peers[i].page = "" }
+    text.push("$PAGE_GAP$act$PAGE_GAP${one_piece(get_s(mut r)?)}$PAGE_GAP${one_piece(get_s(mut r)?)}")
+    let n = r.u8()?
+    if n > 64 { return .None }
+    for _k in 0..n { text.push("$PAGE_GAP${one_piece(get_s(mut r)?)}") }
+    if text.len() > 20000 { return .Some(()) }
+    s.offers.deeds.push((owner, text))
+    .Some(())
+}
+
+/// A plugin may put this into a command, and a line break there would start another.
+fn one_piece(s: str) -> str { s.replace(PAGE_GAP, " ").replace("\n", " ").replace("\r", " ") }
+
+// ---- client ----
+
+fn Client.take_offers(mut c: Client, kind: u8, mut r: std.bytes.Reader) -> Option<()> {
+    if kind == PLUG_KEYS {
+        c.leaflets.keys.clear()
+        let n = r.u16_le()?
+        if n > 500 { return .None }
+        for _i in 0..n { c.leaflets.keys.push(PlugKey { id: get_s(mut r)?, key: get_s(mut r)?, about: get_s(mut r)? }) }
+        c.leaflets.fresh = true
+        return .Some(())
+    }
+    let p = Page { owner: get_s(mut r)?, name: get_s(mut r)?, at: get_s(mut r)?, text: "" }
+    if r.remaining() > PAGE_MOST { return .None }
+    p.text = std.text.from_utf8_lossy(bytes_of(r.take(r.remaining())?))
+    c.leaflets.fresh = true
+    if p.name.len() == 0 {
+        c.leaflets.pins.retain { q => q.owner != p.owner }
+        if c.leaflets.screen is .Some(q) { if q.owner == p.owner { c.leaflets.screen = .None } }
+        return .Some(())
+    }
+    if p.at.len() == 0 {
+        if p.text.len() > 0 { c.leaflets.screen = .Some(move p) } else if c.leaflets.screen is .Some(q) { if q.owner == p.owner && q.name == p.name { c.leaflets.screen = .None } }
+        return .Some(())
+    }
+    c.leaflets.pins.retain { q => !(q.owner == p.owner && q.name == p.name) }
+    if p.text.len() > 0 && c.leaflets.pins.len() < 40 { c.leaflets.pins.push(move p) }
+    .Some(())
+}
+
+pub fn Client.press_key(mut c: Client, id: str) { let at = begin(mut c.out, PLUG_KEY); put_s(mut c.out, id); end(mut c.out, at) }
+
+/// Tells the plugin that showed the open screen what the player did, with what every field holds.
+pub fn Client.page_deed(mut c: Client, act: str, id: str, value: str, fields: Vec<(str, str)>) {
+    let .Some(p) = c.leaflets.screen else { return }
+    let owner = p.owner.clone()
+    let name = p.name.clone()
+    let at = begin(mut c.out, PLUG_DEED)
+    put_s(mut c.out, owner)
+    put_s(mut c.out, name)
+    put_s(mut c.out, act)
+    put_s(mut c.out, id)
+    put_s(mut c.out, value)
+    let n = if fields.len() > 64 { 64 } else { fields.len() }
+    c.out.push(n.to_u8())
+    for k in 0..n { put_s(mut c.out, "${fields[k].0}=${fields[k].1}") }
+    end(mut c.out, at)
+    if act == "close" { c.leaflets.screen = .None }
+}

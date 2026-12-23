@@ -1,0 +1,436 @@
+/// The map: the small round one in the corner, and the state the big one (map_screen.blood) shares
+/// with it. Land comes from map_scan.blood, marks and dots from the server (core/marks.blood).
+namespace game
+
+/// Time the map may spend each frame turning chunks into pixels, in nanoseconds.
+const BUDGET: u64 = 60000
+
+/// Somewhere this player has found: a gate or a structure.
+pub struct Landmark { pub key: str, pub name: str, pub icon: u8, pub x: i32, pub z: i32 }
+
+pub struct MapBook {
+    pub tiles: Tiles
+    pub tones: Vec<Hue>
+    flood: Flood
+    todo: Map<u64, u32>
+    turn_at: u64 = 0
+    root: str = ""
+    /// The folder this world's map is kept in; empty keeps nothing.
+    pub world: str = ""
+    open: bool = false
+    prog: u32 = 0
+    v: Vec<f32>
+    // How the player likes it. Kept in map.cfg.
+    pub mini: bool = true
+    pub zoom: f32 = 1.0
+    pub turning: bool = true
+    pub compass: bool = true
+    pub beacons: bool = true
+    /// Whether the player is under the ground, and since when that last changed its mind.
+    pub under: bool = false
+    under_t: f32 = 0.0
+    pub places: Vec<Landmark>
+    look_t: f32 = 0.0
+    // The big map.
+    pub x: f32 = 0.0
+    pub z: f32 = 0.0
+    pub k: f32 = 2.0
+    pub layer: u32 = SURFACE
+    pub follow: bool = true
+    pub picked: u32 = 0
+    pub naming: Option<str> = .None
+    pub scroll: u64 = 0
+    pub drag: bool = false
+    pub moved: f32 = 0.0
+    pub wheel: f32 = 0.0
+    pub alt: bool = false
+    pub hold: bool = false
+    last_x: f32 = 0.0
+    last_y: f32 = 0.0
+    /// A waypoint asked for by a right click, until the server has it.
+    wait_name: str = ""
+    pub press: bool = false
+    /// The screen a command asked for.
+    pub want: Option<Screen> = .None
+    desk: Desk
+    /// Which building each lot of land holds, asked once.
+    lots: Map<u64, Option<core.Ruin>>
+    // What it costs, in nanoseconds: this frame, and the last few hundred.
+    spent: u64 = 0
+    cost: Vec<u64>
+}
+
+/// `world` names the folder this world's tiles are kept in; empty keeps nothing.
+pub fn MapBook.new(root: str, world: str) -> MapBook needs { std.sys.Fs } {
+    let b = MapBook { tiles: Tiles.new(), tones: [], cost: [], flood: Flood {}, todo: Map.new(), v: [], places: [], desk: Desk.new(), lots: Map.new(), root: root.clone(), world: world.clone() }
+    let cfg: str = (try std.sys.Fs.read_text("$root/map.cfg")).ok() ?? ""
+    for l in cfg.lines() {
+        let a = core.words(l)
+        if a.len() == 2 { let _ = b.set(a[0], a[1]) }
+    }
+    b
+}
+
+/// A folder name from anything a person might type as a world or a server.
+pub fn world_folder(name: str, port: u32) -> str {
+    let out: Vec<u8> = []
+    let b: [u8] = name
+    for c in b { if out.len() < 60 { out.push(if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') { c } else { '_' }) } }
+    "${std.text.from_utf8_lossy(out)}${if port > 0 { "_$port" } else { "" }}"
+}
+
+fn MapBook.set(mut b: MapBook, key: str, v: str) -> bool {
+    let on = v == "on"
+    if key == "minimap" { b.mini = on } else if key == "turn" { b.turning = on } else if key == "compass" { b.compass = on } else if key == "beacons" { b.beacons = on }
+    else if key == "zoom" { b.zoom = core.clampf((std.num.parse_f64(v) ?? 1.0).to_f32(), 0.5, 4.0) } else { return false }
+    true
+}
+
+fn MapBook.keep(b: MapBook) needs { std.sys.Fs } {
+    let word = "minimap ${on_off(b.mini)}\nturn ${on_off(b.turning)}\ncompass ${on_off(b.compass)}\nbeacons ${on_off(b.beacons)}\nzoom ${b.zoom}\n"
+    let _ = try { put_loose("${b.root}/map.cfg", word)?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+}
+
+fn on_off(b: bool) -> str { if b { "on" } else { "off" } }
+
+/// `map`: opens it, changes it, or says what it costs.
+pub fn MapBook.command(mut b: MapBook, a: Vec<str>) -> str needs { std.sys.Fs } {
+    if a[0] == "gallery" { b.want = .Some(.Gallery); return "ok" }
+    if a.len() < 2 { b.want = .Some(.Map); return "ok" }
+    if a[1] == "close" { b.want = .Some(.Play); return "ok" }
+    if a[1] == "stats" {
+        let c = b.cost.clone()
+        return "ok ${part_of(mut c, 500) / 1000} us a frame, 95 in 100 under ${part_of(mut c, 950) / 1000} us, ${b.tiles.at.len()} tiles held, ${b.tiles.disk.len()} on disk, ${b.todo.len()} chunks waiting, ${b.places.len()} places found"
+    }
+    if a[1] == "tone" && a.len() == 4 {
+        let (x, z) = (std.num.parse_f64(a[2]) ?? 0.0, std.num.parse_f64(a[3]) ?? 0.0)
+        return b.tone_at(core.clampf(x.to_f32(), -8000000.0, 8000000.0).to_i32(), core.clampf(z.to_f32(), -8000000.0, 8000000.0).to_i32())
+    }
+    if a.len() < 3 || a[1] != "zoom" && a[2] != "on" && a[2] != "off" || !b.set(a[1], a[2]) { return "error: map [close | stats | tone X Z | minimap|turn|compass|beacons on|off | zoom 0.5..4]" }
+    b.keep()
+    "ok"
+}
+
+/// Once a frame, before anything is drawn.
+pub fn MapBook.tick(mut b: MapBook, mut c: core.Client, dt: f32) needs { std.sys.Fs, Mapper } {
+    let from = std.perf.now_ns()
+    if !c.joined { return }
+    // A client that was never asked for its news belongs to another world than the one drawn so far.
+    if b.open && !c.g.w.noting { b.turn_page() }
+    if !b.open {
+        b.open = true
+        Mapper.tiles(HELD.to_i32())
+        c.g.w.noting = true
+        if b.world.len() > 0 { b.tiles.open("${b.root}/maps", "${b.world}_${c.g.w.seed}"); b.load_places() }
+        for i in 0..c.g.w.slots.len() { if c.g.w.slots[i].ready { b.todo.insert(core.chunk_key(c.g.w.slots[i].cx, c.g.w.slots[i].cz), 0) } }
+    }
+    b.tiles.frame += 1
+    b.tiles.reads = 1
+    let news = std.mem.take(mut c.g.w.changed)
+    if c.g.rule_on("map") {
+        if b.tones.len() != c.g.r.blocks.len() { b.tones = tones_of(c.g.r) }
+        for k in news { b.todo.insert(k, 0) }
+        b.sink(c, dt)
+        let busy = b.scan_some(c.g.w, from + BUDGET)
+        b.look_t -= dt
+        if b.look_t <= 0.0 { b.look_t = 0.2; b.discover(c) }
+        // Saving waits for a frame with nothing to paint, though not for ever.
+        if !busy || b.tiles.frame % 8 == 0 { b.tiles.tidy(dt) }
+    }
+    b.tiles.send()
+    b.spent = std.perf.now_ns() - from
+}
+
+/// Puts one world's map away. Set `world` to the next one's folder.
+fn MapBook.turn_page(mut b: MapBook) needs { std.sys.Fs } {
+    b.tiles.save_all()
+    let kept = std.mem.take(mut b.tiles.shift)
+    b.tiles = Tiles.new()
+    b.tiles.shift = move kept
+    b.todo = Map.new()
+    b.lots = Map.new()
+    b.places.clear()
+    b.tones.clear()
+    b.flood = Flood {}
+    b.turn_at = 0
+    b.picked = 0
+    b.naming = .None
+    b.wait_name = ""
+    b.under = false
+    b.open = false
+}
+
+/// Opens the screen a command asked for, where there are no controls to do it.
+pub fn MapBook.show_in(mut b: MapBook, mut f: Face, c: core.Client) { if b.want is .Some(s) { b.want = .None; if s is .Map { b.unroll(c) }; f.screen = s } }
+
+/// Every chunk still waiting, for a picture that can't wait.
+pub fn MapBook.finish(mut b: MapBook, mut c: core.Client) needs { std.sys.Fs, Mapper } {
+    for _k in 0..2000u32 { b.tick(mut c, 0.05); if b.todo.len() == 0 && !b.flood.live { break } }
+    // The frontier waits for neighbours that never come, so stop when only it is left.
+}
+
+/// True if it painted anything.
+fn MapBook.scan_some(mut b: MapBook, w: core.World, until: u64) -> bool needs { std.sys.Fs } {
+    let some = false
+    let looked: u32 = 0
+    while b.todo.len() > 0 && looked < 48 && std.perf.now_ns() < until {
+        looked += 1
+        if b.turn_at >= b.todo.len() { b.turn_at = 0 }
+        let k = b.todo.keys_view()[b.turn_at]
+        let (cx, cz) = core.key_chunk(k)
+        if !w.has(cx, cz) { let _ = b.todo.remove(k); continue }
+        if !w.has(cx - 1, cz) || !w.has(cx, cz - 1) { b.turn_at += 1; continue }
+        b.tiles.scan(w, b.tones, cx, cz)
+        let _ = b.todo.remove(k)
+        some = true
+    }
+    some
+}
+
+/// Follows the player underground, and lets the air there find its walls.
+fn MapBook.sink(mut b: MapBook, c: core.Client, dt: f32) needs { std.sys.Fs } {
+    let p = c.g.p.body.p
+    let here = c.g.w.has(p.x.floor().to_i32() >> 4, p.z.floor().to_i32() >> 4)
+    b.under_t -= dt
+    if b.under_t <= 0.0 && here {
+        b.under_t = 0.4
+        let n = buried(c.g.w, b.tones, p)
+        if n >= 5 { b.under = true } else if n < 2 { b.under = false }
+    }
+    if !b.flood.live {
+        b.flood.rest -= dt
+        let gone = core.v3(p.x - b.flood.x.to_f32(), p.y - b.flood.y.to_f32(), p.z - b.flood.z.to_f32()).len()
+        if b.under && here && (b.flood.rest <= 0.0 || gone > 5.0 && b.flood.rest < 1.4) { b.flood.start(p.x.floor().to_i32(), (p.y + 0.5).floor().to_i32(), p.z.floor().to_i32()) }
+        return
+    }
+    if b.flood.next < b.flood.queue.len() { let _ = b.flood.spread(c.g.w, b.tones, 500) }
+    else { for _k in 0..4u32 { if b.flood.paint(mut b.tiles, c.g.w, b.tones) { b.flood.live = false; b.flood.rest = 2.0; break } } }
+}
+
+// ---- drawing ----
+/// Where the map is being looked at from: the block in the middle, pixels to a block, how far it is
+/// turned, the middle of the picture on screen, and the round map's radius or 0 for the whole screen.
+@derive(Copy) pub struct Lens { pub x: f32, pub z: f32, pub k: f32, pub turn: f32 = 0.0, pub cx: f32, pub cy: f32, pub r: f32 = 0.0, pub layer: u32 = SURFACE }
+
+/// A place in the world to a place on screen.
+pub fn Lens.at(l: Lens, x: f32, z: f32) -> (f32, f32) {
+    let dx = (x - l.x) * l.k
+    let dz = (z - l.z) * l.k
+    let c = l.turn.cos()
+    let s = l.turn.sin()
+    (l.cx + dx * c + dz * s, l.cy - dx * s + dz * c)
+}
+
+/// And back.
+pub fn Lens.back(l: Lens, sx: f32, sy: f32) -> (f32, f32) {
+    let dx = (sx - l.cx) / l.k
+    let dz = (sy - l.cy) / l.k
+    let c = l.turn.cos()
+    let s = l.turn.sin()
+    (l.x + dx * c - dz * s, l.z + dx * s + dz * c)
+}
+
+fn MapBook.corner(mut b: MapBook, x: f32, y: f32, u: f32, v: f32, c: u32, a: f32, layer: f32) {
+    b.v.push(x)
+    b.v.push(y)
+    b.v.push(u)
+    b.v.push(v)
+    b.v.push(channel(c, 0) / 255.0)
+    b.v.push(channel(c, 1) / 255.0)
+    b.v.push(channel(c, 2) / 255.0)
+    b.v.push(a)
+    b.v.push(layer)
+}
+
+fn MapBook.round(mut b: MapBook, x: f32, y: f32, r: f32, c: u32, a: f32) {
+    b.corner(x - r, y - r, -1.0, -1.0, c, a, -3.0)
+    b.corner(x + r, y - r, 1.0, -1.0, c, a, -3.0)
+    b.corner(x + r, y + r, 1.0, 1.0, c, a, -3.0)
+    b.corner(x - r, y + r, -1.0, 1.0, c, a, -3.0)
+}
+
+/// An arrow pointing along `turn`, where 0 is up.
+fn MapBook.arrow(mut b: MapBook, x: f32, y: f32, r: f32, turn: f32, c: u32) {
+    let ca = turn.cos() * r
+    let sa = turn.sin() * r
+    for (u, v) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] { b.corner(x + u * ca - v * sa, y + u * sa + v * ca, u, v, c, 1.0, -4.0) }
+}
+
+/// Lays the page and every tile the lens can see into the stream.
+fn MapBook.land(mut b: MapBook, l: Lens, w: f32, h: f32) needs { std.sys.Fs } {
+    let far = l.k < 0.55 && l.layer == SURFACE
+    let layer = if far { FAR } else { l.layer }
+    let shift: i32 = if far { 10 } else { 7 }
+    let span: i32 = if far { SIDE * 8 } else { SIDE }
+    let lo = (100000000.0f32, 100000000.0f32)
+    let hi = (-100000000.0f32, -100000000.0f32)
+    let box: [f32; 4] = if l.r > 0.0 { [l.cx - l.r, l.cy - l.r, l.cx + l.r, l.cy + l.r] } else { [0.0, 0.0, w, h] }
+    for (sx, sy) in [(box[0], box[1]), (box[2], box[1]), (box[2], box[3]), (box[0], box[3])] {
+        let (x, z) = l.back(sx, sy)
+        lo = (if x < lo.0 { x } else { lo.0 }, if z < lo.1 { z } else { lo.1 })
+        hi = (if x > hi.0 { x } else { hi.0 }, if z > hi.1 { z } else { hi.1 })
+        b.corner(sx, sy, x, z, 0x1c1017, if l.r > 0.0 { 0.90 } else { 1.0 }, -1.0)
+    }
+    for tz in (lo.1.floor().to_i32() >> shift)..=(hi.1.floor().to_i32() >> shift) {
+        for tx in (lo.0.floor().to_i32() >> shift)..=(hi.0.floor().to_i32() >> shift) {
+            // Neighbouring realms lie side by side in x but are worlds apart.
+            if core.realm_of(tx * span + SIDE / 2) != core.realm_of(l.x.to_i32()) { continue }
+            let .Some(i) = b.tiles.get(tile_key(layer, tx, tz), false) else { continue }
+            let x0 = (tx * span).to_f32()
+            let z0 = (tz * span).to_f32()
+            for (u, v) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+                let (sx, sy) = l.at(x0 + u * span.to_f32(), z0 + v * span.to_f32())
+                b.corner(sx, sy, u, v, 0xffffff, 1.0, i.to_f32())
+            }
+        }
+    }
+}
+
+/// Dots for whoever the server says this map may show.
+fn MapBook.crowd(mut b: MapBook, c: core.Client, l: Lens, s: f32) {
+    for d in c.dots {
+        let p = d.p
+        // Those close enough to be drawn in the world move as smoothly here.
+        if d.kind == core.DOT_TAME { for m in c.g.mobs { if m.id == d.id { p = m.body.p; break } } }
+        else { for o in c.others { if o.id == d.id { p = o.p; break } } }
+        let (x, y) = l.at(p.x, p.z)
+        if l.r > 0.0 { let dx = x - l.cx; let dy = y - l.cy; if (dx * dx + dy * dy).sqrt() > l.r - 3.0 * s { continue } }
+        let big = if d.kind == core.DOT_TAME { 3.6 } else { 5.0 }
+        b.round(x, y, big * s, if d.kind == core.DOT_TAME { 0x9be08a } else if d.kind == core.DOT_COMPANION { 0x5ff0dc } else { 0xffd9a0 }, 1.0)
+    }
+}
+
+fn MapBook.show(mut b: MapBook, u: Ui, l: Lens, rim: f32) needs { Gl, Mapper } {
+    if b.prog == 0 { b.prog = Gl.program(MAP_VS, MAP_FS) }
+    Gl.state(4)
+    Gl.use_program(b.prog)
+    Gl.int("tiles", 26)
+    Gl.vec("size", u.w, u.h, 0.0, 0.0)
+    Gl.vec("disc", l.cx, u.h - l.cy, l.r, rim)
+    Mapper.draw(b.v)
+    b.v.clear()
+}
+
+/// The lens of the round map. It turns with the player, or keeps north up.
+pub fn MapBook.small_lens(b: MapBook, u: Ui, c: core.Client) -> Lens {
+    let s = u.s
+    let r = 66.0 * s
+    Lens { x: c.g.p.body.p.x, z: c.g.p.body.p.z, k: b.zoom * s * (if b.under { 1.7 } else { 1.0 }), turn: if b.turning { c.g.p.yaw } else { 0.0 }, cx: u.w - r - 16.0 * s, cy: r + 16.0 * s, r, layer: if b.under { CAVES } else { SURFACE } }
+}
+
+fn MapBook.minimap(mut b: MapBook, mut u: Ui, c: core.Client, private: bool) needs { Gl, Mapper, std.sys.Fs } {
+    let s = u.s
+    let l = b.small_lens(u, c)
+    b.land(l, u.w, u.h)
+    b.crowd(c, l, s)
+    b.arrow(l.cx, l.cy, 10.5 * s, c.g.p.yaw - l.turn, 0xfff2dc)
+    let rim = l.r + 4.0 * s
+    for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] { b.corner(l.cx + x * rim, l.cy + y * rim, x, y, blend(u.look.pane, u.look.line, 0.30 * (1.0 - u.look.light)), 1.0, -2.0) }
+    b.show(u, l, rim)
+    // Marks go on top; those further off sit on the rim.
+    for p in b.places { let (x, y) = l.at(p.x.to_f32() + 0.5, p.z.to_f32() + 0.5); let q = (x - l.cx) * (x - l.cx) + (y - l.cy) * (y - l.cy); if q < l.r * l.r * 0.86 && q > 144.0 * s * s { emblem(mut u, p.icon, x, y, 5.5 * s, 0xd8c4e8, 0.95) } }
+    for m in c.marks {
+        if core.realm_of(m.p.x.to_i32()) != core.realm_of(l.x.to_i32()) { continue }
+        let (x, y) = l.at(m.p.x, m.p.z)
+        let dx = x - l.cx
+        let dy = y - l.cy
+        let d = (dx * dx + dy * dy).sqrt()
+        let edge = l.r - 5.0 * s
+        // Standing on it.
+        if d < 9.0 * s { continue }
+        if d > edge && (m.quiet || m.kind == core.MARK_SIGN) { continue }
+        let q = if d > edge { edge / d } else { 1.0 }
+        emblem(mut u, m.icon, l.cx + dx * q, l.cy + dy * q, (if d > edge { 4.6 } else { 6.0 }) * s, m.color, 1.0)
+    }
+    // North, on the rim.
+    let nx = l.cx + (l.r + 1.0 * s) * l.turn.sin() * -1.0
+    let ny = l.cy - (l.r + 1.0 * s) * l.turn.cos()
+    u.disc(nx, ny, 7.5 * s, u.look.pane, 1.0)
+    u.text(nx - u.text_width("N", 7.5) * 0.5, ny - 3.8 * s, "N", 7.5, u.look.lack, 1.0)
+    if private { return }
+    let p = c.g.p.body.p
+    u.inked_mid(l.cx, l.cy + l.r + 11.0 * s, "${p.x.floor().to_i32()} ${p.y.floor().to_i32()} ${p.z.floor().to_i32()}", 8.4, CAP, 1.0)
+}
+
+/// Draws whatever of the map belongs on this screen. Call it after the scene and before the HUD.
+pub fn MapBook.draw(mut b: MapBook, mut u: Ui, mut c: core.Client, mut f: Face, vp: [f32; 16]) needs { Gl, Mapper, std.sys.Fs } {
+    let from = std.perf.now_ns()
+    f.mini = false
+    f.strip = false
+    if c.joined {
+        let allowed = c.g.rule_on("map")
+        if f.screen is .Play | .Console {
+            if b.beacons { labels(mut u, c, vp) }
+            f.strip = b.compass
+            f.mini = b.mini && allowed
+            if f.strip { compass(mut u, c) }
+            if f.mini { b.minimap(mut u, c, f.private) }
+        }
+        if f.screen is .Map { b.big(mut u, mut c, mut f, allowed) }
+    }
+    b.spent += std.perf.now_ns() - from
+    if b.cost.len() < 512 { b.cost.push(b.spent) } else { b.cost[(b.tiles.frame % 512).to_u64()] = b.spent }
+}
+
+// ---- places ----
+fn MapBook.find(mut b: MapBook, key: str, name: str, icon: u8, x: i32, z: i32) needs { std.sys.Fs } {
+    for i in 0..b.places.len() {
+        if b.places[i].key != key { continue }
+        if b.places[i].name == name { return }
+        b.places[i].name = name.clone()
+        b.save_places()
+        return
+    }
+    if b.places.len() >= 2000 { return }
+    b.places.push(Landmark { key: key.clone(), name: name.clone(), icon, x, z })
+    b.save_places()
+}
+
+/// How far past its own walls a building can be made out.
+const SIGHT: i32 = 20
+
+/// Notes what stands near enough to be seen. Nothing further off is ever hinted at. Working out
+/// what a lot of land holds takes a while, so each call asks about one new lot at most.
+fn MapBook.discover(mut b: MapBook, c: core.Client) needs { std.sys.Fs } {
+    let p = c.g.p.body.p
+    let x = p.x.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    if !c.g.w.has(x >> 4, z >> 4) { return }
+    for dz in -1..=1i32 { for dx in -1..=1i32 {
+        let lx = core.lot_of(x + dx * SIGHT)
+        let lz = core.lot_of(z + dz * SIGHT)
+        let k = core.chunk_key(lx, lz)
+        if !b.lots.contains(k) {
+            if b.lots.len() > 400 { b.lots = Map.new() }
+            b.lots.insert(k, core.ruin_in(c.g.w.seed, lx, lz))
+            return
+        }
+        let .Some(r) = (b.lots.lookup(k) ?? .None) else { continue }
+        let far = r.half + SIGHT
+        if (r.x - x).abs() > far || (r.z - z).abs() > far { continue }
+        // Something deep down is found from inside it, or from right above, where its stones stand.
+        if (p.y - r.y.to_f32()).abs() > 70.0 { continue }
+        let q = core.PLANS[r.kind.to_u64()]
+        b.find("ruin ${r.x} ${r.z}", label(q.name), RUIN_ICONS[r.kind.to_u64()], r.x, r.z)
+    } }
+}
+
+/// The emblem for each of `core.PLANS`, as places in `core.MARK_ICONS`.
+const RUIN_ICONS: [u8; 11] = [4, 2, 1, 4, 9, 11, 5, 2, 10, 2, 8]
+
+fn MapBook.save_places(b: MapBook) needs { std.sys.Fs } {
+    if b.tiles.dir.len() == 0 { return }
+    let out = ""
+    for p in b.places { out.push("${p.key}\t${core.MARK_ICONS[p.icon.to_u64()]}\t${p.x}\t${p.z}\t${p.name}\n") }
+    let _ = try { put_loose("${b.tiles.dir}/places.txt", out)?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+}
+
+fn MapBook.load_places(mut b: MapBook) needs { std.sys.Fs } {
+    let raw: str = (try std.sys.Fs.read_text("${b.tiles.dir}/places.txt")).ok() ?? ""
+    for l in raw.lines() {
+        let a = l.split("\t")
+        if a.len() != 5 || b.places.len() >= 2000 { continue }
+        let (.Some(x), .Some(z)) = ((try std.num.parse_i64(a[2])).ok(), (try std.num.parse_i64(a[3])).ok()) else { continue }
+        b.places.push(Landmark { key: a[0].clone(), name: a[4].clone(), icon: core.icon_named(a[1]) ?? 0, x: x.to_i32(), z: z.to_i32() })
+    }
+}

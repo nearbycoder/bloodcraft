@@ -1,0 +1,275 @@
+/// The saved servers: places a player joins again and again, with whatever each last said about
+/// itself. Servers heard on the local network are listed under them in the same way.
+namespace game
+
+/// What a server says about itself before anyone joins. Whoever asks it fills this in.
+pub struct Answering {
+    pub name: str = ""
+    /// The message of the day.
+    pub motd: str = ""
+    pub players: u32 = 0
+    pub most: u32 = 0
+    pub creative: bool = false
+    pub locked: bool = false
+    /// There and back, in thousandths of a second.
+    pub ms: u32 = 0
+    /// It runs another version, so joining won't work.
+    pub other: bool = false
+    /// False when it was asked and nobody answered.
+    pub up: bool = true
+}
+
+/// A server in the list: where it is, and what is known about it.
+pub struct Known {
+    pub place: Place
+    /// The name the player gave it, or the one it gave itself.
+    pub title: str = ""
+    pub password: str = ""
+    /// Nothing until it has been asked.
+    pub live: Option<Answering> = .None
+}
+
+pub fn Known.at(p: Known) -> str { p.place.shown() }
+
+/// For people to read. A code is long and lets anyone in, so only its start is shown.
+pub fn Place.shown(p: Place) -> str { if p is .Code(c) { "invite code ${c[0..if c.len() < 8 { c.len() } else { 8 }]}\u{2026}" } else { p.text() } }
+
+pub fn Known.name(p: Known) -> str {
+    if p.title.len() > 0 { return p.title.clone() }
+    if p.live is .Some(q) { if q.name.len() > 0 { return tidy(q.name, 60) } }
+    p.at()
+}
+
+pub fn places(root: str) -> Vec<Known> needs { std.sys.Fs } {
+    let out: Vec<Known> = []
+    let t: str = (try std.sys.Fs.read_text("$root/places")).ok() ?? ""
+    for (k, v) in pairs(t) {
+        if k == "at" { if place_from(v) is .Ok(q) { out.push(q) } }
+        else if out.len() > 0 { let i = out.len() - 1; if k == "title" { out[i].title = tidy(v, 60) } else if k == "password" { out[i].password = v.clone() } }
+    }
+    out
+}
+
+/// They may hold passwords and invite codes, so only the player can read the file.
+pub fn save_places(root: str, all: [Known]) -> bool needs { Win } {
+    let t = ""
+    for p in all { t.push("at ${p.place.text()}\ntitle ${p.title}\npassword ${p.password}\n") }
+    keep_private("$root/places", t)
+}
+
+/// An address or a code as typed. Answers what is wrong with it otherwise.
+fn place_from(typed: str) -> Result<Known, str> {
+    if typed.trim().len() == 0 { return .Err("Type an address or paste an invite code first.") }
+    let q = parse_place(typed)
+    if q is .At(h, n) {
+        if h.len() == 0 || h.contains(" ") || h.contains("/") { return .Err("That doesn't look like an address. It should be like 192.168.1.20 or play.example.org.") }
+        if n == 0 || n > 65535 { return .Err("The part after the colon should be a port, a number from 1 to 65535.") }
+    }
+    .Ok(Known { place: q })
+}
+
+/// Worlds heard on the local network, as rows.
+pub fn nearby(all: [core.Nearby]) -> Vec<Known> {
+    [Known { place: .At(w.host.clone(), w.port), title: w.title.clone(), live: .Some(Answering { name: w.title.clone(), players: w.players, creative: w.creative, other: !w.same_version }) } for w in all]
+}
+
+fn Front.servers(mut f: Front, mut u: Ui, mut d: Desk, mut set: Settings, root: str) needs { Win, std.sys.Fs } {
+    let s = u.s
+    let mine = f.places.len()
+    let near = f.found.clone()
+    // As tall as what it holds, with room for a world or two to turn up.
+    let holds = 120.0 + (if mine > 0 { 84.0 * mine.to_f32() } else { 128.0 }) + 32.0 + (if near.len() > 0 { 84.0 * near.len().to_f32() } else { 62.0 }) + (if f.note.len() > 0 { 44.0 } else { 0.0 })
+    let b = fitted(mut u, mut d, "Servers", "Worlds other people have opened.", 860.0, core.clampf(holds + 46.0, 426.0, 640.0))
+    if b.back { f.page = .Home; f.note = "" }
+    let aw = 134.0 * s
+    if mine > 0 { if u.button(mut d, "servers/add", b.x + b.w - 80.0 * s - 12.0 * s - aw + 4.0 * s, b.y - 66.0 * s, aw, 34.0 * s, "Add a server", .Plain) { f.edit_place(-1); return } }
+    // Two people called player can't tell each other apart, so the name stands where they are about to meet.
+    let ny = b.y + b.h - 34.0 * s
+    let said = "Others see you as"
+    u.text(b.x, ny + 12.5 * s, said, 9.0, u.look.faint, 1.0)
+    let was = set.name.clone()
+    let nx = b.x + u.text_width(said, 9.0) + 12.0 * s
+    let _ = u.field(mut d, "servers/name", nx, ny, 190.0 * s, 34.0 * s, "player", 16, mut set.name)
+    u.mark("myname", nx, ny, 190.0 * s, 34.0 * s)
+    if was != set.name { let _ = set.save(root) }
+    let y = b.y
+    if f.note.len() > 0 { y = u.word_of(b.x, y, b.w, .Care, f.note) + 8.0 * s }
+    let rh = 84.0 * s
+    let hh = 32.0 * s
+    let empty = 128.0 * s
+    let full = (if mine > 0 { rh * mine.to_f32() } else { empty }) + hh + (if near.len() > 0 { rh * near.len().to_f32() } else { 62.0 * s })
+    let h = b.y + b.h - y - 46.0 * s
+    let off = u.scroll(mut d, "servers", b.x, y, b.w + 14.0 * s, h, full)
+    let ry = y - off
+    if mine == 0 {
+        let q = u.nothing_here(b.x, ry, b.w - 20.0 * s, "servers", "None saved yet", "Add one with the address or invite code a friend gives you. It stays here for next time.")
+        if u.button(mut d, "servers/add", b.x, q, 150.0 * s, 40.0 * s, "Add a server", .Ember) { u.scroll_end(mut d); f.edit_place(-1); return }
+        ry += empty
+    }
+    for i in 0..mine {
+        if ry < y + h && ry + rh > y { f.place_row(mut u, mut d, b, ry, rh, i.to_i64(), f.places[i].clone()) }
+        ry += rh
+        if i >= f.places.len() || f.page != .Join { break }
+    }
+    u.text(b.x, ry + 10.0 * s, "On your network", 9.0, u.look.accent, 1.0)
+    let tw = u.text_width("On your network", 9.0) + 12.0 * s
+    u.rule(b.x + tw, ry + 14.0 * s, b.w - 14.0 * s - tw, false)
+    ry += hh
+    if near.len() == 0 { let _ = u.lines(b.x, ry + 4.0 * s, b.w - 20.0 * s, "Listening. A world nearby shows up here by itself, as soon as someone opens it to friends.", 9.0, u.look.faint) }
+    for i in 0..near.len() { if ry < y + h && ry + rh > y { f.place_row(mut u, mut d, b, ry, rh, -1 - i.to_i64(), near[i].clone()) }; ry += rh }
+    u.scroll_end(mut d)
+}
+
+/// How good a line is, from how long it takes there and back.
+fn line_words(ms: u32) -> (str, u32) { if ms < 60 { ("$ms ms, quick", 4) } else if ms < 130 { ("$ms ms, good", 3) } else if ms < 260 { ("$ms ms, slow", 2) } else { ("$ms ms, very slow", 1) } }
+
+/// One server. `i` counts saved ones up from 0 and nearby ones down from -1.
+fn Front.place_row(mut f: Front, mut u: Ui, mut d: Desk, b: Body, y: f32, rh: f32, i: i64, q: Known) {
+    let s = u.s
+    let h = rh - 8.0 * s
+    let w = b.w - 14.0 * s
+    let over = u.over_back(d, b.x, y, w, h)
+    let id = "servers/$i"
+    let x = b.x + 18.0 * s
+    let right = b.x + w - 188.0 * s
+    let side = 0.0
+    // Who is there, and how far away it is.
+    let who = ""
+    let how = ""
+    let bars: u32 = 0
+    let other = false
+    if q.live is .Some(v) {
+        other = v.other
+        if !v.up { who = "Not answering"; how = "Closed, or out of reach" }
+        else {
+            who = if v.other { "Another version" } else if v.most > 0 { "${v.players} of ${v.most} playing" } else { "${v.players} playing" }
+            how = if v.other { "You couldn't join it" } else { mode_name(v.creative) }
+            if v.ms > 0 && !v.other { let (t, n) = line_words(v.ms); how = "$how, $t"; bars = n }
+        }
+    }
+    if who.len() > 0 {
+        let a = u.text_width(who, 9.0)
+        let c = u.text_width(how, 8.5) + (if bars > 0 { 20.0 * s } else { 0.0 })
+        side = std.f32.max(a, c)
+        u.text(right - a, y + 15.0 * s, who, 9.0, u.look.words, 1.0)
+        u.text(right - u.text_width(how, 8.5), y + 35.0 * s, how, 8.5, u.look.faint, 1.0)
+        for k in 0..4u32 { if bars > 0 { let bh = (4.0 + k.to_f32() * 2.4) * s; u.rect(right - c + k.to_f32() * 3.6 * s, y + 45.0 * s - bh, 2.4 * s, bh, u.look.words, if k < bars { 0.9 } else { 0.22 }) } }
+        if q.live is .Some(v) { if v.locked { u.padlock(right - a - 14.0 * s, y + 19.5 * s, u.look.faint); side = std.f32.max(side, a + 24.0 * s) } }
+    }
+    let room = right - side - x - 18.0 * s
+    u.text(x, y + 13.0 * s, u.fit(q.name(), 11.5, room), 11.5, u.look.words, 1.0)
+    let more = if q.name() == q.at() { "Its own name shows up once you have joined" } else { q.at() }
+    if q.live is .Some(v) { if v.motd.len() > 0 { more = tidy(v.motd, 120) } }
+    u.text(x, y + 34.0 * s, u.fit(more, 8.5, room), 8.5, u.look.faint, 1.0)
+    let (m, short, _long) = link_words(q.place)
+    let _ = u.word_of(x, y + 54.0 * s, room, m, short)
+    let bx = b.x + w - 96.0 * s
+    if u.button(mut d, "$id/join", bx, y + 21.0 * s, 84.0 * s, 34.0 * s, "Join", if !other && (over || f.places.len() + f.found.len() == 1) { .Ember } else { .Plain }) { f.call(q) }
+    if i >= 0 { if u.button(mut d, "$id/edit", bx - 78.0 * s, y + 21.0 * s, 72.0 * s, 34.0 * s, "Edit", .Quiet) { f.edit_place(i) } }
+    else if f.places.any({ p => p.place == q.place }) { u.text(bx - 60.0 * s, y + 33.0 * s, "Saved", 9.0, u.look.faint, 1.0) }
+    else if u.button(mut d, "$id/keep", bx - 78.0 * s, y + 21.0 * s, 72.0 * s, 34.0 * s, "Save", .Quiet) { let one = q.clone(); one.title = q.name(); f.places.push(one); f.forgot = true }
+}
+
+/// A small closed lock, standing on its middle.
+fn Ui.padlock(mut u: Ui, x: f32, y: f32, c: u32) {
+    let s = u.s
+    u.edge(x - 3.2 * s, y - 7.0 * s, 6.4 * s, 10.0 * s, 3.2 * s, 3.2 * s, 1.3 * s, c, 1.0)
+    u.leaf(x - 5.0 * s, y - 1.5 * s, 10.0 * s, 8.0 * s, 1.5 * s, 1.5 * s, c, 1.0)
+}
+
+/// Opens the form for one server, or an empty one for a new server at -1.
+fn Front.edit_place(mut f: Front, i: i64) {
+    f.spot = i
+    f.name = ""
+    f.address = ""
+    if i >= 0 {
+        let p = f.places[i.to_u64()].clone()
+        f.name = p.title.clone()
+        f.address = p.place.text()
+    }
+    f.page = .Server
+    f.note = ""
+}
+
+fn Front.server(mut f: Front, mut u: Ui, mut d: Desk) needs { Win } {
+    let s = u.s
+    let new = f.spot < 0
+    let b = fitted(mut u, mut d, if new { "Add a server" } else { "Edit server" }, if new { "A friend's world, or a server that is always on." } else { "Only how it is kept here. Nothing changes for anyone else." }, 620.0, 424.0)
+    if b.back { f.page = .Join; f.note = ""; return }
+    let w = b.w
+    let y = b.y
+    heading(mut u, b.x, y, "Address or invite code")
+    let was = f.address.clone()
+    let go = u.field(mut d, "server/address", b.x, y + 14.0 * s, w - 92.0 * s, 38.0 * s, "192.168.1.20 or an invite code", 600, mut f.address)
+    if u.button(mut d, "server/paste", b.x + w - 84.0 * s, y + 14.0 * s, 84.0 * s, 38.0 * s, "Paste", .Plain) { let t = clipboard().trim().clone(); if t.len() > 0 { f.address = t } }
+    if was != f.address { f.note = "" }
+    y += 62.0 * s
+    // What it is, as soon as it can be told: a mistyped code looks like an address.
+    if f.address.trim().len() == 0 { y = u.lines(b.x, y, w, "Whoever opened the world finds it under Escape, then Friends.", 9.0, u.look.faint) }
+    else if place_from(f.address) is .Ok(p) { let (m, _short, long) = link_words(p.place); y = u.word_of(b.x, y, w, m, "${if p.place is .Code(_) { "An invite code. " } else { "" }}$long") }
+    y += 14.0 * s
+    heading(mut u, b.x, y, "Name")
+    go = u.field(mut d, "server/name", b.x, y + 14.0 * s, w, 38.0 * s, "Optional. Its own name is used otherwise.", 60, mut f.name) || go
+    y += 68.0 * s
+    if f.note.len() > 0 { let _ = u.word_of(b.x, y - 4.0 * s, w, .Bad, f.note) }
+    y = b.y + b.h - 40.0 * s
+    if !new && f.places.len() > 1 {
+        let k = f.spot.to_u64()
+        // The order in the list is the player's own.
+        let lx = b.x + 262.0 * s
+        if k > 0 { if u.button(mut d, "server/up", lx, y, 72.0 * s, 38.0 * s, "Up", .Quiet) { f.places.swap(k, k - 1); f.spot -= 1; f.forgot = true } }
+        if k + 1 < f.places.len() { if u.button(mut d, "server/down", lx + 76.0 * s, y, 72.0 * s, 38.0 * s, "Down", .Quiet) { f.places.swap(k, k + 1); f.spot += 1; f.forgot = true } }
+    }
+    let join = u.button(mut d, "server/join", b.x, y, 150.0 * s, 38.0 * s, "Save and join", .Ember)
+    let keep = u.button(mut d, "server/save", b.x + 160.0 * s, y, 100.0 * s, 38.0 * s, "Save", .Plain)
+    if !new { if u.button(mut d, "server/remove", b.x + w - 100.0 * s, y, 100.0 * s, 38.0 * s, "Remove", .Quiet) { let _ = f.places.remove(f.spot.to_u64()) ?? Known { place: .Code("") }; f.forgot = true; f.page = .Join; return } }
+    if !(go || join || keep) { return }
+    match place_from(f.address) {
+        .Err(e) => { f.note = e }
+        .Ok(p) => {
+            p.title = tidy(f.name, 60)
+            if new {
+                let was = f.places.find_index { q => q.place == p.place }
+                if was is .Some(k) { if p.title.len() > 0 { f.places[k].title = p.title.clone() }; p.password = f.places[k].password.clone() } else { f.places.push(p.clone()) }
+            } else {
+                let k = f.spot.to_u64()
+                // A remembered password belongs to the server it was given to.
+                if f.places[k].place == p.place { p.password = f.places[k].password.clone() }
+                f.places[k] = p.clone()
+            }
+            f.forgot = true
+            f.page = .Join
+            f.note = ""
+            if join { f.call(p) }
+        }
+    }
+}
+
+/// Sets off for a server, with whatever password is remembered for it.
+pub fn Front.call(mut f: Front, q: Known) {
+    f.note = ""
+    let word = q.password.clone()
+    if word.len() == 0 { for p in f.places { if p.place == q.place { word = p.password.clone() } } }
+    f.to = q.clone()
+    f.plan = .Some(f.to.plan(word, word.len() > 0))
+}
+
+fn Known.plan(q: Known, password: str, keep: bool) -> Plan { Plan { card: Card { slug: "", title: q.name() }, place: .Some(q.place.clone()), password: password.clone(), keep } }
+
+/// A place without a name of the player's own goes by what its world calls itself, once we are let in.
+fn Plan.learn_name(mut p: Plan, said: str) {
+    let .Some(place) = p.place.clone() else { return }
+    let t = tidy(said, 60)
+    if t.len() > 0 && p.card.title == place.shown() { p.card.title = t }
+}
+
+/// Notes a server that let us in. Its place in the list and its name stay as the player left them.
+pub fn Front.remember(mut f: Front, p: Plan) {
+    let .Some(place) = p.place.clone() else { return }
+    let word = if p.keep { p.password.clone() } else { "" }
+    let at = f.places.find_index { o => o.place == place }
+    if at is .Some(k) {
+        f.places[k].password = word
+        if f.places[k].title.len() == 0 && p.card.title != place.shown() { f.places[k].title = p.card.title.clone() }
+    } else { f.places.push(Known { place, title: p.card.title.clone(), password: word }) }
+}

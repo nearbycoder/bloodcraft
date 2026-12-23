@@ -1,0 +1,259 @@
+/// Animals with bodies of their own. `Live` is everything a drawing needs to know about the moment, worked
+/// out once for all of them; animals_land.blood, animals_wing.blood and animals_deep.blood draw from it
+/// with the shapes in pelt.blood. Lengths are in the creature's size, and so are the frames.
+namespace game
+
+@derive(Copy) struct Live {
+    /// The ground under it, turned its way: x right, y up, z ahead. Its origin is between its feet.
+    f: Frame
+    /// The same, tilted as its body is by the slope, a turn, a start or a blow, and rocking with its step.
+    b: Frame
+    s: f32
+    clock: f32
+    /// Differs between creatures, so a herd doesn't breathe in step.
+    off: f32
+    /// 0 standing, 1 on its way; then how much of a run that is, and where in its stride it is, 0 to 1.
+    go: f32
+    run: f32
+    beat: f32
+    /// Blocks a second, and how fast it turns (to its right is positive).
+    speed: f32
+    bend: f32
+    /// Its feet in the world, and how high each is lifted, 0 to 1.
+    foot: [core.V3; 8]
+    lift: [f32; 8]
+    /// How much of each pose shows, easing in and out.
+    feed: f32
+    sleep: f32
+    alert: f32
+    chase: f32
+    flee: f32
+    strike: f32
+    curl: f32
+    under: f32
+    fly: f32
+    dying: f32
+    sit: f32
+    dig: f32
+    sniff: f32
+    call: f32
+    play: f32
+    show: f32
+    /// Seconds since the pose began, for movements that run their course.
+    since: f32
+    /// 0 to 1: how near its blow is, how lately it was hurt, how open its eyes are, how much a baby it is.
+    wind: f32
+    hurt: f32
+    lids: f32
+    young: f32
+    /// Where it looks: to its right, and up. It glances about, and an alert one watches whoever is near.
+    gaze: f32
+    peer: f32
+    /// Falls and rises with its breath, -1 to 1.
+    breath: f32
+    /// Whether it is close enough to care about small things, and how finely to draw: 0, 1 or 2.
+    near: bool
+    fine: u32
+    sign: u32
+    mood: core.V3
+    moody: f32
+    flash: f32
+    bright: f32
+}
+
+/// A color as it looks on this one now: lit by a blow, tinted by what ails it, dim under a roof.
+fn Live.hue(a: Live, c: u32) -> core.V3 { tint(tint(rgb(c), core.v3(1.0, 0.93, 0.86), a.flash), a.mood, a.moody).mul(a.bright) }
+/// Fur of three colors: back, belly, and the ends of legs, ears and snout.
+fn Live.dye(a: Live, top: u32, under: u32, tip: u32, fur: f32) -> Dye { Dye { top: a.hue(top), under: a.hue(under), tip: a.hue(tip), mark: a.hue(tip), hide: COAT, fur } }
+/// One color of anything.
+fn Live.flat(a: Live, c: u32, hide: f32) -> Dye { one_dye(a.hue(c), hide) }
+fn Dye.marked(k: Dye, c: core.V3, marks: f32) -> Dye { let q = k; q.mark = c; q.marks = marks; q }
+fn Dye.of(k: Dye, hide: f32) -> Dye { let q = k; q.hide = hide; if hide > FLEECE { q.fur = 0.0 }; q }
+
+/// A steady change from one resting value to another every few seconds, -1 to 1: glances, ear flicks.
+fn glance(t: f32, seed: f32) -> f32 {
+    let i = t.floor()
+    let a = stray(i - 1.0, seed)
+    a + (stray(i, seed) - a) * smooth((t - i) * 5.0)
+}
+fn stray(k: f32, seed: f32) -> f32 { let q = (k * 12.9898 + seed * 78.233).sin() * 437.5453; (q - q.floor()) * 2.0 - 1.0 }
+/// A quick there and back once in a while: a flick of an ear or tail. 0 most of the time.
+fn flick(t: f32, seed: f32) -> f32 { let k = t + seed; let u = (k - k.floor()) * 9.0; if u < 1.0 { (u * 3.1415927).sin() } else { 0.0 } }
+
+/// A point of the world as this frame measures it.
+fn Frame.own(f: Frame, p: core.V3) -> core.V3 { let d = p.sub(f.o); let k = 1.0 / dot(f.x, f.x); core.v3(dot(d, f.x) * k, dot(d, f.y) / dot(f.y, f.y), dot(d, f.z) * k) }
+fn Frame.turned(f: Frame, o: core.V3, yaw: f32, pitch: f32) -> Frame { f.at(o).swing(yaw).tip(o, -pitch) }
+
+fn live(w: core.Game, k: core.Kind, m: core.Mob, clock: f32, far: f32) -> Live {
+    let s = m.size
+    let legs = k.legs
+    let speed = core.v3(m.body.v.x, 0.0, m.body.v.z).len()
+    let dying = if m.pose is .Dying { core.clampf(m.pose_t / 0.6, 0.0, 1.0) } else { 0.0 }
+    let sleep = weight(m, .Sleep, 0.9)
+    let (mood, moody) = mood_of(m, clock)
+    let sink = if m.pose is .Dying { core.clampf(m.pose_t - 0.85, 0.0, 1.0) * s * 1.6 } else { 0.0 }
+    let at = yaw_frame(m.body.p.add(core.v3(0.0, -sink, 0.0)), m.yaw)
+    let f = Frame { o: at.o, x: at.x.mul(s), y: at.y.mul(s), z: at.z.mul(s) }
+    let near = far < 38.0
+    // One nobody has watched walk yet has its feet beneath it.
+    let trail = m.trail
+    let go = core.clampf(speed / 0.5, 0.0, 1.0) * (1.0 - dying)
+    if legs.n > 0 && (trail[8].y <= 0.0 || trail[0].sub(core.v3(m.body.p.x, 0.0, m.body.p.z)).len() > s * 3.0 + 1.0) { trail = core.stand(m, legs) }
+    let foot: [core.V3; 8] = [core.V3 {}; 8]
+    let lift: [f32; 8] = [0.0; 8]
+    for i in 0..legs.n.to_u64() {
+        foot[i] = core.v3(trail[i].x, f.o.y, trail[i].z)
+        if near && m.body.grounded || near && k.legs.n > 0 { foot[i].y = foothold(w, core.v3(trail[i].x, m.body.p.y, trail[i].z)) - sink }
+        // Off a ledge or in the air, legs hang.
+        if foot[i].y < f.o.y - s * 0.55 { foot[i].y = f.o.y - s * 0.12 }
+        lift[i] = trail[i].y * go.max(0.35)
+        // It lies on its side, legs out.
+        if dying > 0.0 { let r = legs.rest(i); foot[i] = tint(foot[i], f.p(r.x, 0.0, r.z), dying) }
+    }
+    // Over its feet, leaning as it turns and pitching as it starts and stops.
+    let run = trail[8].z
+    let beat = trail[8].x
+    let bob = if legs.n >= 4 { ((beat * 2.0 + 0.1) * 6.2831853).sin() * (0.012 + 0.03 * run) } else { ((beat * 2.0) * 6.2831853).cos() * (0.02 + 0.03 * run) }
+    if legs.bounds { bob = (beat * 6.2831853).sin() * 0.10 }
+    let slope = core.clampf(m.tilt.x - m.tilt.y, -1.0, 1.0)
+    let long = ((legs.front - legs.back) * s).max(0.2)
+    let b = f.at(f.o.add(core.v3(0.0, (m.tilt.x + m.tilt.y) * 0.5 + bob * s * go, 0.0)))
+    b = b.tip(b.o, -(slope.atan2(long)) * 0.85 - trail[9].x - m.hurt * 0.16 + (if legs.bounds { (beat * 6.2831853 + 0.9).cos() * 0.16 * go } else { 0.0 }))
+    b = b.roll(b.o, -trail[9].y)
+    if m.wind > 0.0 { b = b.tip(b.o, -smooth(m.wind) * 0.2) }
+    if dying > 0.0 {
+        // It goes down on one side about its lower flank.
+        let over = smooth(dying) * 1.5 * (if m.id % 2 == 0 { 1.0f32 } else { -1.0 })
+        let low = f.o.add(core.v3(0.0, m.body.half * 0.8 * smooth(dying), 0.0))
+        b = b.roll(low, over)
+        f = f.roll(low, over)
+        for i in 0..legs.n.to_u64() { let r = legs.rest(i); foot[i] = f.p(r.x * 0.8, 0.10, r.z * 0.85) }
+    }
+    let off = (m.id % 211).to_f32() * 1.7
+    let gaze = glance(clock * 0.33 + off, off) * 0.7
+    let peer = glance(clock * 0.27 + off, off + 3.0) * 0.2
+    let alert = core.clampf(weight(m, .Alert, 0.25) + weight(m, .Call, 0.25) * 0.5, 0.0, 1.0)
+    // Whoever is close gets a look, always when it is uneasy and otherwise now and then.
+    if near && w.p.body.p.sub(m.body.p).len() < 11.0 {
+        let d = w.p.body.p.sub(m.body.p)
+        let side = core.wrap(d.x.atan2(-d.z) - m.yaw)
+        let keen = core.clampf(alert * 1.2 + smooth(glance(clock * 0.21 + off, off + 8.0) * 3.0), 0.0, 1.0) * (1.0 - sleep)
+        if side.abs() < 2.2 { gaze += (core.clampf(side, -1.25, 1.25) - gaze) * keen; peer += (core.clampf((d.y + 1.5 - m.body.tall) / (d.len() + 0.5), -0.5, 0.6) - peer) * keen }
+    }
+    Live {
+        f, b, s, clock, off, go, run, beat, speed, bend: core.clampf(m.bend, -4.0, 4.0), foot, lift,
+        feed: weight(m, .Feed, 0.6), sleep, alert, chase: weight(m, .Chase, 0.25), flee: weight(m, .Flee, 0.2),
+        strike: if m.pose is .Strike { (core.clampf(m.pose_t / 0.5, 0.0, 1.0) * 3.1415927).sin() } else { 0.0 },
+        curl: weight(m, .Curl, 0.3), under: weight(m, .Buried, 0.4), fly: weight(m, .Fly, 0.3), dying, sit: weight(m, .Sit, 0.7), dig: weight(m, .Dig, 0.4),
+        sniff: weight(m, .Sniff, 0.5), call: weight(m, .Call, 0.3), play: weight(m, .Play, 0.4), show: weight(m, .Show, 0.8), since: m.pose_t,
+        wind: smooth(m.wind), hurt: m.hurt, lids: core.clampf(blink(clock, m.id) - sleep - dying * 1.4 - m.hurt * 0.7, 0.0, 1.0),
+        young: core.clampf((0.98 - s / k.size) * 2.2, 0.0, 1.0), gaze, peer, breath: (clock * (1.7 - sleep * 0.8 + go * run * 4.0) + off).sin(),
+        near, fine: if far < 10.0 * s.max(0.7) { 2 } else if far < (24.0 * s.max(0.7)).min(48.0) { 1 } else { 0 }, sign: m.sign, mood, moody,
+        flash: m.hurt * 0.55 + dying * 0.1, bright: if far < 60.0 && roofed(w, m.body.p) { 0.62 } else { 1.0 },
+    }
+}
+
+/// The body frame let down onto its folded legs: `leg` is how far it sinks when it lies.
+fn Live.lie(a: Live, leg: f32) -> Frame { let k = smooth(a.sleep.max(a.sit)); a.b.at(a.b.o.add(a.b.y.mul(-leg * k))) }
+
+/// Where a head goes. A neck of length `len` stands on `root` at an angle of `up` (0 level, 1.57 straight up) and
+/// reaches down to `graze` to feed; the head on it is held at `level` and turns to look. Its own frame
+/// comes back, with z along the snout.
+fn Live.head(a: Live, b: Frame, root: core.V3, len: f32, up: f32, graze: f32, level: f32) -> Frame {
+    let eat = smooth(a.feed)
+    let nod = (a.beat * 12.566371 + 0.8).sin() * 0.05 * a.go * (1.0 - a.run * 0.4)
+    let rest = a.sleep
+    let th = core.mix(up + a.alert * 0.22 + a.flee * 0.1 - a.run * a.go * 0.25, graze, eat) * (1.0 - rest) + (-0.25) * rest + nod + a.breath * 0.012
+    let side = a.gaze * (1.0 - eat * 0.6) * (1.0 - rest) + rest * (if a.off - a.off.floor() < 0.5 { 0.9f32 } else { -0.9 }) + a.bend * 0.10
+    let y = side * 0.55
+    let o = b.spot(root.add(core.v3(y.sin() * th.cos() * len, th.sin() * len, y.cos() * th.cos() * len)))
+    // Tearing at what it eats.
+    let tug = eat * ((a.clock * 5.2 + a.off).sin() * 0.05 + (a.clock * 1.7 + a.off).sin().max(0.6) * 0.12 - 0.07)
+    let pitch = core.mix(level + a.peer + a.alert * 0.12 + a.call * 0.5, graze * 0.75, eat) * (1.0 - rest) - rest * 0.15 + tug - a.hurt * 0.2
+    b.turned(o, side, pitch)
+}
+
+/// One leg: hip or shoulder, knee, hock or wrist, foot. The foot is where the walk put it, and the rest
+/// follows.
+@derive(Copy) struct Shank {
+    /// Which foot, as feet.blood counts them: front left, front right, then the pair behind.
+    i: u64
+    /// Where it joins, in the body's frame.
+    hip: core.V3
+    /// Lengths of the upper two bones.
+    up: f32
+    low: f32
+    /// From the foot to the hock or wrist as it stands: behind (negative z) for hind legs.
+    heel: core.V3
+    /// 1 if the knee points ahead, as on hind legs, or -1.
+    knee: f32
+    /// Thickness at the hip, knee, hock and ankle.
+    r: [f32; 4]
+    /// Where the foot goes when it lies down, in the ground's frame.
+    tuck: core.V3
+    toe: Toe = .Hoof
+    /// How high it steps, and half the length of its foot.
+    step: f32 = 0.16
+    size: f32 = 0.06
+    /// How far the foot folds back when it is lifted.
+    flex: f32 = 1.0
+}
+@derive(Copy, Eq) enum Toe { None, Hoof, Split, Paw, Pad, Claws }
+
+fn bone(p: core.V3, x: f32, y: f32, c: f32) -> Rib { Rib { p, x, y, d: y, c } }
+
+/// Draws a leg on the body frame `b`. `down` is how far it is lying, 0 to 1. Returns where the foot is.
+fn Pelt.leg(mut g: Pelt, a: Live, b: Frame, q: Shank, k: Dye, nail: Dye, down: f32) -> core.V3 {
+    let f = a.f
+    let n = q.i
+    let lie = smooth(down)
+    let hip = b.p(q.hip.x, q.hip.y, q.hip.z)
+    let foot = a.foot[n]
+    let up = a.lift[n]
+    foot = foot.add(f.y.mul(up * q.step * (1.0 + a.run * 0.7)))
+    if lie > 0.0 { foot = tint(foot, f.p(q.tuck.x, q.tuck.y, q.tuck.z), lie) }
+    // The heel leans forward over a foot left behind, and a lifted foot trails from it.
+    let trail = core.clampf((hip.sub(foot).x * f.z.x + hip.sub(foot).z * f.z.z) / (a.s * a.s), -0.6, 0.6)
+    let len = q.heel.len()
+    let e = core.v3(q.heel.x, q.heel.y, q.heel.z + len * (trail * 0.75 + up * (0.75 + a.run * 0.4) * q.flex))
+    let flat = core.v3(q.heel.x, len * 0.16, if q.heel.z < 0.0 { -len } else { len })
+    e = norm(tint(norm(e), norm(flat), lie)).mul(len)
+    let hock = foot.add(f.x.mul(e.x)).add(f.y.mul(e.y)).add(f.z.mul(e.z))
+    let (knee, end) = joint(hip, hock, q.up * a.s, q.low * a.s, f.z.mul(q.knee).add(f.x.mul(if q.hip.x < 0.0 { -0.18 - lie * 0.5 } else { 0.18 + lie * 0.5 })))
+    // Nothing stretches: a foot that is too far off comes up with the leg.
+    foot = foot.add(end.sub(hock))
+    let (h, j, c, t) = (f.own(hip), f.own(knee), f.own(end), f.own(foot))
+    let r = q.r
+    if a.fine == 0 {
+        g.loft(f, [bone(h, r[0] * 0.7, r[0], 0.0), bone(j, r[1], r[1], 0.2), bone(c, r[2], r[2], 0.7), bone(t, r[3] * 1.2, r[3] * 1.4, 1.0)], k, 0, f.x)
+        return foot
+    }
+    let top = core.v3(0.0, r[3] * 1.5, 0.0)
+    g.loft(f, [bone(h, r[0] * 0.62, r[0] * 0.9, 0.0), bone(tint(h, j, 0.5), (r[0] * 0.55 + r[1] * 0.45) * 0.88, (r[0] * 0.6 + r[1] * 0.4) * 1.08, 0.0), bone(j, r[1] * 0.95, r[1] * 1.05, 0.15),
+        bone(tint(j, c, 0.55), (r[1] * 0.4 + r[2] * 0.6) * 0.95, (r[1] * 0.45 + r[2] * 0.55) * 1.05, 0.45), bone(c, r[2], r[2] * 1.12, 0.8), bone(tint(c, t, 0.55), r[3] * 0.95, r[3], 1.0), bone(t.add(top), r[3] * 1.12, r[3] * 1.15, 1.0)], k, a.fine, f.x)
+    // The sole stays flat on the ground and tips up behind as it leaves.
+    let tilt = core.clampf(up * 1.1 - lie * 0.2, -0.3, 1.2)
+    let o = f.at(foot)
+    let z = o.tip(foot, tilt)
+    let w = q.size
+    match q.toe {
+        .None => {}
+        .Hoof => g.loft(z, [ribs(0.0, w * 1.25, -w * 0.10, w * 0.62, w * 0.62, w * 0.62, 0.0), ribs(0.0, w * 0.55, w * 0.12, w * 0.80, w * 0.90, w * 0.80, 0.0), ribs(0.0, w * 0.06, w * 0.22, w * 0.92, w * 1.10, w * 0.86, 0.0)], nail, a.fine - 1, z.x),
+        .Split => for x in [-0.46f32, 0.46] {
+            g.loft(z, [ribs(x * w * 0.8, w * 1.25, -w * 0.05, w * 0.36, w * 0.55, w * 0.55, 0.0), ribs(x * w * 1.05, w * 0.50, w * 0.16, w * 0.42, w * 0.95, w * 0.70, 0.0), ribs(x * w * 1.15, w * 0.05, w * 0.28, w * 0.44, w * 1.20, w * 0.80, 0.0)], nail, a.fine - 1, z.x)
+        },
+        .Paw => {
+            g.loft(z, [ribs(0.0, w * 0.75, -w * 0.55, w * 0.60, w * 0.55, w * 0.60, 1.0), ribs(0.0, w * 0.58, w * 0.35, w * 0.82, w * 0.52, w * 0.52, 1.0), ribs(0.0, w * 0.40, w * 1.15, w * 0.74, w * 0.34, w * 0.36, 1.0)], k, a.fine, z.x)
+            if a.fine >= 2 { for x in [-0.5f32, 0.0, 0.5] { g.whip(z, core.v3(x * w, w * 0.34, w * 1.45), core.v3(x * w * 1.05, w * 0.36, w * 1.85), core.v3(x * w * 1.1, w * 0.06, w * 2.05), w * 0.13, w * 0.03, nail, 1) } }
+        }
+        .Pad => g.loft(z, [ribs(0.0, w * 0.9, 0.0, w * 0.80, w * 0.80, w * 0.80, 1.0), ribs(0.0, w * 0.35, w * 0.10, w * 1.10, w * 1.25, w * 0.95, 1.0), ribs(0.0, w * 0.06, w * 0.12, w * 1.06, w * 1.20, w * 0.95, 1.0)], k, a.fine - 1, z.x),
+        .Claws => for x in [-0.8f32, 0.0, 0.8] { g.whip(z, core.v3(0.0, w * 0.35, 0.0), core.v3(x * w * 0.6, w * 0.42, w * 1.1), core.v3(x * w * 1.2, w * 0.05, w * 1.9), w * 0.26, w * 0.08, nail, a.fine) },
+    }
+    foot
+}
+
+/// Draws one of the animals with bodies of their own.
+fn draw_animal(mut g: Pelt, w: core.Game, k: core.Kind, m: core.Mob, clock: f32, far: f32) {
+    let a = live(w, k, m, clock, far)
+    match k.body / 100 { 1 => draw_land(mut g, w, k, m, a), 2 => draw_wing(mut g, w, k, m, a), 3 => draw_deep(mut g, w, k, m, a), _ => {} }
+}

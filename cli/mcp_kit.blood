@@ -1,0 +1,81 @@
+/// What a tool is: a name, a note for the model, and typed arguments. The schema a client sees and the
+/// check its arguments go through come from the same table, so they can't disagree.
+namespace cli
+
+@derive(Copy, Eq) pub enum Takes { Text, Whole, Number, Yes }
+
+pub struct Param { pub name: str, pub takes: Takes = .Text, pub note: str = "", pub need: bool = false, pub choices: Vec<str> = [] }
+
+pub struct Tool {
+    pub name: str
+    pub title: str
+    pub note: str
+    pub params: Vec<Param> = []
+    /// Changes nothing.
+    pub reads: bool = false
+    /// Can remove what somebody made.
+    pub breaks: bool = false
+    /// Also answers with a JSON object in `structuredContent`.
+    pub shaped: bool = false
+}
+
+/// Arguments that passed the check. Numbers and booleans are kept as written.
+pub struct Args { pub all: Vec<(str, str)> }
+
+pub fn Args.get(a: Args, name: str) -> str { for (k, v) in a.all { if k == name { return v.clone() } }; "" }
+pub fn Args.or(a: Args, name: str, other: str) -> str { let v = a.get(name); if v.len() > 0 { v } else { other.clone() } }
+pub fn Args.has(a: Args, name: str) -> bool { for (k, _v) in a.all { if k == name { return true } }; false }
+
+fn must(name: str, note: str) -> Param { Param { name: name.clone(), note: note.clone(), need: true } }
+fn may(name: str, note: str) -> Param { Param { name: name.clone(), note: note.clone() } }
+fn may_be(name: str, takes: Takes, note: str) -> Param { Param { name: name.clone(), takes, note: note.clone() } }
+fn one_of(name: str, note: str, all: str, need: bool) -> Param { Param { name: name.clone(), note: note.clone(), need, choices: [s.clone() for s in all.split(" ")] } }
+
+fn takes_name(t: Takes) -> str { match t { .Text => "string", .Whole => "integer", .Number => "number", .Yes => "boolean" } }
+
+fn Param.json(p: Param) -> str {
+    let more = if p.choices.len() > 0 { ",\"enum\":[${std.text.join([quote(c) for c in p.choices], ",")}]" } else { "" }
+    "${quote(p.name)}:{\"type\":\"${takes_name(p.takes)}\",\"description\":${quote(p.note)}$more}"
+}
+
+fn Tool.json(t: Tool) -> str {
+    let need = [quote(p.name) for p in t.params if p.need]
+    let props = if t.params.len() > 0 { ",\"properties\":{${std.text.join([p.json() for p in t.params], ",")}}${if need.len() > 0 { ",\"required\":[${std.text.join(need, ",")}]" } else { "" }}" } else { "" }
+    let shape = if t.shaped { ",\"outputSchema\":{\"type\":\"object\"}" } else { "" }
+    let hints = if t.reads { "\"readOnlyHint\":true" } else { "\"readOnlyHint\":false,\"destructiveHint\":${t.breaks}" }
+    "{\"name\":\"${t.name}\",\"title\":${quote(t.title)},\"description\":${quote(t.note)},\"inputSchema\":{\"type\":\"object\"$props,\"additionalProperties\":false}$shape,\"annotations\":{$hints,\"openWorldHint\":false}}"
+}
+
+/// Checks and unpacks arguments. Returns what is wrong in words a model can act on, or nothing.
+fn Tool.read(t: Tool, got: std.json.Cursor, mut a: Args) -> str fails { std.json.Bad } {
+    let c = got
+    while c.next_field()? is .Some(f) {
+        let k = f.key_str()?
+        let at = t.params.find_index { p => p.name == k }
+        let .Some(i) = at else {
+            let names = [p.name.clone() for p in t.params]
+            return if names.len() == 0 { "it takes no arguments, but got $k" } else { "no argument called $k; it takes ${std.text.join(names, ", ")}" }
+        }
+        let kind = f.value.kind()?
+        let ok = match t.params[i].takes { .Text => kind is .Str, .Whole | .Number => kind is .Number, .Yes => kind is .Bool }
+        if !ok { return "$k must be a ${takes_name(t.params[i].takes)}" }
+        let v = if kind is .Str { f.value.as_str()? } else { std.text.from_utf8_lossy(f.value.raw()?).trim().clone() }
+        if t.params[i].takes is .Whole && !whole_number(v) { return "$k must be a whole number" }
+        if t.params[i].choices.len() > 0 && !t.params[i].choices.contains(v) { return "$k must be one of ${std.text.join(t.params[i].choices.clone(), ", ")}" }
+        a.all.push((k, v))
+    }
+    for p in t.params { if p.need && !a.has(p.name) { return "${p.name} is missing" } }
+    ""
+}
+
+fn whole_number(s: str) -> bool { let v: Option<i64> = try std.num.parse_i64(s); v.is_some() }
+
+/// The inside of a tool's result: words, and whether they report a failure.
+fn text(s: str, bad: bool) -> str { "\"content\":[{\"type\":\"text\",\"text\":${quote(s)}}],\"isError\":$bad" }
+
+/// The same with a JSON object beside the words.
+fn shaped(json: str) -> str { "\"content\":[{\"type\":\"text\",\"text\":${quote(json)}}],\"structuredContent\":$json,\"isError\":false" }
+
+fn say(r: Option<str>) -> str needs { std.sys.Env } {
+    if r is .Some(s) { text(s.trim(), s.starts_with("error")) } else { text("No Bloodcraft game is running at ${socket()}. Start one with `bcraft play`.", true) }
+}

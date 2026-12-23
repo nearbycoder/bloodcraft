@@ -1,0 +1,318 @@
+/// Bones, spines, bridges and growths of the underworld. Everything is stamped from a point that a
+/// hash of its own cell decides, so a chunk draws its share without asking its neighbours.
+/// Coordinates here count from the realm's own zero.
+namespace core
+
+/// A chunk being drawn on, and where it sits.
+struct USlab { ox: i32, oz: i32, seed: u32 }
+
+/// Fills one cell. Growths only take open space; bones push through rock too.
+fn u_stamp(mut c: Vec<u32>, s: USlab, x: i32, y: i32, z: i32, b: u32, over: bool) {
+    let lx = x - s.ox
+    let lz = z - s.oz
+    if lx < 0 || lz < 0 || lx > 15 || lz > 15 || y < 1 || y >= U_SHELL { return }
+    let at = cell_at(lx, y, lz)
+    let was = c[at]
+    if over && was != ROOTBED || was == AIR || was & ID == GALL || under_growth(was) { c[at] = b }
+}
+
+/// A thread of falling gall: one source at the roof and a running column under it, so it stays as it is
+/// when someone digs beside it.
+fn u_pour(mut c: Vec<u32>, s: USlab, x: i32, z: i32, low: i32, high: i32) {
+    let lx = x - s.ox
+    let lz = z - s.oz
+    if lx < 0 || lz < 0 || lx > 15 || lz > 15 { return }
+    let y = high
+    while y >= low {
+        u_stamp(mut c, s, x, y, z, GALL, false)
+        if y > UNDER_SEA && y > 0 && y + 1 < U_SHELL && c[cell_at(lx, y, lz)] == GALL && c[cell_at(lx, y + 1, lz)] & ID == GALL { c[cell_at(lx, y, lz)] = GALL | (POUR << STATE) }
+        y -= 1
+    }
+}
+
+fn u_ball(mut c: Vec<u32>, s: USlab, x: f32, y: f32, z: f32, r: f32, b: u32, over: bool) {
+    if x + r < s.ox.to_f32() || z + r < s.oz.to_f32() || x - r > (s.ox + 16).to_f32() || z - r > (s.oz + 16).to_f32() { return }
+    for iy in (y - r).floor().to_i32()..=(y + r).ceil().to_i32() {
+        for iz in (z - r).floor().to_i32()..=(z + r).ceil().to_i32() {
+            for ix in (x - r).floor().to_i32()..=(x + r).ceil().to_i32() {
+                let dx = ix.to_f32() + 0.5 - x
+                let dy = iy.to_f32() + 0.5 - y
+                let dz = iz.to_f32() + 0.5 - z
+                if dx * dx + dy * dy + dz * dz <= r * r { u_stamp(mut c, s, ix, iy, iz, b, over) }
+            }
+        }
+    }
+}
+
+/// A tapering limb from one point to another.
+fn u_limb(mut c: Vec<u32>, s: USlab, a: V3, b: V3, ra: f32, rb: f32, block: u32, over: bool) {
+    let n = (b.sub(a).len() * 1.4).to_i32() + 1
+    for i in 0..=n {
+        let t = i.to_f32() / n.to_f32()
+        u_ball(mut c, s, mix(a.x, b.x, t), mix(a.y, b.y, t), mix(a.z, b.z, t), mix(ra, rb, t), block, over)
+    }
+}
+
+@inline fn u_cell_of(v: i32, size: i32) -> i32 { (v + size * 4096) / size - 4096 }
+
+fn u_grow(mut c: Vec<u32>, seed: u32, ox: i32, oz: i32) {
+    let s = USlab { ox, oz, seed }
+    u_ribs(mut c, s)
+    u_spines(mut c, s)
+    let near: [i32; 9] = [0, -1, 1, 0, 0, -1, -1, 1, 1]
+    let far: [i32; 9] = [0, 0, 0, -1, 1, -1, 1, -1, 1]
+    for i in 0..9u64 {
+        let bx = u_cell_of(ox, 16) + near[i]
+        let bz = u_cell_of(oz, 16) + far[i]
+        for k in 0..5i32 { u_sprig(mut c, s, bx, bz, k) }
+    }
+}
+
+// ---- the ribcage ----
+
+const U_HALL: i32 = 112
+const U_GAP: i32 = 19
+
+/// In the Ribvault, pairs of ribs spring from a backbone in the roof and curl in at the floor.
+fn u_ribs(mut c: Vec<u32>, s: USlab) {
+    let i = u_cell_of(s.ox + U_HALL / 2 + 8, U_HALL)
+    let xc = (i * U_HALL).to_f32()
+    let j = u_cell_of(s.oz + 8, U_GAP)
+    for dj in -2..=2i32 {
+        let z = ((j + dj) * U_GAP + U_GAP / 2).to_f32()
+        if (z - s.oz.to_f32() - 8.0).abs() > 24.0 { continue }
+        let (a, b, _) = u_plane(s.seed, xc, z)
+        let own = organ_share(a, b)[0]
+        if own < 0.5 { continue }
+        let h = hash3(s.seed ^ 0x81, i, 0, j + dj)
+        let span = 35.0 + unit(h) * 7.0
+        for side in [-1.0f32, 1.0] {
+            // Some have broken off part of the way down.
+            let last: i32 = if (h >> (if side > 0.0 { 3u32 } else { 7 })) % 6 == 0 { 58 } else { 110 }
+            for k in 0..=last {
+                let t = k.to_f32() / 110.0
+                let ang = 1.5708 - t * 2.35
+                let x = xc + side * ang.cos() * span
+                let y = 54.0 + ang.sin() * (if ang > 0.0 { 58.0 } else { 34.0 })
+                u_ball(mut c, s, x, y, z + (t * 3.0).sin() * 2.4, 2.9 - t * 1.3, TITANBONE, true)
+            }
+        }
+        // One bone of the back, with a spur hanging from it.
+        u_ball(mut c, s, xc, 112.0, z, 6.2, TITANBONE, true)
+        u_limb(mut c, s, v3(xc, 108.0, z), v3(xc, 97.0, z + 3.0), 2.4, 0.9, TITANBONE, true)
+        u_limb(mut c, s, v3(xc, 114.0, z - 10.0), v3(xc, 114.0, z + 10.0), 3.2, 3.2, SINEW, true)
+    }
+}
+
+// ---- spines and the ligaments between them ----
+
+const U_POST: i32 = 58
+
+/// Whether a spine stands in this cell of the grid, and where.
+fn u_post(seed: u32, gx: i32, gz: i32) -> Option<(f32, f32, u32)> {
+    let h = hash3(seed ^ 0x82, gx, 0, gz)
+    let x = (gx * U_POST + 9 + ((h >> 4) % 40).to_i32()).to_f32()
+    let z = (gz * U_POST + 9 + ((h >> 12) % 40).to_i32()).to_f32()
+    if h % 10 > 6 || x * x + z * z < 34.0 * 34.0 { .None } else { .Some((x, z, h)) }
+}
+
+fn u_spines(mut c: Vec<u32>, s: USlab) {
+    let gx = u_cell_of(s.ox + 8, U_POST)
+    let gz = u_cell_of(s.oz + 8, U_POST)
+    for dz in -1..=1i32 { for dx in -1..=1i32 {
+        let .Some((x, z, h)) = u_post(s.seed, gx + dx, gz + dz) else { continue }
+        if (x - s.ox.to_f32() - 8.0).abs() < 31.0 && (z - s.oz.to_f32() - 8.0).abs() < 31.0 { u_spine(mut c, s, x, z, h) }
+        for way in 0..2u32 {
+            if (h >> (20 + way)) & 1 == 0 { continue }
+            let to = if way == 0 { u_post(s.seed, gx + dx + 1, gz + dz) } else { u_post(s.seed, gx + dx, gz + dz + 1) }
+            if to is .Some((tx, tz, th)) { u_ligament(mut c, s, x, z, h, tx, tz, th) }
+        }
+    } }
+}
+
+/// Stacked vertebrae, waisted between the discs and flared where they meet floor and roof.
+fn u_spine(mut c: Vec<u32>, s: USlab, x: f32, z: f32, h: u32) {
+    let (a, b, _) = u_plane(s.seed, x, z)
+    let o = organ_of(a, b)
+    let (bone, disc): (u32, u32) = match o { .Alveola => (PLEURA, PODSKIN), .Scorchgut => (HUSKROCK, EMBERPORE), .Nervewood => (NERVESTALK, SYNAPSE), .Vitreous => (NACRE, LACHRYM), _ => (TITANBONE, SINEW) }
+    let base = 2.6 + unit(h) * 2.6
+    let lean = unit(hash3(h, 1, 0, 0)) * 6.28
+    for y in 1..U_SHELL {
+        let fy = y.to_f32()
+        let t = (fy - 66.0) / 62.0
+        let turn = y % 7
+        let cx = x + (fy * 0.045 + lean).sin() * 3.2
+        let cz = z + (fy * 0.038 + lean * 1.7).cos() * 3.2
+        let wide = base * (1.0 + 1.5 * t * t * t * t) + (if turn == 0 { -0.9 } else if turn == 3 || turn == 4 { 0.9 } else { 0.0 })
+        for iz in (cz - wide).floor().to_i32()..=(cz + wide).ceil().to_i32() { for ix in (cx - wide).floor().to_i32()..=(cx + wide).ceil().to_i32() {
+            let px = ix.to_f32() + 0.5 - cx
+            let pz = iz.to_f32() + 0.5 - cz
+            if px * px + pz * pz <= wide * wide { u_stamp(mut c, s, ix, y, iz, if turn == 0 { disc } else { bone }, true) }
+        } }
+        // A spur on every vertebra, winding slowly round the column.
+        if turn == 3 { let w = fy * 0.05 + lean; u_limb(mut c, s, v3(cx, fy, cz), v3(cx + w.cos() * (wide + 3.0), fy + 1.5, cz + w.sin() * (wide + 3.0)), 1.3, 0.6, bone, false) }
+    }
+}
+
+/// A sagging bridge two or three blocks wide, with threads trailing beneath it.
+fn u_ligament(mut c: Vec<u32>, s: USlab, x: f32, z: f32, h: u32, tx: f32, tz: f32, th: u32) {
+    let lo = if x < tx { x } else { tx }
+    let hi = if x < tx { tx } else { x }
+    let lz = if z < tz { z } else { tz }
+    let hz = if z < tz { tz } else { z }
+    if hi + 3.0 < s.ox.to_f32() || lo - 3.0 > (s.ox + 16).to_f32() || hz + 3.0 < s.oz.to_f32() || lz - 3.0 > (s.oz + 16).to_f32() { return }
+    let y0 = 47.0 + ((h >> 22) % 14).to_f32()
+    let y1 = 47.0 + ((th >> 22) % 14).to_f32()
+    let len = ((tx - x) * (tx - x) + (tz - z) * (tz - z)).sqrt()
+    let n = (len * 1.5).to_i32() + 1
+    for i in 0..=n {
+        let t = i.to_f32() / n.to_f32()
+        let px = mix(x, tx, t)
+        let pz = mix(z, tz, t)
+        let y = (mix(y0, y1, t) - 4.0 * 5.0 * t * (1.0 - t)).floor().to_i32()
+        for dz in -2..=2i32 { for dx in -2..=2i32 {
+            let ix = px.floor().to_i32() + dx
+            let iz = pz.floor().to_i32() + dz
+            let ex = ix.to_f32() + 0.5 - px
+            let ez = iz.to_f32() + 0.5 - pz
+            let d = ex * ex + ez * ez
+            if d < 3.2 { u_stamp(mut c, s, ix, y, iz, SINEW, false); if d < 1.0 { u_stamp(mut c, s, ix, y - 1, iz, SINEW, false) } }
+            let q = hash3(s.seed ^ 0x83, ix, 0, iz)
+            if d < 3.2 && q % 9 == 0 { for k in 2..=(2 + (q >> 8) % 6).to_i32() { u_stamp(mut c, s, ix, y - k, iz, DRIPVINE, false) } }
+        } }
+    }
+}
+
+// ---- what each organ grows ----
+
+fn u_sprig(mut c: Vec<u32>, s: USlab, bx: i32, bz: i32, k: i32) {
+    let h = hash3(s.seed ^ 0x84, bx, k, bz)
+    let ix = bx * 16 + (h & 15).to_i32()
+    let iz = bz * 16 + ((h >> 4) & 15).to_i32()
+    let x = ix.to_f32() + 0.5
+    let z = iz.to_f32() + 0.5
+    if x * x + z * z < 14.0 * 14.0 { return }
+    // No growth reaches further than this from its foot.
+    if (x - s.ox.to_f32() - 8.0).abs() > 21.5 || (z - s.oz.to_f32() - 8.0).abs() > 21.5 { return }
+    let u = unit(hash3(h, 2, 0, 0))
+    let q = h >> 10
+    // Which organ is cheap to learn; the full shape is only worked out for what will be drawn.
+    let (a, b, _) = u_plane(s.seed, x, z)
+    match organ_of(a, b) {
+        .Ribvault => {
+            if k > 1 { return }
+            let l = under_lie(s.seed, x, z)
+            if k == 0 && q % 3 == 0 {
+                // A fallen tooth, half sunk.
+                let a = u * 6.28
+                u_limb(mut c, s, v3(x, l.floor - 2.0, z), v3(x + a.cos() * 5.0, l.floor + 6.0 + u * 5.0, z + a.sin() * 5.0), 2.8, 0.8, TITANBONE, false)
+            } else if k == 1 && q % 4 == 0 { u_pod(mut c, s, x, l.roof + 6.0, z, 12.0 + u * 12.0, 2.3) }
+        }
+        .Alveola => {
+            let l = under_lie(s.seed, x, z)
+            if k < 3 { u_pod(mut c, s, x, l.roof + 6.0, z, 9.0 + u * 21.0, 1.7 + (q % 3).to_f32() * 0.7) }
+            else if k == 3 && q % 2 == 0 {
+                // A sac swelling out of the roof.
+                let r = 4.5 + u * 3.0
+                u_ball(mut c, s, x, l.roof - 2.0, z, r, PLEURA, false)
+                u_ball(mut c, s, x, l.roof - r - 1.0, z, 1.6, BREATHPOD, false)
+            } else if k == 4 && q % 2 == 0 {
+                // A stalked cup on the floor.
+                let tall = 4.0 + u * 7.0
+                u_limb(mut c, s, v3(x, l.floor - 4.0, z), v3(x, l.floor + tall, z), 1.0, 0.8, SINEW, false)
+                u_disc(mut c, s, x, l.floor + tall, z, 2.0, PLEURA)
+                u_disc(mut c, s, x, l.floor + tall + 1.0, z, 3.6, PODSKIN)
+                u_disc(mut c, s, x, l.floor + tall + 1.0, z, 1.6, BREATHPOD)
+            }
+        }
+        .Scorchgut => {
+            if k > 2 { return }
+            let l = under_lie(s.seed, x, z)
+            if k == 0 && q % 2 == 0 {
+                // A chimney with a burning throat.
+                let tall = 5.0 + u * 13.0
+                u_limb(mut c, s, v3(x, l.floor - 5.0, z), v3(x + u * 3.0, l.floor + tall, z), 4.4, 1.5, HUSKROCK, false)
+                u_ball(mut c, s, x + u * 3.0, l.floor + tall + 0.6, z, 1.4, EMBERPORE, true)
+            } else if k == 1 && q % 3 == 0 {
+                // Gall falling from the roof in a sheet.
+                let wide = 1 + (q >> 4 & 1).to_i32()
+                for w in 0..=wide {
+                    let gx = if q & 64 == 0 { ix + w } else { ix }
+                    let gz = if q & 64 == 0 { iz } else { iz + w }
+                    u_pour(mut c, s, gx, gz, (l.floor - 3.0).to_i32(), (l.roof + 5.0).to_i32())
+                }
+            } else if k == 2 { u_fang(mut c, s, x, l.roof + 7.0, z, 7.0 + u * 14.0, HUSKROCK) }
+        }
+        .Gallmere => {
+            if k > 1 { return }
+            let l = under_lie(s.seed, x, z)
+            if k == 0 && q % 4 == 0 {
+                // Tusks standing out of the sea.
+                let a = u * 6.28
+                let tall = 14.0 + u * 16.0
+                let mid = v3(x + a.cos() * 3.0, UNDER_SEA.to_f32() + tall * 0.5, z + a.sin() * 3.0)
+                u_limb(mut c, s, v3(x, l.floor - 3.0, z), mid, 3.4, 2.3, TITANBONE, false)
+                u_limb(mut c, s, mid, v3(x + a.cos() * 9.0, UNDER_SEA.to_f32() + tall, z + a.sin() * 9.0), 2.3, 0.7, TITANBONE, false)
+            } else if k == 1 && q % 3 == 0 { u_fang(mut c, s, x, l.roof + 7.0, z, 12.0 + u * 22.0, TITANBONE) }
+        }
+        .Vitreous => {
+            if k > 2 || q % 5 > 1 { return }
+            let l = under_lie(s.seed, x, z)
+            // Splinters of set light, leaning out of the floor and the roof.
+            let a = u * 6.28
+            let up = if k < 2 { 1.0f32 } else { -1.0 }
+            let foot = v3(x, if k < 2 { l.floor - 3.0 } else { l.roof + 4.0 }, z)
+            let tall = 9.0 + u * 11.0
+            u_limb(mut c, s, foot, v3(x + a.cos() * 8.0, foot.y + up * tall, z + a.sin() * 8.0), 2.2, 0.8, if q & 32 == 0 { LACHRYM } else { NACRE }, false)
+            u_limb(mut c, s, foot, v3(x - a.sin() * 5.0, foot.y + up * tall * 0.6, z + a.cos() * 5.0), 1.5, 0.7, LACHRYM, false)
+        }
+        .Nervewood => {
+            if k > 2 || q % 4 == 0 { return }
+            let l = under_lie(s.seed, x, z)
+            u_nerve(mut c, s, x, if k < 2 { l.floor - 5.0 } else { l.roof + 5.0 }, z, if k < 2 { 1.0 } else { -1.0 }, h, u)
+        }
+    }
+}
+
+fn u_disc(mut c: Vec<u32>, s: USlab, x: f32, y: f32, z: f32, r: f32, b: u32) {
+    for iz in (z - r).floor().to_i32()..=(z + r).ceil().to_i32() { for ix in (x - r).floor().to_i32()..=(x + r).ceil().to_i32() {
+        let dx = ix.to_f32() + 0.5 - x
+        let dz = iz.to_f32() + 0.5 - z
+        if dx * dx + dz * dz <= r * r { u_stamp(mut c, s, ix, y.floor().to_i32(), iz, b, false) }
+    } }
+}
+
+/// A glowing sac on a long cord.
+fn u_pod(mut c: Vec<u32>, s: USlab, x: f32, y: f32, z: f32, cord: f32, r: f32) {
+    let low = y - cord
+    for iy in low.to_i32()..=y.to_i32() { u_stamp(mut c, s, x.floor().to_i32(), iy, z.floor().to_i32(), SINEW, false) }
+    u_ball(mut c, s, x, low, z, r, BREATHPOD, false)
+    u_ball(mut c, s, x, low, z, r + 1.0, PODSKIN, false)
+}
+
+/// A point of rock or bone hanging from the roof.
+fn u_fang(mut c: Vec<u32>, s: USlab, x: f32, y: f32, z: f32, long: f32, b: u32) {
+    u_limb(mut c, s, v3(x, y, z), v3(x + 1.5, y - long, z - 1.0), 3.2, 0.6, b, false)
+}
+
+/// A nerve: a leaning stalk that forks into arms, each ending in a lit knot. `up` is -1 for those
+/// that grow down from the roof.
+fn u_nerve(mut c: Vec<u32>, s: USlab, x: f32, y: f32, z: f32, up: f32, h: u32, u: f32) {
+    let tall = 17.0 + u * 17.0
+    let lean = unit(hash3(h, 3, 9, 0)) * 6.28
+    let mid = v3(x + lean.cos() * 2.0, y + up * tall * 0.55, z + lean.sin() * 2.0)
+    let top = v3(x - lean.sin() * 2.5, y + up * tall, z + lean.cos() * 2.5)
+    u_limb(mut c, s, v3(x, y, z), mid, 1.3, 1.0, NERVESTALK, false)
+    u_limb(mut c, s, mid, top, 1.0, 0.8, NERVESTALK, false)
+    u_ball(mut c, s, top.x, top.y + up, top.z, 1.7, SYNAPSE, false)
+    for i in 0..4i32 {
+        let a = lean + i.to_f32() * 1.75
+        let from = v3(mix(mid.x, top.x, i.to_f32() * 0.25), mix(mid.y, top.y, i.to_f32() * 0.25), mix(mid.z, top.z, i.to_f32() * 0.25))
+        let out = 5.0 + unit(hash3(h, i, 0, 0)) * 3.5
+        let elbow = v3(from.x + a.cos() * out * 0.7, from.y + up * 0.8, from.z + a.sin() * out * 0.7)
+        let tip = v3(from.x + a.cos() * out, from.y + up * (3.0 + out * 0.4), from.z + a.sin() * out)
+        u_limb(mut c, s, from, elbow, 0.75, 0.7, NERVESTALK, false)
+        u_limb(mut c, s, elbow, tip, 0.7, 0.6, NERVESTALK, false)
+        u_ball(mut c, s, tip.x, tip.y, tip.z, 1.25, SYNAPSE, false)
+    }
+}

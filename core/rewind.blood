@@ -1,0 +1,73 @@
+/// Fair strikes over a slow connection. What a player sees is a moment old, so a strike is judged
+/// against where things were in the picture it was aimed at. The client says which picture that was;
+/// it can only gain `REWIND` by lying, and it never reaches further than its arm.
+namespace core
+
+/// The furthest back a strike may reach, in steps: 0.3 seconds.
+pub const REWIND: u32 = 18
+/// Only things this close to the striker are moved back.
+const NEARBY: f32 = 14.0
+
+@derive(Copy) struct Trace { id: u32, p: V3 }
+struct Past { beat: u32, mobs: Vec<Trace>, people: Vec<Trace> }
+
+/// Remembers where everything is, twice as finely as clients are told.
+fn Server.keep_past(mut s: Server) {
+    if s.beat % 2 != 0 { return }
+    s.past.push(Past { beat: s.beat, mobs: [Trace { id: m.id, p: m.body.p } for m in s.g.mobs], people: [Trace { id: q.id, p: q.p.body.p } for q in s.g.seats] })
+    if s.past.len() > (REWIND / 2 + 2).to_u64() { s.past.drop_front(1) }
+}
+
+/// Moves nearby creatures and people back to where the striker saw them. Returns how far each moved.
+fn Server.rewind(mut s: Server, seen: u16) -> Vec<Trace> {
+    let out: Vec<Trace> = []
+    let ago = (s.beat + 0x10000 - seen.to_u32()) & 0xffff
+    // A picture from the future is a lie or nothing at all.
+    if ago > 0x8000 { return out }
+    // It was still gliding there when the player struck.
+    ago = if ago + 1 > REWIND { REWIND } else { ago + 1 }
+    if s.beat < ago || s.past.len() == 0 { return out }
+    let when = s.beat - ago
+    let at: u64 = 0
+    for i in 0..s.past.len() { if s.past[i].beat <= when { at = i } }
+    let me = s.g.p.body.p
+    for q in s.past[at].mobs {
+        if q.p.sub(me).len() > NEARBY { continue }
+        let .Some(i) = s.g.mobs.find_index({ m => m.id == q.id }) else { continue }
+        out.push(Trace { id: q.id, p: s.g.mobs[i].body.p.sub(q.p) })
+        s.g.mobs[i].body.p = q.p
+    }
+    for q in s.past[at].people {
+        if q.p.sub(me).len() > NEARBY { continue }
+        let .Some(i) = s.g.seats.find_index({ m => m.id == q.id }) else { continue }
+        // Seat ids share the space above creature ids.
+        if i.to_i32() == s.g.turn { continue }
+        out.push(Trace { id: q.id | SEATED, p: s.g.seats[i].p.body.p.sub(q.p) })
+        s.g.seats[i].p.body.p = q.p
+    }
+    out
+}
+
+const SEATED: u32 = 0x80000000
+
+/// Undoes `rewind`, keeping whatever the strike did.
+fn Server.unwind(mut s: Server, moved: Vec<Trace>) {
+    for q in moved {
+        if q.id & SEATED != 0 { let id = q.id ^ SEATED; if s.g.seats.find_index({ m => m.id == id }) is .Some(i) { s.g.seats[i].p.body.p = s.g.seats[i].p.body.p.add(q.p) }; continue }
+        if s.g.mobs.find_index({ m => m.id == q.id }) is .Some(i) { s.g.mobs[i].body.p = s.g.mobs[i].body.p.add(q.p) }
+    }
+}
+
+/// Whether a strike could land in this step.
+fn Game.about_to_strike(g: Game, input: Input) -> bool { input.hit || g.p.fight.want > 0.0 || (g.p.fight.charge > 0.0 && !input.mine) }
+
+/// Puts back the steps there was no time for. After a stall more can be waiting than time will ever
+/// catch up with, and the player would live in the past from then on; what stays in the queue for a
+/// whole second is dropped, and the player is set right.
+fn Server.hurry(mut s: Server, i: u64, q: Vec<Step>, used: u64) {
+    let left = q.len() - used
+    if left < s.peers[i].standing { s.peers[i].standing = left }
+    let from = used
+    if s.beat % 60 == 0 { if s.peers[i].standing > 2 { from += s.peers[i].standing - 1; s.peers[i].seq = q[from - 1].seq }; s.peers[i].standing = 1000 }
+    if from < q.len() { s.peers[i].steps = [q[k] for k in from..q.len()] }
+}

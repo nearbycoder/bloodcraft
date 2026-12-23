@@ -1,0 +1,170 @@
+namespace core
+
+/// A train of these carts on the line x = 0, coupled, its first at z.
+fn string(mut g: Game, crafts: [u32], z: f32) -> u64 {
+    for i in 0..crafts.len() { assert g.park(crafts[i], v3(0.5, 41.1, z + i.to_f32() * 1.5), 0.0) != 0; if i > 0 { let n = g.fleet.trains.len(); assert g.couple(n - 2, n - 1) } }
+    g.fleet.trains.len() - 1
+}
+
+/// The widest any two neighbours are from the distance they should keep, along the line.
+fn stretch(g: Game, k: u64) -> f32 {
+    let t = g.fleet.trains[k]
+    let worst: f32 = 0.0
+    for i in 1..t.cars.len() {
+        let want = t.back_of(i) - t.back_of(i - 1)
+        let a = g.fleet.list[g.fleet.find(t.cars[i].id) ?? 0].m.body.p
+        let b = g.fleet.list[g.fleet.find(t.cars[i - 1].id) ?? 0].m.body.p
+        let off = a.sub(b).len() - want
+        // Closer through the air is right in a bend; further never is.
+        if off > worst { worst = off }
+        if want - a.sub(b).len() > 0.75 { worst = want - a.sub(b).len() }
+    }
+    worst
+}
+
+test "five carts couple and roll as one over a hill, round bends and through a fork thrown under them" {
+    let g = arena()
+    say_all(mut g, ["line 0 41 28 0 41 -14 spinerail", "fill -1 41 6 1 41 9 bonestone", "line 0 42 6 0 42 9 spinerail", "set 0 41 0 forkrail", "line 1 41 0 14 41 0 spinerail", "line 14 41 0 14 41 14 spinerail"])
+    let k = string(mut g, [2, 1, 2, 6, 8], 15.5)
+    assert g.fleet.trains.len() == 1 && g.fleet.trains[k].cars.len() == 5
+    let head = g.fleet.trains[k].cars[0].id
+    say("first ${head}, flip ${g.fleet.trains[k].cars[0].flip}")
+    g.fleet.trains[k].v = 11.0 * (if g.fleet.list[g.fleet.find(head) ?? 0].m.body.p.z < 16.0 { 1.0 } else { -1.0 })
+    let worst: f32 = 0.0
+    let thrown = false
+    for _i in 0..400u32 {
+        g.tick(Input {}, STEP)
+        let front = g.fleet.list[g.fleet.find(1) ?? 0].m.body.p
+        // The fork goes over while the train is halfway across it.
+        if front.z < -2.5 && !thrown { thrown = true; let _ = g.w.write(0, 41, 0, FORKRAIL | LIVE, false) }
+        assert g.fleet.trains.len() == 1 && g.fleet.trains[0].cars.len() == 5
+        let s = stretch(g, 0)
+        if s > worst { worst = s }
+    }
+    say("stretch $worst, thrown $thrown, v ${g.fleet.trains[0].v}")
+    assert thrown && worst < 0.06
+    for v in g.fleet.list { assert v.m.body.p.x < 0.6 }
+}
+
+test "carts bump, push and never pass through each other" {
+    let g = arena()
+    say_all(mut g, ["line 0 41 20 0 41 -20 spinerail"])
+    let _ = g.park(2, v3(0.5, 41.1, 14.5), 0.0)
+    let _ = g.park(2, v3(0.5, 41.1, 0.5), 0.0)
+    let _ = g.park(2, v3(0.5, 41.1, -1.0), 0.0)
+    g.fleet.trains[0].v = 14.0
+    for _i in 0..500u32 {
+        g.tick(Input {}, STEP)
+        let a = g.fleet.list[0].m.body.p.z
+        let b = g.fleet.list[1].m.body.p.z
+        let c = g.fleet.list[2].m.body.p.z
+        assert a - b > 0.95 && b - c > 0.95
+    }
+    say("${g.fleet.list[0].m.body.p.z} ${g.fleet.list[1].m.body.p.z} ${g.fleet.list[2].m.body.p.z}")
+    assert g.fleet.list[2].m.body.p.z < -6.0
+}
+
+test "a train loses the carts whose rails are dug away and keeps the rest" {
+    let g = arena()
+    say_all(mut g, ["line 0 41 20 0 41 -20 spinerail"])
+    let _ = string(mut g, [2, 2, 2, 2], 0.5)
+    let _ = g.w.set(0, 41, 2, AIR)
+    run(mut g, Input {}, 1.0)
+    let on: u64 = 0
+    for v in g.fleet.list { if v.train != 0 { on += 1 } }
+    say("$on on rails in ${g.fleet.trains.len()} trains")
+    assert on == 3 && g.fleet.trains.len() == 2
+    for t in g.fleet.trains { for c in t.cars { let v = g.fleet.list[g.fleet.find(c.id) ?? 0]; assert v.train == t.id } }
+}
+
+test "trains survive a save as they were" {
+    let (s, _cs, _ids) = party(1)
+    let p = s.g.seats[0].p.body.p
+    let x = p.x.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    let y = 100
+    for i in -2..=14i32 { let _ = s.g.w.set(x, y, z + i, SPINERAIL) }
+    for i in 0..3i32 { let _ = s.g.park(2, v3(x.to_f32() + 0.5, y.to_f32() + 0.1, z.to_f32() + 1.5 + i.to_f32() * 1.5), 0.0) }
+    assert s.g.couple(0, 1) && s.g.couple(0, 1)
+    s.g.fleet.trains[0].v = 3.0
+    s.g.fleet.trains[0].throttle = 0.5
+    let raw = s.save()
+    let .Some(t) = Server.load(raw) else { assert false; return }
+    assert t.g.fleet.trains.len() == 1 && t.g.fleet.trains[0].cars.len() == 3
+    assert t.g.fleet.trains[0].v == 3.0 && t.g.fleet.trains[0].throttle == 0.5
+    for i in 0..3u64 { assert t.g.fleet.list[i].m.body.p.sub(s.g.fleet.list[i].m.body.p).len() < 0.001 }
+    // With nobody there and nothing loaded, it rolls on.
+    for _i in 0..60u32 { t.step() }
+    assert t.g.fleet.list[0].m.body.p.sub(s.g.fleet.list[0].m.body.p).len() > 2.0
+}
+
+/// A link with `wait` steps each way where, now and then, something is lost: everything after it then
+/// waits until it has been sent again, and comes in a heap.
+struct Rough { up: Vec<(u32, Vec<u8>)> = [], down: Vec<(u32, Vec<u8>)> = [], t: u32 = 0, up_free: u32 = 0, down_free: u32 = 0, rng: Rng, wait: u32 }
+fn Rough.pass(mut l: Rough, mut s: Server, mut c: Client, id: u32) {
+    l.t += 1
+    if l.rng.next() % 60 == 0 { l.up_free = l.t + l.wait + 14 }
+    if l.rng.next() % 60 == 0 { l.down_free = l.t + l.wait + 14 }
+    let .Some(p) = s.peer(id) else { return }
+    l.up.push((if l.t + l.wait > l.up_free { l.t + l.wait } else { l.up_free }, std.mem.take(mut c.out)))
+    l.down.push((if l.t + l.wait > l.down_free { l.t + l.wait } else { l.down_free }, std.mem.take(mut s.peers[p].out)))
+    while l.up.len() > 0 && l.up[0].0 <= l.t { let (_, b) = l.up.remove(0) ?? (0, []); s.peers[p].inb.append_copy(b) }
+    while l.down.len() > 0 && l.down[0].0 <= l.t { let (_, b) = l.down.remove(0) ?? (0, []); c.inb.append_copy(b) }
+    assert c.receive()
+}
+
+/// An oval 30 by 12 with a hill in one side, starting at (0, 61, 0) and going -z.
+fn oval(mut s: Server) {
+    for l in ["line 0 61 12 0 61 -18 spinerail", "line 0 61 -18 12 61 -18 spinerail", "line 12 61 -18 12 61 12 spinerail", "line 12 61 12 0 61 12 spinerail", "fill 11 61 -6 13 61 0 bonestone", "line 12 62 -6 12 62 0 spinerail"] { assert s.command(0, l).starts_with("ok") }
+}
+
+test "driver, passenger and onlooker all see a train move smoothly at 120 ms each way with losses" {
+    let (s, cs, ids, _ls) = stage(3)
+    oval(mut s)
+    let e = s.g.park(5, v3(0.5, 61.1, 5.5), 0.0)
+    let p = s.g.park(6, v3(0.5, 61.1, 7.1), 0.0)
+    let h = s.g.park(2, v3(0.5, 61.1, 8.6), 0.0)
+    assert s.g.couple(0, 1) && s.g.couple(0, 1)
+    assert s.g.fleet.trains.len() == 1 && s.g.fleet.trains[0].cars.len() == 3 && h > 0
+    s.g.sit(0)
+    assert s.g.mount(e, 0)
+    s.g.sit(1)
+    assert s.g.mount(p, 1)
+    s.g.sit(-1)
+    s.g.fleet.list[0].fire = 1000.0
+    let ls: Vec<Rough> = []
+    for k in 0..3u32 { ls.push(Rough { rng: Rng { s: 77 + k * 1301 }, wait: 7 }) }
+    let was = [V3 {}, V3 {}, V3 {}]
+    let step = [0.0f32, 0.0, 0.0]
+    let worst = [0.0f32, 0.0, 0.0]
+    let sum = [0.0f32, 0.0, 0.0]
+    for i in 0..1200u32 {
+        for k in 0..3u64 {
+            let go = if k != 0 { Input {} } else if i < 100 { Input {} } else if i < 260 { Input { fwd: 1.0 } } else if i > 800 && i < 860 { Input { fwd: -1.0 } } else if i > 1080 { Input { sink: true } } else { Input {} }
+            cs[k].step(go)
+            let _ = cs[k].stream(3, 4)
+            ls[k].pass(mut s, mut cs[k], ids[k])
+            cs[k].animate(STEP)
+            let _ = cs[k].view_at(1.0)
+            let at = if cs[k].g.fleet.find(p) is .Some(v) { cs[k].g.fleet.list[v].show } else { V3 {} }
+            let now = at.sub(was[k]).len()
+            was[k] = at
+            // How much more or less it moved than a moment before.
+            let jerk = (now - step[k]).abs()
+            step[k] = now
+            if i == 60 { cs[k].jolt = 0.0 }
+            if i > 120 { if jerk > worst[k] { worst[k] = jerk }; sum[k] += now }
+        }
+        s.step()
+    }
+    for k in 0..3u64 { assert worst[k] < 0.02 && sum[k] > 100.0 }
+    assert cs[0].jolt < 0.03 && s.g.fleet.trains[0].v == 0.0
+}
+
+test "a train keeps the number of its engine, whatever is coupled on in whatever order" {
+    let g = arena()
+    say_all(mut g, ["line 0 41 12 0 41 -12 spinerail", "park trundle 0 41.1 3", "park heartwagon 0 41.1 1", "park hodcart 0 41.1 -1", "park pewcart 0 41.1 5"])
+    let id = g.fleet.list[1].train
+    for _i in 0..3u32 { assert g.exec("couple $id") == "ok $id" }
+    assert g.fleet.trains.len() == 1 && g.fleet.trains[0].cars.len() == 4 && g.exec("couple $id").starts_with("error")
+}

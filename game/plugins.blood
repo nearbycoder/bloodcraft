@@ -1,0 +1,480 @@
+/// Live plugins. Save a plugin and it is compiled beside the running game, swapped in between two
+/// frames, and told `load`. A build error leaves the old version running.
+///
+/// This file finds, builds and swaps plugins. plug_talk.blood is what happens once they run.
+namespace game
+
+pub struct Plugin {
+    pub name: str
+    pub handle: u64 = 0
+    /// The build that will go live, and the slower one that makes it fast.
+    pub pid: i32 = 0
+    pub tune: i32 = 0
+    /// 1 when it waits to be built, 2 when it runs and waits to be built properly.
+    pub queued: u8 = 0
+    pub gen: u32 = 0
+    pub stamp: u64 = 0
+    pub slot: u32 = 0
+    pub status: str = "building"
+    pub seen: bool = true
+    pub man: Manifest = Manifest {}
+    /// What was set for it here, and the state of the file that says so.
+    pub chosen: Vec<(str, str)> = []
+    pub conf: i64 = -1
+    /// A finished build waiting for its turn, and the content it was built from.
+    pub so: str = ""
+    pub key: str = ""
+    /// `before_...` events it asked for.
+    pub listens: Vec<str> = []
+    /// Commands and keys it offers players.
+    pub verbs: Vec<core.Verb> = []
+    pub keys: Vec<core.PlugKey> = []
+    pub busy: bool = false
+    /// Only its pictures changed: the code that runs can stay.
+    pub art: bool = false
+    /// The version before this one, kept loaded until this one has run for a moment without stopping.
+    pub spare: u64 = 0
+    pub trial: f32 = 0.0
+    /// How the newest version turned out: nothing yet, `running`, or why it isn't.
+    pub verdict: str = ""
+    /// Blood drops a build when another begins on the same sources. Then it is tried again, at this
+    /// time by the host's clock; each try waits longer, so two games can't keep stopping each other.
+    pub again: f64 = 0.0
+    pub tries: u32 = 0
+    pub calls: u64 = 0
+    pub ns: u64 = 0
+    pub worst: u64 = 0
+}
+
+pub struct Host {
+    pub root: str
+    pub list: Vec<Plugin>
+    pub next: u32 = 0
+    /// Plugins built at once. Whoever may add plugins could otherwise keep the whole machine busy.
+    pub builds: u64 = 2
+    pub scan: f32 = 0.0
+    /// Looks in a row that found an empty source, which is most likely one being saved.
+    blank: u32 = 0
+    pub beat: f32 = 0.0
+    pub names: Vec<u8>
+    /// Changes whenever a plugin comes, goes or asks for something else.
+    pub news: u32 = 0
+    /// The `news` that the gates were last set from.
+    pub heard: u32 = 0
+    session: u64 = 0
+    slots: Vec<i32>
+    asks: Vec<(str, str)>
+    timers: Vec<Timer>
+    clock: f64 = 0.0
+    now: Verdict
+    depth: u32 = 0
+    /// Builds nobody wants any more, still to be reaped.
+    dead: Vec<i32>
+    buf: Vec<u8>
+    /// Whether players know there is no compiler here.
+    told: bool = false
+}
+
+pub fn Host.new(root: str) -> Host { Host { root: root.clone(), list: [], names: [], slots: [], asks: [], timers: [], now: Verdict {}, dead: [], buf: Vec.zeroed_u8(65536), session: std.perf.now_ns() / 1000000 } }
+
+pub fn plugin_name_ok(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 32 || !(b[0] >= 'a' && b[0] <= 'z') { return false }
+    for c in b { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false } }
+    for r in ["std", "blood", "compiler", "core", "sdk", "game", "cli"] { if s == r { return false } }
+    !s.ends_with("_api")
+}
+
+fn fnv(mut h: u64, b: [u8]) { for c in b { h = (h ^ c.to_u64()).wrapping_mul(0x100000001b3) } }
+fn read_or(path: str) -> str needs { std.sys.Fs } { try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" } }
+fn list_or(path: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } { try { std.sys.Fs.list(path)? } catch { std.sys.IoError { .. } => [] } }
+
+/// Every source file of a plugin as (name in its package, path). A plugin is one file or a folder.
+fn Host.sources(h: Host, name: str, sub: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let one = "${h.root}/plugins/$name.blood"
+    if sub.len() == 0 && ((try std.sys.Fs.exists(one)).ok() ?? false) { return [("$name.blood", one)] }
+    let dir = "${h.root}/plugins/$name$sub"
+    let out: Vec<(str, str)> = []
+    for e in list_or(dir) {
+        if e.name.ends_with(".blood") && !e.name.starts_with(".") && !(e.name == "mod.blood" || e.name == "package.blood" || e.name == "workspace.blood" || e.name == "bc_glue.blood") && out.len() < 200 { out.push((e.name.clone(), "$dir/${e.name}")) }
+    }
+    out.sort_by({ (a: (str, str), b: (str, str)) -> Ordering => std.text.cmp(a.0, b.0) })
+    out
+}
+
+/// A number that changes whenever any file that matters to a plugin does.
+fn Host.stamp_of(h: Host, name: str, man: Manifest) -> u64 needs { std.sys.Fs } {
+    let v: u64 = 0xcbf29ce484222325
+    let all = h.sources(name, "")
+    if all.len() == 0 { return 0 }
+    all.append_cloned(h.sources(name, "/api"))
+    for n in man.needs { all.append_cloned(h.sources(n.name, "/api")) }
+    all.append_cloned(h.art_files(name))
+    all.push(("mod", "${h.root}/plugins/$name/mod.blood"))
+    for (n, path) in all {
+        let (t, len): (i64, u64) = try { let st = std.sys.Fs.stat(path)?; (st.modified.ns, st.len) } catch { std.sys.IoError { .. } => (0, 0) }
+        fnv(mut v, n)
+        fnv(mut v, "$t $len")
+    }
+    if v == 0 { 1 } else { v }
+}
+
+/// Whether a source is empty. Many editors empty a file and then write it, and a look may fall in between.
+fn Host.blank_source(h: Host, name: str) -> bool needs { std.sys.Fs } {
+    h.sources(name, "").any({ f => (try { std.sys.Fs.stat(f.1)?.len } catch { std.sys.IoError { .. } => 1 }) == 0 })
+}
+
+/// Writes a file only when it differs, so the compiler's cache stays warm. It isn't forced onto the disk: these files
+/// can be made again, and on a busy disk waiting for each would hold up everyone on the server for seconds.
+fn put_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if read_or(path) != text { put_loose(path, text)? }
+}
+
+/// Fills one package folder and removes sources that are gone.
+fn fill(dir: str, files: Vec<(str, str)>, keep: str, mut key: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    for e in list_or(dir) { if e.name != "package.blood" && e.name != keep && !files.any({ f => f.0 == e.name }) { std.sys.Fs.remove("$dir/${e.name}")? } }
+    for (n, path) in files { let t = read_or(path); put_file("$dir/$n", t)?; fnv(mut key, n); fnv(mut key, t) }
+}
+
+/// The plugin's author writes only the plugin. This writes the packages and entry points around it,
+/// and returns a key for exactly this content.
+fn Host.scaffold(h: Host, name: str, man: Manifest) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "${h.root}/.build/plugins/$name"
+    let key: u64 = 0xcbf29ce484222325
+    let kit: Vec<(str, str)> = []
+    for e in list_or("${h.root}/sdk") { if e.name.ends_with(".blood") && e.name != "package.blood" { kit.push((e.name.clone(), "${h.root}/sdk/${e.name}")) } }
+    fill("$dir/sdk", kit, "native", mut key)?
+    std.sys.Fs.make_dir_all("$dir/sdk/native")?
+    for f in ["package.blood", "native/sdk.c"] { let t = read_or("${h.root}/sdk/$f"); put_file("$dir/sdk/$f", t)?; fnv(mut key, t) }
+    // Each plugin with an `api` folder lends that code to whoever needs it, as the package NAME_api.
+    let apis: Vec<str> = []
+    let wants: Vec<str> = [name.clone()]
+    for n in man.needs { wants.push(n.name.clone()) }
+    for w in wants {
+        let src = h.sources(w, "/api")
+        if src.len() == 0 { continue }
+        fill("$dir/${w}_api", src, "", mut key)?
+        put_file("$dir/${w}_api/package.blood", "Package { name: \"${w}_api\", caps: [], deps: [Dep { name: \"sdk\", allow_ffi: true }] }\n")?
+        apis.push("${w}_api")
+    }
+    let deps = "Dep { name: \"sdk\", allow_ffi: true }"
+    let members = "\"plug\", \"sdk\""
+    for a in apis { deps.push(", Dep { name: \"$a\", allow_ffi: true }"); members.push(", \"$a\"") }
+    put_file("$dir/workspace.blood", "Workspace { members: [$members] }\n")?
+    fill("$dir/plug", h.sources(name, ""), "bc_glue.blood", mut key)?
+    put_file("$dir/plug/package.blood", "Package { name: \"$name\", caps: [], deps: [$deps], ffi: Ffi { symbols: [\"plugin_*\"] } }\n")?
+    fnv(mut key, deps)
+    let glue = """
+        namespace $name
+        @export("plugin_bind") pub fn plugin_bind(table: u64) { provide { sdk.Game } { sdk.Game.bind(table) } }
+        @export("plugin_event") pub fn plugin_event(e: [u8]) -> i32 {
+            provide { sdk.Game } { on_event(sdk.Event.parse(e)) }
+            7
+        }
+        """
+    put_file("$dir/plug/bc_glue.blood", glue)?
+    fnv(mut key, glue)
+    let out: Vec<u8> = []
+    out.push_hex(key, 16, .Lower)
+    std.text.from_utf8_lossy(out)
+}
+
+/// Looks for new, changed and removed plugins four times a second, and moves builds along.
+pub fn Host.watch(mut h: Host, mut s: core.Server, dt: f32) needs { std.sys.Fs, Plug } {
+    h.scan -= dt
+    if h.scan <= 0.0 { h.scan = 0.25; h.look_around(mut s) }
+    Plug.lap("look around")
+    h.dead.retain { p => Plug.built(p) == -1 }
+    for i in 0..h.list.len() { h.reap(mut s, i) }
+    Plug.lap("reap")
+    h.start_builds()
+    Plug.lap("start builds")
+    h.go_live(mut s)
+    Plug.lap("go live")
+    for i in 0..h.list.len() { h.prove(mut s, i, dt) }
+    Plug.lap("prove")
+}
+
+/// How long a new version is on trial.
+const TRIAL: f32 = 1.0
+
+/// Ends a trial. If the new version stopped, the one before it takes over again.
+fn Host.prove(mut h: Host, mut s: core.Server, i: u64, dt: f32) needs { Plug } {
+    if h.list[i].handle != 0 {
+        if h.list[i].trial <= 0.0 { return }
+        h.list[i].trial -= dt
+        if h.list[i].trial > 0.0 { return }
+        if h.list[i].spare != 0 { Plug.close(h.list[i].spare); h.list[i].spare = 0 }
+        h.list[i].verdict = "running"
+        return
+    }
+    if h.list[i].trial > 0.0 { h.list[i].trial = 0.0; h.list[i].verdict = h.list[i].status.clone() }
+    if h.list[i].spare == 0 { return }
+    if h.list[i].tune != 0 { Plug.stop(h.list[i].tune); h.dead.push(h.list[i].tune); h.list[i].tune = 0 }
+    if h.list[i].queued == 2 { h.list[i].queued = 0 }
+    let why = h.list[i].status.clone()
+    h.list[i].handle = h.list[i].spare
+    h.list[i].spare = 0
+    let _ = h.send(mut s, i, "load")
+    if h.list[i].handle != 0 { h.list[i].status = "$why; the version before it is running again" }
+}
+
+fn Host.look_around(mut h: Host, mut s: core.Server) needs { std.sys.Fs, Plug } {
+    for i in 0..h.list.len() { h.list[i].seen = false }
+    let empty = false
+    // Those turned off on the Plugins page count as gone, and come back like new ones.
+    let off = plugins_off(h.root)
+    for e in list_or("${h.root}/plugins") {
+        let name = if e.name.ends_with(".blood") { e.name[0..e.name.len() - 6].clone() } else if e.kind is .Dir | .Symlink { e.name.clone() } else { continue }
+        if !plugin_name_ok(name) || off.contains(name) { continue }
+        let at = h.list.find_index { p => p.name == name }
+        if at is .Some(i) { if h.list[i].seen { continue } }
+        let man = read_manifest(read_or("${h.root}/plugins/$name/mod.blood"))
+        let stamp = h.stamp_of(name, man)
+        if stamp == 0 { continue }
+        // Give whoever is saving two seconds; after that an empty file is meant.
+        if (if at is .Some(i) { h.list[i].stamp != stamp } else { true }) && h.blank_source(name) && h.blank < 40 {
+            if at is .Some(i) { h.list[i].seen = true }
+            empty = true
+            continue
+        }
+        let i = at ?? h.list.len()
+        if at is .None {
+            if h.next >= 256 { continue }
+            h.list.push(Plugin { name: name.clone(), slot: h.next })
+            h.next += 1
+        }
+        h.list[i].seen = true
+        h.read_settings(mut s, i)
+        if h.list[i].stamp == stamp || h.list[i].pid != 0 { continue }
+        let first = h.list[i].stamp == 0
+        if first && h.list[i].handle == 0 { h.recall(s, i) }
+        h.list[i].stamp = stamp
+        h.list[i].gen += 1
+        h.list[i].verdict = ""
+        h.list[i].man = man.clone()
+        h.list[i].again = 0.0
+        h.list[i].tries = 0
+        h.build(i, first)
+    }
+    if empty { h.blank += 1; h.scan = 0.05 } else { h.blank = 0 }
+    let k: u64 = 0
+    while k < h.list.len() {
+        if h.list[k].seen || h.list[k].pid != 0 { k += 1; continue }
+        let name = h.list[k].name.clone()
+        if h.list[k].tune != 0 { Plug.stop(h.list[k].tune); h.dead.push(h.list[k].tune) }
+        if h.list[k].handle != 0 { let _ = h.send(mut s, k, "unload"); if h.list[k].handle != 0 { Plug.close(h.list[k].handle) } }
+        if h.list[k].spare != 0 { Plug.close(h.list[k].spare) }
+        h.store_numbers(mut s, k)
+        h.timers.retain { t => t.owner != name }
+        s.g.say("Plugin $name removed.")
+        let _ = s.shelve(name, [])
+        s.clear_pages(name)
+        let _ = h.list.remove(k) ?? Plugin { name: "" }
+        h.news += 1
+        h.tell_all(mut s, "plugin $name gone", name)
+    }
+}
+
+/// Leaves a world: everyone is told, what they remember goes into the world, and their code is put
+/// away. They stay known by name, so no build in the next world ever writes over a file of this one.
+pub fn Host.leave(mut h: Host, mut s: core.Server) needs { Plug } {
+    for i in 0..h.list.len() {
+        if h.list[i].handle != 0 { let _ = h.send(mut s, i, "unload") }
+        h.store_numbers(mut s, i)
+        for p in [h.list[i].pid, h.list[i].tune] { if p != 0 { Plug.stop(p); h.dead.push(p) } }
+        if h.list[i].handle != 0 { Plug.close(h.list[i].handle) }
+        let old = h.list[i].clone()
+        h.list[i] = Plugin { name: old.name.clone(), slot: old.slot, gen: old.gen }
+    }
+    h.asks.clear()
+    h.timers.clear()
+    h.scan = 0.0
+    h.news += 1
+}
+
+/// Starts compiling. The first time, a finished build of the same content may already be on disk.
+/// Everything is built twice: at once without the optimizer, then properly while the first one runs.
+fn Host.build(mut h: Host, i: u64, first: bool) needs { std.sys.Fs, Plug } {
+    let name = h.list[i].name.clone()
+    let dir = "${h.root}/.build/plugins/$name"
+    if h.list[i].tune != 0 { Plug.stop(h.list[i].tune); h.dead.push(h.list[i].tune); h.list[i].tune = 0 }
+    if h.list[i].man.fault.len() > 0 { h.list[i].status = "build error: mod.blood: ${h.list[i].man.fault}"; h.list[i].verdict = h.list[i].status.clone(); return }
+    let man = h.list[i].man.clone()
+    let key: str = try { h.scaffold(name, man)? } catch { std.sys.IoError { .. } => "" }
+    if key.len() == 0 { h.list[i].status = "could not write the files to build"; h.list[i].verdict = h.list[i].status.clone(); return }
+    if key == h.list[i].key && h.list[i].handle != 0 && h.list[i].queued != 1 { h.list[i].art = true; return }
+    h.list[i].key = key.clone()
+    if first {
+        let was = read_or("$dir/built").split(" ")
+        let good = was.len() == 2 && was[0] == key && ((try std.sys.Fs.exists("$dir/${was[1]}")).ok() ?? false)
+        for e in list_or(dir) { if e.name.ends_with(".so") && !(good && e.name == was[1]) { let _ = try { std.sys.Fs.remove("$dir/${e.name}")?; 0u8 } catch { std.sys.IoError { .. } => 1 } } }
+        if good { h.list[i].so = was[1].clone(); return }
+    }
+    // A packaged game brings its own plugins compiled, named by their content, so nobody needs a compiler to play.
+    let made = "${h.root}/prebuilt/$name-$key.so"
+    let ready = "$name-$key.so"
+    if try { if std.sys.Fs.exists(made)? { if !std.sys.Fs.exists("$dir/$ready")? { put_loose("$dir/$ready", std.sys.Fs.read(made)?)? }; true } else { false } } catch { std.sys.IoError { .. } => false } { h.list[i].so = ready; return }
+    h.list[i].queued = 1
+    h.list[i].status = "waiting to build"
+}
+
+/// Starts what waits to be built: first whatever isn't running yet, then the slower builds.
+fn Host.start_builds(mut h: Host) needs { Plug } {
+    let n = h.dead.len()
+    let slow = false
+    for p in h.list { if p.pid != 0 || p.tune != 0 { n += 1 }; if p.tune != 0 { slow = true } }
+    for want in [1u8, 2] {
+        for i in 0..h.list.len() {
+            if n >= h.builds { return }
+            if h.list[i].queued != want { continue }
+            // Making one fast takes seconds. One at a time leaves a place for whoever is waiting for an edit.
+            if want == 2 { if slow { return }; slow = true }
+            n += 1
+            h.list[i].queued = 0
+            let dir = "${h.root}/.build/plugins/${h.list[i].name}"
+            let file = "$dir/${h.list[i].name}-${h.session}-${h.list[i].gen}"
+            if want == 1 { h.list[i].pid = Plug.build(dir, h.list[i].name, "$file.so", "$dir/build.log", 1) } else { h.list[i].tune = Plug.build(dir, h.list[i].name, "$file-fast.so", "$dir/tune.log", 0) }
+        }
+    }
+}
+
+/// Picks up a finished build.
+fn Host.reap(mut h: Host, mut s: core.Server, i: u64) needs { std.sys.Fs, Plug } {
+    let name = h.list[i].name.clone()
+    let dir = "${h.root}/.build/plugins/$name"
+    let file = "$name-${h.session}-${h.list[i].gen}"
+    if h.list[i].again > 0.0 {
+        if h.clock < h.list[i].again { return }
+        h.list[i].again = 0.0
+        h.list[i].queued = 1
+        return
+    }
+    if h.list[i].pid != 0 {
+        let code = Plug.built(h.list[i].pid)
+        if code == -1 { return }
+        h.list[i].pid = 0
+        if code == 127 {
+            h.list[i].status = "not built: this computer has no Blood compiler"
+            if h.told { return }
+            h.told = true
+            s.g.say("Plugin $name needs the Blood compiler, which this computer doesn't have. The game works without it.")
+            s.g.say("To use plugins, install Blood from github.com/anomalyco/blood and start Bloodcraft again.")
+            return
+        }
+        if code != 0 {
+            let log = read_or("$dir/build.log")
+            if log.contains("superseded") && h.list[i].tries < 6 {
+                h.list[i].tries += 1
+                h.list[i].again = h.clock + 0.3 * (1u32 << h.list[i].tries).to_f64() + (h.session % 7).to_f64() * 0.1
+                h.list[i].status = "building"
+                return
+            }
+            h.list[i].status = "build error: ${if log.trim().len() > 0 { log.trim() } else { "build failed" }}"
+            h.list[i].verdict = h.list[i].status.clone()
+            s.g.say("Plugin $name did not build. See /plugins.")
+            return
+        }
+        h.list[i].so = "$file.so"
+        h.list[i].queued = 2
+        return
+    }
+    if h.list[i].tune == 0 || h.list[i].so.len() > 0 { return }
+    let code = Plug.built(h.list[i].tune)
+    if code == -1 { return }
+    h.list[i].tune = 0
+    if code != 0 || h.list[i].handle == 0 { return }
+    // The same code, only faster. All its state lives here, so it needs no `load`.
+    let fast = h.open(i, "$dir/$file-fast.so")
+    if fast == 0 { return }
+    Plug.close(h.list[i].handle)
+    h.list[i].handle = fast
+    put_built(dir, h.list[i].key, "$file-fast.so")
+}
+
+fn put_built(dir: str, key: str, so: str) needs { std.sys.Fs } { let _ = try { put_loose("$dir/built", "$key $so")?; 0u8 } catch { std.sys.IoError { .. } => 1 } }
+
+fn Host.open(mut h: Host, i: u64, path: str) -> u64 needs { Plug } {
+    let err: Vec<u8> = Vec.zeroed_u8(512)
+    let n: u32 = 0
+    let so = Plug.open(path, h.list[i].slot, mut err, mut n)
+    if so == 0 { h.list[i].status = "load error: ${std.text.from_utf8_lossy(err.view_of()[0..n.to_u64()])}" }
+    so
+}
+
+/// Starts every finished build whose needs are running, in an order that respects them.
+fn Host.go_live(mut h: Host, mut s: core.Server) needs { Plug, std.sys.Fs } {
+    for i in 0..h.list.len() {
+        if !h.list[i].art { continue }
+        h.list[i].art = false
+        let bad = h.bring(mut s, h.list[i].name)
+        h.list[i].verdict = "running"
+        h.list[i].status = if bad.len() > 0 { "running; $bad" } else { "running" }
+    }
+    if !h.list.any({ p => p.so.len() > 0 }) { return }
+    loop {
+        let moved = false
+        for i in 0..h.list.len() {
+            if h.list[i].so.len() == 0 { continue }
+            let wait = h.lacks(i)
+            if wait.len() > 0 { h.list[i].status = wait; continue }
+            moved = true
+            let name = h.list[i].name.clone()
+            let so = h.open(i, "${h.root}/.build/plugins/$name/${h.list[i].so}")
+            h.list[i].so = ""
+            if so == 0 { h.list[i].verdict = h.list[i].status.clone(); continue }
+            let again = h.list[i].handle != 0
+            if again { let _ = h.send(mut s, i, "unload") }
+            // One that never finished its own trial is not worth going back to.
+            if h.list[i].handle != 0 { if h.list[i].spare == 0 && h.list[i].trial <= 0.0 { h.list[i].spare = h.list[i].handle } else { Plug.close(h.list[i].handle) } }
+            h.list[i].handle = so
+            h.list[i].status = "running"
+            h.list[i].trial = TRIAL
+            h.list[i].listens.clear()
+            h.list[i].verbs.clear()
+            h.list[i].keys.clear()
+            h.news += 1
+            // Its pictures first, so that nothing it defines is seen without them.
+            let bad = h.bring(mut s, name)
+            if bad.len() > 0 { h.list[i].status = "running; $bad" }
+            // At the start that is what everyone expects; later it answers whoever just saved the file.
+            if h.clock > 10.0 || again { s.g.say("Plugin $name is live.") }
+            let _ = h.send(mut s, i, "load")
+            h.tell_all(mut s, "plugin $name live", name)
+        }
+        if !moved { break }
+    }
+}
+
+/// What a plugin is still waiting for, or nothing.
+fn Host.lacks(h: Host, i: u64) -> str {
+    for n in h.list[i].man.needs {
+        let .Some(k) = h.list.find_index({ p => p.name == n.name }) else { return "waiting: it needs ${n.name}, which is not in plugins/" }
+        if h.list[k].handle == 0 { return "waiting for ${n.name}" }
+        if !at_least(h.list[k].man.version, n.least) { return "waiting: it needs ${n.name} ${n.least}, and this is ${h.list[k].man.version}" }
+    }
+    // `after` is only a preference: a plugin that failed to build holds nobody up.
+    for a in h.list[i].man.after { if h.list.find_index({ p => p.name == a }) is .Some(k) { if h.list[k].handle == 0 && (h.list[k].pid != 0 || h.list[k].queued == 1 || h.list[k].again > 0.0 || h.list[k].so.len() > 0) && !h.list[k].status.starts_with("waiting") { return "waiting for $a" } } }
+    ""
+}
+
+pub fn Host.report(h: Host) -> str {
+    let out = "ok ${h.list.len()} plugins"
+    for p in h.list {
+        out.push("\n== ${p.name} v${p.gen}: ${if p.pid != 0 { "building" } else { p.status.clone() }}")
+        if p.man.version.len() > 0 || p.man.about.len() > 0 { out.push("\n   ${if p.man.title.len() > 0 { p.man.title.clone() } else { p.name.clone() }} ${p.man.version} ${p.man.about}") }
+    }
+    out
+}
+
+/// What each plugin has cost since the game began.
+pub fn Host.cost(h: Host) -> str {
+    let out = "ok over ${h.clock.to_i64()} seconds"
+    for p in h.list {
+        let each = if p.calls > 0 { p.ns / p.calls } else { 0 }
+        let share = if h.clock > 0.0 { p.ns.to_f64() / 10000000.0 / h.clock } else { 0.0 }
+        out.push("\n${p.name}: ${p.calls} events, $each ns each, worst ${p.worst / 1000} us, ${(share * 1000.0).round() / 1000.0}% of one core")
+    }
+    out
+}

@@ -1,0 +1,111 @@
+/// Lasting effects on players and creatures. Food, weapons, projectiles, armor sets and plugins all
+/// hand out the same `Boon`: which effect, for how long and how strongly.
+namespace core
+
+pub const AILMENTS: [str; 6] = ["bleeding", "chilled", "burning", "swift", "regrowth", "glow"]
+pub const EFFECT_COLORS: [u32; 6] = [0xe0233f, 0x8fd8ff, 0xff8a2a, 0xf2e05a, 0x6fe08a, 0xffd98a]
+pub const BLEEDING: u8 = 0
+pub const CHILLED: u8 = 1
+pub const BURNING: u8 = 2
+pub const SWIFT: u8 = 3
+pub const REGROWTH: u8 = 4
+pub const GLOW: u8 = 5
+
+/// Zero seconds means no effect at all.
+@derive(Copy, Eq) pub struct Boon { pub kind: u8 = 0, pub secs: f32 = 0.0, pub k: f32 = 1.0 }
+
+/// Every effect on one body: seconds left and strength.
+@derive(Copy) pub struct Ails { pub t: [f32; 6] = [0.0; 6], pub k: [f32; 6] = [0.0; 6] }
+
+pub fn effect_named(s: str) -> Option<u8> { for i in 0..6u64 { if AILMENTS[i] == s { return .Some(i.to_u8()) } }; .None }
+
+/// Reads `swift:30` or `swift:30:2`.
+pub fn boon_from(s: str) -> Option<Boon> {
+    let p = s.split(":")
+    let kind = effect_named(p[0])?
+    .Some(Boon { kind, secs: clampf(if p.len() > 1 { num(p[1])? } else { 10.0 }, 0.0, 3600.0), k: clampf(if p.len() > 2 { num(p[2])? } else { 1.0 }, 0.1, 10.0) })
+}
+
+/// The stronger wins; equally strong ones last as long as the longer.
+pub fn Ails.add(mut a: Ails, b: Boon) {
+    if b.secs <= 0.0 { return }
+    let i = b.kind.to_u64() % 6
+    if a.t[i] <= 0.0 || b.k > a.k[i] { a.t[i] = b.secs; a.k[i] = b.k } else if b.k == a.k[i] && b.secs > a.t[i] { a.t[i] = b.secs }
+}
+
+/// How strong an effect is right now, or 0.
+@inline pub fn Ails.of(a: Ails, kind: u8) -> f32 { let i = kind.to_u64(); if a.t[i] > 0.0 { a.k[i] } else { 0.0 } }
+
+/// How much faster or slower it makes a body move.
+pub fn Ails.pace(a: Ails) -> f32 { clampf((1.0 + 0.25 * a.of(SWIFT)) * (1.0 - 0.3 * a.of(CHILLED)), 0.25, 2.0) }
+
+pub fn Ails.bits(a: Ails) -> u8 { let b: u8 = 0; for i in 0..6u8 { if a.t[i.to_u64()] > 0.0 { b = b | (1u8 << i) } }; b }
+
+/// Health gained or lost per second.
+fn Ails.toll(a: Ails) -> f32 { a.of(REGROWTH) * 2.5 - a.of(BLEEDING) * 1.6 - a.of(BURNING) * 4.0 }
+
+fn Ails.pass(mut a: Ails, wet: bool, dt: f32) {
+    if wet { a.t[BURNING.to_u64()] = 0.0 }
+    // Fire and frost cancel each other.
+    if a.of(BURNING) > 0.0 && a.of(CHILLED) > 0.0 { a.t[BURNING.to_u64()] = 0.0; a.t[CHILLED.to_u64()] = 0.0 }
+    for i in 0..6u64 { if a.t[i] > 0.0 { a.t[i] -= dt } }
+}
+
+fn Game.ail_player(mut g: Game, dt: f32) {
+    g.p.ails.pass(g.p.body.wet, dt)
+    if g.p.mode is .Creative { return }
+    let toll = g.p.ails.toll()
+    if toll > 0.0 { g.p.health = clampf(g.p.health + toll * dt, 0.0, 100.0) }
+    else if toll < 0.0 { g.hurt_quiet(-toll * dt, if g.p.ails.of(BURNING) > 0.0 { "fire" } else { "bleeding" }) }
+    let heat = g.p.ails.of(BURNING) * 12.0 - g.p.ails.of(CHILLED) * 2.0
+    if heat != 0.0 { g.p.warmth = clampf(g.p.warmth + heat * dt, 0.0, 100.0) }
+}
+
+fn ail_mob(mut m: Mob, dt: f32) {
+    m.ails.pass(m.body.wet, dt)
+    let toll = m.ails.toll()
+    if toll != 0.0 { m.hp += toll * dt }
+}
+
+fn put_ails(mut b: Vec<u8>, a: Ails) {
+    b.push(a.bits())
+    for i in 0..6u64 { if a.t[i] > 0.0 { put_f(mut b, a.t[i]); put_f(mut b, a.k[i]) } }
+}
+
+fn get_ails(mut r: std.bytes.Reader) -> Option<Ails> {
+    let a = Ails {}
+    let bits = r.u8()?
+    for i in 0..6u8 { if bits & (1u8 << i) != 0 { a.t[i.to_u64()] = clampf(get_f(mut r)?, 0.0, 3600.0); a.k[i.to_u64()] = clampf(get_f(mut r)?, 0.0, 10.0) } }
+    .Some(a)
+}
+
+/// `effect NAME [SECS] [STRENGTH]` for a player, or with `X Y Z RADIUS` for everything near a place.
+fn Game.exec_effect(mut g: Game, a: Vec<str>) -> str {
+    let usage = "error: effect bleeding|chilled|burning|swift|regrowth|glow|clear [SECS] [STRENGTH] [X Y Z RADIUS]"
+    if a.len() < 2 { return usage }
+    let clear = a[1] == "clear"
+    let kind = if clear { 0u8 } else if effect_named(a[1]) is .Some(k) { k } else { return usage }
+    let from: u64 = if clear { 2 } else { 4 }
+    let secs = if clear || a.len() < 3 { 10.0 } else { num(a[2]) ?? -1.0 }
+    let k = if clear || a.len() < 4 { 1.0 } else { num(a[3]) ?? -1.0 }
+    if secs < 0.0 || k <= 0.0 { return usage }
+    let b = Boon { kind, secs: clampf(secs, 0.0, 3600.0), k: clampf(k, 0.1, 10.0) }
+    if a.len() <= from { if clear { g.p.ails = Ails {} } else { g.p.ails.add(b) }; return "ok" }
+    let .Some(p) = g.point(a, from) else { return usage }
+    let far = clampf(if a.len() > from + 3 { num(a[from + 3]) ?? 3.0 } else { 3.0 }, 0.0, 64.0)
+    let n: u32 = 0
+    let was = g.turn
+    for q in g.people() {
+        if q.p.sub(p).len() > far { continue }
+        g.sit(q.seat)
+        if clear { g.p.ails = Ails {} } else { g.p.ails.add(b) }
+        n += 1
+    }
+    g.sit(was)
+    for i in 0..g.mobs.len() {
+        if g.mobs[i].body.p.sub(p).len() > far { continue }
+        if clear { g.mobs[i].ails = Ails {} } else { g.mobs[i].ails.add(b) }
+        n += 1
+    }
+    "ok $n"
+}

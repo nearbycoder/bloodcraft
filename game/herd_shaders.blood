@@ -1,0 +1,147 @@
+/// Creatures grow their skins on the graphics card. The game sends the bones of each part, a few
+/// numbers a rib (pelt.blood) or a facet shape (clay.blood), and these place every corner from them. A
+/// shadow map, the picture and each shell of hair all read the same numbers, sent once a frame.
+namespace game
+
+const HERD_KIT: str = """
+    uniform samplerBuffer herd; uniform mat4 vp; uniform vec4 base;
+    vec4 T(int i) { return texelFetch(herd, i); }
+    vec3 nrm(vec3 a) { return a / (length(a) + 0.000001); }
+    vec3 bent(vec3 p, vec3 at) {
+    #if defined(HAS_SHAPE) && !defined(STAGE_DEPTH)
+        return at + shape(p) - p;
+    #else
+        return at;
+    #endif
+    }
+    """
+
+/// The number of a corner says where its part begins, which ring around the part it is on and which
+/// place in the ring: 20, 7 and 4 bits. See `Pelt.part`.
+const PELT_VS: str = """
+    uniform vec4 coat;
+    out vec3 world; out vec3 nn; out vec3 col; flat out vec3 mark; out vec4 hair; flat out vec2 kind; flat out float shell;
+    vec3 rgb(float q) { return vec3(floor(q / 65536.0), mod(floor(q / 256.0), 256.0), mod(q, 256.0)) / 255.0; }
+    // How much each of four ribs in a row counts at `t` between the middle two.
+    vec4 blend(float t) { return vec4(0.5 * t * (-1.0 + t * (2.0 - t)), 1.0 + 0.5 * t * t * (3.0 * t - 5.0), 0.5 * t * (1.0 + t * (4.0 - 3.0 * t)), 0.5 * t * t * (t - 1.0)); }
+    void main() {
+        int part = gl_VertexID >> 11, ring = (gl_VertexID >> 4) & 127, j = gl_VertexID & 15;
+        // What has no hair has nothing to add past its skin.
+        vec4 a4 = T(part + 4);
+        if (coat.y > 0.0 && a4.w <= 0.0) { world = nn = col = mark = vec3(0.0); hair = vec4(0.0); kind = vec2(0.0); shell = 0.0; gl_Position = vec4(0.0, 0.0, 9.0, 1.0); return; }
+        vec4 a0 = T(part), a1 = T(part + 1), a2 = T(part + 2), a3 = T(part + 3), dye = T(part + 5), a6 = T(part + 6);
+        int n = int(a0.w), cut = int(a1.w), sides = int(a2.w), what = int(a3.w); float scale = a6.w;
+        vec3 p, m; float up = 1.0; vec3 top = rgb(dye.x), low = top; hair = vec4(0.0, 0.0, a4.w, a6.z);
+        float turn = float(j) / float(sides) * 6.2831853, cs = -cos(turn), sn = -sin(turn);
+        if (what == 0) {
+            // A body through ribs. Its ends are rounded off by rings of their own.
+            int caps = cut + 1, steps = (n - 1) * cut, i = clamp(ring - caps + 1, 0, steps), z = i == 0 ? ring : ring - caps + 1 - steps;
+            int at = i / cut; float t = float(i - at * cut) / float(cut); if (at >= n - 1) { at = n - 2; t = 1.0; }
+            float round = i == 0 ? 1.0 - float(z) / float(caps - 1) : i == steps ? float(z) / float(caps - 1) : 0.0, way = i == 0 ? -1.0 : 1.0;
+            int r = part + 7, ia = r + 2 * max(at - 1, 0), ib = r + 2 * at, id = r + 2 * min(at + 2, n - 1);
+            mat4 k = mat4(T(ia), T(ib), T(ib + 2), T(id)), s = mat4(T(ia + 1), T(ib + 1), T(ib + 3), T(id + 1));
+            bool end = t > 0.9; vec4 w1 = blend(t), w2 = blend(end ? t - 0.05 : t + 0.05);
+            // A little further along the same curve says which way it runs.
+            vec4 q = k * w1, q2 = k * w2, y = s * w1, y2 = s * w2; vec3 run = end ? q.xyz - q2.xyz : q2.xyz - q.xyz;
+            vec3 dir = a1.xyz * run.x + a2.xyz * run.y + a3.xyz * run.z; float far = length(dir); vec3 w = far > 0.000001 ? dir / far : vec3(0.0);
+            vec3 u = nrm(cross(a4.xyz, w)), x = cross(w, u);
+            float wide = max(q.w, 0.0005), high = max(y.x, 0.0005), deep = max(y.y, 0.0005), tip = mix(s[1].z, s[2].z, t);
+            float lean = clamp((q2.w + y2.x - wide - high) * 0.5 / (far / scale + 0.00001) * (end ? -1.0 : 1.0), -1.6, 1.6);
+            vec3 o = a0.xyz + a1.xyz * q.x + a2.xyz * q.y + a3.xyz * q.z;
+            float along = t == 0.0 ? s[1].w : t == 1.0 ? s[2].w : s[1].w + length(o - (a0.xyz + a1.xyz * k[1].x + a2.xyz * k[1].y + a3.xyz * k[1].z));
+            float shut = sqrt(max(1.0 - round * round, 0.0)), bulge = round * min(wide, (high + deep) * 0.5) * 0.75 * scale, girth = (wide + (high + deep) * 0.5) * 3.1415927 * scale;
+            float h = cs > 0.0 ? high : deep;
+            p = o + w * (way * bulge) + (x * (wide * sn) + u * (h * cs)) * (shut * scale);
+            m = (x * (sn * h) + u * (cs * wide)) * (shut / max(wide, high)) + w * (round > 0.0 ? way * round : -lean * 0.7);
+            hair.x = (float(j) / float(sides) - 0.5) * girth; hair.y = along + way * bulge;
+            float g = clamp((cs + 0.55) / 0.75, 0.0, 1.0); up = g * g * (3.0 - 2.0 * g);
+            vec3 ends = rgb(dye.z); top = mix(top, ends, max(tip, 0.0)); low = mix(rgb(dye.y), ends, tip);
+        } else if (what == 1) {
+            // An eye, from the middle of its front to a little behind its widest part.
+            float t = float(ring) / float(n) * 1.75; vec2 q = vec2(-cs, -sn) * sin(t);
+            m = a1.xyz * q.x + a2.xyz * q.y + a3.xyz * cos(t); p = a0.xyz + m * a4.x; hair = vec4(q, 0.0, 0.0);
+        } else if (what == 2) {
+            // A sheet: rows of three across, and the same again for the other side.
+            bool back = ring > 63; int i = ring & 63, r = part + 7; vec4 q = T(r + i * 2), e = T(r + i * 2 + 1);
+            vec3 next = T(r + min(i + 1, n - 1) * 2).xyz - T(r + max(i - 1, 0) * 2).xyz, over = e.xyz - q.xyz;
+            m = nrm(cross(next, over)); if (back) m = -m;
+            p = q.xyz + over * (float(j) * 0.5) + m * (0.005 * scale); hair.x = length(over) * float(j) * 0.5; hair.y = q.w;
+            low = top = mix(rgb(back ? dye.y : dye.x), rgb(dye.z), j == 0 ? 0.0 : j == 1 ? 0.35 : 1.0);
+        } else {
+            // Corners one by one, for hard edges.
+            vec4 q = T(part + 7 + j * 3), e = T(part + 8 + j * 3), g = T(part + 9 + j * 3);
+            p = q.xyz; m = e.xyz; hair = vec4(q.w, e.w, 0.0, g.x); low = top = rgb(g.y);
+        }
+        // The skin is the first; each one after it stands a little further out and lies back along the hair.
+        float s = coat.y / max(coat.x, 1.0); shell = s;
+        world = p + normalize(m) * hair.z * s - vec3(0.0, hair.z * s * s * 0.45, 0.0);
+        nn = m; col = mix(low, top, up); mark = rgb(dye.w); kind = a6.xy;
+        gl_Position = vp * vec4(bent(world, world - base.xyz), 1.0);
+    }
+    """
+
+/// Faceted shapes, drawn as separate quads. `form` is which shape, where the first one's numbers are,
+/// how many places each takes and how many quads it has. See clay.blood for what the numbers are.
+const CLAY_VS: str = """
+    uniform vec4 form; out vec3 world; out vec3 nn; out vec4 col;
+    uint hash3(uint seed, uint x, uint y, uint z) {
+        uint h = seed ^ (x * 0x9e3779b1u + y * 0x85ebca77u + z * 0xc2b2ae3du), a = (h ^ (h >> 15)) * 0x2c1b3c6du, b = (a ^ (a >> 12)) * 0x297a2d39u; return b ^ (b >> 15);
+    }
+    vec3 P[4]; vec3 N;
+    void flat4(vec3 a, vec3 b, vec3 c, vec3 d, vec3 outward) { P[0] = a; P[1] = b; P[2] = c; P[3] = d; N = cross(c - a, d - b); if (dot(N, outward) < 0.0) N = -N; }
+    void ball(int at, int f, int sides, int rings) {
+        vec4 c = T(at), x = T(at + 1), y = T(at + 2), z = T(at + 3); int i = f / sides + 1, j = f % sides; float ring = float(rings);
+        vec2 e = (vec2(j, j + 1) + 0.5) / float(sides) * 6.2831853, b = vec2(i - 1, i) / ring * 3.1415927, sn = sin(e), cs = cos(e), w = sin(b), l = -cos(b);
+        vec3 p0 = (x.xyz * cs.x + y.xyz * sn.x), p1 = (x.xyz * cs.y + y.xyz * sn.y);
+        vec3 a = p0 * w.x + z.xyz * l.x, d = p0 * w.y + z.xyz * l.y, a1 = p1 * w.x + z.xyz * l.x, d1 = p1 * w.y + z.xyz * l.y;
+        flat4(c.xyz + a, c.xyz + a1, c.xyz + d1, c.xyz + d, (a + d1) * 0.5);
+        // Every facet is painted on its own, so a hide can have stripes or spots without a texture.
+        float along = (float(i) - 0.5) / ring, up = (sn.x + sn.y) * 0.5 * sin(b.y - 1.5707963 / ring); int hide = int(z.w);
+        uint h = hash3((uint(y.w) << 16) | uint(x.w), uint(i), uint(j), 5u), some = (h >> 8) % 100u;
+        bool mark = hide == 1 ? i % 2 == 1 && up > -0.25 : hide == 2 ? some < 24u && up > -0.3 : hide == 3 ? up > 0.55 && along > 0.12 && along < 0.9 : hide == 4 ? i % 3 == 0 : hide == 5 && some < 45u;
+        vec3 main = T(at + 4).rgb; vec3 q = mark ? mix(main, T(at + 5).rgb, hide == 5 ? 0.35 : 0.8) : up < -0.45 ? T(at + 6).rgb : main;
+        col = vec4(q * (0.94 + float(h & 255u) / 255.0 * 0.12), c.w);
+    }
+    void limb(int at, int f, int n, int corner) {
+        vec4 a = T(at), b = T(at + 1), ca = T(at + 2), cb = T(at + 3); vec3 w = b.xyz - a.xyz; w /= length(w);
+        vec3 u = nrm(cross(w, abs(w.y) > 0.9 ? vec3(1.0, 0.0, 0.0) : vec3(0.0, 1.0, 0.0))), v = cross(u, w);
+        const vec2 six[7] = vec2[7](vec2(1.0, 0.0), vec2(0.5, 0.866), vec2(-0.5, 0.866), vec2(-1.0, 0.0), vec2(-0.5, -0.866), vec2(0.5, -0.866), vec2(1.0, 0.0));
+        const vec2 four[5] = vec2[5](vec2(0.9, 0.9), vec2(-0.9, 0.9), vec2(-0.9, -0.9), vec2(0.9, -0.9), vec2(0.9, 0.9));
+        if (f < n) {
+            vec2 e = n == 6 ? six[f] : four[f], g = n == 6 ? six[f + 1] : four[f + 1]; vec3 p = u * e.x + v * e.y, q = u * g.x + v * g.y;
+            P[0] = a.xyz + p * a.w; P[1] = a.xyz + q * a.w; P[2] = b.xyz + q * b.w; P[3] = b.xyz + p * b.w;
+            N = cross(q - p, w); if (dot(N, p + q) < 0.0) N = -N; col = vec4(corner < 2 ? ca.rgb : cb.rgb, ca.w); return;
+        }
+        // The two ends, each a low tent of three.
+        bool far = f > 8; int j = (f - n) % 3 * 2; vec4 o = far ? b : a; vec3 away = far ? w : -w; vec2 e = six[j], g = six[j + 1], k = six[j + 2]; col = vec4(far ? cb.rgb : ca.rgb, ca.w);
+        if (o.w < 0.012) { P[0] = P[1] = P[2] = P[3] = o.xyz; N = away; return; }
+        flat4(o.xyz + away * (o.w * 0.35), o.xyz + (u * e.x + v * e.y) * o.w, o.xyz + (u * g.x + v * g.y) * o.w, o.xyz + (u * k.x + v * k.y) * o.w, away);
+    }
+    void bead(int at, int f) {
+        vec4 c = T(at); int o = f / 3, k = f - o * 3; vec3 s = vec3(o & 4, o & 2, o & 1); s = mix(vec3(-1.0), vec3(1.0), greaterThan(s, vec3(0.0))) * c.w;
+        vec3 e = s * 0.58, a = vec3(s.x, 0.0, 0.0), b = vec3(0.0, s.y, 0.0), d = vec3(0.0, 0.0, s.z), p = k == 0 ? b : k == 1 ? d : a, q = k == 0 ? a : k == 1 ? b : d;
+        flat4(c.xyz + e, c.xyz + p, c.xyz + (p + q) * 0.7, c.xyz + q, e); vec4 l = T(at + 1); col = l;
+    }
+    void block(int at, int f) {
+        vec4 o = T(at), x = T(at + 1), y = T(at + 2), z = T(at + 3), c = T(at + 4), k = T(at + 5); vec3 q[4];
+        const ivec4 side[6] = ivec4[6](ivec4(4, 5, 6, 7), ivec4(0, 1, 2, 3), ivec4(1, 2, 6, 5), ivec4(0, 3, 7, 4), ivec4(3, 2, 6, 7), ivec4(0, 1, 5, 4));
+        for (int i = 0; i < 4; i++) {
+            int n = side[f][i], g = n & 3; bool up = n > 3; float sx = g == 1 || g == 2 ? o.w : -o.w, sz = g > 1 ? y.w : -y.w;
+            q[i] = o.xyz + x.xyz * (c.x + (up ? sx * (1.0 - c.w) : sx)) + y.xyz * (c.y + (up ? x.w : -x.w)) + z.xyz * (c.z + (up ? sz * (1.0 - k.w) : sz));
+        }
+        flat4(q[0], q[1], q[2], q[3], f == 0 ? y.xyz : f == 1 ? -y.xyz : f == 2 ? x.xyz : f == 3 ? -x.xyz : f == 4 ? z.xyz : -z.xyz); col = vec4(k.rgb, z.w);
+    }
+    void disc(int at, int f) {
+        vec4 o = T(at), x = T(at + 1), y = T(at + 2), z = T(at + 3);
+        const vec2 q[8] = vec2[8](vec2(1.0, 0.41), vec2(0.41, 1.0), vec2(-0.41, 1.0), vec2(-1.0, 0.41), vec2(-1.0, -0.41), vec2(-0.41, -1.0), vec2(0.41, -1.0), vec2(1.0, -0.41));
+        ivec4 k = f == 0 ? ivec4(0, 1, 2, 3) : f == 1 ? ivec4(0, 3, 4, 7) : ivec4(7, 4, 5, 6); vec3 p[4]; for (int i = 0; i < 4; i++) p[i] = o.xyz + x.xyz * q[k[i]].x + y.xyz * q[k[i]].y;
+        flat4(p[0], p[1], p[2], p[3], z.xyz); col = vec4(x.w, y.w, z.w, o.w);
+    }
+    void leaf(int at, int corner) { for (int i = 0; i < 4; i++) P[i] = T(at + i).xyz; vec4 a = T(at + 4), b = T(at + 5); N = a.xyz; col = corner < 2 ? vec4(T(at).w, T(at + 1).w, T(at + 2).w, a.w) : vec4(b.rgb, a.w); }
+    void main() {
+        int corner = gl_VertexID & 3, quad = gl_VertexID >> 2, many = int(form.w), one = quad / many, f = quad - one * many, at = int(form.y) + one * int(form.z), what = int(form.x);
+        if (what == 0) ball(at, f, 9, 7); else if (what == 1) ball(at, f, 6, 4); else if (what == 2) limb(at, f, 6, corner); else if (what == 3) limb(at, f, 4, corner);
+        else if (what == 4) bead(at, f); else if (what == 5) block(at, f); else if (what == 6) disc(at, f); else leaf(at, corner);
+        world = P[corner]; nn = N; vec3 at3 = world - base.xyz; gl_Position = vp * vec4(dot(at3, at3) > 2.0 ? bent(world, at3) : at3, 1.0);
+    }
+    """

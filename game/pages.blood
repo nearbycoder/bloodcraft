@@ -1,0 +1,378 @@
+/// Screens and panels that plugins show, written as plain lines. A line is a word for what it is, an id
+/// if it can be used, a text in quotes and options. What is indented under a `row`, `list` or `slots`
+/// belongs to it.
+///
+///     title "Ember smith"
+///     text "You have 12 gold" color=ffd040 size=11 align=center
+///     row
+///         button buy "Buy" icon=hemite_blade tone=ember
+///         button leave "Leave" tone=quiet
+///     bar 0.4 "Heat" color=ff5030
+///     slots 9
+///         slot a hemite:3
+///     list pick height=160
+///         item x "One" icon=loam note="12 gold" chosen=yes
+///     input name "Your name" value=""
+///     toggle loud "Loud" value=yes
+///     slider amount "How much" value=3 from=0 to=10 step=1
+///     choice mode "a|b|c" value=b
+///     image ember/logo w=64 h=64
+///     space 8
+///     line
+///
+/// It comes from a server, so nothing here may trust it: counts, sizes and nesting are capped.
+namespace game
+
+struct Bit { depth: u64, kind: str, id: str = "", text: str = "", opts: Vec<(str, str)> = [] }
+
+/// One page as it is drawn. `held` is what the player has typed and chosen.
+pub struct Folio { name: str = "", bits: Vec<Bit> = [], held: Vec<(str, str)> = [], from: str = "" }
+
+const BITS_MOST: u64 = 1200
+
+/// Splits a line into words, keeping what is in quotes together. `\"` is a quote and `\n` a new line.
+fn page_words(l: str) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let w = ""
+    let quoted = false
+    let was = false
+    let slash = false
+    for c in l.chars() {
+        if slash { slash = false; if c == 'n' { w.push("\n") } else { w.push_char(c) }; continue }
+        if c == '\\' { slash = true; continue }
+        if c == '"' { quoted = !quoted; was = true; continue }
+        if c == ' ' && !quoted { if w.len() > 0 || was { out.push((w, was)); w = ""; was = false }; continue }
+        w.push_char(c)
+    }
+    if w.len() > 0 || was { out.push((w, was)) }
+    out
+}
+
+fn read_page(text: str) -> Vec<Bit> {
+    let out: Vec<Bit> = []
+    for l in text.lines() {
+        if out.len() >= BITS_MOST { break }
+        let depth: u64 = 0
+        let b: [u8] = l
+        while depth < b.len() && b[depth] == ' ' { depth += 1 }
+        let w = page_words(l)
+        if w.len() == 0 { continue }
+        let bit = Bit { depth, kind: w[0].0.clone() }
+        for k in 1..w.len() {
+            let (s, quoted) = w[k].clone()
+            let cut: Option<u64> = (try s.find("=")).ok()
+            // `value="a = b"` keeps its quotes' meaning because the name comes before them.
+            if cut is .Some(e) && e > 0 && option_name(s[0..e]) { bit.opts.push((s[0..e].clone(), s[e + 1..s.len()].clone())) }
+            else if quoted || bit.id.len() > 0 { bit.text = s } else { bit.id = s }
+        }
+        out.push(move bit)
+    }
+    out
+}
+
+fn option_name(s: str) -> bool { " color size align icon tone height value from to step w h note chosen width hint tip ".contains(" $s ") }
+
+fn Bit.opt(b: Bit, name: str) -> str { for (k, v) in b.opts { if k == name { return v.clone() } }; "" }
+fn Bit.num(b: Bit, name: str, or: f32) -> f32 { let v = std.num.parse_f64(b.opt(name)) ?? or.to_f64(); if v == v && v > -100000.0 && v < 100000.0 { v.to_f32() } else { or } }
+fn Bit.color(b: Bit, or: u32) -> u32 { page_color(b.opt("color"), or) }
+fn page_color(s: str, or: u32) -> u32 {
+    let b: [u8] = s
+    if b.len() != 6 { return or }
+    let v: u32 = 0
+    for c in b { v = v * 16 + (if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return or }).to_u32() }
+    v
+}
+
+/// Takes in a page's text when it changed. What the player already typed stays unless the page says otherwise.
+fn Folio.take(mut s: Folio, p: core.Page) {
+    let name = "${p.owner}/${p.name}"
+    if s.name == name && s.from == p.text { return }
+    if s.name != name { s.held.clear() }
+    let old = [b.clone() for b in s.bits]
+    let same = s.name == name
+    s.name = name
+    s.from = p.text.clone()
+    s.bits = read_page(p.text)
+    for b in s.bits {
+        if !(b.kind == "input" || b.kind == "toggle" || b.kind == "slider" || b.kind == "choice") { continue }
+        let new = b.opt("value")
+        // The plugin set it to something new, or the player hasn't seen this field yet.
+        let before = old.find_index({ q => q.kind == b.kind && q.id == b.id })
+        let keep = same && (if before is .Some(k) { old[k].opt("value") == new } else { false })
+        if !keep || !s.held.any({ h => h.0 == b.id }) { s.put(b.id, new) }
+    }
+}
+
+fn Folio.put(mut s: Folio, id: str, v: str) { for i in 0..s.held.len() { if s.held[i].0 == id { s.held[i] = (id.clone(), v.clone()); return } }; s.held.push((id.clone(), v.clone())) }
+fn Folio.of(s: Folio, id: str) -> str { for (k, v) in s.held { if k == id { return v.clone() } }; "" }
+
+/// The row, list or slots a bit opens ends here.
+fn Folio.end(s: Folio, i: u64) -> u64 { let k = i + 1; while k < s.bits.len() && s.bits[k].depth > s.bits[i].depth { k += 1 }; k }
+
+const GAP_Y: f32 = 8.0
+const CELL: f32 = 42.0
+
+/// How tall a bit is, in units, when it is `w` units wide.
+fn Folio.tall(s: Folio, u: Ui, i: u64, w: f32) -> f32 {
+    let b = s.bits[i]
+    match b.kind {
+        "title" => 30.0,
+        "text" => u.wrap(b.text, b.size_of(), w * u.s).len().to_f32() * (b.size_of() + 5.0),
+        "button" => 32.0,
+        "bar" => if b.text.len() > 0 || b.id.len() > 0 { 26.0 } else { 12.0 },
+        "input" => 34.0,
+        "toggle" => 26.0,
+        "slider" => 40.0,
+        "choice" => 32.0,
+        "space" => core.clampf((std.num.parse_f64(b.id) ?? 8.0).to_f32(), 0.0, 400.0),
+        "line" => 5.0,
+        "slot" => CELL,
+        "item" => 34.0,
+        "image" => core.clampf(b.num("h", 64.0), 1.0, 600.0),
+        "list" => { let all = s.inner(u, i, w); let most = b.num("height", 0.0); if most > 0.0 && all > most { core.clampf(most, 40.0, 900.0) } else { all } },
+        "slots" => { let n = s.kids(i).len(); let per = s.per(i, w); let rows = (n + per - 1) / per; rows.to_f32() * (CELL + 4.0) },
+        "row" => { let kids = s.kids(i); let best: f32 = 0.0; for k in kids { let t = s.tall(u, k, s.share(i, kids.len(), w)); if t > best { best = t } }; best },
+        _ => 0.0,
+    }
+}
+
+fn Bit.size_of(b: Bit) -> f32 { core.clampf(b.num("size", 10.0), 6.0, 40.0) }
+fn Folio.share(s: Folio, _i: u64, n: u64, w: f32) -> f32 { let k = if n < 1 { 1.0 } else { n.to_f32() }; (w - (k - 1.0) * GAP_Y) / k }
+fn Folio.per(s: Folio, i: u64, w: f32) -> u64 {
+    let ask = std.num.parse_u64(s.bits[i].id) ?? 9
+    let fit = (w / (CELL + 4.0)).to_u64()
+    let n = if ask < fit { ask } else { fit }
+    if n < 1 { 1 } else { n }
+}
+
+/// Bits directly under one.
+fn Folio.kids(s: Folio, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let end = s.end(i)
+    let k = i + 1
+    while k < end { out.push(k); k = s.end(k) }
+    out
+}
+
+fn Folio.inner(s: Folio, u: Ui, i: u64, w: f32) -> f32 { let t: f32 = 0.0; for k in s.kids(i) { t += s.tall(u, k, w) + 3.0 }; t }
+
+/// What the player did with a page this frame: what, to which control, and its value.
+struct Doing { act: str, id: str, value: str }
+
+/// Draws a page's bits from `x y`, `w` pixels wide.
+fn Ui.page(mut u: Ui, mut d: Desk, mut s: Folio, g: core.Game, x: f32, y: f32, w: f32) -> Option<Doing> {
+    let did: Option<Doing> = .None
+    let at = y
+    let i: u64 = 0
+    while i < s.bits.len() {
+        if u.bit(mut d, mut s, g, i, x, at, w, 0) is .Some(q) { did = .Some(q) }
+        at += (s.tall(u, i, w / u.s) + GAP_Y) * u.s
+        i = s.end(i)
+    }
+    did
+}
+
+fn Ui.bit(mut u: Ui, mut d: Desk, mut s: Folio, g: core.Game, i: u64, x: f32, y: f32, w: f32, deep: u32) -> Option<Doing> {
+    if deep > 6 { return .None }
+    let b = s.bits[i].clone()
+    let k = u.s
+    let key = "${s.name}/${b.id}/$i"
+    let h = s.tall(u, i, w / k) * k
+    let did: Option<Doing> = .None
+    match b.kind {
+        "title" => { u.title(x, y, if b.text.len() > 0 { b.text } else { b.id }, 17.0) }
+        "text" => {
+            let size = b.size_of()
+            let n: f32 = 0.0
+            for l in u.wrap(b.text, size, w) {
+                let tw = u.text_width(l, size)
+                let to = b.opt("align")
+                u.text((x + (if to == "center" { (w - tw) * 0.5 } else if to == "right" { w - tw } else { 0.0 })).round(), y + n * (size + 5.0) * k, l, size, b.color(BONE), 1.0)
+                n += 1.0
+            }
+        }
+        "button" => {
+            let tone: Tone = match b.opt("tone") { "ember" => .Ember, "danger" => .Danger, "quiet" => .Quiet, _ => .Plain }
+            let pic = b.opt("icon")
+            if u.button(mut d, key, x, y, w, h, if b.text.len() > 0 { b.text.clone() } else { b.id.clone() }, tone) { did = .Some(Doing { act: "press", id: b.id.clone(), value: "" }) }
+            if pic.len() > 0 { if g.r.find_item(pic) is .Some(it) { u.icon(g.r, it, x + 18.0 * k, y + h * 0.5, 9.0 * k) } }
+        }
+        "bar" => {
+            let v = core.clampf((std.num.parse_f64(b.id) ?? 0.0).to_f32(), 0.0, 1.0)
+            if b.text.len() > 0 { u.text(x, y, b.text, 8.5, BONE, 0.9) }
+            u.panel(x, y + h - 12.0 * k, w, 10.0 * k, INK, 0.7)
+            if v > 0.0 { u.rect(x + 2.0 * k, y + h - 10.0 * k, (w - 4.0 * k) * v, 6.0 * k, b.color(0xff7a3c), 1.0) }
+        }
+        "input" => {
+            let v = s.of(b.id)
+            if u.field(mut d, key, x, y, w, h, b.text, 400, mut v) { did = .Some(Doing { act: "enter", id: b.id.clone(), value: v.clone() }) }
+            s.put(b.id, v)
+        }
+        "toggle" => {
+            let v = s.of(b.id) == "yes"
+            if u.toggle(mut d, key, x, y, w, b.text, mut v) { let t = if v { "yes" } else { "no" }; s.put(b.id, t); did = .Some(Doing { act: "change", id: b.id.clone(), value: t }) }
+        }
+        "slider" => {
+            let lo = b.num("from", 0.0)
+            let hi = b.num("to", 1.0)
+            let step = b.num("step", 0.0)
+            let span = if hi - lo > 0.0001 { hi - lo } else { 1.0 }
+            let now = (std.num.parse_f64(s.of(b.id)) ?? lo.to_f64()).to_f32()
+            let v = core.clampf((now - lo) / span, 0.0, 1.0)
+            if u.slider(mut d, key, x, y, w, b.text, core.tell_num(now), mut v) {
+                let to = lo + v * span
+                if step > 0.0 { to = lo + ((to - lo) / step).round() * step }
+                s.put(b.id, core.tell_num(to))
+            }
+            // Only where it comes to rest is news.
+            if d.up && d.held == key { did = .Some(Doing { act: "change", id: b.id.clone(), value: s.of(b.id) }) }
+        }
+        "choice" => {
+            let names = [q.clone() for q in b.text.split("|")]
+            if names.len() > 12 { names.truncate(12) }
+            let v = s.of(b.id)
+            let on = names.find_index({ q => q == v }) ?? 0
+            if u.choice(mut d, key, x, y, w, h, names, mut on) { s.put(b.id, names[on]); did = .Some(Doing { act: "change", id: b.id.clone(), value: names[on].clone() }) }
+        }
+        "line" => { u.rect(x, y + 2.0 * k, w, 1.0 * k, BONE, 0.18) }
+        "image" => {
+            let wide = core.clampf(b.num("w", 64.0), 1.0, 600.0) * k
+            if g.r.texs.find_index({ t => t.picture == b.id }) is .Some(l) { let z = (if wide < h { wide } else { h }) * 0.5; u.picture(x + wide * 0.5, y + h * 0.5, z, l.to_f32()) }
+        }
+        "slot" | "slots" | "row" | "list" => { return u.group(mut d, mut s, g, i, b, x, y, w, h, deep) }
+        "item" => {
+            if u.row(mut d, key, x, y, w, h, b.opt("chosen") == "yes") { did = .Some(Doing { act: "pick", id: b.id.clone(), value: "" }) }
+            let left = x + 10.0 * k
+            let pic = b.opt("icon")
+            if pic.len() > 0 { if g.r.find_item(pic) is .Some(it) { u.icon(g.r, it, left + 9.0 * k, y + h * 0.5, 9.0 * k) }; left += 28.0 * k }
+            u.text(left, y + h * 0.5 - 5.0 * k, b.text, 9.5, b.color(BONE), 1.0)
+            let note = b.opt("note")
+            if note.len() > 0 { u.text(x + w - u.text_width(note, 8.5) - 10.0 * k, y + h * 0.5 - 4.5 * k, note, 8.5, BONE, 0.65) }
+        }
+        _ => {}
+    }
+    did
+}
+
+/// Bits that hold others.
+fn Ui.group(mut u: Ui, mut d: Desk, mut s: Folio, g: core.Game, i: u64, b: Bit, x: f32, y: f32, w: f32, h: f32, deep: u32) -> Option<Doing> {
+    let k = u.s
+    let did: Option<Doing> = .None
+    if b.kind == "slot" {
+        let z = CELL * k
+        let p = b.text.split(":")
+        let st = core.Stack {}
+        if p[0].len() > 0 && p[0] != "-" { if g.r.find_stack(p[0]) is .Some(q) { st = q; st.n = if p.len() > 1 { core.clampf((std.num.parse_f64(p[1]) ?? 1.0).to_f32(), 0.0, 9999.0).to_u32() } else { 1 } } }
+        let over = d.over(x, y, z, z) && !d.mute
+        cell(mut u, g.r, x, y, z, st, b.opt("chosen") == "yes" || over)
+        if over && st.n > 0 { d.tip = g.r.stack_label(st) }
+        if over && (d.click || d.alt) { did = .Some(Doing { act: "press", id: b.id.clone(), value: if d.alt { "right" } else { "left" } }) }
+        return did
+    }
+    let kids = s.kids(i)
+    if b.kind == "row" {
+        let one = s.share(i, kids.len(), w / k) * k
+        for n in 0..kids.len() { if u.bit(mut d, mut s, g, kids[n], x + n.to_f32() * (one + GAP_Y * k), y, one, deep + 1) is .Some(q) { did = .Some(q) } }
+        return did
+    }
+    if b.kind == "slots" {
+        let per = s.per(i, w / k)
+        for n in 0..kids.len() { if u.bit(mut d, mut s, g, kids[n], x + (n % per).to_f32() * (CELL + 4.0) * k, y + (n / per).to_f32() * (CELL + 4.0) * k, CELL * k, deep + 1) is .Some(q) { did = .Some(q) } }
+        return did
+    }
+    let full = s.inner(u, i, w / k) * k
+    let up = if full > h + 1.0 { u.scroll(mut d, "${s.name}/$i", x, y, w, h, full) } else { 0.0 }
+    let at = y - up
+    for n in kids {
+        let t = s.tall(u, n, w / k) * k
+        if at + t > y && at < y + h { if u.bit(mut d, mut s, g, n, x, at, w - (if full > h + 1.0 { 10.0 * k } else { 0.0 }), deep + 1) is .Some(q) { did = .Some(q) } }
+        at += t + 3.0 * k
+    }
+    if full > h + 1.0 { u.scroll_end(mut d) }
+    did
+}
+
+fn Folio.height(s: Folio, u: Ui, w: f32) -> f32 { let t: f32 = 0.0; let i: u64 = 0; while i < s.bits.len() { t += s.tall(u, i, w) + GAP_Y; i = s.end(i) }; t - GAP_Y }
+
+/// Everything plugins show on this screen, and the keys they listen for.
+pub struct Leaves { desk: Desk, open: Folio = Folio {}, pins: Vec<Folio> = [], binds: Vec<(str, u64)> = [], pub up: bool = false }
+pub fn Leaves.new() -> Leaves { Leaves { desk: Desk.new() } }
+
+/// Takes in what arrived. Pictures a page names must have a layer before they can be drawn.
+fn Leaves.sync(mut v: Leaves, mut c: core.Client, conf: str) {
+    if !c.leaflets.fresh { return }
+    c.leaflets.fresh = false
+    if c.leaflets.screen is .Some(p) { v.open.take(p) } else { v.open = Folio {} }
+    let pins: Vec<Folio> = []
+    for p in c.leaflets.pins { let s = Folio {}; s.take(p); pins.push(move s) }
+    v.pins = move pins
+    for b in v.open.bits { if b.kind == "image" { c.g.need_picture(b.id) } }
+    for p in v.pins { for b in p.bits { if b.kind == "image" { c.g.need_picture(b.id) } } }
+    v.binds = [(k.id.clone(), key_for(k, conf)) for k in c.leaflets.keys]
+}
+
+/// The key a player chose for a plugin's key, or the one it asks for.
+fn key_for(k: core.PlugKey, conf: str) -> u64 {
+    for l in conf.lines() { let p = l.split("="); if p.len() == 2 && p[0].trim() == k.id { if key_named(p[1].trim().clone()) is .Some(n) { return n } } }
+    key_named(k.key) ?? 0
+}
+
+/// Draws panels, and the open screen over them. The screen answers to the pointer and the keys.
+fn Leaves.draw(mut v: Leaves, mut u: Ui, mut c: core.Client, map: bool) {
+    let k = u.s
+    let places: [str; 8] = ["top-left", "top", "top-right", "left", "right", "bottom-left", "bottom", "bottom-right"]
+    // Below the compass, and below the little map in its corner.
+    let used: [f32; 8] = [0.0; 8]
+    used[1] = 18.0
+    if map { used[2] = 162.0 }
+    for i in 0..v.pins.len() {
+        let at = c.leaflets.pins[i].at.clone()
+        let q = places.find_index({ p => p == at }) ?? 0
+        let w = pin_wide(v.pins[i])
+        let h = v.pins[i].height(u, w - 16.0) + 14.0
+        let left = q == 0 || q == 3 || q == 5
+        let right = q == 2 || q == 4 || q == 7
+        let x = if left { 12.0 * k } else if right { u.w - (w + 12.0) * k } else { (u.w - w * k) * 0.5 }
+        let y = if q < 3 { (12.0 + used[q]) * k } else if q < 5 { (u.h - h * k) * 0.5 + used[q] * k } else { u.h - (h + 84.0 + used[q]) * k }
+        used[q] += h + 6.0
+        u.panel(x, y, w * k, h * k, INK, 0.62)
+        v.desk.mute = true
+        let _ = u.page(mut v.desk, mut v.pins[i], c.g, x + 8.0 * k, y + 7.0 * k, (w - 16.0) * k)
+        v.desk.mute = false
+    }
+    if c.leaflets.screen is .None { return }
+    u.veil(0.45)
+    let w: f32 = 420.0
+    for b in v.open.bits { if b.kind == "page" { w = core.clampf(b.num("width", 420.0), 160.0, 900.0) } }
+    if w * k > u.w - 24.0 * k { w = u.w / k - 24.0 }
+    let h = v.open.height(u, w - 40.0) + 36.0
+    let x = ((u.w - w * k) * 0.5).round()
+    let y = (if h * k > u.h { 0.0 } else { (u.h - h * k) * 0.45 }).round()
+    u.sheet(x, y, w * k, h * k)
+    if u.page(mut v.desk, mut v.open, c.g, x + 20.0 * k, y + 18.0 * k, (w - 40.0) * k) is .Some(q) {
+        let fields: Vec<(str, str)> = [(a.clone(), b.clone()) for (a, b) in v.open.held]
+        c.page_deed(q.act, q.id, q.value, fields)
+    }
+    // Over everything the page drew, so none can pass for one of the game's own.
+    let from = if c.leaflets.screen is .Some(p) { if p.owner.starts_with(".") { "plugin settings, from this server" } else { "from the plugin ${p.owner}, on this server" } } else { "" }
+    let fw = u.text_width(from, 8.5) + 20.0 * k
+    u.panel((u.w - fw) * 0.5, 28.0 * k, fw, 20.0 * k, INK, 1.0)
+    u.text(((u.w - fw) * 0.5 + 10.0 * k).round(), 34.0 * k, from, 8.5, BONE, 0.9)
+    if v.desk.tip.len() > 0 { let t = v.desk.tip.clone(); u.tooltip(v.desk, t, []) }
+}
+
+fn pin_wide(s: Folio) -> f32 { for b in s.bits { if b.kind == "page" { return core.clampf(b.num("width", 180.0), 60.0, 500.0) } }; 180.0 }
+
+/// Runs the open screen and the plugins' keys for a frame. True while a screen has the player's hands.
+fn Leaves.steer(mut v: Leaves, mut c: core.Client, f: Face, conf: str, keys: [u8], hits: [u8], m: [f32], typed: str, dt: f32) -> bool needs { Win } {
+    v.sync(mut c, conf)
+    let on = c.leaflets.screen.is_some() && f.screen is .Play && c.ended.len() == 0
+    if on != v.up { v.up = on; if f.screen is .Play { Win.grab(if on { 0 } else { 1 }) } }
+    if !on {
+        if f.screen is .Play { for (id, k) in v.binds { if k > 0 && hits[k] == 1 { c.press_key(id) } } }
+        return false
+    }
+    v.desk.begin(keys, hits, m, typed, dt)
+    if hits[KEY_ESC] == 1 { c.page_deed("close", "", "", []); c.leaflets.fresh = true }
+    true
+}

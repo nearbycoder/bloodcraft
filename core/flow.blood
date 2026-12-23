@@ -1,0 +1,251 @@
+/// The living ground: liquids run and drain, loose blocks drop, fire eats (falls.blood, fire.blood).
+///
+/// Every cell's future depends only on the cells around it, so nothing is simulated until something
+/// changes. A change wakes the cells it could matter to; each looks at its neighbours, becomes what
+/// it should be, and that wakes the next ring. Waking is a queue and only so much of it is worked
+/// through in a step, so a flood of any size takes longer, never more, of each step.
+///
+/// A liquid's state: 0 is a source, which never moves. 1 to 7 is how far it has run from one.
+/// `POUR` is a falling column, as good as a source to whatever it lands on.
+namespace core
+
+/// Cells looked at, cells changed and changes heard in one step.
+pub const FLOW_LOOKS: u32 = 1200
+pub const FLOW_SETS: u32 = 300
+pub const FLOW_NEWS: u32 = 1500
+pub const POUR: u32 = 8
+const WHEEL: u64 = 64
+const SEEN: u64 = 65536
+
+// What a block is to this file.
+const LIQUID: u8 = 1
+/// Air and plants: liquid may enter.
+const VACANT: u8 = 2
+const LOOSE: u8 = 4
+const FIRE: u8 = 8
+
+pub struct Flow {
+    beat: u64 = 0
+    /// Cells to look at, by the beat they are due.
+    wheel: Vec<Vec<u64>> = []
+    due: Vec<u64> = []
+    head: u64 = 0
+    /// Recently woken cells, so one isn't queued twice. Clashes only cost a second look.
+    seen: Vec<u64> = []
+    news: Vec<Edit> = []
+    news_head: u64 = 0
+    /// Cells at the edge of what is loaded, waiting for the rest of the world.
+    edge: Vec<u64> = []
+    kind: Vec<u8> = []
+    pub fallers: Vec<Faller> = []
+    pub rng: Rng = Rng { s: 77 }
+    /// Fires looked at in this stretch of 64 beats and in the last.
+    burning: u32 = 0
+    pub fires: u32 = 0
+    /// What the last step cost, for tests and the debug screen.
+    pub looks: u32 = 0
+    pub sets: u32 = 0
+}
+
+pub fn Flow.new() -> Flow { Flow {} }
+
+/// Work still queued.
+pub fn Flow.backlog(f: Flow) -> u64 { let n = f.due.len() - f.head + f.news.len() - f.news_head; for w in f.wheel { n += w.len() }; n }
+
+@inline @overflow(wrap) fn bucket(k: u64) -> u64 { (k * 0x9e3779b97f4a7c15) >> 48 }
+
+fn Flow.wake(mut f: Flow, x: i32, y: i32, z: i32, wait: u64) {
+    if y < 0 || y >= CH { return }
+    let k = spot(x, y, z)
+    if f.seen.len() == 0 { f.seen = Vec.filled<u64>(SEEN, 0); for _i in 0..WHEEL { f.wheel.push([]) } }
+    if f.seen[bucket(k)] == k { return }
+    f.seen[bucket(k)] = k
+    f.wheel[(f.beat + (if wait < 1 { 1 } else { wait })) % WHEEL].push(k)
+}
+
+fn Game.learn_kinds(mut g: Game) {
+    if g.flow.kind.len() == 0 { g.flow.kind = Vec.zeroed_u8(IDS) }
+    for i in 0..g.r.blocks.len() {
+        let s: u8 = match g.r.blocks[i].shape { .Liquid => LIQUID, .Air => VACANT, .Plant => VACANT, _ => 0 }
+        g.flow.kind[i] = s | (if g.r.blocks[i].falls { LOOSE } else { 0 }) | (if i == CINDERFIRE.to_u64() { FIRE } else { 0 })
+    }
+}
+
+@inline fn Game.kind_at(g: Game, x: i32, y: i32, z: i32) -> u8 { g.flow.kind[g.w.get(x, y, z).to_u64()] }
+@inline fn Game.thick(g: Game, b: u32) -> u64 { g.r.blocks[(b & ID).to_u64()].thick.to_u64() }
+
+const AROUND: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+
+/// One step. `log` is every block that changed since the last.
+fn Game.tick_flow(mut g: Game, log: Vec<Edit>) {
+    if g.replica { return }
+    g.flow.beat += 1
+    g.flow.looks = 0
+    g.flow.sets = 0
+    if g.flow.beat % WHEEL == 0 { g.flow.fires = g.flow.burning; g.flow.burning = 0 }
+    g.flow.news.append_copy(log)
+    if g.w.fresh.len() > 0 { g.greet_chunks() }
+    if g.flow.backlog() == 0 && g.flow.fallers.len() == 0 { return }
+    g.learn_kinds()
+    g.hear_news()
+    if g.flow.wheel.len() > 0 {
+        let slot = g.flow.beat % WHEEL
+        let now = std.mem.take(mut g.flow.wheel[slot])
+        if g.flow.head >= g.flow.due.len() { g.flow.due.clear(); g.flow.head = 0 }
+        g.flow.due.append_copy(now)
+    }
+    let runs = g.rule_on("liquids")
+    while g.flow.head < g.flow.due.len() && g.flow.looks < FLOW_LOOKS && g.flow.sets < FLOW_SETS {
+        let k = g.flow.due[g.flow.head]
+        g.flow.head += 1
+        g.flow.looks += 1
+        if g.flow.seen[bucket(k)] == k { g.flow.seen[bucket(k)] = 0 }
+        let (x, y, z) = unspot(k)
+        if !g.w.has(x >> 4, z >> 4) { if g.flow.edge.len() < 20000 { g.flow.edge.push(k) }; continue }
+        g.look_at(x, y, z, runs)
+    }
+    // Let go of what has been worked through before it grows without end.
+    if g.flow.head > 200000 { let rest = [g.flow.due[i] for i in g.flow.head..g.flow.due.len()]; g.flow.due = move rest; g.flow.head = 0 }
+    g.tick_fallers(STEP)
+}
+
+/// Chunks that just loaded: carry on with what was unfinished in them or waiting at their edge.
+fn Game.greet_chunks(mut g: Game) {
+    let all = std.mem.take(mut g.w.fresh)
+    g.learn_kinds()
+    for (cx, cz) in all {
+        let .Some(i) = g.w.edits.index_of_opt(chunk_key(cx, cz)) else { continue }
+        for k in 0..g.w.edits.values_view()[i].len() {
+            let b = g.w.edits.values_view()[i].values_view()[k]
+            if g.flow.kind[(b & ID).to_u64()] & (LIQUID | LOOSE | FIRE) == 0 { continue }
+            let c = g.w.edits.values_view()[i].keys_view()[k].to_i32()
+            g.flow.news.push(Edit { x: cx * 16 + (c & 15), y: c >> 8, z: cz * 16 + ((c >> 4) & 15), b })
+        }
+    }
+    if g.flow.edge.len() == 0 { return }
+    let wait = std.mem.take(mut g.flow.edge)
+    for k in wait { let (x, y, z) = unspot(k); if g.w.has(x >> 4, z >> 4) { g.flow.wake(x, y, z, 1) } else { g.flow.edge.push(k) } }
+}
+
+fn Game.hear_news(mut g: Game) {
+    let n: u32 = 0
+    while g.flow.news_head < g.flow.news.len() && n < FLOW_NEWS {
+        let e = g.flow.news[g.flow.news_head]
+        g.flow.news_head += 1
+        n += 1
+        g.stir(e.x, e.y, e.z)
+    }
+    if g.flow.news_head >= g.flow.news.len() { g.flow.news.clear(); g.flow.news_head = 0 }
+    else if g.flow.news_head > 200000 { let rest = [g.flow.news[i] for i in g.flow.news_head..g.flow.news.len()]; g.flow.news = move rest; g.flow.news_head = 0 }
+}
+
+/// Wakes every cell that a change here could matter to.
+fn Game.stir(mut g: Game, x: i32, y: i32, z: i32) {
+    let me = g.w.cell(x, y, z)
+    let mine = g.flow.kind[(me & ID).to_u64()]
+    let up = g.w.cell(x, y + 1, z)
+    let above = g.flow.kind[(up & ID).to_u64()]
+    let wet = mine & LIQUID != 0
+    let soon = g.thick(me)
+    // Whatever liquid could come in here, at its own pace.
+    let inflow: u64 = if above & LIQUID != 0 { g.thick(up) } else { 0 }
+    for (dx, dz) in AROUND {
+        let q = g.w.cell(x + dx, y, z + dz)
+        let k = g.flow.kind[(q & ID).to_u64()]
+        if k & LIQUID != 0 { g.flow.wake(x + dx, y, z + dz, g.thick(q)); if inflow == 0 { inflow = g.thick(q) } }
+        else if k & FIRE != 0 { g.flow.wake(x + dx, y, z + dz, 3) }
+        else if wet && k & VACANT != 0 { g.flow.wake(x + dx, y, z + dz, soon) }
+        // What rests on this cell spreads sideways only while it holds.
+        if above & LIQUID != 0 && g.kind_at(x + dx, y + 1, z + dz) & (LIQUID | VACANT) != 0 { g.flow.wake(x + dx, y + 1, z + dz, g.thick(up)) }
+    }
+    if wet { g.flow.wake(x, y, z, soon) }
+    else if mine & LOOSE != 0 { g.flow.wake(x, y, z, 2) }
+    else if mine & FIRE != 0 { g.flow.wake(x, y, z, 12) }
+    else if mine & VACANT != 0 && inflow > 0 { g.flow.wake(x, y, z, inflow) }
+    let below = g.w.cell(x, y - 1, z)
+    let low = g.flow.kind[(below & ID).to_u64()]
+    if low & LIQUID != 0 { g.flow.wake(x, y - 1, z, g.thick(below)) } else if low & FIRE != 0 { g.flow.wake(x, y - 1, z, 3) } else if wet && low & VACANT != 0 { g.flow.wake(x, y - 1, z, soon) }
+    if above & LIQUID != 0 { g.flow.wake(x, y + 1, z, g.thick(up)) } else if above & LOOSE != 0 { g.flow.wake(x, y + 1, z, 2) } else if above & FIRE != 0 { g.flow.wake(x, y + 1, z, 3) }
+}
+
+/// Makes one cell what its neighbours say it should be.
+fn Game.look_at(mut g: Game, x: i32, y: i32, z: i32, runs: bool) {
+    let me = g.w.cell(x, y, z)
+    let k = g.flow.kind[(me & ID).to_u64()]
+    if k & LOOSE != 0 { g.work_loose(x, y, z, me); return }
+    if k & (LIQUID | VACANT) == 0 { return }
+    if k & (LIQUID | FIRE) != 0 && g.meet(x, y, z, me & ID) { return }
+    if runs && !(k & LIQUID != 0 && me >> STATE == 0) {
+        let want = g.claim(x, y, z, me)
+        if k & LIQUID != 0 || want != AIR {
+            if want == me { return }
+            if k & LIQUID == 0 && g.wards.len() > 0 && g.warded(x, z) && !g.fed_within(x, y, z) { return }
+            if k & LIQUID == 0 && me != AIR && k & FIRE == 0 { g.wash(x, y, z, me & ID) }
+            if g.w.set(x, y, z, want) { g.flow.sets += 1 }
+            return
+        }
+    }
+    if k & FIRE != 0 { g.blaze(x, y, z, (me >> STATE)) }
+}
+
+/// Whether liquid would reach this protected cell from ground that is protected too.
+fn Game.fed_within(g: Game, x: i32, y: i32, z: i32) -> bool {
+    if g.flow.kind[g.w.get(x, y + 1, z).to_u64()] & LIQUID != 0 { return true }
+    for (dx, dz) in AROUND { if g.flow.kind[g.w.get(x + dx, y, z + dz).to_u64()] & LIQUID != 0 && g.ward_lets(x + dx, z + dz, x, z) { return true } }
+    false
+}
+
+/// What liquid belongs in a cell that holds no source: the column above it, or the nearest neighbour
+/// that rests on something. Two sources side by side heal the gap between them, if they renew.
+fn Game.claim(g: Game, x: i32, y: i32, z: i32, me: u32) -> u32 {
+    let up = g.w.cell(x, y + 1, z)
+    if g.flow.kind[(up & ID).to_u64()] & LIQUID != 0 { return (up & ID) | (POUR << STATE) }
+    let best: u32 = AIR
+    let near: u32 = 99
+    let springs: u32 = 0
+    for (dx, dz) in AROUND {
+        let q = g.w.cell(x + dx, y, z + dz)
+        let id = q & ID
+        if g.flow.kind[id.to_u64()] & LIQUID == 0 { continue }
+        let s = q >> STATE
+        let far: u32 = (if s == POUR { 0 } else { s }) + 1
+        if far > g.r.blocks[id.to_u64()].reach.to_u32() { continue }
+        let low = g.w.get(x + dx, y - 1, z + dz)
+        // Over a drop it only falls. Over itself it only sinks in, unless it is a source.
+        if g.flow.kind[low.to_u64()] & VACANT != 0 || (low == id && s != 0) { continue }
+        // Liquid already here keeps its place while it is fed at all.
+        let bias: u32 = if id == me & ID { 0 } else { 20 }
+        if far + bias < near || (far + bias == near && id < best & ID) { best = id | (far << STATE); near = far + bias; springs = 0 }
+        if s == 0 && id == best & ID { springs += 1 }
+    }
+    if best == AIR || springs < 2 || !g.r.blocks[(best & ID).to_u64()].renews { return best }
+    let low = g.w.cell(x, y - 1, z)
+    if low == best & ID || g.flow.kind[(low & ID).to_u64()] & (VACANT | LIQUID) == 0 { best & ID } else { best }
+}
+
+/// Applies the first `defmeet` that fits. True if the cell changed.
+fn Game.meet(mut g: Game, x: i32, y: i32, z: i32, id: u32) -> bool {
+    let any = false
+    for i in 0..g.r.meets.len() { if g.r.meets[i].a == id { any = true; break } }
+    if !any { return false }
+    for (dx, dy, dz) in SIDES {
+        let o = g.w.get(x + dx, y + dy, z + dz)
+        if o == id || o == AIR { continue }
+        for i in 0..g.r.meets.len() {
+            let m = g.r.meets[i]
+            if m.a != id || m.b != o { continue }
+            let _ = g.w.set(x, y, z, if m.still != 0 && g.w.cell(x, y, z) >> STATE == 0 { m.still } else { m.out })
+            g.flow.sets += 1
+            if g.flow.sets % 6 == 1 { let at = v3(x.to_f32() + 0.5, y.to_f32() + 0.9, z.to_f32() + 0.5); g.burst(at, 0xe6dfe2, 7, 1.4, 0.0); g.sound_at("quench", at, 1.0, 1.0) }
+            return true
+        }
+    }
+    false
+}
+
+/// A plant carried off by liquid.
+fn Game.wash(mut g: Game, x: i32, y: i32, z: i32, b: u32) {
+    if b == THREADGRASS || g.r.blocks[b.to_u64()].tier > 0 || g.drops.len() > 200 { return }
+    let d = g.r.blocks[b.to_u64()].drop
+    g.toss(v3(x.to_f32() + 0.5, y.to_f32() + 0.4, z.to_f32() + 0.5), Stack { item: if d != 0 { d } else { b }, n: 1 })
+}

@@ -1,0 +1,159 @@
+namespace core
+
+/// One creature of a kind at a spot, alone in the arena at night or by day.
+fn one_mob(kind: str, x: f32, z: f32, time: f32) -> Game {
+    let g = arena()
+    g.time = time
+    g.day_len = 100000.0
+    let .Some(k) = g.find_kind(kind) else { return g }
+    let _ = g.spawn(k, v3(x, 41.0, z), 1.0)
+    g
+}
+
+fn turn_to_face(mut g: Game, at: V3) { let d = at.sub(g.eye()); g.p.yaw = d.x.atan2(-d.z); g.p.pitch = 0.0 }
+
+test "a hunter finds its way around a wall" {
+    let g = one_mob("rend", 0.5, -9.5, 0.75)
+    // A cup of stone, open away from the player, with the hunter inside it.
+    assert g.exec("fill -5 41 -6 5 44 -6 bonestone").starts_with("ok")
+    assert g.exec("fill -5 41 -12 -5 44 -6 bonestone").starts_with("ok")
+    assert g.exec("fill 5 41 -12 5 44 -6 bonestone").starts_with("ok")
+    g.mobs[0].mind = 30.0
+    g.mobs[0].last = g.p.body.p
+    for _i in 0..12u32 { g.mobs[0].mind = 30.0; g.mobs[0].last = g.p.body.p; run(mut g, Input {}, 1.0); if g.p.health < 100.0 { break } }
+    assert g.p.health < 100.0
+}
+
+test "herds stay on their plateau" {
+    let g = arena()
+    g.day_len = 100000.0
+    g.p.mode = .Creative
+    assert g.exec("fill -9 41 -9 9 46 9 loam").starts_with("ok")
+    g.p.body.p = v3(0.5, 47.0, 0.5)
+    for i in 0..6i32 { let _ = g.spawn(0, v3((i * 2 - 5).to_f32() + 0.5, 47.0, 4.5), 1.0) }
+    run(mut g, Input {}, 45.0)
+    for m in g.mobs { assert m.body.p.y > 46.0 }
+}
+
+test "a hush only moves while nobody looks" {
+    let g = one_mob("hush", 0.5, -14.5, 0.75)
+    turn_to_face(mut g, v3(0.5, 41.0, -14.5))
+    run(mut g, Input {}, 0.5)
+    let from = g.mobs[0].body.p
+    run(mut g, Input {}, 2.0)
+    assert g.mobs[0].body.p.sub(from).len() < 0.05
+    g.p.yaw += 3.1415927
+    run(mut g, Input {}, 1.2)
+    assert g.mobs[0].body.p.sub(g.p.body.p).len() < 11.0
+}
+
+test "a filch takes one thing and gives it back when caught" {
+    let g = one_mob("filch", 0.5, 6.5, 0.25)
+    let _ = g.give(COAL, 9)
+    g.p.held = 7
+    // Facing away from it.
+    g.p.yaw = 0.0
+    for _i in 0..12u32 { run(mut g, Input {}, 1.0); if g.mobs[0].loot.n > 0 { break } }
+    assert g.mobs[0].loot.item == COAL && g.count(COAL) == 9 - g.mobs[0].loot.n
+    g.mobs[0].hp = 0.0
+    run(mut g, Input {}, 0.05)
+    assert g.mobs.len() == 0 && g.fallen.len() == 1 && g.drops.len() >= 1
+    run(mut g, Input {}, 2.0)
+    assert g.fallen.len() == 0
+}
+
+test "a flock rises together and a pack kills what it hunts" {
+    let g = arena()
+    g.day_len = 100000.0
+    let .Some(bird) = g.find_kind("whirr") else { return }
+    for i in 0..6i32 { let _ = g.spawn(bird, v3((i - 3).to_f32() + 0.5, 41.0, -3.5), 1.0) }
+    run(mut g, Input {}, 1.5)
+    let up: u32 = 0
+    for m in g.mobs { if m.pose is .Fly { up += 1 } }
+    assert up == 6
+    g.mobs.clear()
+    g.time = 0.75
+    g.p.mode = .Creative
+    let .Some(rend) = g.find_kind("rend") else { return }
+    let _ = g.spawn(rend, v3(8.5, 41.0, 0.5), 1.0)
+    let _ = g.spawn(0, v3(14.5, 41.0, 0.5), 1.0)
+    let id = g.mobs[1].id
+    for _i in 0..30u32 { run(mut g, Input {}, 1.0); if find_mob(g, id).is_none() { break } }
+    assert find_mob(g, id).is_none()
+}
+
+test "creatures stay out of ichor, and fish stay in" {
+    let g = arena()
+    g.day_len = 100000.0
+    g.p.mode = .Creative
+    assert g.exec("fill -12 36 -12 -2 40 12 ichor").starts_with("ok")
+    let .Some(fin) = g.find_kind("glimfin") else { return }
+    for i in 0..4i32 { let _ = g.spawn(0, v3(3.5, 41.0, (i * 3 - 5).to_f32()), 1.0); let _ = g.spawn(fin, v3(-7.5, 38.0, (i * 3 - 5).to_f32()), 1.0) }
+    run(mut g, Input {}, 40.0)
+    for m in g.mobs { if m.kind == fin { assert m.body.p.x < -1.0 && m.body.p.y < 43.5 } else { assert !m.body.wet } }
+    assert g.mobs.len() == 8
+}
+
+test "every kind lives through a day with a player among them" {
+    for hour in [0.2f32, 0.75] {
+        let g = arena()
+        g.time = hour
+        g.day_len = 100000.0
+        for k in 0..g.kinds.len() { let _ = g.spawn(k.to_u32(), v3((k % 7).to_f32() * 3.0 - 9.0, 41.0, (k / 7).to_f32() * 4.0 - 14.0), 1.0) }
+        run(mut g, Input {}, 20.0)
+        for m in g.mobs { assert m.body.p.y > 30.0 && m.body.p.y < 90.0 && m.yaw.is_finite() }
+    }
+}
+
+test "a plugin's creature can use any body and any behavior" {
+    let g = arena()
+    g.day_len = 100000.0
+    g.time = 0.75
+    for i in 0..15u64 { assert g.exec("defmob odd$i build=${BUILDS[i]} behavior=${HABITS[(i * 4 + 3) % 15]} hostile=${if i % 2 == 0 { "yes" } else { "no" }} hunts=yes prey=yes haunt=land herd=2") == "ok added" }
+    for bad in ["defmob x build=dragon", "defmob x behavior=dance", "defmob x haunt=moon", "pose", "pose 5 handstand"] { assert g.exec(bad).starts_with("error") }
+    for i in 0..15i32 { assert g.exec("spawn odd$i ${(i % 5) * 4 - 8} 41 ${(i / 5) * 4 - 12}") == "ok 1 spawned" }
+    assert g.exec("pose 60 sleep 1") == "ok 15"
+    run(mut g, Input {}, 1.0)
+    for m in g.mobs { assert m.pose is .Sleep && m.yaw == 1.0 }
+    assert g.exec("pose 60 off") == "ok 15"
+    run(mut g, Input {}, 15.0)
+    for m in g.mobs { assert m.body.p.y > 30.0 }
+}
+
+test "a view is given gentle company at once, day and night" {
+    let g = Game.new(7)
+    let at = find_spawn(7)
+    let _ = g.w.stream(g.r, at, 4, 200)
+    g.p.body.p = v3(at.x, g.w.ground(g.r, at.x.floor().to_i32(), at.z.floor().to_i32()).to_f32() + 1.1, at.z)
+    for hour in [0.2f32, 0.75] {
+        g.time = hour
+        g.mobs.clear()
+        g.enliven()
+        assert g.mobs.len() >= 3 && g.mobs.len() < 30
+        for m in g.mobs { assert !g.kinds[m.kind.to_u64()].hostile && flat_len(m.body.p.sub(g.p.body.p)) < 45.0 }
+    }
+}
+
+test "the wild fills with many kinds, and lamps keep hunters away" {
+    let g = Game.new(7)
+    let at = find_spawn(7)
+    let _ = g.w.stream(g.r, at, 4, 200)
+    g.p.body.p = v3(at.x, g.w.ground(g.r, at.x.floor().to_i32(), at.z.floor().to_i32()).to_f32() + 1.1, at.z)
+    let all = g.people()
+    let met: Map<u32, u32> = Map.new()
+    for hour in [0.2f32, 0.75] { for _round in 0..12u32 {
+        g.time = hour
+        g.mobs.clear()
+        for _i in 0..60u32 { natural_spawn(mut g, all) }
+        assert g.mobs.len() < 60
+        for m in g.mobs { assert !g.kinds[m.kind.to_u64()].stuck_on_leaves(g.w.get(m.body.p.x.floor().to_i32(), (m.body.p.y - 0.2).floor().to_i32() - 1, m.body.p.z.floor().to_i32()) & ID) }
+        for m in g.mobs { met.insert(m.kind, 1); assert hour > 0.5 || !(g.kinds[m.kind.to_u64()].hours is .Night) || m.body.p.y < 60.0 }
+    } }
+    assert met.len() >= 7
+    let x = at.x.floor().to_i32() + 4
+    let z = at.z.floor().to_i32()
+    let y = g.w.ground(g.r, x, z) + 1
+    assert !lamplit(g.w, g.r, x, y, z)
+    let _ = g.w.set(x + 2, y, z, EMBERLAMP)
+    assert lamplit(g.w, g.r, x, y, z)
+}

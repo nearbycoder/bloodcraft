@@ -1,0 +1,568 @@
+/// Controls every screen shares: buttons, rows, switches, sliders, fields, lists, dialogs. What they are
+/// made of is in glass.blood, and more of them (slots, cards, bars, menus, notices) in parts.blood.
+/// `--kit` shows them all.
+///
+/// They are immediate: call one each frame where it should be, and it answers what happened.
+///
+///     if u.button(mut d, "save", x, y, 160.0 * s, 34.0 * s, "Save", .Ember) { .. }
+///
+/// `Desk` holds what the player did and what controls remember. Positions and sizes are pixels
+/// (multiply by `u.s`); text sizes are units. Ids must differ between controls on screen together.
+/// Arrow keys, tab and a controller move between controls without any help from the caller.
+namespace game
+
+/// Names from before the glass. New pages take colors from `u.look`.
+pub const INK: u32 = 0x1a0b11
+pub const SOOT: u32 = 0x2a1319
+pub const BONE: u32 = 0xf6e7d6
+/// Second-rank text.
+pub const ASH: u32 = 0xc9ab9c
+pub const ROSE: u32 = 0xe0475e
+pub const EMBER: u32 = 0xff9a56
+pub const TEAL: u32 = 0x8ff5e6
+
+/// Ember is the one thing a screen is for, Danger can't be undone, Quiet stays out of the way.
+@derive(Copy, Eq) pub enum Tone { Plain, Ember, Danger, Quiet }
+
+struct Spot { id: str, x: f32, y: f32, w: f32, h: f32, area: str }
+
+/// A value on its way, and when it was last asked for.
+@derive(Copy) struct Glide { at: f32, seen: f32 }
+
+/// Kinds of action that sound different.
+@derive(Copy, Eq) pub enum Cue { Press, Main, Turn, Slide, Open, Close, No }
+
+pub struct Desk {
+    pub mx: f32 = 0.0
+    pub my: f32 = 0.0
+    /// Left and right buttons: pressed this frame, held now, let go this frame.
+    pub click: bool = false
+    pub alt: bool = false
+    pub down: bool = false
+    pub alt_down: bool = false
+    pub up: bool = false
+    pub wheel: f32 = 0.0
+    pub typed: str = ""
+    pub shift: bool = false
+    pub ctrl: bool = false
+    pub hits: Vec<u8>
+    pub clock: f32 = 0.0
+    pub dt: f32 = 0.0
+    /// Set while drawing whatever lies under a dialog, so it can't be used.
+    pub mute: bool = false
+    /// The control being dragged, and the one keys go to.
+    pub held: str = ""
+    pub focus: str = ""
+    /// The player is steering by keys or controller, so the focus shows.
+    pub keyed: bool = false
+    /// Enter, or a controller's main button.
+    pub go: bool = false
+    pub tip: str = ""
+    /// The last copy button pressed, and for how much longer it says so.
+    copied: str = ""
+    copied_t: f32 = 0.0
+    caret: u64 = 0
+    all: bool = false
+    spots: Vec<Spot>
+    /// Last frame's controls.
+    kept: Vec<Spot>
+    scrolls: Map<str, f32>
+    area: str = ""
+    moved: bool = false
+    /// Movement off: everything is where it is going at once.
+    pub calm: bool = false
+    /// What was done this frame that ought to be heard. See `Desk.heard`.
+    pub cues: Vec<Cue> = []
+    glides: Map<str, Glide>
+    /// The menu hanging open over everything, if there is one. See `Ui.menu`.
+    hung: Option<Hung> = .None
+    aim_x: i32 = 0
+    aim_y: i32 = 0
+    step: i32 = 0
+}
+
+pub const KEY_ENTER: u64 = 40
+pub const KEY_ESC: u64 = 41
+const KEY_BACK: u64 = 42
+const KEY_TAB: u64 = 43
+const KEY_HOME: u64 = 74
+const KEY_DEL: u64 = 76
+const KEY_END: u64 = 77
+const KEY_RIGHT: u64 = 79
+const KEY_LEFT: u64 = 80
+const KEY_DOWN: u64 = 81
+const KEY_UP: u64 = 82
+
+pub fn Desk.new() -> Desk { Desk { hits: Vec.zeroed_u8(512), spots: [], kept: [], scrolls: Map.new(), glides: Map.new() } }
+
+/// Nothing pressed and the pointer elsewhere, while something on top has them.
+pub fn Desk.rest(mut d: Desk) { for i in 0..512u64 { d.hits[i] = 0 }; d.mx = -10000.0; d.my = -10000.0; d.click = false; d.alt = false; d.down = false; d.alt_down = false; d.up = false; d.wheel = 0.0; d.typed = ""; d.go = false }
+
+/// Takes in a frame's input. `keys`, `hits` and `m` are as `Win.pump` fills them.
+pub fn Desk.begin(mut d: Desk, keys: [u8], hits: [u8], m: [f32], typed: str, dt: f32) needs { Win } {
+    if (m[3] - d.mx).abs() + (m[4] - d.my).abs() > 2.0 || m[6] > 0.0 { d.keyed = false }
+    d.mx = m[3]
+    d.my = m[4]
+    let was = d.down
+    d.down = m[5].to_u32() & 2 != 0
+    d.alt_down = m[5].to_u32() & 8 != 0
+    d.click = m[6].to_u32() & 2 != 0
+    d.alt = m[6].to_u32() & 8 != 0
+    d.up = was && !d.down
+    d.wheel = m[2]
+    d.shift = keys[225] != 0 || keys[229] != 0
+    d.ctrl = keys[224] != 0 || keys[228] != 0
+    d.typed = if d.ctrl { "" } else { typed.clone() }
+    for i in 0..512u64 { d.hits[i] = hits[i] }
+    d.dt = dt
+    d.clock += dt
+    d.copied_t -= dt
+    if d.ctrl && hits[25] == 1 {
+        d.typed = clipboard()
+    }
+    if d.ctrl && hits[4] == 1 { d.all = true }
+    if d.click { d.focus = ""; d.all = false }
+    if !d.down && !d.up { d.held = "" }
+    d.go = hits[KEY_ENTER] == 1 || hits[88] == 1
+    d.aim_x = (if hits[KEY_RIGHT] != 0 { 1 } else { 0 }) - (if hits[KEY_LEFT] != 0 { 1 } else { 0 })
+    d.aim_y = (if hits[KEY_DOWN] != 0 { 1 } else { 0 }) - (if hits[KEY_UP] != 0 { 1 } else { 0 })
+    d.step = if hits[KEY_TAB] != 0 { if d.shift { -1 } else { 1 } } else { 0 }
+    d.cues.clear()
+    d.moved = false
+    d.tip = ""
+    d.mute = false
+    d.area = ""
+    d.kept = std.mem.take(mut d.spots)
+    d.walk()
+}
+
+/// Lets something other than the keyboard steer: a controller's stick or pad.
+pub fn Desk.steer(mut d: Desk, x: i32, y: i32, go: bool) { d.aim_x = x; d.aim_y = y; if go { d.go = true; d.keyed = true }; d.walk() }
+
+/// Moves a value toward `to` over about `secs` and answers where it is now. It can turn back at any moment.
+/// An `id` that wasn't on screen a moment ago starts at `from`.
+pub fn Desk.glide(mut d: Desk, id: str, from: f32, to: f32, secs: f32) -> f32 {
+    if d.calm { return to }
+    let was = d.glides.lookup(id) ?? Glide { at: from, seen: -1.0 }
+    let at = if d.clock - was.seen > 0.25 { from } else { was.at }
+    // Quick at first and soft at the end; three fifths of the way in a quarter of the time.
+    at += (to - at) * (1.0 - (-(std.f32.min(d.dt, 0.05)) * 3.6 / secs).exp())
+    if (to - at).abs() < 0.002 * std.f32.max(1.0, (to - from).abs()) { at = to }
+    d.glides.insert(id.clone(), Glide { at, seen: d.clock })
+    at
+}
+
+/// 0 to 1 while something first appears.
+pub fn Desk.enter(mut d: Desk, id: str) -> f32 { d.glide("$id/enter", 0.0, 1.0, 0.16) }
+
+/// The sound of an action by its name in the sound bank, how loud and how high. Whoever has the desk and the speakers plays
+/// `d.cues` once a frame, after the page is drawn.
+pub fn Cue.sound(q: Cue) -> (str, f32, f32) {
+    match q {
+        .Press => ("ui_click", 1.0, 1.0),
+        .Main => ("ui_click", 1.2, 0.78),
+        .Turn => ("ui_move", 1.0, 1.1),
+        .Slide => ("ui_move", 0.45, 1.25),
+        .Open => ("ui_open", 0.8, 1.0),
+        .Close => ("ui_close", 0.8, 1.0),
+        .No => ("ui_deny", 1.0, 1.0),
+    }
+}
+
+pub fn Desk.cue(mut d: Desk, c: Cue) { if d.cues.len() < 4 { d.cues.push(c) } }
+
+pub fn Desk.over(d: Desk, x: f32, y: f32, w: f32, h: f32) -> bool { d.mx >= x && d.mx < x + w && d.my >= y && d.my < y + h }
+
+/// Moves the focus to the nearest control in the direction pressed.
+fn Desk.walk(mut d: Desk) {
+    let n = d.kept.len()
+    if n == 0 || (d.aim_x == 0 && d.aim_y == 0 && d.step == 0) { return }
+    let at = d.kept.find_index { q => q.id == d.focus }
+    let .Some(i) = at else { d.pick(if d.step < 0 { n - 1 } else { 0 }); return }
+    if d.step != 0 { d.pick(if d.step > 0 { (i + 1) % n } else { (i + n - 1) % n }); d.step = 0; return }
+    let ax = d.kept[i].x + d.kept[i].w * 0.5
+    let ay = d.kept[i].y + d.kept[i].h * 0.5
+    let best: Option<u64> = .None
+    let far: f32 = 1000000000.0
+    for k in 0..n {
+        if k == i { continue }
+        let dx = d.kept[k].x + d.kept[k].w * 0.5 - ax
+        let dy = d.kept[k].y + d.kept[k].h * 0.5 - ay
+        let along = dx * d.aim_x.to_f32() + dy * d.aim_y.to_f32()
+        let aside = (dx * d.aim_y.to_f32()).abs() + (dy * d.aim_x.to_f32()).abs()
+        if along < 3.0 { continue }
+        let cost = along + aside * 2.5
+        if cost < far { far = cost; best = .Some(k) }
+    }
+    if best is .Some(k) { d.pick(k) }
+}
+
+fn Desk.pick(mut d: Desk, k: u64) { d.focus = d.kept[k].id.clone(); d.keyed = true; d.moved = true; d.all = false; d.caret = 1000000 }
+
+/// Puts the keys in a control's hands, as when a dialog opens on a text field.
+pub fn Desk.give_focus(mut d: Desk, id: str) { d.focus = id.clone(); d.caret = 1000000; d.all = false }
+
+/// What a control needs to know about itself: under the pointer, pressed this frame.
+fn Ui.sense(u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32) -> (bool, bool) {
+    if d.mute || d.under_menu(id) { return (false, false) }
+    d.spots.push(Spot { id: id.clone(), x, y, w, h, area: d.area.clone() })
+    let on = d.over(x, y, w, h) && u.seen(d) && !d.keyed && (d.held.len() == 0 || d.held == id)
+    if on && d.click { d.focus = id.clone(); d.held = id.clone() }
+    (on, (on && d.click) || (d.focus == id && d.go && d.keyed))
+}
+
+/// Whether the pointer is inside the current clip, so scrolled-away controls can't be hit.
+fn Ui.seen(u: Ui, d: Desk) -> bool { if u.held.len() == 0 { return true }; let c = u.held[u.held.len() - 1]; d.over(c.x, c.y, c.w, c.h) }
+
+/// The surface a screen or dialog sits on.
+pub fn Ui.sheet(mut u: Ui, x: f32, y: f32, w: f32, h: f32) { u.pane(x, y, w, h) }
+
+/// A screen's name, in the display face.
+pub fn Ui.title(mut u: Ui, x: f32, y: f32, s: str, size: f32) { u.heading(x, y, s, size) }
+
+/// Text centered on `x`.
+pub fn Ui.middle(mut u: Ui, x: f32, y: f32, s: str, size: f32, c: u32, a: f32) { let w = u.text_width(s, size); u.text((x - w * 0.5).round(), y, s, size, c, a) }
+
+/// Cuts text into lines no wider than `w`.
+pub fn Ui.wrap(u: Ui, s: str, size: f32, w: f32) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    for q in s.split(" ") {
+        if now.len() > 0 && u.text_width("$now $q", size) > w { out.push(now.clone()); now = q.clone() } else if now.len() > 0 { now.push(" "); now.push(q) } else { now = q.clone() }
+    }
+    if now.len() > 0 { out.push(now) }
+    out
+}
+
+/// Where the keys are: a double ring that stands off, in a dark and a pale line so one of them shows over anything. Hover never has it.
+fn Ui.focus_mark(mut u: Ui, d: Desk, id: str, x: f32, y: f32, w: f32, h: f32) {
+    if !d.keyed || d.focus != id || d.mute { return }
+    let (s, g) = (u.s, 4.0 * u.s)
+    let r = std.f32.min(15.0 * s, (h + g * 2.0) * 0.5)
+    u.edge(x - g - 1.2 * s, y - g - 1.2 * s, w + g * 2.0 + 2.4 * s, h + g * 2.0 + 2.4 * s, r + 1.2 * s, r + 1.2 * s, 4.4 * s, if u.look.light > 0.5 { 0xffffff } else { 0x120509 }, 0.75)
+    u.edge(x - g, y - g, w + g * 2.0, h + g * 2.0, r, r, 2.0 * s, u.look.ring, 1.0)
+}
+
+/// True on the frame it is pressed.
+pub fn Ui.button(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32, text: str, tone: Tone) -> bool { u.press(mut d, id, x, y, w, h, Press { text: text.clone(), tone }) }
+
+/// Puts `what` on the clipboard when pressed, and says so for a moment.
+pub fn Ui.copier(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32, what: str) needs { Win } {
+    let done = d.copied == id && d.copied_t > 0.0
+    if u.button(mut d, id, x, y, w, h, if done { "Copied" } else { "Copy" }, .Plain) { Win.copy(what); d.copied = id.clone(); d.copied_t = 1.6 }
+}
+
+/// What is on the clipboard, on one line.
+pub fn clipboard() -> str needs { Win } {
+    let b: Vec<u8> = Vec.zeroed_u8(4000)
+    let n = Win.paste(mut b)
+    if n > 0 { std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()]).replace("\r", "").replace("\n", " ").trim().clone() } else { "" }
+}
+
+/// A row in a list. Draws its back and answers a press; the caller fills it in.
+pub fn Ui.row(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32, chosen: bool) -> bool {
+    let (on, hit) = u.sense(mut d, id, x, y, w, h)
+    let s = u.s
+    let r = 11.0 * s
+    let k = d.glide(id, 0.0, if on { 1.0 } else { 0.0 }, 0.10)
+    u.wash(x, y, w, h, r, if chosen { 1.0 } else { 0.32 + 0.55 * k })
+    if chosen { u.edge(x, y, w, h, r, r, 1.1 * s, u.look.line, 0.42); u.leaf(x + 3.0 * s, y + h * 0.24, 3.0 * s, h * 0.52, 1.5 * s, 1.5 * s, u.look.ring, 1.0) }
+    u.focus_mark(d, id, x, y, w, h)
+    if hit { d.cue(.Turn) }
+    hit
+}
+
+/// A switch with its label on the left. True when it changes.
+pub fn Ui.toggle(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, text: str, mut v: bool) -> bool {
+    let s = u.s
+    let h = 30.0 * s
+    let (on, hit) = u.sense(mut d, id, x, y, w, h)
+    if hit { v = !v; d.cue(.Turn) }
+    let k = d.glide(id, if v { 1.0 } else { 0.0 }, if v { 1.0 } else { 0.0 }, 0.14)
+    u.wash(x - 8.0 * s, y, w + 16.0 * s, h, 9.0 * s, if on { 0.6 } else { 0.0 })
+    u.text(x, y + 10.0 * s, text, 9.5, u.look.words, 1.0)
+    let kx = x + w - 40.0 * s
+    let ky = y + 5.0 * s
+    if v { u.drop_of(kx, ky, 40.0 * s, 20.0 * s, 10.0 * s, u.look.act) } else { u.well(kx, ky, 40.0 * s, 20.0 * s, 10.0 * s, false); u.edge(kx, ky, 40.0 * s, 20.0 * s, 10.0 * s, 10.0 * s, 1.1 * s, u.look.line, 0.55) }
+    let cx = kx + (10.0 + 20.0 * k) * s
+    u.disc(cx, ky + 11.0 * s, 7.4 * s, 0x120509, 0.35)
+    u.disc(cx, ky + 10.0 * s, 7.0 * s, if v || u.look.light < 0.5 { u.look.on } else { u.look.faint }, 1.0)
+    if v { u.sign("check", cx, ky + 10.0 * s, 9.0, u.look.act, k) }
+    u.focus_mark(d, id, x - 6.0 * s, y, w + 12.0 * s, h)
+    hit
+}
+
+/// A box to tick, with its label on the right. True when it changes.
+pub fn Ui.tick(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, text: str, mut v: bool) -> bool {
+    let s = u.s
+    let w = 27.0 * s + u.text_width(text, 9.0)
+    let (on, hit) = u.sense(mut d, id, x, y, w, 22.0 * s)
+    if hit { v = !v; d.cue(.Turn) }
+    if v { u.drop_of(x, y + 2.0 * s, 18.0 * s, 18.0 * s, 5.0 * s, u.look.act); u.sign("check", x + 9.0 * s, y + 11.0 * s, 12.0, u.look.on, 1.0) }
+    else { u.well(x, y + 2.0 * s, 18.0 * s, 18.0 * s, 5.0 * s, false); u.edge(x, y + 2.0 * s, 18.0 * s, 18.0 * s, 5.0 * s, 5.0 * s, 1.1 * s, u.look.line, if on { 1.0 } else { 0.6 }) }
+    u.text(x + 26.0 * s, y + 6.5 * s, text, 9.0, u.look.words, 1.0)
+    u.focus_mark(d, id, x - 4.0 * s, y, w + 8.0 * s, 22.0 * s)
+    hit
+}
+
+/// `v` runs from 0 to 1; `shown` is what it stands for. True while it changes.
+pub fn Ui.slider(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, text: str, shown: str, mut v: f32) -> bool {
+    let s = u.s
+    let h = 38.0 * s
+    let (on, _hit) = u.sense(mut d, id, x, y, w, h)
+    let was = v
+    if d.held == id && d.down && !d.mute { v = (d.mx - x - 8.5 * s) / (w - 17.0 * s) }
+    if d.focus == id && d.keyed && !d.mute && !d.moved && d.aim_x != 0 { v += d.aim_x.to_f32() * 0.05 }
+    v = core.clampf(v, 0.0, 1.0)
+    if (v * 20.0).round() != (was * 20.0).round() { d.cue(.Slide) }
+    u.text(x, y + 5.0 * s, text, 9.5, u.look.words, 1.0)
+    let tw = u.text_width(shown, 9.5)
+    u.strong(x + w - tw, y + 5.0 * s, shown, 9.5, u.look.words)
+    let ty = y + 23.5 * s
+    u.well(x, ty, w, 7.0 * s, 3.5 * s, true)
+    if v > 0.004 { u.leaf(x + 1.5 * s, ty + 1.5 * s, std.f32.max(4.0 * s, (w - 3.0 * s) * v), 4.0 * s, 2.0 * s, 2.0 * s, 0xe2602c, 1.0) }
+    let r = d.glide(id, 7.0, if on || d.held == id { 8.5 } else { 7.0 }, 0.10) * s
+    let cx = x + r + (w - r * 2.0) * v
+    u.disc(cx, ty + 5.0 * s, r + 1.0 * s, 0x120509, 0.40)
+    u.disc(cx, ty + 3.5 * s, r, u.look.on, 1.0)
+    u.disc(cx, ty + 3.5 * s, r * 0.36, u.look.act, 1.0)
+    u.focus_mark(d, id, x - 8.0 * s, y - 2.0 * s, w + 16.0 * s, h)
+    v != was
+}
+
+/// One of a few, side by side. True when the choice changes.
+pub fn Ui.choice(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32, names: [str], mut at: u64) -> bool {
+    let s = u.s
+    let was = at
+    if names.len() == 0 { return false }
+    let cw = w / names.len().to_f32()
+    let r = std.f32.min(11.0 * s, h * 0.5)
+    u.well(x, y, w, h, r, false)
+    // The open one is a drop of ichor that slides to where it is called.
+    let k = d.glide(id, at.to_f32(), at.to_f32(), 0.16)
+    if at < names.len() { u.well(x + cw * k + 2.0 * s, y + 2.0 * s, cw - 4.0 * s, h - 4.0 * s, r - 2.0 * s, true) }
+    for i in 0..names.len() {
+        let cx = x + cw * i.to_f32()
+        let (on, hit) = u.sense(mut d, "$id/$i", cx, y, cw, h)
+        if hit && i != at { at = i; d.cue(.Turn) }
+        if on && i != at { u.wash(cx + 2.0 * s, y + 2.0 * s, cw - 4.0 * s, h - 4.0 * s, r - 2.0 * s, 0.8) }
+        u.focus_mark(d, "$id/$i", cx, y, cw, h)
+        let t = u.fit(names[i], 9.0, cw - 8.0 * s)
+        u.middle(cx + cw * 0.5, y + h * 0.5 - 4.5 * s, t, 9.0, if i == was { u.look.on } else { u.look.words }, 1.0)
+    }
+    at != was
+}
+
+/// Headings along a line, the open one underlined. Returns true when it changes.
+pub fn Ui.tabs(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, names: [str], mut at: u64) -> bool {
+    let s = u.s
+    let was = at
+    let tx = x
+    for i in 0..names.len() {
+        let w = u.text_width(names[i], 10.5)
+        let (on, hit) = u.sense(mut d, "$id/$i", tx - 6.0 * s, y, w + 12.0 * s, 28.0 * s)
+        if hit && i != at { at = i; d.cue(.Turn) }
+        u.text(tx, y + 7.0 * s, names[i], 10.5, if i == at || on { u.look.words } else { u.look.faint }, 1.0)
+        if i == at { let (lx, lw) = (d.glide("$id/x", tx, tx, 0.16), d.glide("$id/w", w, w, 0.16)); u.leaf(lx, y + 24.0 * s, lw, 2.5 * s, 1.2 * s, 1.2 * s, u.look.ring, 1.0) }
+        u.focus_mark(d, "$id/$i", tx - 6.0 * s, y, w + 12.0 * s, 28.0 * s)
+        tx += w + 24.0 * s
+    }
+    at != was
+}
+
+/// A line of text to edit. True when enter is pressed in it. `hint` shows while it is empty.
+pub fn Ui.field(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32, hint: str, most: u64, mut text: str) -> bool { u.entry(mut d, id, x, y, w, h, hint, most, false, 0.0, mut text) }
+
+/// A field for a password: dots, with a word at the end that shows it while `shown` is set.
+pub fn Ui.secret(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32, hint: str, most: u64, mut shown: bool, mut text: str) -> bool {
+    let bw = 52.0 * u.s
+    let enter = u.entry(mut d, id, x, y, w - bw - 6.0 * u.s, h, hint, most, !shown, 0.0, mut text)
+    if u.button(mut d, "$id/show", x + w - bw, y, bw, h, if shown { "Hide" } else { "Show" }, .Quiet) { shown = !shown }
+    enter
+}
+
+fn Ui.entry(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32, hint: str, most: u64, dots: bool, inset: f32, mut text: str) -> bool {
+    let s = u.s
+    let (on, _hit) = u.sense(mut d, id, x, y, w, h)
+    if on && d.click { d.caret = 1000000 }
+    let mine = d.focus == id && !d.mute
+    let enter = false
+    if mine { enter = d.edit(mut text, most) }
+    let r = std.f32.min(11.0 * s, h * 0.5)
+    u.well(x, y, w, h, r, false)
+    if mine { u.edge(x, y, w, h, r, r, 2.0 * s, u.look.ring, 1.0) } else { u.edge(x, y, w, h, r, r, 1.1 * s, u.look.line, if on { 0.7 } else { 0.35 }) }
+    u.clip(x + 4.0 * s + inset, y, w - 8.0 * s - inset * 1.4, h)
+    let ty = y + h * 0.5 - 4.8 * s
+    let room = w - 24.0 * s - inset * 2.0
+    let k = text.floor_char_boundary(if mine && d.caret < text.len() { d.caret } else { text.len() })
+    // Dots stand for letters one for one, so the caret lands between them.
+    let look = if dots { dotted(text) } else { text.clone() }
+    let before = u.text_width(if dots { dotted(text[0..k]) } else { text[0..k].clone() }, 9.5)
+    // Long text slides so the caret stays in view.
+    let tx = x + 12.0 * s + inset - (if mine && before > room { before - room } else { 0.0 })
+    if mine && d.all && text.len() > 0 { u.rect(tx, y + 6.0 * s, u.text_width(look, 9.5), h - 12.0 * s, u.look.act, 0.45) }
+    if text.len() == 0 { u.text(tx, ty, u.fit(hint, 9.5, room), 9.5, u.look.faint, 1.0) } else { u.text(tx, ty, if mine { look } else { u.fit(look, 9.5, room) }, 9.5, u.look.words, 1.0) }
+    if mine && (d.clock * 1.6).fract() < 0.6 { u.rect(tx + before + 0.5 * s, y + h * 0.5 - 8.0 * s, 1.5 * s, 16.0 * s, u.look.ring, 1.0) }
+    u.unclip()
+    enter
+}
+
+fn dotted(s: str) -> str { let out = ""; for _c in s.chars() { out.push("\u{2022}") }; out }
+
+/// Applies this frame's keys to a line of text. True when enter was pressed.
+pub fn Desk.edit(mut d: Desk, mut text: str, most: u64) -> bool {
+    if d.caret > text.len() { d.caret = text.len() }
+    d.caret = text.floor_char_boundary(d.caret)
+    if d.all && (d.typed.len() > 0 || d.hits[KEY_BACK] != 0 || d.hits[KEY_DEL] != 0) { text = ""; d.caret = 0; d.all = false; if d.typed.len() == 0 { return false } }
+    if d.typed.len() > 0 && text.len() + d.typed.len() <= most {
+        text = "${text[0..d.caret]}${d.typed}${text[d.caret..text.len()]}"
+        d.caret += d.typed.len()
+    }
+    if d.hits[KEY_BACK] != 0 && d.caret > 0 {
+        let k = text.floor_char_boundary(d.caret - 1)
+        text = "${text[0..k]}${text[d.caret..text.len()]}"
+        d.caret = k
+    }
+    if d.hits[KEY_DEL] != 0 && d.caret < text.len() { let k = after(text, d.caret); text = "${text[0..d.caret]}${text[k..text.len()]}" }
+    // Moving inside the text keeps the focus here.
+    if !d.moved || d.aim_x != 0 {
+        if d.hits[KEY_LEFT] != 0 && d.caret > 0 { d.caret = text.floor_char_boundary(d.caret - 1); d.all = false }
+        if d.hits[KEY_RIGHT] != 0 && d.caret < text.len() { d.caret = after(text, d.caret); d.all = false }
+    }
+    if d.hits[KEY_HOME] != 0 { d.caret = 0; d.all = false }
+    if d.hits[KEY_END] != 0 { d.caret = text.len(); d.all = false }
+    d.hits[KEY_ENTER] == 1 || d.hits[88] == 1
+}
+
+/// The start of the character after the one at `k`.
+fn after(s: str, k: u64) -> u64 { let i = k + 1; while i < s.len() && !s.is_char_boundary(i) { i += 1 }; i }
+
+/// Opens a scrolling window onto content `full` pixels tall. Draw it moved up by the answer, then
+/// call `scroll_end`.
+pub fn Ui.scroll(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, w: f32, h: f32, full: f32) -> f32 {
+    let s = u.s
+    let most = if full > h { full - h } else { 0.0 }
+    let at = d.scrolls.lookup(id) ?? 0.0
+    if !d.mute && d.over(x, y, w, h) && d.wheel != 0.0 { at -= d.wheel * 46.0 * s; d.wheel = 0.0 }
+    if most > 0.0 {
+        let bar = core.clampf(h * h / full, 24.0 * s, h)
+        let bx = x + w - 6.0 * s
+        let key = "$id/bar"
+        if !d.mute && d.click && d.over(bx - 5.0 * s, y, 14.0 * s, h) { d.held = key.clone() }
+        if d.held == key && d.down { at = (d.my - y - bar * 0.5) / (h - bar + 0.01) * most }
+        at = core.clampf(at, 0.0, most)
+        u.leaf(bx, y + (h - bar) * at / most, 4.0 * s, bar, 2.0 * s, 2.0 * s, u.look.line, if d.held == key { 0.8 } else { 0.40 })
+    }
+    // A control reached by keys scrolls into view.
+    let seen = d.glides.lookup("$id/at")
+    let shown = if seen is .Some(g) { if d.clock - g.seen > 0.25 { at } else { g.at } } else { at }
+    if d.moved && !d.mute { for q in d.kept { if q.id == d.focus && q.area == id { if q.y < y { at = shown - (y - q.y + 8.0 * s) } else if q.y + q.h > y + h { at = shown + q.y + q.h - y - h + 8.0 * s } } } }
+    at = core.clampf(at, 0.0, most).round()
+    d.scrolls.insert(id.clone(), at)
+    d.area = id.clone()
+    u.clip(x, y, w, h)
+    if d.held == "$id/bar" { d.glides.insert("$id/at", Glide { at, seen: d.clock }) } else { at = core.clampf(d.glide("$id/at", at, at, 0.12), 0.0, most).round() }
+    // Where more lies beyond an end, it fades there and no line is cut in half.
+    u.soften(std.f32.min(at, 18.0 * s), std.f32.min(most - at, 18.0 * s))
+    at
+}
+
+pub fn Ui.scroll_end(mut u: Ui, mut d: Desk) { u.unclip(); d.area = "" }
+
+/// Sends a list back to its start, as when its contents change.
+pub fn Desk.rewind(mut d: Desk, id: str) { d.scrolls.insert(id.clone(), 0.0); d.glides.insert("$id/at", Glide { at: 0.0, seen: d.clock }) }
+
+/// Draws a note beside the pointer. Call it last, so nothing covers it.
+pub fn Ui.tooltip(mut u: Ui, d: Desk, title: str, lines: [str]) {
+    let s = u.s
+    let w = u.text_width(title, 9.5)
+    for l in lines { let q = u.text_width(l, 8.0); if q > w { w = q } }
+    w += 28.0 * s
+    let h = (if lines.len() > 0 { 33.0 + lines.len().to_f32() * 15.0 } else { 29.0 }) * s
+    let x = if d.mx + 16.0 * s + w > u.w - 6.0 * s { d.mx - w - 10.0 * s } else { d.mx + 16.0 * s }
+    let y = core.clampf(d.my - 8.0 * s, 6.0 * s, if u.h - h - 6.0 * s > 6.0 * s { u.h - h - 6.0 * s } else { 6.0 * s })
+    u.pane_of(x, y, w, h, 10.0 * s, 0.5)
+    u.strong(x + 14.0 * s, y + 10.0 * s, title, 9.5, u.look.words)
+    for i in 0..lines.len() { u.text(x + 14.0 * s, y + (28.5 + i.to_f32() * 15.0) * s, lines[i], 8.0, u.look.faint, 1.0) }
+}
+
+/// Dims everything behind a dialog.
+pub fn Ui.veil(mut u: Ui, a: f32) { u.rect(0.0, 0.0, u.w, u.h, 0x12070b, a) }
+
+/// A question over everything else. `.Some(true)` when confirmed, `.Some(false)` when dismissed.
+/// Draw the rest with `mute` set, clear it, then call this.
+pub fn Ui.confirm(mut u: Ui, mut d: Desk, title: str, body: str, yes: str, danger: bool) -> Option<bool> {
+    let s = u.s
+    u.veil(0.55)
+    let w = 420.0 * s
+    let ls = u.wrap(body, 9.0, w - 56.0 * s)
+    let h = (132.0 + ls.len().to_f32() * 17.0) * s
+    let x = (u.w - w) * 0.5
+    // It rises into place.
+    let y = ((u.h - h) * 0.45 + (1.0 - d.enter("confirm")) * 14.0 * s).round()
+    u.sheet(x, y, w, h)
+    u.title(x + 28.0 * s, y + 28.0 * s, title, 15.0)
+    for i in 0..ls.len() { u.text(x + 28.0 * s, y + (60.0 + i.to_f32() * 17.0) * s, ls[i], 9.0, u.look.faint, 1.0) }
+    let by = y + h - 56.0 * s
+    let no = u.button(mut d, "confirm/no", x + w - 268.0 * s, by, 116.0 * s, 34.0 * s, "Cancel", .Plain)
+    let ok = u.button(mut d, "confirm/yes", x + w - 144.0 * s, by, 116.0 * s, 34.0 * s, yes, if danger { .Danger } else { .Ember })
+    if ok { return .Some(true) }
+    if no || d.hits[KEY_ESC] == 1 { return .Some(false) }
+    .None
+}
+
+/// A small form over everything else: an explanation, then up to one line of text, one password and
+/// one box to tick, and two buttons. Parts with an empty label are left out. Keep one while it is
+/// open, call `Ui.prompt` each frame and read the values once it answers.
+pub struct Prompt {
+    pub title: str
+    pub body: str = ""
+    pub text_label: str = ""
+    pub text: str = ""
+    pub secret_label: str = ""
+    pub secret: str = ""
+    pub tick_label: str = ""
+    pub tick: bool = false
+    pub yes: str = "OK"
+    pub no: str = "Cancel"
+    /// Shown in ember above the buttons, such as why the last try failed.
+    pub trouble: str = ""
+    pub shown: bool = false
+    pub begun: bool = false
+}
+
+/// `.Some(true)` when accepted, `.Some(false)` when dismissed. As with `confirm`, mute what is behind.
+pub fn Ui.prompt(mut u: Ui, mut d: Desk, mut p: Prompt) -> Option<bool> {
+    let s = u.s
+    if !p.begun { p.begun = true; d.give_focus(if p.text_label.len() > 0 { "prompt/text" } else if p.secret_label.len() > 0 { "prompt/secret" } else { "prompt/yes" }) }
+    u.veil(0.55)
+    let w = 440.0 * s
+    let ls = u.wrap(p.body, 9.0, w - 56.0 * s)
+    let bad = u.wrap(p.trouble, 9.0, w - 56.0 * s)
+    let h = 126.0 + (ls.len() + bad.len()).to_f32() * 17.0
+    if p.text_label.len() > 0 { h += 62.0 }
+    if p.secret_label.len() > 0 { h += 62.0 }
+    if p.tick_label.len() > 0 { h += 32.0 }
+    h *= s
+    let x = (u.w - w) * 0.5
+    // It rises into place.
+    let y = ((u.h - h) * 0.45 + (1.0 - d.enter("prompt")) * 14.0 * s).round()
+    u.sheet(x, y, w, h)
+    let ix = x + 28.0 * s
+    let iw = w - 56.0 * s
+    u.title(ix, y + 28.0 * s, p.title, 15.0)
+    let at = y + 60.0 * s
+    for l in ls { u.text(ix, at, l, 9.0, u.look.faint, 1.0); at += 17.0 * s }
+    at += 8.0 * s
+    let done = false
+    if p.text_label.len() > 0 { u.text(ix, at, p.text_label, 8.0, u.look.faint, 1.0); done = u.field(mut d, "prompt/text", ix, at + 14.0 * s, iw, 34.0 * s, "", 120, mut p.text) || done; u.mark("text", ix, at + 14.0 * s, iw, 34.0 * s); at += 62.0 * s }
+    if p.secret_label.len() > 0 { u.text(ix, at, p.secret_label, 8.0, u.look.faint, 1.0); done = u.secret(mut d, "prompt/secret", ix, at + 14.0 * s, iw, 34.0 * s, "", 120, mut p.shown, mut p.secret) || done; at += 62.0 * s }
+    if p.tick_label.len() > 0 { let _ = u.tick(mut d, "prompt/tick", ix, at, p.tick_label, mut p.tick); at += 32.0 * s }
+    for l in bad { u.text(ix, at, l, 9.0, u.look.lack, 1.0); at += 17.0 * s }
+    let by = y + h - 54.0 * s
+    let no = u.button(mut d, "prompt/no", x + w - 276.0 * s, by, 120.0 * s, 34.0 * s, p.no, .Plain)
+    let ok = u.button(mut d, "prompt/yes", x + w - 148.0 * s, by, 120.0 * s, 34.0 * s, p.yes, .Ember)
+    if ok || done { return .Some(true) }
+    if no || d.hits[KEY_ESC] == 1 { return .Some(false) }
+    .None
+}

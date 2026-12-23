@@ -1,0 +1,144 @@
+/// Where the picture is taken from: the player's eyes, or a boom behind or in front that never goes
+/// through a wall. Everything here is only for looking; the game itself always uses `g.eye()`.
+namespace game
+
+pub struct Cam {
+    /// The field of view the player likes, before speed widens it.
+    pub lens: f32 = LENS
+    pub fov: f32 = 1.25
+    pub radius: i32 = 10
+    pub clock: f32 = 0.0
+    pub hand: bool = true
+    pub eye: core.V3 = core.V3 {}
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+    /// 0 from the eyes, 1 from behind, 2 from in front.
+    pub sight: u32 = 0
+    pub bob: bool = true
+    boom: f32 = 0.0
+    kick: f32 = 0.0
+    /// What is left of a step up or a crouch, so the eye glides where the body jumps.
+    drop: f32 = 0.0
+    last_y: f32 = 0.0
+    gait: f32 = 0.0
+    sway: f32 = 0.0
+    was: core.V3 = core.V3 {}
+    begun: bool = false
+}
+
+const LENS: f32 = 1.25
+
+/// Points the camera, given a game whose player is where they should be drawn.
+pub fn Cam.follow(mut c: Cam, g: core.Game, dt: f32) {
+    let p = g.p.body.p
+    let e = g.eye()
+    let moved = p.sub(c.was)
+    // Aboard something, only walking about on it counts as moving.
+    let riding = g.p.perch.on != 0
+    let seated = riding && g.p.perch.seat >= 0
+    if !c.begun || moved.len() > 5.0 { c.last_y = e.y; c.drop = 0.0; c.begun = true; moved = core.V3 {} }
+    c.was = p
+    // The body steps onto a block in one tick. The eye takes a tenth of a second.
+    let dy = e.y - c.last_y
+    c.last_y = e.y
+    if !riding && dy.abs() > g.p.body.v.y.abs() * dt * 1.6 + 0.08 { c.drop = core.clampf(c.drop + dy, -1.2, 1.2) }
+    c.drop *= (-dt * 13.0).exp()
+    e.y -= c.drop
+
+    let flat = core.v3(moved.x, 0.0, moved.z).len()
+    let pace = core.v3(g.p.body.v.x, 0.0, g.p.body.v.z).len()
+    c.gait += if seated { 0.0 } else if riding { pace * dt } else { flat }
+    let on: f32 = if g.p.body.grounded && !g.p.flying && g.p.foot.slide <= 0.0 { core.clampf(pace / 7.0, 0.0, 1.0) } else { 0.0 }
+    c.sway += (on - c.sway) * core.clampf(dt * 9.0, 0.0, 1.0)
+
+    // Speed widens the view: a little for a sprint, more under a sail.
+    let v = g.p.body.v.len()
+    let want = core.clampf((pace - 5.4) / 2.0, 0.0, 1.0) * 0.07 + core.clampf((v - 9.0) / 24.0, 0.0, 1.0) * 0.14
+    if g.p.foot.low { want -= 0.02 }
+    c.kick += (want - c.kick) * core.clampf(dt * 8.0, 0.0, 1.0)
+    c.fov = c.lens * (1.0 + c.kick)
+
+    c.yaw = g.p.yaw
+    c.pitch = g.p.pitch
+    if c.sight == 0 {
+        c.boom = 0.0
+        if c.bob {
+            let right = core.v3(c.yaw.cos(), 0.0, c.yaw.sin())
+            e = e.add(right.mul((c.gait * 1.55).sin() * 0.034 * c.sway))
+            e.y -= (c.gait * 1.55).cos().abs() * 0.045 * c.sway
+        }
+        c.eye = e
+        return
+    }
+    if c.sight == 2 { c.yaw += 3.14159265; c.pitch = -c.pitch }
+    let back = core.look_dir(c.yaw, c.pitch).mul(-1.0)
+    // Over the shoulder, so the ring in the middle rests on the world and not on a hood.
+    let side = core.v3(c.yaw.cos() * 0.62, 0.42, c.yaw.sin() * 0.62)
+    let out = clear_run(g, e, side, 1.0)
+    e = e.add(side.mul(out))
+    let far = clear_run(g, e, back, boom_of(g) + core.clampf(v - 8.0, 0.0, 20.0) * 0.09)
+    // In at once, so nothing is ever seen from inside a wall; out again gently.
+    c.boom = if far < c.boom { far } else { c.boom + (far - c.boom) * core.clampf(dt * 7.0, 0.0, 1.0) }
+    c.eye = e.add(back.mul(c.boom))
+}
+
+/// A longer boom for a bigger thing to look at.
+fn boom_of(g: core.Game) -> f32 {
+    let .Some(i) = g.fleet.find(g.p.perch.on) else { return 4.4 }
+    match g.fleet.craft_of(i).drive { .Ship => 12.0, .Walker => 7.0 * g.fleet.craft_of(i).size, _ => 5.6 }
+}
+
+/// How far a small box can travel before it touches something solid.
+fn clear_run(g: core.Game, from: core.V3, d: core.V3, reach: f32) -> f32 {
+    let t: f32 = 0.0
+    while t < reach {
+        let q = from.add(d.mul(t + 0.12))
+        if core.collides(g.w, g.r, core.v3(q.x, q.y - 0.16, q.z), 0.16, 0.32) { return t }
+        t += 0.12
+    }
+    reach
+}
+
+/// The player as others see them, for a camera that is not in their head.
+pub fn Cam.me(c: Cam, g: core.Game) -> core.Other {
+    let worn: [u32; 4] = [0; 4]
+    for k in 0..4u64 { if g.p.worn[k].n > 0 { worn[k] = g.p.worn[k].item } }
+    let (fore, over) = g.leaning(g.p.perch)
+    core.Other { id: 0, fore, over, p: g.p.body.p, goal: g.p.body.p, yaw: g.p.yaw, pitch: g.p.pitch, swing: g.p.swing, gait: c.gait, held: g.held(), stance: core.stance_of(g.p), worn, guard: g.p.fight.guard > 0.0, draw: drawn_of(g.p.fight), ails: g.p.ails.bits(), poise: g.p.poise() }
+}
+
+/// Turns someone in a cart about their head, so they sit in it on a slope, a wall or a ceiling.
+fn lean_bones(mut b: core.Bones, q: core.Other) {
+    if q.over.len() < 0.5 || q.over.y > 0.999 { return }
+    let head = q.p.add(core.v3(0.0, core.EYES_UP, 0.0))
+    for i in 0..16u64 { b.part[i] = leant(q, head, b.part[i]) }
+    b.grip = leant(q, head, b.grip)
+    b.grip_l = leant(q, head, b.grip_l)
+}
+fn leant(q: core.Other, head: core.V3, f: core.Pose3) -> core.Pose3 { core.Pose3 { o: head.add(lean(q, f.o.sub(head))), x: lean(q, f.x), y: lean(q, f.y), z: lean(q, f.z) } }
+fn lean(q: core.Other, v: core.V3) -> core.V3 {
+    let r = cross(q.fore, q.over)
+    let on = cross(core.v3(0.0, 1.0, 0.0), r)
+    r.mul(dot(v, r)).add(q.over.mul(v.y)).add(q.fore.mul(dot(v, on)))
+}
+
+/// The worn sail: folded it is a roll on the back, open it is two wings on ribs.
+fn draw_sail(mut g: Vec<f32>, f: Frame, open: bool, clock: f32) {
+    let cloth: u32 = 0xe0623a
+    let rib: u32 = 0xf3e6d0
+    if !open { boxy(mut g, f, core.v3(0.0, 1.02, -0.22), core.v3(0.24, 0.07, 0.07), 0.0, cloth, 0.03); return }
+    for side in [-1.0f32, 1.0] {
+        let flex = (clock * 5.0 + side).sin() * 0.03
+        let w = f.roll(f.p(side * 0.16, 1.1, -0.18), side * (0.16 + flex))
+        for i in 0..4i32 {
+            let x = side * (0.28 + i.to_f32() * 0.5)
+            let deep = 0.62 - i.to_f32() * 0.11
+            boxy(mut g, w, core.v3(x, -deep * 0.5 + 0.12, 0.0), core.v3(0.24, deep, 0.012), 0.0, blend(cloth, 0xffb070, i.to_f32() * 0.22), 0.04)
+            boxy(mut g, w, core.v3(x + side * 0.25, -deep * 0.5 + 0.1, -0.02), core.v3(0.018, deep * 1.06, 0.022), 0.0, rib, 0.0)
+        }
+        boxy(mut g, w, core.v3(side * 1.02, 0.42, -0.02), core.v3(1.04, 0.026, 0.026), 0.0, rib, 0.0)
+    }
+}
+
+/// Metres walked, for whatever sways in step with the feet.
+pub fn Cam.walked(c: Cam) -> f32 { c.gait }

@@ -1,0 +1,198 @@
+/// `bcraft` talks to a running game: by hand, from scripts, or as an MCP server for AI agents.
+namespace cli
+
+const USAGE: str = """
+    bcraft COMMAND...            run one game command, e.g.  bcraft spawn clot ^ ^ ^ 5
+    bcraft -                     run commands from standard input, one per line
+    bcraft repl                  type commands one after another
+    bcraft watch [EVENT...]      show what happens in the game, as it happens
+    bcraft help [COMMAND]        this, and every game command
+
+    bcraft play [WORLD]          start the game        bcraft server [WORLD]   start one with no window
+    bcraft join HOST[:PORT]      play in someone else's world
+    bcraft world list            your worlds           bcraft world backup [WORLD]
+
+    bcraft new NAME [KIND]       start a plugin: block, creature, machine, spell or minigame
+    bcraft plugin install PATH   add a plugin          bcraft plugin remove NAME      bcraft plugins
+    bcraft plugin watch PATH     send a plugin at every save, to the world you are in, and say how it went
+    bcraft plugin log NAME | rollback NAME [VERSION] | enable NAME | disable NAME | config NAME
+
+    bcraft push PATH [--from REV] [--note TEXT]        put a plugin into the world you are in, even on a
+                                 server far away, and wait to see it run
+    bcraft pull NAME [DIR]       fetch a plugin from there
+
+    bcraft script FILE [n=5]     run commands with variables and loops      dry=yes only prints them
+    bcraft import FILE X Y Z     build a .schem file   turn=90 air=yes map=FILE
+    bcraft export FILE X Y Z X Y Z                     save a box as .schem   names=minecraft
+    bcraft image FILE X Y Z      build a picture       w=64 facing=south|up dither=yes
+
+    bcraft skin                  paint, check and look at characters
+
+    bcraft mcp [--as NAME]       serve MCP over standard input and output
+    bcraft completions SHELL     what to load in bash, zsh or fish
+    --json                       before or after any command: answer in JSON
+    """
+
+const VERBS: str = "repl watch help play server join world new plugin push pull script import export image mcp completions"
+
+pub fn main() -> u8 { provide { std.sys.Host, std.os.Libc } { start() } }
+
+fn out(s: str) needs { std.sys.Stdio } { let _ = try { std.sys.Stdio.write_out(s)?; 0u8 } catch { std.sys.IoError { .. } => 1 } }
+
+fn start() -> u8 needs { std.sys.Host, std.os.Libc } {
+    let a = std.os.args()
+    // A game that hangs up early is an answer, not a reason to die.
+    std.sys.Process.ignore_sigpipe()
+    let json = false
+    // Only at the ends, so `say --json is nice` stays a sentence.
+    if a.len() > 0 && a[0] == "--json" { json = true; let _ = a.remove(0) ?? "" } else if a.len() > 1 && a[a.len() - 1] == "--json" { json = true; a.truncate(a.len() - 1) }
+    // Our own verbs take it anywhere.
+    if a.len() > 0 && spaced(VERBS).contains(a[0]) { let k = a.len(); a = [w.clone() for w in a if w != "--json"]; if a.len() < k { json = true } }
+    if a.len() == 0 || a[0] == "--help" || a[0] == "-h" { out(USAGE); return 0 }
+    act(a, json)
+}
+
+fn tail(a: Vec<str>, from: u64) -> Vec<str> { [a[i].clone() for i in from..a.len()] }
+
+/// One line of `bcraft`, from the shell or from `repl`.
+fn act(a: Vec<str>, json: bool) -> u8 needs { std.sys.Host, std.os.Libc } {
+    let v = a[0].clone()
+    let rest = tail(a, 1)
+    if v == "skin" { if skin(a) is .Some(r) { return r } }
+    if v == "mcp" {
+        serve(if a.len() > 2 && a[1] == "--as" { a[2].clone() } else { (try std.os.env("BLOODCRAFT_AS")).ok() ?? "" })
+        return 0
+    }
+    if v == "-" { let b = (try std.sys.Stdio.read_all_bytes(1 << 26)).ok() ?? std.bytes.Bytes.new(); return tell([l.trim().clone() for l in std.text.from_utf8_lossy(b.view_range(0, b.len())).lines()], json) }
+    if v == "help" { return show_help(rest) }
+    if v == "repl" { return repl(json) }
+    if v == "watch" { return watch(rest, json) }
+    if v == "play" || v == "server" || v == "join" { return launch(v, rest) }
+    if v == "world" || v == "worlds" { return worlds(rest, json) }
+    if v == "new" { return fresh(rest) }
+    if v == "plugin" { return plugin(rest, json) }
+    if v == "push" || v == "pull" { return plugin(a, json) }
+    if v == "completions" { return completions(rest) }
+    if v == "complete" { return offer(rest) }
+    if v == "script" || v == "import" || v == "export" || v == "image" {
+        let r = with_file(v, rest, json)
+        if json { out("{\"ok\":${r.ok},\"reply\":${quote(r.text)}}\n") } else if r.ok { out("${r.text}\n") } else { return sorry(r.text) }
+        return if r.ok { 0 } else { 1 }
+    }
+    tell([std.text.join(a.clone(), " ")], json)
+}
+
+/// Runs game commands and prints the answers. In JSON every command gets a line of its own.
+fn tell(lines: Vec<str>, json: bool) -> u8 needs { std.sys.Host, std.os.Libc } {
+    let bad = false
+    let all = ""
+    for l in lines {
+        if l.trim().len() == 0 { continue }
+        if !json { all.push(l); all.push("\n"); continue }
+        let r_ = send("$l\n")
+        let .Some(r) = r_ else { out("{\"ok\":false,\"reply\":${quote(nobody_home())}}\n"); return 1 }
+        let t = r.trim()
+        let ok = !t.starts_with("error")
+        if !ok { bad = true }
+        out(if t.starts_with("ok {") { "{\"ok\":true,\"result\":${t[3..t.len()]}}\n" } else { "{\"ok\":$ok,\"reply\":${quote(t)}}\n" })
+    }
+    if json { return if bad { 1 } else { 0 } }
+    if all.len() == 0 { return 0 }
+    let r_ = send(all)
+    let .Some(r) = r_ else { return sorry(nobody_home()) }
+    out(if lines.len() == 1 { with_verb_hint(r, lines[0]) } else { r })
+    for l in r.lines() { if l.starts_with("error") { bad = true } }
+    if bad { 1 } else { 0 }
+}
+
+/// The game knows its own commands but not ours, so `bcraft wtach` needs a second opinion.
+fn with_verb_hint(r: str, line: str) -> str {
+    if !r.starts_with("error: unknown command") { return r.clone() }
+    let w = spaced(line)[0].clone()
+    let names = spaced(VERBS)
+    for c in core.commands() { names.push(c.clone()) }
+    let .Some(n) = core.nearest_name(w, names) else { return r.clone() }
+    "error: unknown command `$w`; did you mean $n? `bcraft help` lists them all\n"
+}
+
+/// Works without a game: the commands are the ones this program was built with.
+fn show_help(a: Vec<str>) -> u8 needs { std.sys.Host, std.os.Libc } {
+    if a.len() == 0 { out("$USAGE\nGame commands:\n\n${core.HELP}"); return 0 }
+    let hits = ""
+    let on = false
+    for l in "$USAGE\n${core.HELP}".lines() {
+        let deep = l.starts_with(" ")
+        if !deep { on = false; for p in l.split(" | ") { let w = spaced(p.replace("bcraft ", "")); if w.len() > 0 && w[0] == a[0] { on = true } } }
+        if on { hits.push(l); hits.push("\n") }
+    }
+    if hits.len() > 0 { out(hits); return 0 }
+    let names = spaced(VERBS)
+    for c in core.commands() { names.push(c.clone()) }
+    sorry("no command called ${a[0]}${core.hint(a[0], names)}")
+}
+
+fn repl(json: bool) -> u8 needs { std.sys.Host, std.os.Libc } {
+    let tty = std.sys.Stdio.is_tty(0)
+    if tty { out("Game commands and bcraft's own both work here. `exit` leaves.\n") }
+    let r = std.io.StdinLineReader.new(std.io.Options {})
+    loop {
+        if tty { out("> ") }
+        let got: Option<str> = try { r.next_line()? } catch { std.sys.IoError { .. } => .None, std.Malformed { .. } => .Some(""), std.io.TooLong { .. } => .None }
+        let .Some(l) = got else { break }
+        let w = spaced(if l.trim().starts_with("/") { l.trim()[1..l.trim().len()].clone() } else { l.trim().clone() })
+        if w.len() == 0 { continue }
+        if w[0] == "exit" || w[0] == "quit" { break }
+        if w[0] == "repl" || w[0] == "-" || w[0] == "mcp" { out("not from in here\n"); continue }
+        let _ = act(w, json)
+    }
+    0
+}
+
+/// `script`, `import`, `export` and `image`, once their file is in hand.
+fn with_file(v: str, a: Vec<str>, json: bool) -> Report needs { std.sys.Host, std.os.Libc } {
+    if a.len() == 0 { return no("$v needs a FILE; see: bcraft help $v") }
+    let path = a[0].clone()
+    let bad = ""
+    if v == "script" {
+        let rest = tail(a, 1)
+        let dry = rest.any({ w => w == "dry=yes" })
+        let given = values_of([w.clone() for w in rest if !w.starts_with("dry=")], mut bad)
+        if bad.len() > 0 { return no(bad) }
+        let src: Option<str> = (try std.sys.Fs.read(path)).ok().map({ move b => std.text.from_utf8_lossy(b) })
+        let .Some(s) = src else { return no("I can't open $path") }
+        let said = ""
+        let r = play_script(s, given, "", dry, !json, mut said)
+        if json { r.text = "$said${r.text}" }
+        return r
+    }
+    if v == "export" {
+        let side = ""
+        let p_ = spot_of(a, 1, "", mut side, mut bad)
+        let .Some(p) = p_ else { return no(bad) }
+        let q_ = spot_of(a, 4, "", mut side, mut bad)
+        let .Some(q) = q_ else { return no(bad) }
+        let set = settings(a, 7, "names", mut bad)
+        if bad.len() > 0 { return no(bad) }
+        let b_ = export_schem(p, q, setting(set, "names", "bloodcraft"), mut bad)
+        let .Some(b) = b_ else { return no(bad) }
+        let full = if path.ends_with(".schem") { path.clone() } else { "$path.schem" }
+        let ok = try { std.sys.Fs.write(full, b)?; true } catch { std.sys.IoError { .. } => false }
+        return if ok { Report { ok: true, text: "$full: ${((p.x - q.x).abs() + 1) * ((p.y - q.y).abs() + 1) * ((p.z - q.z).abs() + 1)} blocks, ${b.len()} bytes" } } else { no("I can't write $full") }
+    }
+    let raw: Option<Vec<u8>> = (try std.sys.Fs.read(path)).ok()
+    let .Some(b) = raw else { return no("I can't open $path") }
+    let side = ""
+    let at_ = spot_of(a, 1, "", mut side, mut bad)
+    let .Some(at) = at_ else { return no(bad) }
+    let set = settings(a, 4, if v == "import" { "turn air map" } else { "w facing dither" }, mut bad)
+    if bad.len() > 0 { return no(bad) }
+    if v == "image" { return build_image(b, at, setting(set, "facing", side), set, "") }
+    let own: Vec<(str, str)> = []
+    let map = setting(set, "map", "")
+    if map.len() > 0 {
+        let t: Option<str> = (try std.sys.Fs.read(map)).ok().map({ move m => std.text.from_utf8_lossy(m) })
+        let .Some(lines) = t else { return no("I can't open $map") }
+        for l in lines.lines() { let p = l.split("="); if p.len() == 2 && !l.trim().starts_with("#") { own.push((p[0].trim().clone(), p[1].trim().clone())) } }
+    }
+    import_schem(b, at, set, own, "")
+}

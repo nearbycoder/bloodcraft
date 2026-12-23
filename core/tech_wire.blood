@@ -1,0 +1,324 @@
+/// What a factory sends to the people near it: how each machine looks, what rides its belts and
+/// ducts, and everything on an open machine's screen. And what they ask of it in return.
+namespace core
+
+const LOOKS: u8 = 66
+const GLIDES: u8 = 67
+const WORKS: u8 = 68
+
+/// What someone at a machine's screen asks for, after the ones in wire.blood.
+pub const ACT_SIDE: u8 = 60
+pub const ACT_GATE: u8 = 61
+pub const ACT_PLUG: u8 = 62
+pub const ACT_SIEVE: u8 = 63
+pub const ACT_PIN: u8 = 64
+pub const ACT_LEARN: u8 = 65
+pub const ACT_SHELF: u8 = 66
+pub const ACT_ORDER: u8 = 67
+
+/// A place in a factory as a client draws it. `turn` counts whole turns, `age` seconds since its
+/// stage changed.
+@derive(Copy) pub struct View { pub k: u64, pub look: Look, pub turn: f32 = 0.0, pub age: f32 = 9.0 }
+
+/// Something riding a belt or a duct, moving from where it was last seen to where it is.
+@derive(Copy) pub struct Glide { pub id: u32, pub item: u32, pub p: V3, pub goal: V3, pub from: V3, pub t: f32 = 0.0, pub seen: bool = true }
+
+@derive(Copy) pub struct Gauge { pub fluid: u32, pub n: u32, pub cap: u32, pub way: u8 }
+
+/// The parts of a machine's screen that aren't slots.
+pub struct Works {
+    pub sides: u32 = 0
+    pub gate: u8 = 0
+    pub lit: bool = false
+    pub speed: f32 = 1.0
+    pub thrift: f32 = 1.0
+    pub rate: f32 = 0.0
+    pub spin: f32 = 0.0
+    pub force: f32 = 0.0
+    pub strain: f32 = 0.0
+    /// 0 no shaft, 1 turning freely, 2 stuck.
+    pub line: u8 = 0
+    /// Bits for what its screen should offer: 1 a filter, 2 recipes to learn, 4 a store's shelves.
+    pub kind: u8 = 0
+    pub pin: u32 = 0
+    pub tanks: Vec<Gauge> = []
+    pub plugs: Vec<Stack> = []
+    pub sieve: Vec<u32> = []
+    pub knows: Vec<u32> = []
+    pub makes: Vec<u32> = []
+    pub have: u32 = 0
+    pub most: u32 = 0
+    pub live: bool = false
+    pub shelf: Vec<Stack> = []
+    pub can: Vec<u32> = []
+}
+
+// ---- from the server ----
+
+/// What parts of factories look like, for the chunks a client holds. Said once, so never put off.
+fn Server.put_looks(mut s: Server, mut b: Vec<u8>, i: u64, all: Vec<(u64, u64)>) {
+    let news = [q for q in all if { let (x, _y, z) = unspot(q.0); s.peers[i].holds.lookup(chunk_key(x >> 4, z >> 4)).is_some() }]
+    let fresh = std.mem.take(mut s.peers[i].fresh)
+    let old = if fresh.len() > 0 { s.g.looks_in(fresh) } else { [] }
+    if news.len() + old.len() > 0 {
+        let at = begin(mut b, LOOKS)
+        b.push_u32_le((news.len() + old.len()).to_u32())
+        for (p, l) in old { b.push_u64_le(p); b.push_u64_le(l) }
+        for (p, l) in news { b.push_u64_le(p); b.push_u64_le(l) }
+        end(mut b, at)
+    }
+}
+
+fn Server.put_works(mut s: Server, mut b: Vec<u8>, i: u64, k: u64) {
+    if s.beat % 6 == 0 { s.put_glides(mut b, i, k) }
+    if s.g.seats[k].p.open.is_some() { s.put_screen(mut b, k) }
+}
+
+fn Server.put_glides(mut s: Server, mut b: Vec<u8>, i: u64, k: u64) {
+    if s.g.f.belts.len() == 0 && s.g.f.parcels.len() == 0 && !s.peers[i].gliding { return }
+    let me = s.g.seats[k].p.body.p
+    let o = v3(me.x.floor(), me.y.floor(), me.z.floor())
+    let list: Vec<(u32, u32, V3)> = []
+    for q in s.g.f.belts {
+        if q.n == 0 || list.len() >= 1500 { continue }
+        let c = middle(q.k)
+        let away = c.sub(me)
+        if away.x.abs() > 44.0 || away.z.abs() > 44.0 || away.y.abs() > 44.0 { continue }
+        for r in 0..q.n {
+            let t = q.on[r].p.to_f32() / 1000.0
+            // In from the side it came by to the middle, then out the way the belt runs.
+            let (d, f) = if t < 0.5 { (q.on[r].from, 0.5 - t) } else { (q.dir, t - 0.5) }
+            let (x, y, z) = SIDES[d.to_u64()]
+            list.push((q.on[r].id, q.on[r].s.item, c.add(v3(x.to_f32() * f, 0.36 + y.to_f32() * f, z.to_f32() * f))))
+        }
+    }
+    for q in s.g.f.parcels {
+        if list.len() >= 1500 { break }
+        let (x, y, z) = SIDES[q.d.to_u64()]
+        let t = clampf(q.t, 0.0, 1.0)
+        let p = middle(q.at).add(v3(x.to_f32() * t, y.to_f32() * t, z.to_f32() * t))
+        let away = p.sub(me)
+        if away.x.abs() < 44.0 && away.z.abs() < 44.0 && away.y.abs() < 44.0 { list.push((q.id, q.s.item, p)) }
+    }
+    if list.len() == 0 && !s.peers[i].gliding { return }
+    s.peers[i].gliding = list.len() > 0
+    let at = begin(mut b, GLIDES)
+    put_v(mut b, o)
+    b.push_u16_le(list.len().to_u16())
+    for (id, item, p) in list {
+        b.push_u32_le(id)
+        put_item(mut b, item)
+        for v in [p.x - o.x, p.y - o.y, p.z - o.z] { b.push_u16_le((v * 128.0 + 32768.0).to_u16()) }
+    }
+    end(mut b, at)
+}
+
+fn Server.put_screen(s: Server, mut b: Vec<u8>, k: u64) {
+    let .Some((x, y, z)) = s.g.seats[k].p.open else { return }
+    let .Some(i) = s.g.unit_at(x, y, z) else { return }
+    let m = s.g.f.units[i].m.to_u64()
+    let post = s.g.f.machines[m].post
+    let at = begin(mut b, WORKS)
+    b.push_u32_le(s.g.f.units[i].sides)
+    b.push(s.g.f.units[i].gate)
+    b.push(if s.g.f.units[i].lit { 1 } else { 0 })
+    for v in [s.g.f.units[i].speed, s.g.f.units[i].thrift, s.g.f.units[i].rate, s.g.f.units[i].spin] { put_f(mut b, v) }
+    let line = s.g.line_of(i) ?? (0.0, 0.0, false)
+    put_f(mut b, line.0)
+    put_f(mut b, line.1)
+    b.push(if s.g.f.machines[m].mover is .Still && s.g.f.machines[m].strain <= 0.0 { 0 } else if line.2 { 2 } else { 1 })
+    let shelf = post is .Desk
+    b.push((if s.g.f.machines[m].arm > 0.0 || post is .Fetch | .Send || s.g.f.machines[m].box { 1u8 } else { 0 }) | (if post is .Scribe { 2u8 } else { 0 }) | (if shelf { 4u8 } else { 0 }))
+    let pin = s.g.f.units[i].pin
+    put_item(mut b, if pin >= 0 { s.g.f.processes[pin.to_u64()].out.item } else { 0 })
+    b.push(s.g.f.units[i].tanks.len().to_u8())
+    for t in 0..s.g.f.units[i].tanks.len() { let q = s.g.f.units[i].tanks[t]; b.push_u16_le((if q.n > 0 { q.fluid } else { 0 }).to_u16()); b.push_u32_le(q.n); b.push_u32_le(s.g.f.machines[m].vats[t].cap); b.push(s.g.f.machines[m].vats[t].way) }
+    b.push(s.g.f.units[i].plugs.len().to_u8())
+    for q in s.g.f.units[i].plugs { put_stack(mut b, q) }
+    put_items(mut b, s.g.f.units[i].sieve)
+    put_items(mut b, s.g.f.units[i].knows)
+    let makes: Vec<u32> = []
+    for q in s.g.f.machines[m].does { let it = s.g.f.processes[q.to_u64()].out.item; if it != 0 && !makes.contains(it) { makes.push(it) } }
+    put_items(mut b, makes)
+    let n = s.g.store_of(i)
+    // A long list of shelves needn't come thirty times a second.
+    let full = shelf && s.beat % 12 == 0 && n.is_some()
+    b.push(if n.is_none() { 0 } else if full { 2 } else { 1 })
+    if n is .Some(q) {
+        let (have, most) = s.g.store_size(q)
+        b.push_u32_le(have)
+        b.push_u32_le(most)
+        b.push(if s.g.store_live(q) { 1 } else { 0 })
+        if full {
+            let list = if s.g.store_live(q) { s.g.store_list(q) } else { [] }
+            let many = if list.len() > 4000 { 4000 } else { list.len() }
+            b.push_u16_le(many.to_u16())
+            for t in 0..many { put_item(mut b, list[t].item); b.push_u32_le(list[t].n); b.push_u16_le(list[t].wear.to_u16()); b.push_u32_le(list[t].brand) }
+            let can: Vec<u32> = []
+            for t in s.g.f.nets[q].taps { for it in s.g.f.units[t.u.to_u64()].knows { if !can.contains(it) { can.push(it) } } }
+            put_items(mut b, can)
+        }
+    }
+    end(mut b, at)
+}
+
+/// Sixteen bits that tell any item from any other, for keys that hold more than the item. There are
+/// fewer than 0x8000 of each kind (`BLOCK_MOST`).
+fn short_item(item: u32) -> u64 { ((item & 0x7fff) | (if item >= ITEM_BASE { 0x8000 } else { 0 })).to_u64() }
+
+/// Which stack on a desk's shelves is meant: the item, and enough of its brand and wear to tell it from its like.
+pub fn shelf_code(s: Stack) -> u32 { s.item | ((s.wear & 127) << ITEM_BITS) | (brand_mark(s.brand) << 24) }
+/// An order for `n` of an item.
+pub fn order_code(item: u32, n: u32) -> u32 { item | (n << ITEM_BITS) }
+
+fn put_items(mut b: Vec<u8>, all: Vec<u32>) { let n = if all.len() > 250 { 250 } else { all.len() }; b.push(n.to_u8()); for i in 0..n { put_item(mut b, all[i]) } }
+fn get_items(mut r: std.bytes.Reader, g: Registry) -> Option<Vec<u32>> { let out: Vec<u32> = []; for _i in 0..r.u8()? { let it = get_item(mut r)?; if !g.known(it) { return .None }; out.push(it) }; .Some(move out) }
+fn Registry.known(r: Registry, item: u32) -> bool { if item < ITEM_BASE { item.to_u64() < r.blocks.len() } else { (item - ITEM_BASE).to_u64() < r.items.len() } }
+
+// ---- to the client ----
+
+fn Client.take_looks(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    for _i in 0..r.u32_le()? {
+        let k = r.u64_le()?
+        let raw = r.u64_le()?
+        let look = Look.unpack(raw)
+        if !c.g.r.known(look.item) || look.fluid.to_u64() > c.g.f.fluids.len() { return .None }
+        let i = c.g.f.view_at.lookup(k) ?? c.g.f.views.len().to_u32()
+        if i.to_u64() == c.g.f.views.len() { c.g.f.view_at.insert(k, i); c.g.f.views.push(View { k, look }) }
+        let v = c.g.f.views[i.to_u64()]
+        if v.look.stage != look.stage { v.age = 0.0 }
+        // The parts of one line of shafts are told of together, and keep in step.
+        if look.shaft { v.turn = look.phase }
+        v.look = look
+        c.g.f.views[i.to_u64()] = v
+    }
+    .Some(())
+}
+
+/// Something new stands here, so whatever was known about the place is out of date.
+fn Client.forget_look(mut c: Client, x: i32, y: i32, z: i32) {
+    let k = spot(x, y, z)
+    let .Some(i) = c.g.f.view_at.lookup(k) else { return }
+    let _ = c.g.f.view_at.remove(k)
+    let _ = c.g.f.views.swap_remove(i.to_u64()) ?? View { k, look: Look {} }
+    if i.to_u64() < c.g.f.views.len() { c.g.f.view_at.insert(c.g.f.views[i.to_u64()].k, i) }
+}
+
+fn Client.take_glides(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let o = get_v(mut r)?
+    let at: Map<u32, u32> = Map.new()
+    for i in 0..c.g.f.glides.len() { at.insert(c.g.f.glides[i].id, i.to_u32()); c.g.f.glides[i].seen = false }
+    for _i in 0..r.u16_le()? {
+        let id = r.u32_le()?
+        let item = get_item(mut r)?
+        if !c.g.r.known(item) { return .None }
+        let x = (r.u16_le()?.to_f32() - 32768.0) / 128.0
+        let y = (r.u16_le()?.to_f32() - 32768.0) / 128.0
+        let z = (r.u16_le()?.to_f32() - 32768.0) / 128.0
+        let p = o.add(v3(x, y, z))
+        if at.lookup(id) is .Some(j) {
+            let q = c.g.f.glides[j.to_u64()]
+            c.g.f.glides[j.to_u64()] = Glide { id, item, p: if q.p.sub(p).len() > 3.0 { p } else { q.p }, from: if q.p.sub(p).len() > 3.0 { p } else { q.p }, goal: p }
+        } else { c.g.f.glides.push(Glide { id, item, p, goal: p, from: p }) }
+    }
+    c.g.f.glides.retain { q => q.seen }
+    .Some(())
+}
+
+fn Client.take_works(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let w = Works { sides: r.u32_le()?, gate: r.u8()?, lit: r.u8()? != 0, speed: get_f(mut r)?, thrift: get_f(mut r)?, rate: get_f(mut r)?, spin: get_f(mut r)?, force: get_f(mut r)?, strain: get_f(mut r)?, line: r.u8()?, kind: r.u8()?, pin: get_item(mut r)? }
+    if !c.g.r.known(w.pin) { return .None }
+    for _i in 0..r.u8()? { let q = Gauge { fluid: r.u16_le()?.to_u32(), n: r.u32_le()?, cap: r.u32_le()?, way: r.u8()? }; if q.fluid.to_u64() > c.g.f.fluids.len() || q.cap == 0 { return .None }; w.tanks.push(q) }
+    for _i in 0..r.u8()? { w.plugs.push(get_stack(mut r, c.g.r)?) }
+    w.sieve = get_items(mut r, c.g.r)?
+    w.knows = get_items(mut r, c.g.r)?
+    w.makes = get_items(mut r, c.g.r)?
+    let k = r.u8()?
+    if k > 0 { w.have = r.u32_le()?; w.most = r.u32_le()?; w.live = r.u8()? != 0 }
+    if k == 2 {
+        for _i in 0..r.u16_le()? {
+            let s = Stack { item: get_item(mut r)?, n: r.u32_le()?, wear: r.u16_le()?.to_u32(), brand: r.u32_le()? }
+            if !c.g.r.known(s.item) || !c.g.r.brand_ok(s.brand) { return .None }
+            w.shelf.push(s)
+        }
+        w.can = get_items(mut r, c.g.r)?
+        // In an order that doesn't jump about as things come and go.
+        w.shelf.sort_by_key { s => (short_item(s.item) << 48) | (s.brand.to_u64() << 16) | (s.wear & 65535).to_u64() }
+    } else { w.shelf = c.works.shelf.clone(); w.can = c.works.can.clone() }
+    c.works = move w
+    .Some(())
+}
+
+/// Keeps wheels turning and parcels gliding between the server's words, and lets chimneys smoke.
+fn Client.run_works(mut c: Client, dt: f32) {
+    for i in 0..c.g.f.views.len() {
+        let v = c.g.f.views[i]
+        v.age += dt
+        if v.look.spin != 0.0 { v.turn += v.look.spin / 60.0 * dt; v.turn -= v.turn.floor() }
+        c.g.f.views[i] = v
+    }
+    for i in 0..c.g.f.glides.len() {
+        let q = c.g.f.glides[i]
+        q.t += dt
+        q.p = q.from.add(q.goal.sub(q.from).mul(clampf(q.t * 10.0, 0.0, 1.0)))
+        c.g.f.glides[i] = q
+    }
+    c.puff_t += dt
+    if c.puff_t < 0.05 || c.g.f.views.len() == 0 { return }
+    c.puff_t = 0.0
+    c.puff_n += 1
+    let i = (c.puff_n % 10).to_u64()
+    while i < c.g.f.views.len() {
+        let v = c.g.f.views[i]
+        i += 10
+        if !v.look.busy { continue }
+        let p = middle(v.k)
+        if p.sub(c.g.p.body.p).len() > 56.0 { continue }
+        let (x, y, z) = unspot(v.k)
+        let .Some(m) = c.g.machine_of(c.g.w.get(x, y, z)) else { continue }
+        if c.g.f.machines[m].smoke { c.g.mote(Puff { kind: P_SMOKE, at: p.add(v3(0.0, 0.6, 0.0)), n: 1, size: 0.16, spread: 0.12 }) }
+        if c.g.f.machines[m].bore >= 0 { c.g.mote(Puff { kind: P_DUST, at: p.add(v3(0.0, -0.5, 0.0)), n: 1, spread: 0.4 }) }
+    }
+}
+
+// ---- what people do at a screen ----
+
+fn Game.unit_act(mut g: Game, i: u64, what: u8, a: u32, half: bool) {
+    let m = g.f.units[i].m.to_u64()
+    let c = g.p.carried
+    if what == ACT_SIDE && a < 6 { let d = a.to_u64(); g.set_side(i, d, (g.f.units[i].side(d) + (if half { 3 } else { 1 })) % 4) }
+    else if what == ACT_GATE { g.f.units[i].gate = (g.f.units[i].gate + 1) % 3; g.rouse(i) }
+    else if what == ACT_PIN { if a == 0 || g.r.known(a) { let _ = g.pin_to(i, a) } }
+    else if what == ACT_PLUG && a.to_u64() < g.f.units[i].plugs.len() {
+        if c.n > 0 { let _ = g.plug_in(i, mut c); g.p.carried = c; return }
+        g.p.carried = g.f.units[i].plugs[a.to_u64()]
+        g.f.units[i].plugs[a.to_u64()] = Stack {}
+        g.retune(i)
+    }
+    else if what == ACT_SIEVE {
+        if c.n > 0 { if g.f.units[i].sieve.len() < 9 && !g.f.units[i].sieve.contains(c.item) { g.f.units[i].sieve.push(c.item) } }
+        else if a.to_u64() < g.f.units[i].sieve.len() { let _ = g.f.units[i].sieve.remove(a.to_u64()) ?? 0 }
+        g.rouse(i)
+    }
+    else if what == ACT_LEARN && g.f.machines[m].post is .Scribe {
+        if c.n > 0 { if g.f.units[i].knows.len() < 64 && !g.f.units[i].knows.contains(c.item) { g.f.units[i].knows.push(c.item) } }
+        else if a.to_u64() < g.f.units[i].knows.len() { let _ = g.f.units[i].knows.remove(a.to_u64()) ?? 0 }
+    }
+    else if what == ACT_SHELF && g.f.machines[m].post is .Desk {
+        let .Some(n) = g.store_of(i) else { return }
+        if !g.store_live(n) { return }
+        if c.n > 0 { g.store_put(n, mut c); g.p.carried = c; return }
+        for s in g.store_list(n) {
+            if shelf_code(s) != a { continue }
+            let most = g.r.most(s.item)
+            let all = if s.n < most { s.n } else { most }
+            g.p.carried = g.store_take(n, Stack { item: s.item, n: if half { (all + 1) / 2 } else { all }, wear: s.wear, brand: s.brand })
+            return
+        }
+    }
+    else if what == ACT_ORDER && g.f.machines[m].post is .Desk {
+        let .Some(n) = g.store_of(i) else { return }
+        let r = g.order(n, a & ANY_ITEM, clampf((a >> ITEM_BITS).to_f32(), 1.0, 9999.0).to_u32(), false)
+        g.f.units[i].note = if r.starts_with("ok") { "On its way: ${a >> ITEM_BITS} ${g.r.item_name(a & ANY_ITEM)}" } else { r.replace("error: ", "").replace("_", " ") }
+    }
+}

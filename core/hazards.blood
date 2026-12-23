@@ -1,0 +1,202 @@
+/// Dangers that are not creatures: marked ground about to be struck, shockwaves, bolts, beams,
+/// falling stars and burning pools. Bosses and events make them; every one can be seen before it hurts.
+namespace core
+
+/// A disc on the ground that fills, then strikes.
+pub const HZ_RING: u8 = 0
+/// A low shockwave running outward: jump it. `v.x` is its speed, `r` its radius now.
+pub const HZ_WAVE: u8 = 1
+/// A flying ember or shard. Walls stop it.
+pub const HZ_BOLT: u8 = 2
+/// A line from `p` along `v`: thin while it charges, then it burns for a moment. Walls shelter you.
+pub const HZ_BEAM: u8 = 3
+/// A star on its way down. It lands at `p + v * (span - t)`.
+pub const HZ_ROCK: u8 = 4
+/// Burning ground.
+pub const HZ_POOL: u8 = 5
+/// A strip of ground something is about to charge along: `v` is its extent, `r` half its width.
+pub const HZ_LANE: u8 = 6
+const HAZARD_KINDS: u8 = 7
+
+/// How long a beam burns once charged.
+pub const HZ_BEAM_BURN: f32 = 0.55
+const NO_FOE: u32 = 0xffffffff
+
+@derive(Copy) pub struct Hazard {
+    pub id: u32 = 0
+    pub kind: u8 = 0
+    pub p: V3
+    pub v: V3 = V3 {}
+    pub r: f32 = 1.0
+    pub t: f32 = 0.0
+    pub span: f32 = 1.0
+    pub harm: f32 = 0.0
+    pub color: u32 = 0xff3048
+    /// Falls as it flies.
+    pub heavy: bool = false
+    /// What it turns into when it ends: 255 for nothing, HZ_WAVE or HZ_POOL.
+    pub then: u8 = 255
+    /// The creature kind to blame.
+    pub from: u32 = NO_FOE
+    /// Seats already struck, so nothing hits anyone twice.
+    struck: u64 = 0
+}
+
+/// Adds a danger. Too many at once and new ones are dropped, never old ones.
+pub fn Game.menace(mut g: Game, h: Hazard) {
+    if g.doom.hazards.len() >= 160 { return }
+    let q = h
+    q.id = g.next_id
+    g.next_id += 1
+    g.doom.hazards.push(q)
+}
+
+/// The height of the floor at or below a point, or just above it when the point is inside the ground.
+pub fn Game.doom_floor(g: Game, p: V3) -> f32 {
+    let x = p.x.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    let y = clampf(p.y, 1.0, 126.0).floor().to_i32()
+    if solid_at(g.w, g.r, x, y, z) {
+        while y < CH - 1 && solid_at(g.w, g.r, x, y, z) { y += 1 }
+        return y.to_f32()
+    }
+    while y > 1 && !solid_at(g.w, g.r, x, y - 1, z) { y -= 1 }
+    y.to_f32()
+}
+
+fn doom_flat(a: V3, b: V3) -> f32 { let dx = a.x - b.x; let dz = a.z - b.z; (dx * dx + dz * dz).sqrt() }
+
+/// Distance from a point to the segment `a` to `a + v`.
+fn doom_off_line(p: V3, a: V3, v: V3) -> f32 {
+    let q = p.sub(a)
+    let n = v.x * v.x + v.y * v.y + v.z * v.z + 0.0001
+    let k = clampf((q.x * v.x + q.y * v.y + q.z * v.z) / n, 0.0, 1.0)
+    q.sub(v.mul(k)).len()
+}
+
+/// Hurts the player in one seat and shoves them, unless they guard, dodge or are armored against it.
+fn Game.scathe(mut g: Game, seat: i32, harm: f32, push: V3, from: u32) {
+    let was = g.turn
+    g.sit(seat)
+    if g.p.mode is .Survival {
+        let why = if from.to_u64() < g.kinds.len() { "the ${label_of(g.kinds[from.to_u64()].name)}" } else { "a falling star" }
+        // What throws you comes from where it throws you away from, so a guard or a dodge can meet it.
+        let source = g.p.body.p.sub(v3(push.x, 0.0, push.z).unit())
+        if harm > 0.0 { let _ = g.wound(harm * g.peril(), push, source, Boon {}, why) } else { g.p.body.v = g.p.body.v.add(push) }
+    }
+    g.sit(was)
+}
+
+fn doom_seat_bit(seat: i32) -> u64 { 1u64 << ((seat + 1).to_u32() & 63) }
+
+fn Game.hazard_hits(mut g: Game, mut h: Hazard, q: Person, push: V3) {
+    if !q.prey || h.struck & doom_seat_bit(q.seat) != 0 { return }
+    h.struck = h.struck | doom_seat_bit(q.seat)
+    if h.harm > 0.0 { g.scathe(q.seat, h.harm, push, h.from) }
+}
+
+fn Game.tick_hazards(mut g: Game, all: Vec<Person>, dt: f32) {
+    let i: u64 = 0
+    while i < g.doom.hazards.len() {
+        let h = g.doom.hazards[i]
+        let over = g.step_hazard(mut h, all, dt)
+        g.doom.hazards[i] = h
+        if over { let _ = g.doom.hazards.swap_remove(i) ?? h } else { i += 1 }
+    }
+}
+
+/// Moves one danger along. Server and client agree on this part, so clients can draw between updates.
+fn glide_hazard(mut h: Hazard, dt: f32) {
+    h.t += dt
+    if h.kind == HZ_WAVE { h.r += h.v.x * dt }
+    if h.kind == HZ_BOLT || h.kind == HZ_ROCK { if h.heavy { h.v.y -= 14.0 * dt }; h.p = h.p.add(h.v.mul(dt)) }
+}
+
+/// True once it is over.
+fn Game.step_hazard(mut g: Game, mut h: Hazard, all: Vec<Person>, dt: f32) -> bool {
+    glide_hazard(mut h, dt)
+    let done = h.t >= h.span
+    match h.kind {
+        HZ_RING => {
+            if !done { return false }
+            for q in all { if doom_flat(q.p, h.p) < h.r && (q.p.y - h.p.y).abs() < 3.5 { g.hazard_hits(mut h, q, v3((q.p.x - h.p.x) * 1.5, 7.0, (q.p.z - h.p.z) * 1.5)) } }
+            g.burst(h.p.add(v3(0.0, 0.4, 0.0)), h.color, 12 + (h.r * 5.0).to_u32(), 2.0 + h.r * 0.7, 0.9)
+            g.note_at(8, 0.1 + h.r * 0.03, h.p)
+            g.hazard_after(h)
+        }
+        HZ_WAVE => for q in all {
+            if (doom_flat(q.p, h.p) - h.r).abs() < 0.8 && (q.p.y - h.p.y).abs() < 6.0 && q.p.y - g.doom_floor(q.p) < 0.75 { g.hazard_hits(mut h, q, v3((q.p.x - h.p.x) * 0.4, 6.0, (q.p.z - h.p.z) * 0.4)) }
+        },
+        HZ_BOLT => {
+            if h.harm > 0.0 { for q in all { if q.p.add(v3(0.0, 0.9, 0.0)).sub(h.p).len() < h.r + 0.65 { let was = h.struck; g.hazard_hits(mut h, q, h.v.mul(0.25)); if h.struck != was { done = true } } } }
+            if h.t > 0.25 && solid_at(g.w, g.r, h.p.x.floor().to_i32(), h.p.y.floor().to_i32(), h.p.z.floor().to_i32()) { done = true }
+            if done { g.burst(h.p, h.color, 8, 2.4, 0.9); g.hazard_after(h) }
+        }
+        HZ_BEAM => {
+            if !done { return false }
+            if h.t - dt < h.span { g.note_at(8, 0.16, h.p.add(h.v)); g.burst(h.p.add(h.v), h.color, 20, 4.0, 1.0) }
+            for q in all {
+                let at = q.p.add(v3(0.0, 0.9, 0.0))
+                if doom_off_line(at, h.p, h.v) > h.r + 0.45 { continue }
+                let d = at.sub(h.p)
+                let n = d.len() + 0.001
+                let shade = if raycast(g.w, g.r, h.p, d.mul(1.0 / n), n) is .Some(w) { w.d < n - 0.8 } else { false }
+                if !shade { g.hazard_hits(mut h, q, v3(0.0, 4.0, 0.0)) }
+            }
+            return h.t > h.span + HZ_BEAM_BURN
+        }
+        HZ_ROCK => if done { g.crater(h.p, h.r) },
+        HZ_POOL => {
+            for q in all { if q.prey && doom_flat(q.p, h.p) < h.r && (q.p.y - h.p.y).abs() < 1.5 { let was = g.turn; g.sit(q.seat); g.hurt_quiet(9.0 * g.peril() * dt, "burning ground"); g.sit(was) } }
+        }
+        _ => {}
+    }
+    done
+}
+
+fn Game.hazard_after(mut g: Game, h: Hazard) {
+    let at = v3(h.p.x, g.doom_floor(h.p.add(v3(0.0, 1.0, 0.0))), h.p.z)
+    if h.then == HZ_WAVE { g.menace(Hazard { kind: HZ_WAVE, p: at, v: v3(11.0, 0.0, 0.0), r: 1.0, span: 1.7, harm: h.harm * 0.75, color: h.color, from: h.from }) }
+    if h.then == HZ_POOL { g.menace(Hazard { kind: HZ_POOL, p: at, r: h.r * 0.8, span: 4.5, harm: 1.0, color: h.color, from: h.from }) }
+}
+
+/// Whether a player, a machine or a command ever changed this cell.
+pub fn World.was_edited(w: World, x: i32, y: i32, z: i32) -> bool {
+    if y < 0 || y >= CH { return false }
+    if w.edits.get_view(chunk_key(x >> 4, z >> 4)) is .Some(m) { m.contains(cell_at(x & 15, y, z & 15).to_u32()) } else { false }
+}
+
+/// A bowl of fused glass with ore at the bottom. Leaves alone anything someone built.
+pub fn Game.crater(mut g: Game, at: V3, radius: f32) {
+    let r = clampf(radius, 1.5, 9.0)
+    let n = r.ceil().to_i32() + 1
+    let x0 = at.x.floor().to_i32()
+    let y0 = at.y.floor().to_i32()
+    let z0 = at.z.floor().to_i32()
+    for dy in -n..=(n + 2) { for dz in -n..=n { for dx in -n..=n {
+        let x = x0 + dx
+        let y = y0 + dy
+        let z = z0 + dz
+        let b = g.w.get(x, y, z)
+        if y < 1 || b == AIR || b == ROOTBED || b == HUSHSTONE || g.w.was_edited(x, y, z) { continue }
+        // Wider at the top than a ball, so it reads as an impact.
+        let d = ((dx * dx + dz * dz).to_f32() + (dy * dy).to_f32() * (if dy > 0 { 0.4 } else { 1.5 })).sqrt()
+        if d < r - g.rng.f() * 0.8 { let _ = g.w.set(x, y, z, AIR) }
+        else if dy <= 0 && d < r + 0.9 && g.r.blocks[b.to_u64()].shape is .Cube { let _ = g.w.set(x, y, z, if g.rng.f() < 0.55 { BLACKGLASS } else { MARROW }) }
+    } } }
+    let low = y0 - (r / 1.22).to_i32()
+    for dy in -1..=1i32 { for dz in -2..=2i32 { for dx in -2..=2i32 {
+        if dx * dx + dz * dz + dy * dy > 4 || low + dy < 2 || g.rng.f() < 0.3 { continue }
+        let b = g.w.get(x0 + dx, low + dy, z0 + dz)
+        if b != BLACKGLASS && b != MARROW && b != BONESTONE && b != LOAM && b != ASHSAND { continue }
+        let _ = g.w.set(x0 + dx, low + dy, z0 + dz, if g.rng.f() < 0.62 { STARMETAL_ORE } else { SUNSHARD_ORE })
+    } } }
+    g.burst(at, 0x9fe8ff, 90, r * 2.6, 1.0)
+    g.burst(at, 0xffb060, 70, r * 2.0, 1.0)
+    g.burst(at, 0x3a2a30, 60, r * 1.4, 0.0)
+    g.note_at(8, r / 3.0, at)
+    for q in g.people() {
+        let far = q.p.sub(at).len()
+        if q.prey && far < r * 1.8 { g.scathe(q.seat, (1.0 - far / (r * 1.8)) * 60.0, v3(0.0, 6.0, 0.0), NO_FOE) }
+    }
+}

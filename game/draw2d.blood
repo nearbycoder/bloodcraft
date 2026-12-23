@@ -1,0 +1,311 @@
+/// Flat drawing: shapes, text and item icons, in pixels from the top left.
+namespace game
+
+/// A stretch of the stream, from `from` on, kept inside a box.
+/// `soft` fades what lies near its upper and lower end: where that end is, and over how many pixels.
+@derive(Copy) pub struct Clip { from: u64, x: f32, y: f32, w: f32, h: f32, soft: [f32; 4] = [0.0; 4] }
+
+pub struct Ui {
+    pub v: Vec<f32>
+    pub w: f32
+    pub h: f32
+    /// Pixels per unit. Everything on screen is measured in units, so it all scales together.
+    pub s: f32
+    pub fonts: Fonts
+    /// Seconds, for what moves by itself. With `still` (reduced motion) it stands.
+    pub clock: f32 = 0.0
+    /// Seconds since the frame before.
+    pub dt: f32 = 0.0
+    begun: u64 = 0
+    pub still: bool = false
+    /// Colors that stay apart for color-blind eyes.
+    pub safe: bool = false
+    /// The theme's colors, and whether glass is plain and shows nothing of the world. See glass.blood.
+    pub look: Livery = Livery {}
+    pub solid: bool = false
+    dressed: bool = false
+    /// Whether this frame has any glass in it.
+    panes: bool = false
+    /// Set while the picture behind is the one of the last frame, and glass was on it then: its blurred copy is used again.
+    pub same: bool = false
+    /// The number of each item's picture where a texture pack has one, or 0.
+    pub icons: Vec<u32> = []
+    pub packed: Worn = Worn {}
+    /// Rails a texture pack has pictures for.
+    pub flat_rails: Vec<u32> = []
+    /// Keeps a list of what was written and where, for the scripted player.
+    pub watch: bool = false
+    pub words: Vec<Word> = []
+    /// Block and item pictures on this frame. See stock.blood.
+    pub wants: Vec<u32> = []
+    clips: Vec<Clip>
+    held: Vec<Clip>
+}
+
+pub fn Ui.new(move fonts: Fonts) -> Ui { Ui { v: [], w: 1.0, h: 1.0, s: 1.0, fonts: move fonts, clips: [], held: [] } }
+
+/// Starts a frame. At 1280 by 720 a unit is a pixel; `scale` is the player's own preference.
+pub fn Ui.begin(mut u: Ui, w: i32, h: i32, scale: f32) {
+    u.v.clear()
+    u.words.clear()
+    u.wants.clear()
+    u.clips.clear()
+    u.held.clear()
+    u.panes = false
+    let now = std.perf.now_ns()
+    u.dt = if u.begun == 0 { 0.0 } else { core.clampf((now - u.begun).to_f32() / 1000000000.0, 0.0, 0.1) }
+    u.begun = now
+    if !u.still { u.clock = (now / 1000000 % 3600000).to_f32() / 1000.0 }
+    u.w = w.to_f32()
+    u.h = h.to_f32()
+    let fit = if u.h / 720.0 < u.w / 1120.0 { u.h / 720.0 } else { u.w / 1120.0 }
+    u.s = core.clampf(fit * core.clampf(scale, 0.6, 1.6), 0.5, 8.0)
+}
+
+// Kinds of quad. See ui_shader.blood.
+const Q_FLAT: f32 = -1.0
+const Q_STROKE: f32 = -2.0
+const Q_LEAF: f32 = -3.0
+const Q_GLYPH: f32 = -4.0
+const Q_RING: f32 = -5.0
+const Q_EDGE: f32 = -6.0
+const Q_GLOW: f32 = -7.0
+const Q_PANE: f32 = -9.0
+const Q_WELL: f32 = -10.0
+const Q_LIT: f32 = -11.0
+const Q_NAME: f32 = -12.0
+
+fn Ui.put(mut u: Ui, x: f32, y: f32, a: f32, b: f32, c: u32, alpha: f32, layer: f32, e: [f32; 4]) {
+    u.v.push(x)
+    u.v.push(y)
+    u.v.push(a)
+    u.v.push(b)
+    u.v.push(channel(c, 0) / 255.0)
+    u.v.push(channel(c, 1) / 255.0)
+    u.v.push(channel(c, 2) / 255.0)
+    u.v.push(alpha)
+    u.v.push(layer)
+    for k in 0..4u64 { u.v.push(e[k]) }
+}
+
+fn Ui.vert(mut u: Ui, x: f32, y: f32, a: f32, b: f32, c: u32, alpha: f32, layer: f32) { u.put(x, y, a, b, c, alpha, layer, [0.0; 4]) }
+
+pub fn Ui.rect(mut u: Ui, x: f32, y: f32, w: f32, h: f32, c: u32, a: f32) { u.fade(x, y, w, h, c, a, a) }
+
+/// A flat box whose opacity runs from `top` to `bottom`.
+pub fn Ui.fade(mut u: Ui, x: f32, y: f32, w: f32, h: f32, c: u32, top: f32, bottom: f32) {
+    u.vert(x, y, 0.0, 0.0, c, top, Q_FLAT)
+    u.vert(x + w, y, 1.0, 0.0, c, top, Q_FLAT)
+    u.vert(x + w, y + h, 1.0, 1.0, c, bottom, Q_FLAT)
+    u.vert(x, y + h, 0.0, 1.0, c, bottom, Q_FLAT)
+}
+
+/// The same from left to right.
+pub fn Ui.sweep(mut u: Ui, x: f32, y: f32, w: f32, h: f32, c: u32, left: f32, right: f32) {
+    u.vert(x, y, 0.0, 0.0, c, left, Q_FLAT)
+    u.vert(x + w, y, 1.0, 0.0, c, right, Q_FLAT)
+    u.vert(x + w, y + h, 1.0, 1.0, c, right, Q_FLAT)
+    u.vert(x, y + h, 0.0, 1.0, c, left, Q_FLAT)
+}
+
+/// A quad measured from its middle, `pad` pixels larger than the shape so its soft edge fits.
+fn Ui.shape(mut u: Ui, x: f32, y: f32, w: f32, h: f32, pad: f32, c: u32, a: f32, layer: f32, e: [f32; 4]) {
+    let hx = w * 0.5 + pad
+    let hy = h * 0.5 + pad
+    let mx = x + w * 0.5
+    let my = y + h * 0.5
+    u.put(mx - hx, my - hy, -hx, -hy, c, a, layer, e)
+    u.put(mx + hx, my - hy, hx, -hy, c, a, layer, e)
+    u.put(mx + hx, my + hy, hx, hy, c, a, layer, e)
+    u.put(mx - hx, my + hy, -hx, hy, c, a, layer, e)
+}
+
+/// A box with softened corners.
+pub fn Ui.panel(mut u: Ui, x: f32, y: f32, w: f32, h: f32, c: u32, a: f32) { u.leaf(x, y, w, h, 5.0 * u.s, 5.0 * u.s, c, a) }
+
+/// The game's own shape: `r` rounds the top left and bottom right, `q` the other two corners.
+pub fn Ui.leaf(mut u: Ui, x: f32, y: f32, w: f32, h: f32, r: f32, q: f32, c: u32, a: f32) { u.shape(x, y, w, h, 1.0, c, a, Q_LEAF, [w * 0.5, h * 0.5, r, q]) }
+
+/// The outline of a leaf, `t` pixels thick (under 15).
+pub fn Ui.edge(mut u: Ui, x: f32, y: f32, w: f32, h: f32, r: f32, q: f32, t: f32, c: u32, a: f32) {
+    u.shape(x, y, w, h, 1.0, c, a, Q_EDGE - core.clampf(t, 0.5, 15.0) / 32.0, [w * 0.5, h * 0.5, r, q])
+}
+
+/// A soft light or shadow reaching `blur` pixels past a box.
+pub fn Ui.glow(mut u: Ui, x: f32, y: f32, w: f32, h: f32, blur: f32, c: u32, a: f32) { u.shape(x, y, w, h, blur, c, a, Q_GLOW, [w * 0.5 + blur, h * 0.5 + blur, blur, blur]) }
+
+/// The same shadow for something that hides what lies inside it: only the ring that shows is drawn, which is
+/// most of the cost of a large pane. (bx, by, bw, bh) and `r` are that something's box and corner.
+fn Ui.halo(mut u: Ui, bx: f32, by: f32, bw: f32, bh: f32, r: f32, down: f32, blur: f32, c: u32, a: f32) {
+    let (hx, hy) = (bw * 0.5 + blur, bh * 0.5 + blur)
+    let (mx, my) = (bx + bw * 0.5, by + bh * 0.5 + down)
+    let e = [hx, hy, blur, blur]
+    // The hidden part, seen from the shadow's middle.
+    let (ix, top, foot) = (bw * 0.5 - 1.0, r - bh * 0.5 - down, bh * 0.5 - r - down)
+    if ix <= 0.0 || foot <= top { u.glow(bx, by + down, bw, bh, blur, c, a); return }
+    let (ox, oy) = (hx + blur, hy + blur)
+    for (x0, y0, x1, y1) in [(-ox, -oy, ox, top), (-ox, foot, ox, oy), (-ox, top, -ix, foot), (ix, top, ox, foot)] {
+        u.put(mx + x0, my + y0, x0, y0, c, a, Q_GLOW, e)
+        u.put(mx + x1, my + y0, x1, y0, c, a, Q_GLOW, e)
+        u.put(mx + x1, my + y1, x1, y1, c, a, Q_GLOW, e)
+        u.put(mx + x0, my + y1, x0, y1, c, a, Q_GLOW, e)
+    }
+}
+
+/// Part of a circle, clockwise from the top; `part` is 0 to 1 and `t` its thickness.
+pub fn Ui.ring(mut u: Ui, cx: f32, cy: f32, r: f32, t: f32, part: f32, c: u32, a: f32) { u.shape(cx - r, cy - r, r * 2.0, r * 2.0, t + 1.0, c, a, Q_RING, [r, t * 0.5, core.clampf(part, 0.0, 1.0), 0.0]) }
+
+pub fn Ui.disc(mut u: Ui, cx: f32, cy: f32, r: f32, c: u32, a: f32) { u.leaf(cx - r, cy - r, r * 2.0, r * 2.0, r, r, c, a) }
+
+pub fn Ui.stroke(mut u: Ui, x0: f32, y0: f32, x1: f32, y1: f32, r: f32, c: u32, a: f32) {
+    let dx = x1 - x0
+    let dy = y1 - y0
+    let len = (dx * dx + dy * dy).sqrt()
+    let ux = if len > 0.001 { dx / len } else { 1.0 }
+    let uy = if len > 0.001 { dy / len } else { 0.0 }
+    let ex = ux * r * 0.55
+    let ey = uy * r * 0.55
+    let nx = -uy * r
+    let ny = ux * r
+    u.vert(x0 - ex + nx, y0 - ey + ny, 1.0, 0.0, c, a, Q_STROKE)
+    u.vert(x1 + ex + nx, y1 + ey + ny, 1.0, 1.0, c, a, Q_STROKE)
+    u.vert(x1 + ex - nx, y1 + ey - ny, -1.0, 1.0, c, a, Q_STROKE)
+    u.vert(x0 - ex - nx, y0 - ey - ny, -1.0, 0.0, c, a, Q_STROKE)
+}
+
+/// Keeps what follows inside a box, until `unclip`. Boxes nest.
+pub fn Ui.clip(mut u: Ui, x: f32, y: f32, w: f32, h: f32) {
+    let c = Clip { from: u.v.len(), x, y, w, h }
+    if u.held.len() > 0 {
+        let p = u.held[u.held.len() - 1]
+        let x1 = if x + w < p.x + p.w { x + w } else { p.x + p.w }
+        let y1 = if y + h < p.y + p.h { y + h } else { p.y + p.h }
+        c.x = if x > p.x { x } else { p.x }
+        c.y = if y > p.y { y } else { p.y }
+        c.w = if x1 > c.x { x1 - c.x } else { 0.0 }
+        c.h = if y1 > c.y { y1 - c.y } else { 0.0 }
+        c.soft = p.soft
+    }
+    u.held.push(c)
+    u.clips.push(c)
+}
+
+/// Lets things fade at the ends of the box just opened with `clip`, over `top` and `foot` pixels: there is more beyond.
+pub fn Ui.soften(mut u: Ui, top: f32, foot: f32) {
+    let (i, j) = (u.held.len(), u.clips.len())
+    if i == 0 || j == 0 { return }
+    let c = u.held[i - 1]
+    c.soft = [c.y, c.y + c.h, top, foot]
+    u.held[i - 1] = c
+    u.clips[j - 1] = c
+}
+
+pub fn Ui.unclip(mut u: Ui) {
+    let _ = u.held.pop() ?? Clip { from: 0, x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let c = if u.held.len() > 0 { u.held[u.held.len() - 1] } else { Clip { from: 0, x: 0.0, y: 0.0, w: -1.0, h: 0.0 } }
+    c.from = u.v.len()
+    u.clips.push(c)
+}
+
+/// Names a place without writing there, so a scripted player can find it.
+pub fn Ui.mark(mut u: Ui, name: str, x: f32, y: f32, w: f32, h: f32) { if u.watch { u.words.push(Word { s: "#$name", at: Box { x, y, w, h } }) } }
+
+
+/// Sends the frame to the screen, one draw for each change of clip.
+pub fn Ui.flush(u: Ui) needs { Gl } {
+    let from: u64 = 0
+    Gl.vec("soft", 0.0, 0.0, 0.0, 0.0)
+    for i in 0..=u.clips.len() {
+        let to = if i < u.clips.len() { u.clips[i].from } else { u.v.len() }
+        if to > from { Gl.stream(1, u.v.view_of()[from..to]) }
+        from = to
+        if i < u.clips.len() {
+            let c = u.clips[i]
+            if c.w < 0.0 { Gl.clip(0, 0, -1, 0) } else { Gl.clip(c.x.floor().to_i32(), (u.h - c.y - c.h).floor().to_i32(), c.w.ceil().to_i32(), c.h.ceil().to_i32()) }
+            Gl.vec("soft", c.soft[0], c.soft[1], c.soft[2], c.soft[3])
+        }
+    }
+    Gl.clip(0, 0, -1, 0)
+}
+
+/// `size` is the height of a capital letter in units.
+pub fn Ui.text_width(u: Ui, s: str, size: f32) -> f32 { u.width_in(.Text, s, size) }
+
+pub fn Ui.width_in(u: Ui, face: Type, s: str, size: f32) -> f32 {
+    let f = face.to_index()
+    let x: f32 = 0.0
+    let last: u32 = 0
+    for one in s.chars() {
+        let c: u32 = one
+        if u.fonts.find(f, c) is .Some(g) { x += g.adv + u.fonts.gap(f, last, c) } else if u.fonts.other(f, c) is .Some(g) { x += g.adv * u.fonts.cap[f] / u.fonts.cap[0] }
+        last = c
+    }
+    x * size * u.s / u.fonts.cap[f]
+}
+
+fn Type.to_index(t: Type) -> u64 { if t is .Text { 0 } else { 1 } }
+
+/// Text whose capitals start at `y`.
+pub fn Ui.text(mut u: Ui, x: f32, y: f32, s: str, size: f32, c: u32, a: f32) { u.text_in(.Text, x, y, s, size, 0.06, c, a) }
+
+/// `weight` thickens the strokes, in pixels.
+pub fn Ui.text_in(mut u: Ui, face: Type, x: f32, y: f32, s: str, size: f32, weight: f32, c: u32, a: f32) { u.letters(face, x, y, s, size, weight, u.look.of(c), a) }
+
+fn Ui.letters(mut u: Ui, face: Type, x: f32, y: f32, s: str, size: f32, weight: f32, c: u32, a: f32) {
+    if a <= 0.0 { return }
+    let f = face.to_index()
+    if u.watch && a > 0.3 && c != SHADE && s.trim().len() > 0 { u.note(Word { s: s.clone(), at: Box { x, y, w: u.width_in(face, s, size), h: size * u.s } }) }
+    let base = (y + size * u.s).round()
+    let px = x
+    let last: u32 = 0
+    for one in s.chars() {
+        let ch: u32 = one
+        // A letter the display face lacks is borrowed from the other, at the same height and heavier.
+        let own = u.fonts.find(f, ch)
+        let .Some(g) = (if own.is_some() { own } else { u.fonts.other(f, ch) }) else { continue }
+        let of: u64 = if own.is_some() { f } else { 0 }
+        let em = size * u.s / u.fonts.cap[of]
+        px += u.fonts.gap(f, last, ch) * em
+        last = ch
+        if g.w > 0.0 { u.stamp(px + g.left * em, base - g.top * em, g.w / u.fonts.em[of] * em, g.h / u.fonts.em[of] * em, g, c, a, Q_GLYPH, [if of == f { weight } else { weight + 0.05 * size * u.s }, 0.0, 0.0, 0.0]) }
+        px += g.adv * em
+    }
+}
+
+/// One picture of the type atlas in a box.
+fn Ui.stamp(mut u: Ui, x: f32, y: f32, w: f32, h: f32, g: Glyph, c: u32, a: f32, kind: f32, e: [f32; 4]) {
+    let (a0, b0, a1, b1) = (g.x / u.fonts.w, g.y / u.fonts.h, (g.x + g.w) / u.fonts.w, (g.y + g.h) / u.fonts.h)
+    u.put(x, y, a0, b0, c, a, kind, e)
+    u.put(x + w, y, a1, b0, c, a, kind, e)
+    u.put(x + w, y + h, a1, b1, c, a, kind, e)
+    u.put(x, y + h, a0, b1, c, a, kind, e)
+}
+
+const SHADE: u32 = 0x12070b
+
+/// Remembers a word if any of it is inside the current clip.
+fn Ui.note(mut u: Ui, move w: Word) {
+    if u.held.len() > 0 { let c = u.held[u.held.len() - 1]; if w.at.y + w.at.h * 0.5 < c.y || w.at.y + w.at.h * 0.5 > c.y + c.h || w.at.x > c.x + c.w || w.at.x + w.at.w < c.x { return } }
+    u.words.push(move w)
+}
+
+/// Text over the world: a dark twin under it keeps it readable against anything.
+pub fn Ui.shadow_text(mut u: Ui, x: f32, y: f32, s: str, size: f32, c: u32, a: f32) { u.shadow_in(.Text, x, y, s, size, c, a) }
+
+pub fn Ui.shadow_in(mut u: Ui, face: Type, x: f32, y: f32, s: str, size: f32, c: u32, a: f32) {
+    let d = 1.0 * u.s
+    u.letters(face, x, y + d, s, size, 1.1 * u.s, SHADE, a * a * 0.62)
+    u.letters(face, x, y, s, size, 0.06, c, a)
+}
+
+/// Cuts `s` to fit `w` pixels, ending in an ellipsis if anything was lost.
+pub fn Ui.fit(u: Ui, s: str, size: f32, w: f32) -> str {
+    if u.text_width(s, size) <= w { return s.clone() }
+    let n = s.len()
+    while n > 0 {
+        n = s.floor_char_boundary(n - 1)
+        let t = "${s[0..n].trim()}\u{2026}"
+        if u.text_width(t, size) <= w { return t }
+    }
+    ""
+}

@@ -1,0 +1,182 @@
+/// The client's guess at what the server will say. Breaking, placing and moving things in the satchel
+/// show here at once; the server repeats every step and has the last word.
+///
+/// A guess about a block remembers what the server last said was there. When the server has seen the
+/// step it belongs to, that is what the cell shows again: if the guess was right the server has
+/// already said so, and nothing on screen changes. The satchel is the server's copy with everything
+/// it hasn't seen yet done to it afresh.
+///
+/// Both ends share the rules: `Game.dig` and `Game.would_place` in play.blood. Change those and the
+/// guess follows. What isn't guessed (drops, doors, machines, eating) arrives a round trip later.
+namespace core
+
+/// A cell shown before the server has agreed. `slot` is what it was placed from, or -1.
+@derive(Copy) struct Hunch { seq: u32, x: i32, y: i32, z: i32, was: u32, now: u32, slot: i32 = -1, item: u32 = 0 }
+/// A click in the satchel on its way. `after` is the step it followed.
+@derive(Copy) struct Click { no: u32, after: u32, what: u8, a: u32, half: bool }
+/// A sound or puff already shown, so the server's copy isn't shown again.
+@derive(Copy) struct Shown { a: u32, at: V3, when: f32 }
+
+/// `sure` once the server has told us our satchel. `own` while digging is being guessed.
+struct Guess { cells: Vec<Hunch> = [], clicks: Vec<Click> = [], acts: u32 = 0, bag: Vec<Stack> = [], carried: Stack = Stack {}, worn: [Stack; 4] = [Stack {}; 4], shown: Vec<Shown> = [], own: bool = false }
+
+/// Shows a cell without writing it down as a change.
+fn World.show(mut w: World, x: i32, y: i32, z: i32, b: u32) {
+    let s = w.find(x >> 4, z >> 4)
+    if s == TABLE || y < 0 || y >= CH { return }
+    let c = w.base(s) + cell_at(x & 15, y, z & 15)
+    if w.cells[c] == b { return }
+    w.cells[c] = b
+    w.slots[s].pure = false
+    if w.noting { w.note(chunk_key(x >> 4, z >> 4)) }
+    if b != AIR && y > w.slots[s].top { w.slots[s].top = y }
+    w.wake(x, y, z, true)
+}
+
+/// One step of the hands, as the server will run it.
+fn Client.guess_hands(mut c: Client, s: Step) {
+    c.g.p.swing = clampf(c.g.p.swing - STEP * 4.0, 0.0, 1.0)
+    c.guess.own = false
+    if c.guess.bag.len() == 0 || c.g.p.perch.on != 0 || c.g.p.mount != 0 || c.g.p.abed > 0.0 || c.g.p.sat { return }
+    let was = c.g.p.held
+    c.g.p.held = s.held.to_u64()
+    if c.g.wields_wand() { c.g.p.held = was; return }
+    let armed = c.g.hand_kind() is .Blade | .Throw | .Bow
+    if c.g.ahead(if armed { 6.5 } else { 4.2 }, if armed { 0.6 } else { 0.2 }).len() == 0 {
+        c.guess.own = true
+        c.g.w.fence = std.mem.take(mut c.fence)
+        if c.g.barred(s.input) is .Some(_) { c.g.p.mine_t = 0.0 } else { c.guess_at_block(s) }
+        c.fence = std.mem.take(mut c.g.w.fence)
+    }
+    c.g.p.held = was
+}
+
+fn Client.guess_at_block(mut c: Client, s: Step) {
+    let creative = c.g.p.mode is .Creative
+    let .Some(t) = c.g.look() else { c.g.p.mine_t = 0.0; return }
+    if s.input.mine && (!creative || s.input.hit) {
+        if c.g.p.swing <= 0.0 { c.g.p.swing = 1.0; c.show_early(DEED_DIG); c.sound_out("tap", c.g.w.get(t.x, t.y, t.z), v3(t.x.to_f32() + 0.5, t.y.to_f32() + 0.5, t.z.to_f32() + 0.5)) }
+        if c.g.dig(t, STEP) {
+            let b = c.g.w.get(t.x, t.y, t.z)
+            let at = v3(t.x.to_f32() + 0.5, t.y.to_f32() + 0.5, t.z.to_f32() + 0.5)
+            c.g.mote(Puff { kind: P_CHIP, at, block: b, n: 26, glow: if c.g.r.blocks[b.to_u64()].glow > 0 { 0.8 } else { 0.0 } })
+            c.guess.shown.push(Shown { a: PUFF_ECHO + P_CHIP, at, when: c.clock })
+            if c.g.r.blocks[b.to_u64()].shape is .Cube {
+                c.g.mote(Puff { kind: P_DUST, at, color: c.g.r.texs[c.g.r.blocks[b.to_u64()].side.to_u64()].base, n: 3 })
+                c.guess.shown.push(Shown { a: PUFF_ECHO + P_DUST, at, when: c.clock })
+            }
+            c.sound_out("break", b, at)
+            c.suppose(Hunch { seq: s.seq, x: t.x, y: t.y, z: t.z, was: 0, now: AIR })
+        }
+    } else if !s.input.mine { c.g.p.mine_t = 0.0 }
+    if !s.input.place { return }
+    // A plain block on a sorter tells it what to sort.
+    let on = c.g.w.get(t.x, t.y, t.z).to_u64()
+    if !s.input.sink && c.g.r.blocks[on].role is .Belt && c.g.r.blocks[on].form == SORTER { return }
+    // Doors, seats and signs answer from the server.
+    if !s.input.sink && !(c.g.r.blocks[on].made.act is .None) { return }
+    let .Some((x, y, z, b)) = c.g.would_place(t, s.input) else { return }
+    for o in c.others { if c.g.r.blocks[(b & ID).to_u64()].shape is .Cube && body_in(o.p, x, y, z) { return } }
+    c.g.p.swing = 1.0
+    c.show_early(DEED_PLACE)
+    c.sound_out("place", b & ID, v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5))
+    let item = c.g.held().item
+    c.suppose(Hunch { seq: s.seq, x, y, z, was: 0, now: b, slot: if creative { -1 } else { c.g.p.held.to_i32() }, item })
+    if !creative { c.g.p.bag[c.g.p.held].n -= 1 }
+}
+
+const PUFF_ECHO: u32 = 0x10000
+
+/// The same sound at the same place as `Game.hear_block` will report, so `heard_it` knows it again.
+fn Client.sound_out(mut c: Client, what: str, b: u32, at: V3) {
+    let m = c.g.r.material(b)
+    let .Some(kind) = c.g.sounds.find("${what}_$m") else { return }
+    if c.g.notes.len() < 40 { c.g.notes.push(Note { kind, vol: 1.0, at }) }
+    if c.guess.shown.len() > 100 { c.guess.shown.drop_front(20) }
+    c.guess.shown.push(Shown { a: kind, at, when: c.clock })
+}
+
+/// Whether something the server reports has been shown here already.
+fn Client.heard_it(mut c: Client, a: u32, at: V3) -> bool {
+    if c.guess.shown.len() == 0 { return false }
+    let now = c.clock
+    c.guess.shown.retain { q => now - q.when < 2.0 }
+    let .Some(k) = c.guess.shown.find_index({ q => q.a == a && q.at.sub(at).len() < 1.5 }) else { return false }
+    let _ = (try c.guess.shown.remove(k)).ok()
+    true
+}
+
+fn Client.suppose(mut c: Client, move h: Hunch) {
+    h.was = c.g.w.cell(h.x, h.y, h.z)
+    for q in c.guess.cells { if q.x == h.x && q.y == h.y && q.z == h.z { h.was = q.was } }
+    c.g.w.show(h.x, h.y, h.z, h.now)
+    c.guess.cells.push(h)
+}
+
+/// The server says what a cell holds. While a guess covers it, that is only written down.
+fn Client.edit_said(mut c: Client, x: i32, y: i32, z: i32, b: u32) {
+    let covered = false
+    for k in 0..c.guess.cells.len() { let q = c.guess.cells[k]; if q.x == x && q.y == y && q.z == z { c.guess.cells[k].was = b; covered = true } }
+    if covered { c.g.w.remember(x >> 4, z >> 4, cell_at(x & 15, y, z & 15).to_u32(), b) } else { c.g.edit_seen(x, y, z, b) }
+}
+
+/// Lets go of the guesses the server has now had its say about.
+fn Client.settle_guesses(mut c: Client, ack: u32, acts: u32) {
+    let old = std.mem.take(mut c.guess.cells)
+    for q in old { if q.seq > ack { c.guess.cells.push(q) } }
+    for q in old {
+        if q.seq > ack || c.guess.cells.any({ p => p.x == q.x && p.y == q.y && p.z == q.z }) { continue }
+        c.g.w.show(q.x, q.y, q.z, q.was)
+    }
+    // Click numbers wrap at 16 bits on the wire.
+    c.guess.clicks.retain { d => let ahead = ((d.no & 0xffff) + 0x10000 - acts) & 0xffff; ahead != 0 && ahead < 0x8000 }
+    c.redo_bag()
+}
+
+/// The satchel as the server last had it, with everything it hasn't seen yet done again.
+fn Client.redo_bag(mut c: Client) {
+    if c.guess.bag.len() == 0 { return }
+    c.g.p.bag = c.guess.bag.clone()
+    c.g.p.carried = c.guess.carried
+    c.g.p.worn = c.guess.worn
+    let k: u64 = 0
+    let clicks = c.guess.clicks.clone()
+    for q in c.guess.cells.clone() {
+        while k < clicks.len() && clicks[k].after < q.seq { c.do_click(clicks[k]); k += 1 }
+        if q.slot < 0 { continue }
+        let at = q.slot.to_u64()
+        if c.g.p.bag[at].n > 0 && c.g.p.bag[at].item == q.item { c.g.p.bag[at].n -= 1 }
+    }
+    while k < clicks.len() { c.do_click(clicks[k]); k += 1 }
+}
+
+/// Whether what a click does can be worked out from the satchel alone.
+fn is_plain_click(what: u8) -> bool { what == ACT_CRAFT || what == ACT_BAG || what == ACT_PICK || what == ACT_CLOSE || what == ACT_TOSS || what == ACT_WORN }
+
+fn Client.do_click(mut c: Client, d: Click) {
+    let n = c.g.drops.len()
+    let open = c.g.p.open
+    if d.what == ACT_CRAFT { let _ = c.g.craft(d.a.to_u64()) }
+    else if d.what == ACT_BAG { c.g.bag_click(d.a.to_u64(), d.half) }
+    else if d.what == ACT_PICK { c.g.pick(d.a) }
+    else if d.what == ACT_CLOSE { c.g.stow() }
+    else if d.what == ACT_TOSS { c.g.toss_held() }
+    else if d.what == ACT_WORN { c.g.worn_click(d.a.to_u64(), d.half) }
+    // Everything but the satchel is the server's business.
+    c.g.drops.truncate(n)
+    c.g.p.open = open
+    c.g.events.clear()
+}
+
+pub fn Client.act(mut c: Client, what: u8, a: u32, half: bool) {
+    let at = begin(mut c.out, ACT)
+    c.out.push(what)
+    c.out.push_u32_le(a)
+    c.out.push(if half { 1 } else { 0 })
+    end(mut c.out, at)
+    c.guess.acts += 1
+    if !is_plain_click(what) || c.guess.bag.len() == 0 || c.guess.clicks.len() > 200 { return }
+    let d = Click { no: c.guess.acts, after: c.seq, what, a, half }
+    c.guess.clicks.push(d)
+    c.do_click(d)
+}

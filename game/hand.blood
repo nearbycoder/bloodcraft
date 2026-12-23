@@ -1,0 +1,89 @@
+/// What flies off while your hands are busy: chips where a tool lands, crumbs from a meal. The arm
+/// itself is drawn by firsthand.blood and moved by hands.blood in core.
+namespace game
+
+/// Seconds into a stroke at which a tool meets the block. See DIG in hands.blood.
+const BITE: f32 = 0.22
+
+pub struct Hand {
+    /// Seconds since the current swing began.
+    t: f32 = 9.0
+    landed: bool = true
+    last_swing: f32 = 0.0
+    last: core.Stack = core.Stack {}
+    last_food: f32 = 0.0
+    last_boon: f32 = 0.0
+    eat: f32 = 9.0
+    crumb: f32 = 0.0
+    meal: core.Stack = core.Stack {}
+    begun: bool = false
+}
+
+pub fn Hand.step(mut h: Hand, mut motes: Motes, g: core.Game, c: Cam, dt: f32) {
+    let held = g.held()
+    if !h.begun { h.begun = true; h.last = held; h.last_food = g.p.food; h.last_swing = g.p.swing }
+    // A meal is a stack that shrank as hunger did, or as its effect took hold.
+    let boon: f32 = if h.last.n > 0 && g.r.item(h.last.item) is .Some(it) && it.kind is .Food && it.boon.secs > 0.0 { g.p.ails.t[it.boon.kind.to_u64()] } else { 0.0 }
+    let fewer = h.last.n > 0 && (held.n == 0 || held.item == h.last.item && held.n < h.last.n)
+    if (g.p.food > h.last_food + 1.0 || boon > h.last_boon + 0.5) && fewer { h.eat = 0.0; h.crumb = 0.0; h.meal = h.last }
+    h.last_food = g.p.food
+    h.last_boon = boon
+    h.last = held
+    h.eat += dt
+    let fwd = core.look_dir(c.yaw, c.pitch)
+    let right = core.v3(c.yaw.cos(), 0.0, c.yaw.sin())
+    if h.eat < 0.86 {
+        h.crumb -= dt
+        if h.crumb <= 0.0 && h.eat > 0.16 {
+            h.crumb = 0.07
+            let color = if g.r.item(h.meal.item) is .Some(it) { it.color } else { 0xc0a080 }
+            motes.burst(g, core.Puff { kind: core.P_CHIP, at: c.eye.add(fwd.mul(0.42)).add(right.mul(0.05)).add(core.v3(0.0, -0.17, 0.0)), color, n: 4, size: 0.012, speed: 0.7, spread: 0.02, life: 0.6 })
+        }
+    }
+    // Chips fly from where the tool lands, as it lands.
+    let digging = g.p.mine_t > 0.0
+    if g.p.swing > h.last_swing + 0.2 { h.t = 0.0; h.landed = false }
+    h.last_swing = g.p.swing
+    h.t += dt
+    if h.landed || h.t < BITE { return }
+    h.landed = true
+    if !digging { return }
+    let .Some(t) = g.look() else { return }
+    let block = g.w.get(t.x, t.y, t.z)
+    let at = hit_point(c.eye, fwd, t)
+    let out = core.v3(t.nx.to_f32(), t.ny.to_f32(), t.nz.to_f32())
+    motes.burst(g, core.Puff { kind: core.P_CHIP, at: at.add(out.mul(0.05)), to: out.mul(1.3), block, color: g.r.texs[g.r.blocks[block.to_u64()].side.to_u64()].base, n: 5, size: 0.035, speed: 1.6, spread: 0.05 })
+}
+
+/// Where a look meets the face of the block it hit.
+fn hit_point(eye: core.V3, d: core.V3, t: core.Hit) -> core.V3 {
+    let (n, o, w) = if t.nx != 0 { (t.x.to_f32() + (if t.nx > 0 { 1.0 } else { 0.0 }), eye.x, d.x) } else if t.ny != 0 { (t.y.to_f32() + (if t.ny > 0 { 1.0 } else { 0.0 }), eye.y, d.y) } else { (t.z.to_f32() + (if t.nz > 0 { 1.0 } else { 0.0 }), eye.z, d.z) }
+    if w.abs() < 0.0001 { return core.v3(t.x.to_f32() + 0.5, t.y.to_f32() + 0.5, t.z.to_f32() + 0.5) }
+    eye.add(d.mul(core.clampf((n - o) / w, 0.0, 8.0)))
+}
+
+/// Cracks over every side of the block being broken, spreading from where the tool lands.
+fn draw_cracks(mut g: Vec<f32>, w: core.Game, eye: core.V3, fwd: core.V3) {
+    let k = w.p.mine_t
+    if k <= 0.02 { return }
+    let .Some(t) = w.look() else { return }
+    if !(w.r.blocks[w.w.get(t.x, t.y, t.z).to_u64()].shape is .Cube | .Model) { return }
+    let at = hit_point(eye, fwd, t)
+    let o = core.v3(t.x.to_f32(), t.y.to_f32(), t.z.to_f32())
+    let hit = at.sub(o)
+    let seed = core.unit(core.hash3(5, t.x, t.y, t.z))
+    let e: f32 = 0.003
+    let ns = [core.v3(0.0, 1.0, 0.0), core.v3(0.0, -1.0, 0.0), core.v3(1.0, 0.0, 0.0), core.v3(-1.0, 0.0, 0.0), core.v3(0.0, 0.0, 1.0), core.v3(0.0, 0.0, -1.0)]
+    for (lo, hi) in core.parts_at(w.w, w.r, t.x, t.y, t.z) { for n in ns {
+        let (a, b) = if n.y != 0.0 { (core.v3(1.0, 0.0, 0.0), core.v3(0.0, 0.0, 1.0)) } else if n.x != 0.0 { (core.v3(0.0, 0.0, 1.0), core.v3(0.0, 1.0, 0.0)) } else { (core.v3(1.0, 0.0, 0.0), core.v3(0.0, 1.0, 0.0)) }
+        let out = if n.x + n.y + n.z > 0.0 { hi } else { lo }
+        let base = o.sub(eye).add(core.v3(out.x * n.x.abs(), out.y * n.y.abs(), out.z * n.z.abs())).add(n.mul(e))
+        // On the far sides the crack starts later, as if it had to run round the edge.
+        let away = (hit.sub(core.v3(0.5, 0.5, 0.5)).x * n.x + hit.sub(core.v3(0.5, 0.5, 0.5)).y * n.y + hit.sub(core.v3(0.5, 0.5, 0.5)).z * n.z)
+        let grown = core.clampf(k - (0.5 - away) * 0.35, 0.0, 1.0)
+        if grown <= 0.0 { continue }
+        let c = core.v3(dot(hit, a), dot(hit, b), seed)
+        let (u0, u1, v0, v1) = (dot(lo, a), dot(hi, a), dot(lo, b), dot(hi, b))
+        for q in [(u0, v0), (u1, v0), (u1, v1), (u0, v1)] { stuff_point(mut g, base.add(a.mul(q.0)).add(b.mul(q.1)), n, c, grown, q.0, q.1, CRACK) }
+    } }
+}

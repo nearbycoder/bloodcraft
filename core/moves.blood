@@ -1,0 +1,242 @@
+/// Moves with a beginning and an end: blows, bites, throws and emotes. Each is a handful of poses in
+/// time, written as text so a plugin can add its own with `defemote`, and played over whatever the
+/// legs are doing.
+///
+///     0:arm_r=40,10,0/elbow_r=60|0.05:arm_r=150,40,0|0.4:arm_r=20,8,0
+///
+/// `|` parts moments, `/` parts joints. Angles are degrees and lengths are pixels of the skin. Arms are
+/// forward, out and inward twist; the trunk's joints are forward, right and leaning. A joint not
+/// mentioned at a moment passes smoothly from the mention before to the one after.
+namespace core
+
+// Joints of a pose. Angles in radians, lengths in metres.
+pub const JOINTS: u64 = 32
+pub const J_LIFT: u64 = 0
+pub const J_SIDE: u64 = 1
+pub const J_FORE: u64 = 2
+pub const J_HIPS: u64 = 3
+pub const J_CHEST: u64 = 6
+pub const J_HEAD: u64 = 9
+pub const J_ARM_L: u64 = 12
+pub const J_ELBOW_L: u64 = 15
+pub const J_WRIST_L: u64 = 16
+pub const J_GRIP_L: u64 = 17
+pub const J_ARM_R: u64 = 18
+pub const J_ELBOW_R: u64 = 21
+pub const J_WRIST_R: u64 = 22
+pub const J_GRIP_R: u64 = 23
+/// Feet that are off the ground: where the ankle is from the middle of the hips, and how it points.
+pub const J_FOOT_L: u64 = 24
+pub const J_FOOT_R: u64 = 28
+
+const JOINT_NAMES: [(str, u64, u64); 16] = [
+    ("lift", 0, 1), ("side", 1, 1), ("fore", 2, 1), ("hips", 3, 3), ("chest", 6, 3), ("head", 9, 3), ("arm_l", 12, 3), ("elbow_l", 15, 1), ("wrist_l", 16, 1), ("grip_l", 17, 1),
+    ("arm_r", 18, 3), ("elbow_r", 21, 1), ("wrist_r", 22, 1), ("grip_r", 23, 1), ("foot_l", 24, 4), ("foot_r", 28, 4),
+]
+
+/// How far each joint may go. Everything is held inside this, whatever was asked of it.
+pub const LOW_END: [f32; 32] = [-0.9, -0.4, -0.5, -1.7, -1.3, -0.9, -0.9, -1.2, -0.7, -1.2, -1.2, -0.7, -1.4, -0.9, -1.6, 0.0, -0.9, -1.8, -1.4, -0.9, -1.6, 0.0, -0.9, -1.8, -0.7, -0.8, -0.7, -1.2, -0.7, -0.8, -0.7, -1.2]
+pub const HIGH_END: [f32; 32] = [0.4, 0.4, 0.5, 1.7, 1.3, 0.9, 1.2, 1.2, 0.7, 1.2, 1.2, 0.7, 3.2, 1.9, 1.6, 2.5, 0.9, 1.8, 3.2, 1.9, 1.6, 2.5, 0.9, 1.8, 0.7, 0.3, 0.8, 1.3, 0.7, 0.3, 0.8, 1.3]
+
+/// One joint over time.
+struct Curve { joint: u64, t: Vec<f32>, v: Vec<f32> }
+
+pub struct Passage {
+    pub name: str
+    pub secs: f32
+    /// Where it starts over from when it ends, or below 0 to play once.
+    pub again: f32 = -1.0
+    /// Holds its last pose until the player moves.
+    pub stay: bool = false
+    /// Anyone may play it with `emote`.
+    pub emote: bool = false
+    tracks: Vec<Curve> = []
+}
+
+// What hands are doing, sent as a number with a count that goes up each time.
+pub const DEED_NONE: u8 = 0
+pub const DEED_STRIKE: u8 = 1
+pub const DEED_HEAVY: u8 = 2
+pub const DEED_DIG: u8 = 3
+pub const DEED_PLACE: u8 = 4
+pub const DEED_EAT: u8 = 5
+pub const DEED_THROW: u8 = 6
+pub const DEED_LOOSE: u8 = 7
+pub const DEED_USE: u8 = 8
+pub const DEED_ROLL: u8 = 9
+pub const DEED_FLINCH: u8 = 10
+pub const DEED_DIE: u8 = 11
+pub const DEEDS: u8 = 12
+
+/// The first places in `Moves` are the deeds in order, then two more light blows, then emotes.
+const MOVE_TABLE: [(str, f32, f32, bool, str); 22] = [
+    ("none", 0.1, -1.0, false, ""),
+    ("cut", 0.40, -1.0, false, "0:arm_r=60,15,0/elbow_r=75/chest=0,10,0/grip_r=10|0.055:arm_r=140,42,0/elbow_r=78/chest=-5,34,4/hips=0,8,0/grip_r=-25|0.155:arm_r=78,-14,0/elbow_r=14/chest=12,-26,-3/hips=4,-10,0/grip_r=62|0.235:arm_r=28,-34,10/elbow_r=22/chest=17,-42,-5/grip_r=70|0.40:arm_r=22,4,0/elbow_r=48/chest=2,0,0/hips=0,0,0/grip_r=20"),
+    ("cleave", 0.62, -1.0, false, "0:arm_r=130,40,0/elbow_r=95/chest=-8,46,6/hips=0,14,0/lift=-1/grip_r=-30|0.05:arm_r=158,48,0/elbow_r=88/chest=-12,54,8/hips=-3,18,0/lift=0|0.175:arm_r=84,-16,0/elbow_r=8/chest=20,-34,-6/hips=9,-18,0/lift=-4/grip_r=66|0.28:arm_r=26,-46,14/elbow_r=18/chest=30,-58,-8/hips=12,-24,0/lift=-6/grip_r=78|0.40:arm_r=22,-42,12/elbow_r=26/chest=26,-50,-6/lift=-5|0.62:arm_r=22,4,0/elbow_r=48/chest=2,0,0/hips=0,0,0/lift=0/grip_r=20"),
+    ("dig", 0.45, 0.0, false, "0:arm_r=112,14,4/elbow_r=88/chest=-3,14,0/lift=0/grip_r=-20/head=0,0,0|0.12:arm_r=126,16,4/elbow_r=92/chest=-5,18,0/grip_r=-28|0.22:arm_r=66,-6,2/elbow_r=20/chest=13,-12,0/lift=-1.5/grip_r=42/head=4,0,0|0.27:arm_r=62,-7,2/elbow_r=24/chest=14,-13,0/grip_r=40|0.45:arm_r=112,14,4/elbow_r=88/chest=-3,14,0/lift=0/grip_r=-20/head=0,0,0"),
+    ("place", 0.32, -1.0, false, "0:arm_r=48,4,0/elbow_r=78|0.05:arm_r=62,6,0/elbow_r=92/chest=-2,8,0|0.13:arm_r=80,-8,0/elbow_r=8/chest=8,-14,0/wrist_r=-24|0.32:arm_r=24,4,0/elbow_r=62/chest=0,0,0/wrist_r=0"),
+    ("eat", 1.10, -1.0, false, "0:arm_r=30,4,0/elbow_r=60|0.16:arm_r=84,-10,50/elbow_r=128/head=8,0,0/wrist_r=24|0.30:arm_r=80,-10,50/elbow_r=122/head=12,0,0|0.44:arm_r=86,-10,50/elbow_r=130/head=6,0,0|0.58:arm_r=80,-10,50/elbow_r=122/head=12,0,0|0.72:arm_r=86,-10,50/elbow_r=130/head=6,0,0|0.86:arm_r=60,-4,50/elbow_r=122/head=8,0,0/wrist_r=20|1.10:arm_r=20,4,0/elbow_r=48/head=0,0,0/wrist_r=0"),
+    ("throw", 0.46, -1.0, false, "0:arm_r=140,38,0/elbow_r=100/chest=-10,38,6/grip_r=0|0.09:arm_r=128,-4,0/elbow_r=20/chest=14,-22,0/hips=5,-8,0|0.17:arm_r=62,-22,0/elbow_r=8/chest=24,-38,-4/hips=8,-12,0|0.46:arm_r=20,4,0/elbow_r=40/chest=0,0,0/hips=0,0,0"),
+    ("loose", 0.34, -1.0, false, "0:chest=0,46,0|0.06:arm_r=86,62,0/elbow_r=96/chest=-3,54,0|0.14:arm_r=80,72,0/elbow_r=84/chest=-2,50,0|0.34:arm_r=24,6,0/elbow_r=50/chest=0,0,0"),
+    ("use", 0.34, -1.0, false, "0:arm_r=30,4,0/elbow_r=62|0.10:arm_r=76,-10,8/elbow_r=22/chest=7,-10,0|0.18:arm_r=74,-10,8/elbow_r=26/chest=7,-10,0|0.34:arm_r=20,4,0/elbow_r=48/chest=0,0,0"),
+    ("roll", 0.46, -1.0, false, "0:lift=0/chest=0,0,0/arm_l=30,10,20/arm_r=30,10,20/elbow_l=60/elbow_r=60|0.09:lift=-13/chest=50,0,0/head=40,0,0/arm_l=70,12,40/arm_r=70,12,40/elbow_l=110/elbow_r=110/foot_l=-3.6,-13,7,20/foot_r=3.6,-12,8,20|0.32:lift=-13/chest=52,0,0/head=40,0,0/arm_l=70,12,40/arm_r=70,12,40/elbow_l=112/elbow_r=112/foot_l=-3.6,-13,7,20/foot_r=3.6,-12,8,20|0.46:lift=-3/chest=14,0,0/head=0,0,0/arm_l=24,14,0/arm_r=24,14,0/elbow_l=50/elbow_r=50/foot_l=-3.6,-22,2,0/foot_r=3.6,-21,3,0"),
+    ("flinch", 0.36, -1.0, false, "0:chest=0,0,0|0.06:chest=-15,16,6/head=-14,-8,0/lift=-2/arm_l=30,40,0/elbow_l=70|0.15:chest=-9,10,4/head=-6,-4,0/lift=-2.4/arm_l=34,34,0/elbow_l=74|0.36:chest=0,0,0/head=0,0,0/lift=0/arm_l=6,8,0/elbow_l=20"),
+    ("die", 1.10, -1.0, true, "0:lift=0/hips=0,0,0|0.14:lift=-3/hips=-10,6,5/chest=-12,12,6/head=-16,0,0/arm_l=40,50,0/arm_r=30,46,0/elbow_l=50/elbow_r=40/foot_l=-3.7,-23,2,0/foot_r=3.7,-23,-2,0|0.42:lift=-13/hips=-46,10,10/chest=4,8,4/head=18,0,0/arm_l=80,60,0/arm_r=70,64,0/elbow_l=30/elbow_r=34/foot_l=-4,-19,9,0/foot_r=4.4,-21,5,0|0.62:lift=-23.6/hips=-88,8,6/chest=2,4,0/head=10,14,0/arm_l=20,80,0/arm_r=14,86,0/elbow_l=22/elbow_r=30/foot_l=-4.6,-23,2,40/foot_r=5.4,-23,1,40|0.72:lift=-22.8/hips=-84,8,6|0.82:lift=-23.6/hips=-87,8,5/head=2,24,0/foot_l=-5,-24,0,50/foot_r=6,-24,0,50|1.10:lift=-23.6/hips=-87,8,5/head=2,26,0/arm_l=14,72,0/arm_r=10,78,0"),
+    ("backcut", 0.40, -1.0, false, "0:arm_r=60,-10,20/elbow_r=80/chest=0,-14,0/grip_r=20|0.055:arm_r=82,-46,30/elbow_r=96/chest=4,-40,-3/hips=0,-10,0/grip_r=40|0.155:arm_r=86,24,0/elbow_r=14/chest=6,18,2/hips=3,8,0/grip_r=70|0.235:arm_r=72,66,0/elbow_r=20/chest=4,38,4/hips=0,12,0/grip_r=60|0.40:arm_r=22,6,0/elbow_r=48/chest=0,0,0/hips=0,0,0/grip_r=20"),
+    ("downcut", 0.42, -1.0, false, "0:arm_r=100,10,0/elbow_r=90/arm_l=30,14,0/elbow_l=60/grip_r=0|0.06:arm_r=172,14,0/elbow_r=72/chest=-15,12,0/hips=-4,0,0/lift=1/arm_l=60,20,10/elbow_l=80/grip_r=-20|0.17:arm_r=70,-6,0/elbow_r=8/chest=26,-10,0/hips=8,-4,0/lift=-3/arm_l=-10,24,0/elbow_l=40/grip_r=66|0.25:arm_r=38,-10,0/elbow_r=14/chest=32,-14,0/lift=-4/grip_r=72|0.42:arm_r=22,4,0/elbow_r=48/chest=2,0,0/hips=0,0,0/lift=0/arm_l=6,8,0/elbow_l=20/grip_r=20"),
+    // Emotes.
+    ("wave", 1.90, 0.30, false, "0:arm_r=20,8,0/elbow_r=20|0.30:arm_r=150,34,0/elbow_r=52/chest=0,0,-5/head=0,0,-4|0.50:arm_r=150,18,0/elbow_r=40/chest=0,-2,-5|0.70:arm_r=150,44,0/elbow_r=66|0.90:arm_r=150,18,0/elbow_r=40/chest=0,2,-5|1.10:arm_r=150,44,0/elbow_r=66|1.30:arm_r=150,18,0/elbow_r=40|1.60:arm_r=150,44,0/elbow_r=66/chest=0,-2,-5|1.90:arm_r=150,34,0/elbow_r=52/chest=0,0,-5/head=0,0,-4"),
+    ("point", 1.0, -1.0, true, "0:arm_r=20,8,0/elbow_r=30/chest=0,0,0|0.12:arm_r=50,20,0/elbow_r=90/chest=-3,14,0|0.30:arm_r=92,2,0/elbow_r=0/chest=4,-20,0/hips=2,-4,0/arm_l=-14,16,0/elbow_l=30|0.42:arm_r=89,2,0/elbow_r=4|1.0:arm_r=90,2,0/elbow_r=3/chest=3,-18,0/hips=2,-4,0/arm_l=-12,16,0/elbow_l=28"),
+    ("sit", 3.40, 0.60, false, "0:lift=0/hips=0,0,0|0.34:lift=-16/hips=16,0,0/chest=22,0,0/arm_l=-20,30,0/arm_r=-20,30,0/elbow_l=20/elbow_r=20/foot_l=-4.5,-13,9,0/foot_r=4.5,-13,9,0|0.60:lift=-23/hips=-14,0,0/chest=20,0,0/arm_l=44,12,20/arm_r=44,12,20/elbow_l=46/elbow_r=46/foot_l=-5,-5,17,0/foot_r=5,-5,16,0|2.0:lift=-23/hips=-14,0,0/chest=23,2,0/arm_l=46,12,20/arm_r=46,12,20|3.40:lift=-23/hips=-14,0,0/chest=20,0,0/arm_l=44,12,20/arm_r=44,12,20/elbow_l=46/elbow_r=46/foot_l=-5,-5,17,0/foot_r=5,-5,16,0"),
+    ("cheer", 1.32, 0.24, false, "0:arm_l=20,10,0/arm_r=20,10,0/elbow_l=40/elbow_r=40/lift=0|0.12:lift=-4/chest=12,0,0/arm_l=60,14,0/arm_r=60,14,0/elbow_l=110/elbow_r=110|0.24:lift=0/chest=-8,0,0/head=-14,0,0/arm_l=168,24,0/arm_r=168,24,0/elbow_l=8/elbow_r=8|0.51:lift=-3/chest=2,0,3/arm_l=140,30,0/arm_r=140,30,0/elbow_l=70/elbow_r=70|0.78:lift=0/chest=-8,0,0/arm_l=170,22,0/arm_r=170,22,0/elbow_l=6/elbow_r=6|1.05:lift=-3/chest=2,0,-3/arm_l=140,30,0/arm_r=140,30,0/elbow_l=70/elbow_r=70|1.32:lift=0/chest=-8,0,0/head=-14,0,0/arm_l=168,24,0/arm_r=168,24,0/elbow_l=8/elbow_r=8"),
+    ("dance", 2.0, 0.0, false, "0:lift=-2/side=-1.8/hips=0,-10,-6/chest=4,14,8/arm_l=70,20,30/arm_r=-10,30,0/elbow_l=90/elbow_r=50/head=4,0,-6|0.25:lift=0/side=0/chest=0,0,0|0.5:lift=-2/side=1.8/hips=0,10,6/chest=4,-14,-8/arm_l=-10,30,0/arm_r=70,20,30/elbow_l=50/elbow_r=90/head=4,0,6|0.75:lift=0/side=0|1.0:lift=-2/side=-1.8/hips=0,-10,-6/chest=4,14,8/arm_l=150,30,0/arm_r=20,40,0/elbow_l=40/elbow_r=60/head=-6,0,-6|1.25:lift=0/side=0|1.5:lift=-2/side=1.8/hips=0,10,6/chest=4,-14,-8/arm_l=20,40,0/arm_r=150,30,0/elbow_l=60/elbow_r=40/head=-6,0,6|1.75:lift=0/side=0|2.0:lift=-2/side=-1.8/hips=0,-10,-6/chest=4,14,8/arm_l=70,20,30/arm_r=-10,30,0/elbow_l=90/elbow_r=50/head=4,0,-6"),
+    ("bow", 1.60, -1.0, false, "0:hips=0,0,0/chest=0,0,0|0.40:hips=20,0,0/chest=42,0,0/head=24,0,0/fore=-3/arm_r=58,-20,50/elbow_r=96/arm_l=-34,26,0/elbow_l=30|1.0:hips=21,0,0/chest=43,0,0/head=24,0,0/fore=-3/arm_r=58,-20,50/elbow_r=96/arm_l=-34,26,0/elbow_l=30|1.60:hips=0,0,0/chest=0,0,0/head=0,0,0/fore=0/arm_r=6,8,0/elbow_r=18/arm_l=6,8,0/elbow_l=18"),
+    ("shrug", 1.0, -1.0, false, "0:arm_l=6,8,0/arm_r=6,8,0/elbow_l=18/elbow_r=18|0.22:arm_l=26,34,-50/arm_r=26,34,-50/elbow_l=100/elbow_r=100/chest=-4,0,0/head=2,0,12/lift=0.5|0.62:arm_l=26,36,-50/arm_r=26,36,-50/elbow_l=102/elbow_r=102/head=2,0,13|1.0:arm_l=6,8,0/arm_r=6,8,0/elbow_l=18/elbow_r=18/chest=0,0,0/head=0,0,0/lift=0"),
+    ("sleep", 5.0, 1.0, false, "0:lift=0/hips=0,0,0|0.40:lift=-17/hips=-20,0,0/chest=24,0,0/arm_l=-30,20,0/arm_r=-30,20,0/foot_l=-4,-12,9,0/foot_r=4,-12,9,0|1.0:lift=-23.6/hips=-87,0,0/chest=0,0,0/head=6,10,0/arm_l=18,14,20/arm_r=40,-4,60/elbow_l=30/elbow_r=96/foot_l=-4.4,-24,0,45/foot_r=4.4,-23,2,45|3.0:lift=-23.6/hips=-87,0,0/chest=2,0,0/head=8,10,0/arm_r=44,-4,60/elbow_r=94|5.0:lift=-23.6/hips=-87,0,0/chest=0,0,0/head=6,10,0/arm_l=18,14,20/arm_r=40,-4,60/elbow_l=30/elbow_r=96/foot_l=-4.4,-24,0,45/foot_r=4.4,-23,2,45"),
+]
+/// Where the emotes start in that table.
+pub const FIRST_EMOTE: u64 = 14
+
+pub fn standard_moves() -> Vec<Passage> {
+    let out: Vec<Passage> = []
+    for i in 0..MOVE_TABLE.len() {
+        let (name, secs, again, stay, keys) = MOVE_TABLE[i]
+        let c = Passage { name: name.clone(), secs, again, stay, emote: i >= FIRST_EMOTE }
+        let _ = c.read(keys)
+        out.push(move c)
+    }
+    out
+}
+
+/// Reads the text form. Says what is wrong with it, or nothing.
+fn Passage.read(mut c: Passage, keys: str) -> str {
+    if keys.len() == 0 { return "" }
+    let last: f32 = -1.0
+    for part in keys.split("|") {
+        let k = part.split(":")
+        if k.len() != 2 { return "a moment is TIME:JOINT=ANGLES/JOINT=ANGLES" }
+        let t = num(k[0]) ?? -1.0
+        if t <= last || t > c.secs + 0.001 { return "moments go up from 0 to secs" }
+        last = t
+        for bit in k[1].split("/") {
+            let q = bit.split("=")
+            if q.len() != 2 { return "`$bit` is not JOINT=ANGLES" }
+            let .Some(at) = JOINT_NAMES.find_index({ j => j.0 == q[0] }) else { return "no joint named ${q[0]}" }
+            let (name, first, n) = JOINT_NAMES[at]
+            let v = q[1].split(",")
+            if v.len() != n { return "$name takes $n numbers" }
+            for i in 0..n {
+                let .Some(x) = num(v[i]) else { return "`${v[i]}` is not a number" }
+                let length = first < J_HIPS || (first >= J_FOOT_L && i < 3)
+                c.mark(first + i, t, clampf(x * (if length { PX } else { 0.017453293 }), LOW_END[first + i], HIGH_END[first + i]))
+            }
+        }
+    }
+    ""
+}
+
+fn Passage.mark(mut c: Passage, joint: u64, t: f32, v: f32) {
+    let at = c.tracks.find_index { q => q.joint == joint }
+    if at is .Some(i) { c.tracks[i].t.push(t); c.tracks[i].v.push(v) } else { c.tracks.push(Curve { joint, t: [t], v: [v] }) }
+}
+
+/// Where in the clip someone is who began it `t` seconds ago.
+pub fn Passage.at(c: Passage, t: f32) -> f32 {
+    if t < c.secs { return if t > 0.0 { t } else { 0.0 } }
+    if c.again < 0.0 { return c.secs }
+    let round = c.secs - c.again
+    if round < 0.01 { return c.secs }
+    c.again + (t - c.again) - ((t - c.again) / round).floor() * round
+}
+
+/// How strongly a clip shows `t` seconds in: up at once, and gone by its end.
+pub fn Passage.weight(c: Passage, t: f32) -> f32 {
+    let up = ease(t / 0.11)
+    if c.again >= 0.0 || c.stay { return up }
+    let away = std.f32.min(0.16, c.secs * 0.4)
+    up * ease((c.secs - t) / away)
+}
+
+/// One joint at a moment, passing smoothly through each pose.
+fn Curve.value(k: Curve, t: f32) -> f32 {
+    let n = k.t.len()
+    if n == 1 || t <= k.t[0] { return k.v[0] }
+    if t >= k.t[n - 1] { return k.v[n - 1] }
+    let i: u64 = 0
+    while k.t[i + 1] < t { i += 1 }
+    let h = k.t[i + 1] - k.t[i]
+    let slope = (k.v[i + 1] - k.v[i]) / h
+    // Flat where it turns back, so nothing overshoots what was written.
+    let a = if i == 0 { 0.0 } else { tangent((k.v[i] - k.v[i - 1]) / (k.t[i] - k.t[i - 1]), slope) }
+    let b = if i + 2 >= n { 0.0 } else { tangent(slope, (k.v[i + 2] - k.v[i + 1]) / (k.t[i + 2] - k.t[i + 1])) }
+    let s = (t - k.t[i]) / h
+    let s2 = s * s
+    let s3 = s2 * s
+    k.v[i] * (2.0 * s3 - 3.0 * s2 + 1.0) + k.v[i + 1] * (3.0 * s2 - 2.0 * s3) + (a * (s3 - 2.0 * s2 + s) + b * (s3 - s2)) * h
+}
+
+fn tangent(a: f32, b: f32) -> f32 { if a * b <= 0.0 { 0.0 } else { 2.0 * a * b / (a + b) } }
+
+/// Lays the clip over a pose. The trunk adds to what is there; arms and feet take its place.
+/// Says whether it moves the feet.
+pub fn Passage.play(c: Passage, mut j: [f32; 32], t: f32, w: f32) -> bool {
+    let at = c.at(t)
+    let feet = false
+    for k in c.tracks {
+        let v = k.value(at)
+        if k.joint < J_ARM_L { j[k.joint] += v * w } else { j[k.joint] = mix(j[k.joint], v, w) }
+        if k.joint >= J_FOOT_L { feet = true }
+    }
+    feet
+}
+
+pub fn find_emote(all: Vec<Passage>, name: str) -> Option<u64> { all.find_index { c => c.emote && c.name == name } }
+
+/// emote [NAME|stop] | defemote NAME secs=1.5 [loop=0.3] [stay=yes] keys=0:arm_r=150,20,0|1:arm_r=20,8,0
+fn Game.exec_emote(mut g: Game, a: Vec<str>) -> str {
+    let names = std.text.join([c.name.clone() for c in g.moves if c.emote], " ")
+    if a[0] == "emote" {
+        if a.len() < 2 { return "ok $names" }
+        if a[1] == "stop" { g.p.deed.emote = 0; return "ok" }
+        let .Some(i) = find_emote(g.moves, a[1]) else { return "error: no emote named ${a[1]}; try $names" }
+        g.p.deed.emote = i.to_u8()
+        g.p.deed.beat = g.p.deed.beat.wrapping_add(1)
+        g.p.deed.kind = DEED_NONE
+        let who = g.actor()
+        g.events.push("emote ${a[1]} $who")
+        return "ok"
+    }
+    if a.len() < 2 || !valid_name(a[1]) { return "error: defemote NAME secs=1.5 [loop=0.3] [stay=yes] keys=0:arm_r=150,20,0/elbow_r=40|1.5:arm_r=20,8,0" }
+    let c = Passage { name: a[1].clone(), secs: clampf(optf(a, "secs", 1.5), 0.1, 30.0), emote: true, stay: (opt(a, "stay") ?? "no") == "yes" }
+    c.again = clampf(optf(a, "loop", -1.0), -1.0, c.secs - 0.05)
+    let .Some(keys) = opt_tail(a, "keys") else { return "error: defemote needs keys=TIME:JOINT=ANGLES|..." }
+    let bad = c.read(keys)
+    if bad.len() > 0 { return "error: $bad" }
+    if c.tracks.len() == 0 { return "error: that moves nothing" }
+    if find_emote(g.moves, a[1]) is .Some(i) { g.moves[i] = move c; return "ok updated" }
+    if g.moves.len() >= 200 { return "error: too many emotes" }
+    g.moves.push(move c)
+    "ok added"
+}
+
+/// Everything after `key=`, which may hold more `=`.
+fn opt_tail(a: Vec<str>, key: str) -> Option<str> {
+    for s in a { if s.starts_with("$key=") { return .Some(s[key.len() + 1..s.len()].clone()) } }
+    .None
+}
+
+// ---- what hands are doing ----
+
+/// The latest thing someone did, for anyone watching. `beat` goes up each time, so doing it twice shows
+/// twice.
+@derive(Copy, Eq) pub struct Gesture { pub kind: u8 = 0, pub beat: u8 = 0, pub emote: u8 = 0 }
+
+/// How fast a swing wears off. Digging starts the next one as it does, in step with the stroke in the table above.
+pub const SWING_PACE: f32 = 2.3
+
+/// Shows an act, and swings the arm for those who only look at that. It ends an emote, as moving does.
+pub fn Game.act_out(mut g: Game, kind: u8) {
+    if kind != DEED_ROLL && kind != DEED_FLINCH && kind != DEED_DIE && kind != DEED_LOOSE { g.p.swing = 1.0 }
+    if g.replica { return }
+    g.p.deed = Gesture { kind, beat: g.p.deed.beat.wrapping_add(1), emote: 0 }
+}

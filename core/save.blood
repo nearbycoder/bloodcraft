@@ -1,0 +1,153 @@
+/// The save file. Blocks and items are stored by name, so a world outlives changes to its plugins.
+namespace core
+
+const HEAD: str = "BLOODCRAFT5\n"
+/// The same file when a block and its state shared sixteen bits.
+const HEAD4: str = "BLOODCRAFT4\n"
+/// The same file before stacks remembered their wear and players had parts.
+const HEAD3: str = "BLOODCRAFT3\n"
+/// And before the world had parts.
+const HEAD2: str = "BLOODCRAFT2\n"
+
+/// What each feature remembers about a player, as named parts like the world's in parts.blood.
+/// Read back by `Player.read_part`; unknown names are skipped and missing ones leave defaults.
+fn player_parts(r: Registry, p: Player) -> Vec<(str, Vec<u8>)> {
+    let meals: Vec<u8> = []
+    put_s(mut meals, std.text.join([r.item_name(m) for m in p.meals], " "))
+    [
+        ("kit", save_kit(r, p)),
+        ("meals", move meals),
+    ]
+}
+
+fn Player.read_part(mut p: Player, g: Registry, name: str, mut r: std.bytes.Reader) -> Option<()> {
+    if name == "kit" { return p.load_kit(g, mut r) }
+    if name == "meals" { for n in get_s(mut r)?.split(" ") { if p.meals.len() < 10 && g.find_item(n) is .Some(id) { p.meals.push(id) } } }
+    .Some(())
+}
+
+fn save_stack(mut b: Vec<u8>, r: Registry, s: Stack) { put_s(mut b, if s.n > 0 { r.stack_name(s) } else { "" }); b.push(s.n.to_u8()); b.push_u16_le((if s.wear > 65535 { 65535u32 } else { s.wear }).to_u16()) }
+
+fn save_player(mut b: Vec<u8>, r: Registry, p: Player) {
+    put_v(mut b, p.body.p)
+    put_v(mut b, p.spawn)
+    for x in [p.yaw, p.pitch, p.health, p.food, p.warmth, p.stamina] { put_f(mut b, x) }
+    b.push(if p.mode is .Creative { 1 } else { 0 })
+    b.push(if p.flying { 1 } else { 0 })
+    for s in p.bag { save_stack(mut b, r, s) }
+    save_stack(mut b, r, p.carried)
+    let parts = player_parts(r, p)
+    b.push_u16_le(parts.len().to_u16())
+    for (name, body) in parts { put_s(mut b, name); b.push_u32_le(body.len().to_u32()); b.append_copy(body) }
+}
+
+pub fn Server.save(s: Server) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_str(HEAD)
+    b.push_u32_le(s.g.w.seed)
+    put_f(mut b, s.g.time)
+    b.push_u32_le(s.g.day)
+    b.push(if s.g.mode is .Creative { 1 } else { 0 })
+    put_v(mut b, s.g.p.spawn)
+    b.push_u32_le(s.g.defs.len().to_u32())
+    for d in s.g.defs { put_s(mut b, d) }
+    b.push_u32_le(s.g.r.blocks.len().to_u32())
+    for k in s.g.r.blocks { put_s(mut b, k.name) }
+    b.push_u32_le(s.g.w.edits.len().to_u32())
+    for i in 0..s.g.w.edits.len() {
+        b.push_u64_le(s.g.w.edits.keys_view()[i])
+        let n = s.g.w.edits.values_view()[i].len()
+        b.push_u32_le(n.to_u32())
+        for k in 0..n { b.push_u16_le(s.g.w.edits.values_view()[i].keys_view()[k].to_u16()); put_cell(mut b, s.g.w.edits.values_view()[i].values_view()[k]) }
+    }
+    b.push_u32_le(s.g.f.units.len().to_u32())
+    for i in 0..s.g.f.units.len() {
+        put_i(mut b, s.g.f.units[i].x)
+        put_i(mut b, s.g.f.units[i].y)
+        put_i(mut b, s.g.f.units[i].z)
+        b.push_u32_le(s.g.f.units[i].block)
+        put_f(mut b, s.g.f.units[i].power)
+        put_f(mut b, s.g.f.units[i].fuel)
+        put_s(mut b, s.g.f.units[i].note)
+        b.push(s.g.f.units[i].slots.len().to_u8())
+        for st in s.g.f.units[i].slots { save_stack(mut b, s.g.r, st) }
+    }
+    let here: Vec<(str, u64)> = []
+    for p in s.peers { if p.joined && !p.agent { let i = s.seat(p.id); if i >= 0 { here.push((p.token.clone(), i.to_u64())) } } }
+    b.push_u32_le((s.vault.len() + here.len()).to_u32())
+    for v in s.vault { put_s(mut b, v.token); put_s(mut b, v.name); save_player(mut b, s.g.r, v.p) }
+    for (t, i) in here { put_s(mut b, t); put_s(mut b, s.g.seats[i].name); save_player(mut b, s.g.r, s.g.seats[i].p) }
+    s.put_parts(mut b)
+    b
+}
+
+fn load_stack(mut r: std.bytes.Reader, g: Registry, old: bool) -> Option<Stack> {
+    let name = get_s(mut r)?
+    let n = r.u8()?.to_u32()
+    let wear = if old { 0 } else { r.u16_le()?.to_u32() }
+    .Some(if n == 0 { Stack {} } else if g.find_stack(name) is .Some(q) { Stack { item: q.item, n, wear, brand: q.brand } } else { Stack {} })
+}
+
+fn load_player(mut r: std.bytes.Reader, g: Registry, old: bool) -> Option<Player> {
+    let p = Player.new()
+    p.body.p = get_v(mut r)?
+    p.spawn = get_v(mut r)?
+    p.yaw = get_f(mut r)?
+    p.pitch = get_f(mut r)?
+    p.health = get_f(mut r)?
+    p.food = get_f(mut r)?
+    p.warmth = get_f(mut r)?
+    p.stamina = get_f(mut r)?
+    p.mode = if r.u8()? != 0 { .Creative } else { .Survival }
+    p.flying = r.u8()? != 0
+    for i in 0..32u64 { p.bag[i] = load_stack(mut r, g, old)? }
+    p.carried = load_stack(mut r, g, old)?
+    if !old { for _i in 0..r.u16_le()? { let name = get_s(mut r)?; let n = r.u32_le()?.to_u64(); let q = std.bytes.Reader.new(r.take(n)?); p.read_part(g, name, mut q)? } }
+    .Some(move p)
+}
+
+/// `.None` when the file is not a whole, sound save.
+pub fn Server.load(raw: [u8]) -> Option<Server> {
+    let r = std.bytes.Reader.new(raw)
+    let head = std.text.from_utf8_lossy(r.take(12)?)
+    let narrow = head != HEAD
+    let old = narrow && head != HEAD4
+    if old && head != HEAD3 && head != HEAD2 { return .None }
+    let s = Server.new(r.u32_le()?)
+    s.g.time = clampf(get_f(mut r)?, 0.0, 0.9999)
+    s.g.day = r.u32_le()?
+    s.g.set_mode(if r.u8()? != 0 { .Creative } else { .Survival })
+    s.g.p.spawn = get_v(mut r)?
+    for _i in 0..r.u32_le()? { let d = get_s(mut r)?; if d.starts_with("def") && !retired(d) { let _ = s.g.exec(d) } }
+    let ids: Vec<u32> = []
+    for _i in 0..r.u32_le()? {
+        let n = get_s(mut r)?
+        if s.g.r.find_block(n).is_none() { let _ = s.g.exec("defblock $n") }
+        ids.push(s.g.r.find_block(n) ?? 0)
+    }
+    for _i in 0..r.u32_le()? {
+        let (cx, cz) = key_chunk(r.u64_le()?)
+        for _k in 0..r.u32_le()? {
+            let cell = r.u16_le()?.to_u32()
+            let b = if narrow { let q = r.u16_le()?.to_u32(); (q & 1023) | ((q >> 10) << STATE) } else { get_cell(mut r)? }
+            if cell >= 32768 || (b & ID).to_u64() >= ids.len() { return .None }
+            s.g.w.remember(cx, cz, cell, ids[(b & ID).to_u64()] | (b & ~ID))
+        }
+    }
+    for _i in 0..r.u32_le()? {
+        let x = get_i(mut r)?
+        let y = get_i(mut r)?
+        let z = get_i(mut r)?
+        let b = if narrow { r.u16_le()?.to_u64() } else { r.u32_le()?.to_u64() }
+        if b >= ids.len() { return .None }
+        let u = Unit { x, y, z, block: ids[b], slots: [], power: get_f(mut r)?, fuel: get_f(mut r)?, note: get_s(mut r)? }
+        for _k in 0..r.u8()? { u.slots.push(load_stack(mut r, s.g.r, old)?) }
+        s.g.settle_unit(move u)
+    }
+    for _i in 0..r.u32_le()? { let token = get_s(mut r)?; let name = get_s(mut r)?; let p = load_player(mut r, s.g.r, old)?; p.suit(s.g.mode); s.vault.push(Saved { token, name, p: move p }) }
+    if head != HEAD2 { s.get_parts(mut r)? }
+    s.g.adopt_nodes()
+    s.g.f.stale = true
+    s.g.defs_new.clear()
+    .Some(move s)
+}

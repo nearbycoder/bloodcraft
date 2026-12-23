@@ -1,0 +1,267 @@
+/// Talking to running plugins: events going in, commands and questions coming back.
+///
+/// Lines a plugin sends are ordinary game commands, except those starting with `!`, which are for
+/// this host: timers, calls between plugins, saved values, and what to do about the event at hand.
+namespace game
+
+/// What a plugin decided about the event it was just given.
+pub struct Verdict { pub stop: bool = false, pub why: str = "", pub swaps: Vec<(u64, str)> = [], pub answer: str = "" }
+
+pub struct Timer { pub owner: str, pub tag: str, pub due: f64, pub every: f64 = 0.0 }
+
+/// How long one event may take in all, answers to its questions included.
+const PATIENCE: u64 = 3000000000
+
+/// Between arguments that may themselves hold spaces.
+pub const GAP: str = "\u{1f}"
+
+/// Copies what plugins read often. The world itself is only lent.
+fn Host.look(mut h: Host, s: core.Server) needs { Plug } {
+    h.slots.clear()
+    for k in s.g.w.slots { h.slots.push(k.cx); h.slots.push(k.cz); h.slots.push(if k.ready { 1 } else { 0 }); h.slots.push(k.page.to_i32()) }
+    h.names.clear()
+    for b in s.g.r.blocks { h.names.push_str(b.name); h.names.push('\n') }
+    Plug.traits(traits_of(s.g.r))
+}
+
+fn Host.show(h: Host, s: core.Server) needs { Plug } {
+    let some = s.g.seats.len() > 0
+    let p = if some { s.g.seats[0].p.body.p } else { s.g.p.body.p }
+    let d = if some { core.look_dir(s.g.seats[0].p.yaw, s.g.seats[0].p.pitch) } else { core.V3 {} }
+    let creative: f32 = if some { if s.g.seats[0].p.mode is .Creative { 1.0 } else { 0.0 } } else { 0.0 }
+    let v = if some { core.v3(s.g.seats[0].p.health, s.g.seats[0].p.food, s.g.seats[0].p.warmth) } else { core.V3 {} }
+    let stats: [f32; 16] = [p.x, p.y, p.z, d.x, d.y, d.z, s.g.time, v.x, v.y, v.z, s.g.mobs.len().to_f32(), creative, s.g.day.to_f32(), s.g.daylight(), s.crowd().to_f32(), h.clock.to_f32()]
+    Plug.view_world(s.g.w.cells, h.slots, h.names, stats)
+}
+
+/// Delivers one event and does everything the plugin asks for on the way.
+pub fn Host.send(mut h: Host, mut s: core.Server, i: u64, event: str) -> Verdict needs { Plug } {
+    let so = h.list[i].handle
+    if so == 0 || h.list[i].busy { return Verdict {} }
+    if h.slots.len() == 0 { h.look(s) }
+    let outer = std.mem.replace(mut h.now, Verdict {})
+    let from = std.perf.now_ns()
+    h.list[i].busy = true
+    h.depth += 1
+    h.show(s)
+    let r = Plug.event(so, event)
+    while r == 4 {
+        let q = h.fetch(so, true)
+        let blocks = s.g.r.blocks.len()
+        let fine = h.flush(mut s, i, from)
+        let a = if q.len() == 0 { "" } else if q.starts_with("!") { h.wish(mut s, i, q) } else { s.plugin_command(q) }
+        if !fine || std.perf.now_ns() - from > PATIENCE { r = 2; break }
+        if s.g.r.blocks.len() != blocks { h.look(s) }
+        h.show(s)
+        r = Plug.answer(so, a)
+    }
+    if r == 0 && !h.flush(mut s, i, from) { r = 2 }
+    let took = std.perf.now_ns() - from
+    h.list[i].busy = false
+    h.list[i].calls += 1
+    h.list[i].ns += took
+    if took > h.list[i].worst { h.list[i].worst = took }
+    h.depth -= 1
+    if r != 0 {
+        // Code that crashed mid-call may still own state, so it is never unloaded, only never called again.
+        let short = event.replace(GAP, " ")
+        let n = Plug.reason(so, mut h.buf)
+        let why = if r == 1 && n > 0 { " (${std.text.from_utf8_lossy(h.buf.view_of()[0..n.to_u64()]).trim()})" } else { "" }
+        h.list[i].handle = 0
+        h.list[i].status = "stopped: it ${if r == 1 { "trapped" } else if r == 2 { "ran for over a second" } else if r == 5 { "took over 512 MB" } else { "crashed" }} on `${short[0..short.floor_char_boundary(if short.len() > 80 { 80 } else { short.len() })]}`$why"
+        h.list[i].listens.clear()
+        h.list[i].verbs.clear()
+        h.list[i].keys.clear()
+        h.news += 1
+        if r == 1 { Plug.close(so) }
+        s.g.say("Plugin ${h.list[i].name} was ${h.list[i].status}. ${if h.list[i].spare != 0 { "The version before it carries on." } else { "Save it to retry." }}")
+        h.now = move outer
+        return Verdict {}
+    }
+    std.mem.replace(mut h.now, move outer)
+}
+
+fn Host.fetch(mut h: Host, so: u64, question: bool) -> str needs { Plug } {
+    let n = if question { Plug.question(so, mut h.buf) } else { Plug.drain(so, mut h.buf) }
+    if n < 0 { h.buf.resize_u8((-n).to_u64(), 0); n = if question { Plug.question(so, mut h.buf) } else { Plug.drain(so, mut h.buf) } }
+    if n <= 0 { "" } else { std.text.from_utf8_lossy(h.buf.view_of()[0..n.to_u64()]) }
+}
+
+/// Runs what the plugin has queued. False when it asked for more than there is patience for.
+fn Host.flush(mut h: Host, mut s: core.Server, i: u64, from: u64) -> bool needs { Plug } {
+    let text = h.fetch(h.list[i].handle, false)
+    if text.len() == 0 { return true }
+    for line in text.lines() {
+        if std.perf.now_ns() - from > PATIENCE { return false }
+        // `?tag command` is a question: its answer comes back as a `reply tag ...` event.
+        let cut: Option<u64> = if line.starts_with("?") { (try line.find(" ")).ok() } else { .None }
+        if cut is .Some(k) {
+            let reply = s.plugin_command(line[k + 1..line.len()].clone())
+            if h.asks.len() < 2000 { h.asks.push((h.list[i].name.clone(), "reply ${line[1..k]} $reply")) }
+            continue
+        }
+        let reply = if line.starts_with("!") { h.wish(mut s, i, line) } else { s.plugin_command(line) }
+        if reply.starts_with("error") { h.list[i].status = "running; last $reply" }
+    }
+    true
+}
+
+/// The nth word, and everything after the nth space.
+fn word(line: str, n: u64) -> str { let p = line.splitn(" ", n + 2); if p.len() > n { p[n].clone() } else { "" } }
+fn tail(line: str, n: u64) -> str { let p = line.splitn(" ", n + 1); if p.len() > n { p[n].clone() } else { "" } }
+
+/// Everything a plugin can ask of the host rather than of the game.
+fn Host.wish(mut h: Host, mut s: core.Server, i: u64, line: str) -> str needs { Plug } {
+    let a = line.splitn(" ", 2)
+    let c = a[0].clone()
+    let rest = if a.len() > 1 { a[1].clone() } else { "" }
+    let me = h.list[i].name.clone()
+    if c == "!cancel" { h.now.stop = true; h.now.why = rest; return "ok" }
+    if c == "!change" { h.now.swaps.push((std.num.parse_u64(word(rest, 0)) ?? 0, tail(rest, 1))); return "ok" }
+    if c == "!answer" { h.now.answer = rest; return "ok" }
+    if c == "!listen" { for w in core.words(rest) { if !h.list[i].listens.contains(w) && h.list[i].listens.len() < 200 { h.list[i].listens.push(w.clone()) } }; h.news += 1; return "ok" }
+    if c == "!after" || c == "!every" {
+        let secs = std.num.parse_f64(word(rest, 0)) ?? -1.0
+        let tag = tail(rest, 1)
+        if !(secs >= 0.0 && secs < 100000000.0) || tag.len() == 0 { return "error: a timer needs seconds and a tag" }
+        let every = if c == "!every" { if secs < 0.05 { 0.05 } else { secs } } else { 0.0 }
+        let due = h.clock + secs
+        // Asking again, as every `load` does, keeps a repeating timer's rhythm.
+        if h.timers.find_index({ t => t.owner == me && t.tag == tag }) is .Some(k) {
+            if every == 0.0 || h.timers[k].due > due { h.timers[k].due = due }
+            h.timers[k].every = every
+            return "ok"
+        }
+        if h.timers.len() >= 4000 { return "error: too many timers" }
+        h.timers.push(Timer { owner: me, tag, due, every })
+        return "ok"
+    }
+    if c == "!people" { return people_text(s.g) }
+    if c == "!near" {
+        let w = [(std.num.parse_f64(q) ?? 0.0).to_f32() for q in core.words(rest)]
+        return if w.len() < 4 { "error: !near X Y Z REACH" } else { mobs_text(s.g, core.v3(w[0], w[1], w[2]), w[3]) }
+    }
+    // Memory: OWNER, KEY and VALUE. Reading may name another plugin; writing is only ever your own.
+    if (c == "!keep" || c == "!kept" || c == "!keys") && rest.starts_with("b:") { s.g.data.follow(s.g.w.log) }
+    if c == "!keep" {
+        let p = rest.splitn(GAP, 3)
+        if p.len() < 3 { return "error: nothing to keep" }
+        if !s.g.data.write(p[0], "$me.${p[1]}", p[2]) { return "error: that is too much to remember" }
+        if p[0].starts_with("b:") {
+            let at = [(std.num.parse_f64(n) ?? 0.0).to_i32() for n in p[0][2..p[0].len()].clone().split(":")]
+            if at.len() == 3 { s.g.data.of_kind(p[0], s.g.w.get(at[0], at[1], at[2])) }
+        }
+        return "ok"
+    }
+    if c == "!kept" { let p = rest.splitn(GAP, 3); return if p.len() < 3 { "" } else { s.g.data.read(p[0], "${if p[2].len() > 0 { p[2].clone() } else { me }}.${p[1]}") } }
+    if c == "!keys" { let mine = "$me."; return std.text.join([k[mine.len()..k.len()].clone() for k in s.g.data.keys(rest, mine)], GAP) }
+    if c == "!stop" { h.timers.retain { t => !(t.owner == me && t.tag == rest) }; return "ok" }
+    if c == "!call" {
+        let p = rest.splitn(GAP, 2)
+        let .Some(k) = h.list.find_index({ q => q.name == p[0] }) else { return "error: no plugin named ${p[0]}" }
+        if h.list[k].handle == 0 { return "error: ${p[0]} is not running" }
+        if h.list[k].busy || h.depth > 8 { return "error: ${p[0]} is in the middle of something" }
+        return h.send(mut s, k, "call$GAP$me$GAP${if p.len() > 1 { p[1].clone() } else { "" }}").answer
+    }
+    if c == "!emit" { h.tell_all(mut s, rest, me); return "ok" }
+    if c == "!fire" {
+        let args = rest.split(GAP)
+        let name = args.remove(0) ?? ""
+        return if h.consult(mut s, name, mut args, me) is .Some(why) { "no $why" } else { "yes ${std.text.join(args, GAP)}" }
+    }
+    if c == "!plugins" { return "ok ${std.text.join([p.name.clone() for p in h.list if p.handle != 0], " ")}" }
+    if c == "!version" { return if h.list.find_index({ q => q.name == rest }) is .Some(k) { h.list[k].man.version.clone() } else { "" } }
+    h.wish_more(mut s, i, c, rest)
+}
+
+/// Gives an event to every plugin but one. A plugin that is busy gets it a beat later.
+pub fn Host.tell_all(mut h: Host, mut s: core.Server, event: str, but: str) needs { Plug } {
+    for k in 0..h.list.len() {
+        if h.list[k].name == but || h.list[k].handle == 0 { continue }
+        if h.list[k].busy || h.depth > 8 { if h.asks.len() < 2000 { h.asks.push((h.list[k].name.clone(), event.clone())) } } else { let _ = h.send(mut s, k, event) }
+    }
+}
+
+/// Puts a question to every plugin that listens for it. They may change the arguments; `.Some` means
+/// one of them said no, and why.
+pub fn Host.consult(mut h: Host, mut s: core.Server, name: str, mut args: Vec<str>, but: str) -> Option<str> needs { Plug } {
+    for k in 0..h.list.len() {
+        if h.list[k].handle == 0 || h.list[k].busy || h.list[k].name == but || !h.list[k].listens.contains(name) { continue }
+        let v = h.send(mut s, k, "$name$GAP${std.text.join(args, GAP)}")
+        for (at, to) in v.swaps { if at < args.len() { args[at] = to.replace(GAP, " ") } }
+        if v.stop { return .Some(v.why) }
+    }
+    .None
+}
+
+/// Puts everything that waits for permission to the plugins, and lets it happen or not. Letting one thing
+/// happen may raise the next question: a blast hurts, a wound kills. A chain that never ends goes on
+/// in the next frame, so it cannot stop the game.
+pub fn Host.judge(mut h: Host, mut s: core.Server) needs { Plug, std.sys.Fs } {
+    for _round in 0..6u32 {
+        if s.g.gates.asks.len() == 0 { break }
+        let asks = std.mem.take(mut s.g.gates.asks)
+        for q in asks {
+            let q2 = core.Deed { name: q.name.clone(), args: q.args.clone(), who: q.who, through: q.through.clone() }
+            if h.consult(mut s, q.name, mut q2.args, "") is .Some(why) { s.refuse(q2, why) } else { s.allow(q2) }
+        }
+    }
+    for (who, e) in std.mem.take(mut s.offers.deeds) { if who == FRONT { h.settings_deed(mut s, e) } else if h.list.find_index({ p => p.name == who }) is .Some(k) { let _ = h.send(mut s, k, e) } }
+    if h.heard == h.news { return }
+    h.heard = h.news
+    s.g.gates.on.clear()
+    for p in h.list { if p.handle != 0 { for w in p.listens { if w.starts_with("before_") && !s.g.gates.on.contains(w) { s.g.gates.on.push(w.clone()) } } } }
+    h.offer(mut s)
+}
+
+/// Twenty beats a second, plus everything that happened since the last one.
+pub fn Host.pulse(mut h: Host, mut s: core.Server, dt: f32) needs { Plug } {
+    h.clock += dt.to_f64()
+    h.beat += dt
+    if h.beat < 0.05 { return }
+    let beat = h.beat
+    h.beat = 0.0
+    let events = std.mem.take(mut s.g.events)
+    for e in events { s.g.overhear(e) }
+    if h.list.len() == 0 { return }
+    h.look(s)
+    let asks = std.mem.take(mut h.asks)
+    for (who, e) in asks { if h.list.find_index({ p => p.name == who }) is .Some(i) { let _ = h.send(mut s, i, e) } }
+    h.ring(mut s)
+    for i in 0..h.list.len() {
+        for e in events { let _ = h.send(mut s, i, e) }
+        let _ = h.send(mut s, i, "tick $beat")
+    }
+}
+
+fn Host.ring(mut h: Host, mut s: core.Server) needs { Plug } {
+    let due: Vec<(str, str)> = []
+    let k: u64 = 0
+    while k < h.timers.len() {
+        if h.timers[k].due > h.clock { k += 1; continue }
+        due.push((h.timers[k].owner.clone(), "timer ${h.timers[k].tag}"))
+        if h.timers[k].every > 0.0 { h.timers[k].due = if h.timers[k].due + h.timers[k].every > h.clock { h.timers[k].due + h.timers[k].every } else { h.clock + h.timers[k].every }; k += 1 }
+        else { let _ = h.timers.remove(k) ?? Timer { owner: "", tag: "", due: 0.0 } }
+    }
+    for (who, e) in due { if h.list.find_index({ p => p.name == who }) is .Some(i) { let _ = h.send(mut s, i, e) } }
+}
+
+/// The 64 numbers live in C while a plugin runs, so reading one costs nothing. They are saved with
+/// the world and handed back when the plugin returns.
+fn Host.recall(h: Host, s: core.Server, i: u64) needs { Plug } {
+    let v: [f64; 64] = [0.0; 64]
+    let w = s.g.data.read("", "${h.list[i].name}.#numbers").split(" ")
+    if w.len() == 64 { for k in 0..64u64 { v[k] = std.num.parse_f64(w[k]) ?? 0.0 } }
+    Plug.numbers(h.list[i].slot, mut v, 1)
+}
+
+fn Host.store_numbers(h: Host, mut s: core.Server, i: u64) needs { Plug } {
+    let v: [f64; 64] = [0.0; 64]
+    Plug.numbers(h.list[i].slot, mut v, 0)
+    let any = false
+    for x in v { if x != 0.0 { any = true } }
+    let _ = s.g.data.write("", "${h.list[i].name}.#numbers", if any { std.text.join(["$x" for x in v], " ") } else { "" })
+}
+
+/// Moves what plugins remember into the world, ready to be saved.
+pub fn Host.settle_numbers(h: Host, mut s: core.Server) needs { Plug } { for i in 0..h.list.len() { h.store_numbers(mut s, i) } }

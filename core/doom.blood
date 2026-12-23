@@ -1,0 +1,200 @@
+/// The state of bosses and world events, kept in one place: `Game.doom`. What everyone near must see
+/// of it crosses the network with each scene; what must outlive a restart goes in the save.
+namespace core
+
+pub struct Doom {
+    /// Events that can happen. `defevent` adds to it.
+    pub omens: Vec<Omen>
+    pub live: Vec<Happening>
+    pub bosses: Vec<Boss>
+    pub hazards: Vec<Hazard>
+    /// One bit for each boss ever beaten here.
+    pub won: u32 = 0
+    /// The night (day + 1) whose Red Hour was called off.
+    pub hush: u32 = 0
+    /// The day (plus one) the dawnheart was last used.
+    pub dawned: u32 = 0
+    vigil: Vec<Watcher>
+}
+
+/// Someone living through a Red Hour, and how often they had died when it began.
+@derive(Copy) struct Watcher { id: u32, deaths: u32 }
+
+pub fn Doom.new() -> Doom { Doom { omens: standard_omens(), live: [], bosses: [], hazards: [], vigil: [] } }
+
+/// Bosses and events. Runs before creatures move.
+fn Game.tick_doom(mut g: Game, there: Vec<Person>, was: f32, dt: f32) {
+    // An empty server still counts one person, standing at the spawn. No boss should stay for that.
+    let all: Vec<Person> = if g.serving && g.seats.len() == 0 { [] } else { there.clone() }
+    g.tick_omens(all, was, dt)
+    g.tick_giants(all, dt)
+    g.tick_bosses(all, dt)
+    g.tick_hazards(all, dt)
+}
+
+/// What a client does between updates: dangers glide on, and the air fills with motes.
+pub fn Game.drift_doom(mut g: Game, dt: f32) {
+    for i in 0..g.doom.hazards.len() {
+        let h = g.doom.hazards[i]
+        glide_hazard(mut h, dt)
+        g.doom.hazards[i] = h
+        if (h.kind == HZ_BOLT || h.kind == HZ_ROCK) && g.rng.f() < dt * (if h.kind == HZ_ROCK { 60.0 } else { 16.0 }) { g.mote(Puff { kind: P_TRAIL, at: h.p, color: h.color, n: if h.kind == HZ_ROCK { 3 } else { 1 }, size: 0.06 + h.r * 0.12, speed: 0.4 + h.r * 0.4, spread: h.r * 0.5, glow: 1.0 }) }
+        if h.kind == HZ_POOL && g.rng.f() < dt * 14.0 { g.doom_mote(h.p.add(v3(g.rng.range(-h.r, h.r) * 0.7, 0.1, g.rng.range(-h.r, h.r) * 0.7)), v3(0.0, 1.6, 0.0), h.color, 1.0) }
+    }
+    for i in 0..g.doom.bosses.len() { let b = g.doom.bosses[i]; b.t = clampf(b.t - dt, 0.0, 99.0); g.doom.bosses[i] = b }
+    if !g.on_surface() { return }
+    for i in 0..g.doom.live.len() {
+        let h = g.doom.live[i]
+        let deed = g.doom.omens[h.kind.to_u64()].deed
+        if deed is .Plain | .Herd | .Starfall { continue }
+        let (color, rise, glow): (u32, f32, f32) = match deed { .Red => (0xff2a3c, 1.5, 1.0), .Fog => (0xe4ecf0, 0.25, 0.15), _ => (0xfff0c8, -0.5, 0.9) }
+        if g.rng.f() < h.level * dt * 34.0 {
+            let at = g.p.body.p.add(v3(g.rng.range(-16.0, 16.0), g.rng.range(-1.0, 8.0), g.rng.range(-16.0, 16.0)))
+            g.doom_mote(at, v3(g.rng.range(-0.4, 0.4), rise, g.rng.range(-0.4, 0.4)), color, glow)
+        }
+    }
+}
+
+/// One weightless speck.
+fn Game.doom_mote(mut g: Game, at: V3, v: V3, color: u32, glow: f32) {
+    g.mote(Puff { kind: P_SPORE, at, to: v, color, n: 1, size: g.rng.range(0.035, 0.09), life: g.rng.range(1.2, 2.8), speed: 0.1, spread: 0.0, glow })
+}
+
+/// Whether the player whose turn it is stands in the surface realm.
+pub fn Game.on_surface(g: Game) -> bool { realm_of(g.p.body.p.x.floor().to_i32()) == 0 }
+
+/// Everything of it one player should see. Said whole each time while there is anything, and now and
+/// then when there isn't, so a lost or late word never leaves a ghost.
+fn put_doom(mut b: Vec<u8>, g: Game, me: V3, beat: u32) {
+    if beat % 6 != 0 && g.doom.live.len() == 0 && g.doom.bosses.len() == 0 && g.doom.hazards.len() == 0 { return }
+    let at = begin(mut b, DOOM)
+    b.push(g.doom.live.len().to_u8())
+    for h in g.doom.live { b.push(h.kind.to_u8()); b.push(h.stage); put_f(mut b, h.level) }
+    let near = [q for q in g.doom.bosses if q.p.sub(me).len() < 90.0]
+    b.push(near.len().to_u8())
+    for q in near {
+        b.push_u32_le(q.mob)
+        b.push(q.which)
+        b.push(q.phase)
+        b.push(q.act)
+        b.push(if q.open { 1 } else { 0 })
+        put_f(mut b, clampf(q.hp / q.most, 0.0, 1.0))
+        put_f(mut b, q.t)
+        put_f(mut b, q.span)
+    }
+    let hz = [h for h in g.doom.hazards if h.p.sub(me).len() < (if h.kind == HZ_ROCK { 260.0 } else { 100.0 })]
+    b.push(hz.len().to_u8())
+    for h in hz {
+        b.push(h.kind | (if h.heavy { 128u8 } else { 0 }))
+        put_v(mut b, h.p)
+        put_v(mut b, h.v)
+        put_f(mut b, h.r)
+        put_f(mut b, h.t)
+        put_f(mut b, h.span)
+        b.push_u32_le(h.color)
+    }
+    end(mut b, at)
+}
+
+fn Game.take_doom(mut g: Game, mut r: std.bytes.Reader) -> Option<()> {
+    g.doom.live.clear()
+    for _i in 0..r.u8()? {
+        let kind = r.u8()?.to_u32()
+        let stage = r.u8()?
+        let level = clampf(get_f(mut r)?, 0.0, 1.0)
+        if kind.to_u64() >= g.doom.omens.len() || stage > OMEN_FADE { return .None }
+        g.doom.live.push(Happening { kind, stage, level })
+    }
+    g.doom.bosses.clear()
+    for _i in 0..r.u8()? {
+        let mob = r.u32_le()?
+        let which = r.u8()?
+        let phase = r.u8()?
+        let act = r.u8()?
+        let open = r.u8()? != 0
+        if which < 1 || which > BOSS_COUNT || phase > 2 { return .None }
+        let hp = clampf(get_f(mut r)?, 0.0, 1.0)
+        let t = clampf(get_f(mut r)?, 0.0, 60.0)
+        g.doom.bosses.push(Boss { mob, which, phase, act, open, hp, most: 1.0, t, span: clampf(get_f(mut r)?, 0.01, 60.0) })
+    }
+    g.doom.hazards.clear()
+    for _i in 0..r.u8()? {
+        let k = r.u8()?
+        if k & 127 >= HAZARD_KINDS { return .None }
+        g.doom.hazards.push(Hazard { kind: k & 127, heavy: k & 128 != 0, p: get_v(mut r)?, v: get_v(mut r)?, r: clampf(get_f(mut r)?, 0.0, 60.0), t: clampf(get_f(mut r)?, 0.0, 600.0), span: clampf(get_f(mut r)?, 0.01, 600.0), color: r.u32_le()? & 0xffffff })
+    }
+    .Some(())
+}
+
+fn doom_part(g: Game) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push(1)
+    b.push_u32_le(g.doom.won)
+    b.push_u32_le(g.doom.hush)
+    b.push_u32_le(g.doom.dawned)
+    b.push(g.doom.live.len().to_u8())
+    for h in g.doom.live {
+        put_s(mut b, g.doom.omens[h.kind.to_u64()].name)
+        b.push(h.stage)
+        put_f(mut b, h.t)
+        b.push(if h.clock { 1 } else { 0 })
+        b.push_u32_le(h.wave)
+    }
+    b.push(g.doom.bosses.len().to_u8())
+    for q in g.doom.bosses {
+        b.push(q.which)
+        put_v(mut b, q.p)
+        put_v(mut b, q.home)
+        put_f(mut b, q.hp)
+        put_f(mut b, q.most)
+        b.push_u32_le(q.crowd)
+        b.push(if q.hour { 1 } else { 0 })
+    }
+    b
+}
+
+/// Events pick up where they were. A boss wakes where it stood, and leaves if nobody is there.
+fn Game.load_doom(mut g: Game, mut r: std.bytes.Reader) -> Option<()> {
+    if r.u8()? != 1 { return .Some(()) }
+    g.doom.won = r.u32_le()?
+    g.doom.hush = r.u32_le()?
+    g.doom.dawned = r.u32_le()?
+    for _i in 0..r.u8()? {
+        let name = get_s(mut r)?
+        let stage = r.u8()?
+        let t = get_f(mut r)?
+        let clock = r.u8()? != 0
+        let wave = r.u32_le()?
+        // An event whose plugin is gone is simply over.
+        if g.omen_named(name) is .Some(kind) { g.doom.live.push(Happening { kind, stage: if stage > OMEN_FADE { OMEN_FADE } else { stage }, t: clampf(t, 0.0, 100000.0), clock, wave }) }
+    }
+    for _i in 0..r.u8()? {
+        let which = r.u8()?
+        let p = get_v(mut r)?
+        let home = get_v(mut r)?
+        let hp = get_f(mut r)?
+        let most = get_f(mut r)?
+        let crowd = r.u32_le()?
+        let hour = r.u8()? != 0
+        if which < 1 || which > BOSS_COUNT || !(hp > 0.0) { continue }
+        if !g.wake_boss(which, p) { continue }
+        let i = g.doom.bosses.len() - 1
+        g.doom.bosses[i].home = home
+        g.doom.bosses[i].most = clampf(most, 1.0, 1000000.0)
+        g.doom.bosses[i].hp = clampf(hp, 1.0, g.doom.bosses[i].most)
+        g.doom.bosses[i].crowd = clampf(crowd.to_f32(), 1.0, 64.0).to_u32()
+        g.doom.bosses[i].hour = hour
+        g.doom.bosses[i].phase = boss_phase(g.doom.bosses[i].hp / g.doom.bosses[i].most)
+        // Its arena is already there.
+        g.doom.bosses[i].carved = true
+    }
+    .Some(())
+}
+
+/// `event`, `defevent` and `boss`. `.None` means the line is something else.
+fn Game.exec_doom(mut g: Game, c: str, a: Vec<str>) -> Option<str> {
+    if c == "event" { return .Some(g.exec_event(a)) }
+    if c == "defevent" { return .Some(g.exec_defevent(a)) }
+    if c == "boss" { return .Some(g.exec_boss(a)) }
+    .None
+}

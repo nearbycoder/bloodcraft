@@ -1,0 +1,176 @@
+namespace core
+
+fn red_skin() -> Skin { let .Ok(p) = paint_skin("fill all 8a4a2c\nbox horn on=head at=4,6,0 size=2,6,2 turn=0,0,-20 color=e8dcc0 taper=0.7 sway=0.5 mirror=yes") else { return Skin.blank() }; p.skin }
+
+/// A while of play, looking for unknown skins now and then as the game does.
+fn wearing(mut s: Server, mut cs: Vec<Client>, ids: Vec<u32>, n: u32) { for k in 0..n { if k % 3 == 0 { for i in 0..cs.len() { cs[i].seek_skins() } }; turns(mut s, mut cs, ids, 1, Input {}) } }
+
+test "a skin survives being packed, and packs the same again" {
+    let s = red_skin()
+    let b = s.pack()
+    assert b.len() < SKIN_PACK_MOST
+    let .Some(t) = unpack_skin(b) else { assert false; return }
+    assert t.px == s.px && t.build == s.build && t.extras.len() == 2
+    assert t.extras[1].turn.z == 20.0 && t.extras[0].color == 0xe8dcc0
+    assert t.pack() == b && skin_name(b).len() == 32
+}
+
+test "damaged, cut off and made up skins are refused or harmless" (seed: u64) {
+    let g = Rng { s: seed.to_u32() | 1 }
+    let b = red_skin().pack()
+    let cut = (g.next() % b.len().to_u32()).to_u64()
+    assert unpack_skin(b.view_of()[0..cut]).is_none()
+    for _i in 0..12u32 {
+        let d = b.clone()
+        for _k in 0..(1 + g.next() % 6) { let at = (g.next() % (if g.next() % 2 == 0 { 80 } else { d.len().to_u32() })).to_u64(); d[at] = g.next().to_u8() }
+        if unpack_skin(d) is .Some(s) {
+            // Whatever is let through is within every limit.
+            assert s.px.len() == SKIN_BYTES && s.extras.len() <= MOST_EXTRAS
+            for i in 0..s.extras.len() { assert s.reaches(i) }
+        }
+        let noise: Vec<u8> = []
+        for _k in 0..(g.next() % 300) { noise.push(g.next().to_u8()) }
+        assert unpack_skin(noise).is_none()
+    }
+}
+
+test "a picture that swells when unpacked is refused" {
+    let b: Vec<u8> = [1, 100, 100, 100, 100, 100, 0]
+    let big = std.compress.deflate.deflate(Vec.filled<u8>(9000000, 7))
+    b.push_u16_le(big.len().to_u16())
+    b.append_copy(big)
+    assert b.len() < SKIN_PACK_MOST
+    assert unpack_skin(b).is_none()
+    // One picture too small is no picture either.
+    let c: Vec<u8> = [1, 100, 100, 100, 100, 100, 0]
+    let few = std.compress.deflate.deflate(Vec.filled<u8>(65535, 7))
+    c.push_u16_le(few.len().to_u16())
+    c.append_copy(few)
+    assert unpack_skin(c).is_none()
+}
+
+test "one player's skin reaches the other live, once, and goes when taken off" {
+    let (s, cs, ids) = party(2)
+    let b = red_skin().pack()
+    let me = cs[0].id
+    assert cs[1].look_of(me).is_none()
+    cs[0].wear("", b)
+    wearing(mut s, mut cs, ids, 12)
+    assert cs[1].look_of(me) == .Some(skin_name(b))
+    let n = skin_name(b)
+    let .Some(got) = cs[1].closet.have.get_view(n) else { assert false; return }
+    assert got.px == red_skin().px
+    // They see on themselves what others see.
+    assert cs[0].look_of(me) == .Some(n.clone()) && cs[0].closet.have.contains(n)
+    // Asked for once, however long they look at each other.
+    wearing(mut s, mut cs, ids, 30)
+    assert cs[1].closet.asked.len() == 0 && s.peers[1].sought.len() == 1
+    cs[0].wear("", [])
+    wearing(mut s, mut cs, ids, 12)
+    assert cs[1].look_of(me).is_none() && s.wardrobe.have.len() == 0
+}
+
+test "whoever comes back wears their skin again, and a newcomer sees it" {
+    let (s, cs, ids) = party(2)
+    let b = red_skin().pack()
+    cs[1].wear("", b)
+    wearing(mut s, mut cs, ids, 12)
+    // Leaves, and is back over a new connection.
+    let at = begin(mut cs[1].out, LEAVE)
+    end(mut cs[1].out, at)
+    exchange(mut s, mut cs, ids)
+    s.step()
+    assert s.crowd() == 1
+    ids[1] = s.open(1)
+    let c = Client.new()
+    c.hello([2u8; 16], "Player", "")
+    cs[1] = move c
+    for _i in 0..60u32 { exchange(mut s, mut cs, ids); s.step() }
+    cs[1].wear("", b)
+    wearing(mut s, mut cs, ids, 12)
+    assert cs[0].look_of(cs[1].id) == .Some(skin_name(b))
+}
+
+test "the owner can turn skins off, an admin can reset one, and anyone can hide them" {
+    let (s, cs, ids) = party(2)
+    let b = red_skin().pack()
+    cs[1].wear("", b)
+    wearing(mut s, mut cs, ids, 12)
+    let who = cs[1].id
+    assert cs[0].look_of(who).is_some()
+    assert s.command(0, "rule skins off").starts_with("ok")
+    wearing(mut s, mut cs, ids, 12)
+    assert cs[0].look_of(who).is_none()
+    assert s.command(0, "rule skins on").starts_with("ok")
+    wearing(mut s, mut cs, ids, 12)
+    assert cs[0].look_of(who).is_some()
+    cs[0].closet.hiding = ["player2"]
+    assert cs[0].look_of(who).is_none()
+    cs[0].closet.hiding = []
+    // A guest can't reset anybody.
+    assert s.command(who, "skin reset player").starts_with("error")
+    assert s.command(0, "skin reset player2").starts_with("ok")
+    wearing(mut s, mut cs, ids, 12)
+    assert cs[0].look_of(who).is_none()
+    cs[1].wear("", b)
+    wearing(mut s, mut cs, ids, 12)
+    assert cs[0].look_of(who).is_none()
+    // It outlives a restart, and `allow` ends it.
+    let kept = s.save_wardrobe()
+    s.wardrobe = Wardrobe {}
+    let r = std.bytes.Reader.new(kept)
+    assert s.load_wardrobe(mut r).is_some() && s.wardrobe.barred.len() == 1
+    assert s.command(0, "skin allow player2").starts_with("ok")
+    cs[1].wear("", b)
+    wearing(mut s, mut cs, ids, 12)
+    assert cs[0].look_of(who).is_some()
+}
+
+test "changing too often is slowed, and garbage ends the connection" {
+    let (s, cs, ids) = party(2)
+    for k in 0..12u32 { let .Ok(p) = paint_skin("fill all 8a4a${10 + k}") else { continue }; cs[1].wear("", p.skin.pack()); turns(mut s, mut cs, ids, 1, Input {}) }
+    assert s.wardrobe.have.len() <= 6
+    assert s.crowd() == 2
+    let bad = red_skin().pack()
+    bad[0] = 9
+    s.peers[1].wear_left = 5.0
+    cs[1].wear("", bad)
+    let i = s.peer(ids[1]) ?? 0
+    s.peers[i].inb.append_copy(cs[1].out)
+    s.step()
+    assert s.crowd() == 1
+}
+
+test "a server can't hand over a skin nobody asked for, or under a false name" {
+    let (_s, cs, _ids) = party(1)
+    let b = red_skin().pack()
+    let n = skin_name(b)
+    let body: Vec<u8> = []
+    put_s(mut body, n)
+    body.append_copy(b)
+    let r = std.bytes.Reader.new(body)
+    assert cs[0].take_skin(mut r).is_none()
+    cs[0].closet.asked.push(n)
+    let d = body.clone()
+    let last = d.len() - 1
+    d[last] = d[last] ^ 255
+    let q = std.bytes.Reader.new(d)
+    assert cs[0].take_skin(mut q).is_none()
+    let t = std.bytes.Reader.new(body)
+    assert cs[0].take_skin(mut t).is_some()
+}
+
+test "the busiest skin that may be sent gets through" {
+    let (s, cs, ids) = party(2)
+    let k = Skin.blank()
+    k.prime()
+    let g = Rng { s: 5 }
+    // Colors at random over part of the picture, until it is as large as it may be.
+    let at: u64 = 0
+    while at < 24000 { if at % 4 != 3 { k.px[at] = g.next().to_u8() }; at += 1 }
+    let b = k.pack()
+    assert b.len() > 12000 && b.len() < SKIN_PACK_MOST
+    cs[0].wear("", b)
+    wearing(mut s, mut cs, ids, 12)
+    assert s.crowd() == 2 && cs[1].look_of(cs[0].id) == .Some(skin_name(b))
+}

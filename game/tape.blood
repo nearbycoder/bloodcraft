@@ -1,0 +1,71 @@
+/// Reads the WAV files that plugins bring. They come from a server, so every number in one is doubted.
+namespace game
+
+const TAPE_RATE: u32 = 44100
+/// Half a minute.
+const TAPE_MOST: u64 = 1323000
+
+/// A WAV as one track of samples at 44,100 a second, or `.None` if it isn't one this game knows:
+/// whole numbers of 8, 16 or 24 bits or floats of 32, with one or two tracks.
+pub fn read_wav(b: [u8]) -> Option<Vec<f32>> {
+    if b.len() < 44 || b[0] != 'R' || b[1] != 'I' || b[2] != 'F' || b[3] != 'F' || b[8] != 'W' || b[9] != 'A' || b[10] != 'V' || b[11] != 'E' { return .None }
+    let at: u64 = 12
+    let (form, tracks, rate, bits): (u32, u64, u32, u32) = (0, 0, 0, 0)
+    while at + 8 <= b.len() {
+        let size = wav_u32(b, at + 4).to_u64()
+        let from = at + 8
+        if b[at] == 'f' && b[at + 1] == 'm' && b[at + 2] == 't' && size >= 16 && from + 16 <= b.len() {
+            form = wav_u32(b, from) & 65535
+            tracks = (wav_u32(b, from) >> 16).to_u64()
+            rate = wav_u32(b, from + 4)
+            bits = wav_u32(b, from + 12) >> 16
+            // The long form says the kind a second time, further on.
+            if form == 65534 && size >= 26 && from + 28 <= b.len() { form = wav_u32(b, from + 24) & 65535 }
+        }
+        if b[at] == 'd' && b[at + 1] == 'a' && b[at + 2] == 't' && b[at + 3] == 'a' {
+            let good = (form == 1 && (bits == 8 || bits == 16 || bits == 24)) || (form == 3 && bits == 32)
+            if !good || tracks < 1 || tracks > 2 || rate < 4000 || rate > 192000 { return .None }
+            let end = if from + size > b.len() { b.len() } else { from + size }
+            return .Some(wav_track(b, from, end, tracks, rate, bits / 8))
+        }
+        at = from + size + (size & 1)
+    }
+    .None
+}
+
+fn wav_u32(b: [u8], i: u64) -> u32 { b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24) }
+
+fn wav_track(b: [u8], from: u64, end: u64, tracks: u64, rate: u32, wide: u32) -> Vec<f32> {
+    let step = wide.to_u64() * tracks
+    let all = (end - from) / step
+    let x: Vec<f32> = Vec.with_capacity<f32>(if all < TAPE_MOST { all } else { TAPE_MOST })
+    let slow = rate.to_f64() / TAPE_RATE.to_f64()
+    let i: u64 = 0
+    while i < TAPE_MOST {
+        // Between two samples of the file when the rates differ.
+        let p = i.to_f64() * slow
+        let k = p.to_u64()
+        if k >= all { break }
+        let t = (p - k.to_f64()).to_f32()
+        let one = wav_mix(b, from + k * step, tracks, wide)
+        let two = if t > 0.0 && k + 1 < all { wav_mix(b, from + (k + 1) * step, tracks, wide) } else { one }
+        x.push(one + (two - one) * t)
+        i += 1
+    }
+    x
+}
+
+/// Every track of one moment together.
+fn wav_mix(b: [u8], at: u64, tracks: u64, wide: u32) -> f32 {
+    let sum: f32 = 0.0
+    for t in 0..tracks {
+        let i = at + t * wide.to_u64()
+        let v: f32 = if wide == 1 { (b[i].to_f32() - 128.0) / 128.0 }
+            else if wide == 2 { signed(b[i].to_u32() | (b[i + 1].to_u32() << 8), 32768) }
+            else if wide == 3 { signed(b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16), 8388608) }
+            else { let f = std.f32.from_bits(wav_u32(b, i)); if f.is_finite() { core.clampf(f, -1.0, 1.0) } else { 0.0 } }
+        sum += v
+    }
+    sum / tracks.to_f32()
+}
+fn signed(v: u32, half: u32) -> f32 { if v >= half { -((half * 2 - v).to_f32() / half.to_f32()) } else { v.to_f32() / half.to_f32() } }

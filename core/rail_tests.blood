@@ -1,0 +1,160 @@
+namespace core
+
+fn say(_s: str) {}
+fn say_all(mut g: Game, lines: [str]) { for l in lines { let r = g.exec(l); if !r.starts_with("ok") { assert "$l: $r" == "" } } }
+
+/// Puts a gripping rail on side `f` of a cell.
+fn grip(mut g: Game, x: i32, y: i32, z: i32, f: u8) { let _ = g.w.set(x, y, z, GRIPRAIL | grip_state(f)) }
+
+/// A line that has everything: level, up a slope, down it, a bend, up a wall, along the ceiling, down
+/// the other wall and out over an edge.
+fn wild_line(mut g: Game) {
+    say_all(mut g, ["line 0 41 12 0 41 4 spinerail", "fill -1 41 0 1 41 3 bonestone", "line 0 42 3 0 42 0 spinerail", "line 0 41 -1 0 41 -6 spinerail", "line 0 41 -6 4 41 -6 spinerail",
+        "fill 6 40 -8 6 52 -4 bonestone", "fill -8 50 -8 6 51 -4 bonestone"])
+    // Into the wall at x = 6: floor to x = 5, up its face, along the ceiling under y = 50, down at x = -8.
+    grip(mut g, 5, 41, -6, 1)
+    for y in 42..=48i32 { grip(mut g, 5, y, -6, 2) }
+    for x in -7..=5i32 { grip(mut g, x, 49, -6, 0) }
+    // The ceiling ends at x = -8; round its edge and up the outside.
+    grip(mut g, -8, 49, -6, 0)
+    for y in 50..=51i32 { grip(mut g, -9, y, -6, 2) }
+}
+
+test "every join keeps its place, its heading and its up" {
+    let g = arena()
+    wild_line(mut g)
+    let id = g.park(2, v3(0.5, 41.1, 11.5), 0.0)
+    let i = g.fleet.find(id) ?? 0
+    let .Some((k, _c)) = g.fleet.on_rail(i) else { assert false; return }
+    let t = g.fleet.trains[k].clone()
+    t.grow(g.w, 0, 90.0, 1.0)
+    say("${t.path.len()} rails, ${t.length()} long")
+    assert t.path.len() > 45
+    for n in 1..t.path.len() {
+        let a = t.path[n - 1]
+        let b = t.path[n]
+        let gap = a.point(1.0).sub(b.point(0.0)).len()
+        let turn = dot(a.head(1.0), b.head(0.0))
+        let tip = dot(a.up(1.0), b.up(0.0))
+        if gap > 0.001 || turn < 0.9995 || tip < 0.9995 { say("$n ${a.at.x} ${a.at.y} ${a.at.z} f${a.at.f} -> ${b.at.x} ${b.at.y} ${b.at.z} f${b.at.f}: $gap $turn $tip") }
+        assert gap < 0.001 && turn > 0.9995 && tip > 0.9995
+    }
+    // Rolled at an even pace, it moves evenly and turns a little at a time.
+    let far = t.length() - 1.0
+    let d: f32 = 1.0
+    let was = t.point(d)
+    let turned = t.pose(d, false, 0.32)
+    let low: f32 = 9.0
+    let high: f32 = 0.0
+    let sharp: f32 = 0.0
+    while d < far {
+        d += 0.1
+        let p = t.point(d)
+        let m = p.sub(was).len() / 0.1
+        was = p
+        if m < low { low = m }
+        if m > high { high = m }
+        let q = t.pose(d, false, 0.32)
+        let a = 1.0 - dot(q.fore, turned.fore)
+        if a > sharp { sharp = a }
+        assert (q.over.len() - 1.0).abs() < 0.01 && dot(q.over, q.fore).abs() < 0.01
+        turned = q
+    }
+    say("pace $low to $high, sharpest $sharp")
+    assert low > 0.8 && high < 1.2 && sharp < 0.05
+}
+
+test "a cart climbs a wall, crosses a ceiling upside down and comes back the same way" {
+    let g = arena()
+    wild_line(mut g)
+    let id = g.park(2, v3(0.5, 41.1, 11.5), 0.0)
+    let i = g.fleet.find(id) ?? 0
+    g.fleet.trains[0].v = 8.0
+    let high: f32 = 0.0
+    let upside = false
+    let last = g.fleet.list[i].m.body.p
+    let yaw = g.fleet.list[i].m.yaw
+    for n in 0..1500u32 {
+        if n == 900 { g.fleet.trains[0].v = -4.0; g.fleet.trains[0].calm = 0 }
+        g.tick(Input {}, STEP)
+        let v = g.fleet.list[i]
+        assert v.train != 0
+        assert v.m.body.p.sub(last).len() < 18.0 * STEP + 0.03
+        // The heading never flips, even straight up and over.
+        assert turn_to(yaw, v.m.yaw).abs() < 0.7
+        yaw = v.m.yaw
+        last = v.m.body.p
+        if last.y > high { high = last.y }
+        if v.over.y < -0.99 { upside = true }
+    }
+    say("highest $high, ended ${last.x} ${last.y} ${last.z}")
+    assert upside && high > 50.5
+}
+
+test "a crossing keeps two lines apart, and parallel lines stay two" {
+    let g = arena()
+    say_all(mut g, ["line 0 41 8 0 41 -8 spinerail", "line 1 41 8 1 41 -8 spinerail", "line -8 41 0 8 41 0 spinerail", "set 0 41 0 crossrail", "set 1 41 0 crossrail"])
+    for (x, z, yaw, v) in [(0.5f32, 6.5f32, 0.0f32, 7.0f32), (1.5, 6.5, 0.0, 7.0), (-5.5, 0.5, 1.5708, 7.0)] {
+        let _ = g.park(2, v3(x, 41.1, z), yaw)
+        g.fleet.trains[g.fleet.trains.len() - 1].v = v
+        run(mut g, Input {}, 1.6)
+        let p = g.fleet.list[g.fleet.list.len() - 1].m.body.p
+        say("${p.x} ${p.z}")
+        if yaw == 0.0 { assert (p.x - x).abs() < 0.05 && p.z < -2.0 } else { assert (p.z - 0.5).abs() < 0.05 && p.x > 2.0 }
+        g.wreck(g.fleet.list.len() - 1, false)
+    }
+}
+
+test "a one-way rail lets things through one way only" {
+    let g = arena()
+    // Its arrow points to -z, side 5.
+    say_all(mut g, ["line 0 41 8 0 41 -8 spinerail"])
+    let _ = g.w.set(0, 41, 0, WAYRAIL | (3 << (STATE + 1)))
+    assert arrow_of(g.w.cell(0, 41, 0)) == 5
+    let _ = g.park(2, v3(0.5, 41.1, 6.5), 0.0)
+    g.fleet.trains[0].v = 7.0
+    run(mut g, Input {}, 2.0)
+    assert g.fleet.list[0].m.body.p.z < -3.0
+    g.fleet.trains[0].v = -7.0
+    g.fleet.trains[0].calm = 0
+    run(mut g, Input {}, 2.0)
+    assert g.fleet.list[0].m.body.p.z < 0.0
+}
+
+test "gripping rails put down by a command find the wall or ceiling that holds them" {
+    let g = arena()
+    say_all(mut g, ["fill -3 41 -13 3 52 -13 bonestone", "fill -3 52 -12 3 52 2 bonestone", "line 0 41 10 0 41 -12 spinerail", "line 0 42 -12 0 51 -12 griprail", "line 0 51 -11 0 51 0 griprail"])
+    run(mut g, Input {}, 0.1)
+    say_all(mut g, ["fill 899 41 -1 903 49 1 air", "fill 900 41 0 900 48 0 bonestone", "line 901 41 0 901 48 0 griprail"])
+    run(mut g, Input {}, 0.1)
+    assert face_of_rail(g.w.rail_cell(901, 45, 0)) == 3
+    assert face_of_rail(g.w.cell(0, 46, -12)) == 5 && face_of_rail(g.w.cell(0, 51, -5)) == 0
+    let _ = g.park(2, v3(0.5, 41.1, 5.5), 0.0)
+    for _i in 0..900u32 { g.fleet.trains[0].v = 6.0; g.tick(Input {}, STEP); if g.fleet.list[0].m.body.p.y > 50.0 && g.fleet.list[0].m.body.p.z > -8.0 { return } }
+    assert false
+}
+
+test "rails over half blocks lie lower, and carts go up and down them without a jolt" {
+    let g = arena()
+    // Down onto halves, along them, up a step of half a block to a whole one, and level again.
+    say_all(mut g, ["fill 0 41 4 0 41 0 ribplank_slab", "fill 0 41 -1 0 41 -6 bonestone", "line 0 41 12 0 41 5 spinerail", "line 0 42 4 0 42 -6 spinerail", "line 0 41 -7 0 41 -14 spinerail"])
+    let _ = g.park(2, v3(0.5, 41.1, 10.5), 0.0)
+    g.fleet.trains[0].v = 7.0
+    let last = g.fleet.list[0].m.body.p
+    let fall: f32 = 0.0
+    let half = false
+    for _i in 0..200u32 {
+        g.tick(Input {}, STEP)
+        let p = g.fleet.list[0].m.body.p
+        let now = p.y - last.y
+        assert (now - fall).abs() < 0.035
+        if p.z > 1.2 && p.z < 3.0 { half = true; assert (p.y - 41.5).abs() < 0.2 }
+        if p.z < -2.0 && p.z > -5.0 { assert (p.y - 42.0).abs() < 0.2 }
+        fall = now
+        last = p
+    }
+    assert half && last.z < -5.0
+    // The half made whole lifts the rail over it.
+    let _ = g.w.set(0, 41, 2, BONESTONE)
+    assert g.w.railed.len() > 0
+}

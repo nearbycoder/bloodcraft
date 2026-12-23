@@ -1,0 +1,135 @@
+/// Opening and closing this world to others while it runs. The menu calls these; the host can type the
+/// same things as commands (`host on`, `host off`, `port`, `password`, `address`). The password itself
+/// is the server's: `hall.s.lock(word)`, `hall.s.locked()`.
+namespace game
+
+/// The open door: who may knock, and calling out on the local network.
+pub struct Hosting {
+    door: i32 = -1
+    pub port: u32 = 0
+    /// Address to listen on; empty for all.
+    pub at: str = ""
+    /// Whether to be found on the local network, and whom to tell; empty for everyone.
+    pub call: bool = true
+    pub call_to: str = ""
+    call_t: f32 = 0.0
+    /// Bytes a second that everyone on a relay shares; 0 for no limit. Someone else
+    /// pays for a relay, and it carried about 300 KB a second when measured; heavy building needs a
+    /// tenth of this. A bit below what the relay takes, waiting happens here and not inside the tunnel.
+    pub relay_rate: u32 = 200000
+    relay_left: f32 = 0.0
+    /// Why the last attempt to open failed.
+    pub trouble: str = ""
+}
+
+/// The port others can join at, or `.None` while the world is closed.
+pub fn Hall.hosting(h: Hall) -> Option<u32> { if h.out.door < 0 { .None } else { .Some(h.out.port) } }
+
+/// Nobody else is or can come in, so the world may stand still while its owner rests.
+pub fn Hall.alone(h: Hall) -> bool { h.live && !h.quiet && h.hosting().is_none() && !h.far.live() }
+
+/// Opens the world. Already open on another port, it moves: whoever is here stays.
+pub fn Hall.host(mut h: Hall, port: u32) -> Result<u32, str> needs { Net } {
+    if port > 65535 { return .Err("a port is a number up to 65535") }
+    if h.out.door >= 0 && h.out.port == port { return .Ok(port) }
+    let d = Net.listen(h.out.at, port)
+    if d < 0 { h.out.trouble = "Port $port is taken."; return .Err(h.out.trouble.clone()) }
+    Net.close(h.out.door)
+    h.out.door = d
+    h.out.port = Net.port(d)
+    h.out.trouble = ""
+    h.out.call_t = 0.0
+    .Ok(h.out.port)
+}
+
+/// Opens the world on one of this machine's addresses, or on all with "". On "127.0.0.1" only a
+/// tunnel on this machine can reach it, and port 0 picks any free one.
+pub fn Hall.host_at(mut h: Hall, at: str, port: u32) -> Result<u32, str> needs { Net } {
+    if h.out.at != at && h.out.door >= 0 { Net.close(h.out.door); h.out.door = -1 }
+    h.out.at = at.clone()
+    h.out.call = !core.relayed(at)
+    h.host(port)
+}
+
+/// How much of `n` waiting bytes may go to peer `i` now.
+fn Hall.allowance(h: Hall, i: u64, n: u64) -> u64 {
+    if h.out.relay_rate == 0 || !h.in_relay(i) { return n }
+    let who: f32 = 0.0
+    for k in 0..h.s.peers.len() { if h.s.peers[k].link >= 0 && h.s.peers[k].out.len() > 0 && h.in_relay(k) { who += 1.0 } }
+    let k = (h.out.relay_left / who).to_u64()
+    if k < n { k } else { n }
+}
+
+/// Closes the world: no more visitors, and those here are told why before they go.
+pub fn Hall.unhost(mut h: Hall) needs { Net } {
+    if h.out.door < 0 { return }
+    Net.close(h.out.door)
+    h.out.door = -1
+    h.s.dismiss_some([p.id for p in h.s.peers if h.far.path_of(p.id).len() == 0], .Closed)
+    h.s.sweep()
+    h.flush()
+}
+
+/// Addresses to give a friend, likeliest first.
+pub fn my_addresses() -> Vec<str> needs { Net } {
+    let b: Vec<u8> = Vec.zeroed_u8(4096)
+    let n = Net.addresses(mut b)
+    let s = std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()])
+    [l.clone() for l in s.lines() if l.len() > 0]
+}
+
+/// How to join, for a chat window: `10.0.0.5`, or with the port when it isn't the usual one.
+pub fn Hall.invitation(h: Hall) -> str needs { Net } {
+    // Listening on one address only, that is the one to give.
+    let all: Vec<str> = if h.out.at.len() > 0 { [] } else { my_addresses() }
+    let at = if h.out.at.len() > 0 { h.out.at.clone() } else if all.len() > 0 { all[0].clone() } else { "127.0.0.1" }
+    if h.out.port == core.PORT || h.out.door < 0 { at } else if at.contains(":") { "[$at]:${h.out.port}" } else { "$at:${h.out.port}" }
+}
+
+/// The host's own commands. `.None` when the line is something else.
+fn Hall.exec_host(mut h: Hall, a: Vec<str>) -> Option<str> needs { Net, std.sys.Fs } {
+    if a[0] == "far" { return .Some(h.exec_far(a)) }
+    if a[0] == "address" { return .Some("ok ${std.text.join(my_addresses(), " ")}") }
+    if a[0] == "port" {
+        if a.len() < 2 { return .Some("ok ${h.out.port}") }
+        let p = (std.num.parse_u64(a[1]) ?? 0).to_u32()
+        if p == 0 { return .Some("error: port N") }
+        if h.out.door < 0 { h.out.port = p; return .Some("ok") }
+        return .Some(match h.host(p) { .Ok(q) => "ok joining at port $q", .Err(why) => "error: $why" })
+    }
+    if a[0] != "host" { return .None }
+    if a.len() < 2 { return .Some(if h.hosting() is .Some(_) { "ok others can join: ${h.invitation()}${if h.s.locked() { ", with the password" } else { "" }}" } else { "ok only you are here" }) }
+    if a[1] == "off" { h.unhost(); return .Some("ok") }
+    if a[1] != "on" { return .Some("error: host on [PORT] | host off") }
+    let p = if a.len() > 2 { (std.num.parse_u64(a[2]) ?? 0).to_u32() } else if h.out.port != 0 { h.out.port } else { core.PORT }
+    if p == 0 { return .Some("error: host on PORT, a number up to 65535") }
+    .Some(match h.host(p) { .Ok(_) => "ok others can join: ${h.invitation()}", .Err(why) => "error: $why" })
+}
+
+/// Calls out on the local network now and then, while the door is open.
+fn Hall.call_out(mut h: Hall, dt: f32) needs { Net } {
+    if h.out.door < 0 || !h.out.call { return }
+    h.out.call_t -= dt
+    if h.out.call_t > 0.0 { return }
+    h.out.call_t = core.CALL_EVERY
+    Net.call(h.out.at, h.out.call_to, core.CALL_PORT, core.call_out(h.s.title, h.s.creative(), h.s.crowd().to_u32(), h.out.port))
+}
+
+/// Worlds heard on the local network. Open it while a menu shows them, and close it after.
+pub struct Ear { pub lan: core.Lan = core.Lan {}, f: i32 = -1 }
+
+pub fn Ear.open(at: str) -> Ear needs { Net } { Ear { f: Net.ear(at, core.CALL_PORT) } }
+pub fn Ear.close(mut e: Ear) needs { Net } { Net.close(e.f); e.f = -1; e.lan.worlds.clear() }
+
+/// Listens for a moment. `e.lan.worlds` is the list to show.
+pub fn Ear.poll(mut e: Ear, dt: f32) needs { Net } {
+    let b: Vec<u8> = Vec.zeroed_u8(512)
+    let who: Vec<u8> = Vec.zeroed_u8(64)
+    let k: u32 = 0
+    for _i in 0..32u32 {
+        let n = Net.heard(e.f, mut b, mut who, mut k)
+        if n <= 0 { break }
+        e.lan.hear(b.view_of()[0..n.to_u64()], std.text.from_utf8_lossy(who.view_of()[0..k.to_u64()]))
+    }
+    e.lan.tick(dt)
+}

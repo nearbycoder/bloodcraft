@@ -1,0 +1,423 @@
+/// Factories: blocks that hold things, burn fuel, share power along wires, pass items along ducts
+/// and turn one item into another. All of it is data, so a plugin can add a whole tech tree with a
+/// few `def` lines and the engine runs it at full speed. A plugin's own code handles the odd parts
+/// through events, `put`, `take`, `power` and `note`.
+///
+/// This file holds what a factory is and keeps it in step with the world. Working is in
+/// tech_run.blood, networks in tech_net.blood, moving items in tech_pipe.blood, commands in
+/// tech_cmd.blood.
+namespace core
+
+pub struct Machine {
+    pub block: u32
+    pub title: str
+    /// Slots that accept items, and slots that finished items land in.
+    pub ins: u32 = 0
+    pub outs: u32 = 0
+    /// How much power it can hold.
+    pub store: f32 = 0.0
+    /// Power made per second, by burning fuel if `burns`, by daylight if `solar`.
+    pub makes: f32 = 0.0
+    pub burns: bool = false
+    pub solar: bool = false
+    /// Holds and gives back power for others.
+    pub battery: bool = false
+    pub buttons: Vec<str> = []
+    /// Indexes into `Factory.processes`, and every item those take in. Kept by `index_processes`.
+    pub does: Vec<u32> = []
+    pub takes: Vec<u32> = []
+    pub vats: Vec<Vat> = []
+    /// Liquid drawn from the world per second.
+    pub pump: u32 = 0
+    /// A fluid used up every second while it makes power or turns a shaft.
+    pub drink: Sip = Sip {}
+    /// Power used every second by anything that isn't a process: motors, pumps, arms, borers.
+    pub draw: f32 = 0.0
+    /// What turns it, and how fast and how hard it then turns a shaft.
+    pub mover: Mover = .Still
+    pub turns: f32 = 0.0
+    pub force: f32 = 0.0
+    /// How hard it is to turn, and the shaft speed at which it works at its full pace.
+    pub strain: f32 = 0.0
+    pub pace: f32 = 0.0
+    /// Seconds an arm takes to carry one load, and how many items that is.
+    pub arm: f32 = 0.0
+    pub grip: u32 = 1
+    /// How far a borer reaches from its middle, and the seconds each block takes.
+    pub bore: i32 = -1
+    pub bite: f32 = 0.5
+    /// Slots for upgrades.
+    pub plugs: u32 = 0
+    /// How many items it keeps for a store network, and its part in one.
+    pub drive: u32 = 0
+    pub post: Post = .None
+    pub look: str = ""
+    pub smoke: bool = false
+    /// Holds things and has no job of its own.
+    pub box: bool = false
+}
+
+@derive(Copy, Eq) pub enum Mover { Still, Wind, Flow, Hand, Power, Fire, Fluid }
+/// A machine's part in a store network. See tech_store.blood.
+@derive(Copy, Eq) pub enum Post { None, Heart, Desk, Fetch, Send, Scribe }
+
+/// An amount of a fluid. `fluid` is its number in `Factory.fluids` plus one; 0 is nothing.
+@derive(Copy, Eq) pub struct Sip { pub fluid: u32 = 0, pub n: u32 = 0 }
+/// A tank a machine has. `way` is 1 for one that only takes in, 2 for one that only gives, 3 for both.
+@derive(Copy) pub struct Vat { pub cap: u32, pub way: u8 = 3 }
+pub struct Fluid { pub name: str, pub color: u32, pub block: u32 = 0, pub glow: f32 = 0.0 }
+/// What an item does in an upgrade slot. Several multiply.
+@derive(Copy) pub struct Plug { pub item: u32, pub speed: f32 = 1.0, pub power: f32 = 1.0, pub luck: f32 = 0.0 }
+
+@derive(Copy) pub struct Process {
+    pub block: u32
+    pub a: Part = Part {}
+    pub b: Part = Part {}
+    pub c: Part = Part {}
+    pub out: Part = Part {}
+    /// Made as well, `odds` of the time.
+    pub extra: Part = Part {}
+    pub odds: f32 = 1.0
+    pub drinks: Sip = Sip {}
+    pub pours: Sip = Sip {}
+    pub secs: f32 = 4.0
+    pub power: f32 = 0.0
+}
+
+/// One machine standing in the world.
+pub struct Unit {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub block: u32
+    pub slots: Vec<Stack>
+    pub power: f32 = 0.0
+    pub done: f32 = 0.0
+    pub fuel: f32 = 0.0
+    pub busy: bool = false
+    /// Free text a plugin keeps here; players see it on the machine's screen.
+    pub note: str = ""
+    /// Which entry of `Factory.machines` it is.
+    m: u32 = 0
+    /// The process under way, or -1.
+    job: i32 = -1
+    /// Its slots changed since it last looked for work. A machine with nothing to do costs nothing.
+    wake: bool = true
+    /// Whether it saw the sky when last asked.
+    sky: bool = false
+    /// Which way it faces, as a side number.
+    pub dir: u8 = 4
+    pub tanks: Vec<Sip> = []
+    /// Two bits a side: 0 takes and gives, 1 only takes, 2 only gives, 3 shut.
+    pub sides: u32 = 0
+    /// 0 always runs, 1 only with a signal, 2 only without; and whether there is a signal.
+    pub gate: u8 = 0
+    pub lit: bool = false
+    pub plugs: Vec<Stack> = []
+    pub speed: f32 = 1.0
+    pub thrift: f32 = 1.0
+    pub luck: f32 = 0.0
+    /// The one process it may do, or -1 for any.
+    pub pin: i32 = -1
+    /// Items an arm, exporter or sorter is told to deal in; empty means all.
+    pub sieve: Vec<u32> = []
+    /// Shaft speed: what it is offered, or what it offers.
+    pub spin: f32 = 0.0
+    /// Which line of shafts turns it, when it touches several.
+    by: u32 = NO_NET
+    /// Where an arm is in its swing, or how far a borer has got.
+    pub stage: u32 = 0
+    /// Bulk contents of a drive.
+    pub cargo: Vec<Stack> = []
+    /// Recipes a scribe knows, by the item they make.
+    pub knows: Vec<u32> = []
+    pub todo: Vec<Task> = []
+    /// Items made per minute, smoothed, and a count since last asked.
+    pub rate: f32 = 0.0
+    tally: f32 = 0.0
+    /// What clients were last told, so only changes are sent.
+    seen: u64 = 0
+    warm: f32 = 0.0
+    /// Items already on their way here, so ducts don't send more than fits.
+    due: Vec<Stack> = []
+    mark: u32 = 0
+    tap: u32 = 0
+    /// The item a forge was asked to make.
+    pub want: u32 = 0
+}
+
+pub const NO_NET: u32 = 0xffffffff
+
+/// One wire, duct or other joining block: its network, and its place in that network.
+@derive(Copy) pub struct Cell { pub b: u32, pub role: Role, pub dir: u8 = 0, pub form: u8 = 0, pub net: u32 = NO_NET, pub slot: u32 = 0 }
+
+pub struct Factory {
+    pub machines: Vec<Machine>
+    pub processes: Vec<Process>
+    pub units: Vec<Unit>
+    pub fluids: Vec<Fluid>
+    pub plugs: Vec<Plug>
+    pub belts: Vec<Belt>
+    /// Signals from switches and the like, by place. See `set_signal`.
+    pub signals: Map<u64, u8>
+    /// Changes in how things look, for clients: (place, look).
+    pub news: Vec<(u64, u64)>
+    /// How much of the world's edit log commands have already acted on, this tick.
+    heard: u64 = 0
+    /// Clients only: how each place looks, and what is on the move. See tech_wire.blood.
+    pub views: Vec<View>
+    pub view_at: Map<u64, u32>
+    pub glides: Vec<Glide>
+    /// Entry in `machines` for each block id, plus one.
+    kind: Vec<u32>
+    /// Entry in `units` for each place that has one.
+    at: Map<u64, u32>
+    pub cells: Map<u64, Cell>
+    pub nets: Vec<Net>
+    spare: Vec<u32>
+    /// Places where something was added or taken away, and cells that belong to no network yet.
+    torn: Vec<u64>
+    bare: Vec<u64>
+    pub parcels: Vec<Parcel>
+    next_parcel: u32 = 1
+    /// Definitions changed: look through every edit again for blocks that have a job now.
+    pub stale: bool = false
+    /// Some block has a role, so edits matter.
+    live: bool = false
+    serial: u32 = 0
+    beat: u32 = 0
+    lag: f32 = 0.0
+}
+
+pub fn Factory.new() -> Factory { Factory { machines: [], processes: [], units: [], fluids: [], plugs: [], belts: [], signals: Map.new(), news: [], views: [], view_at: Map.new(), glides: [], kind: [], at: Map.new(), cells: Map.new(), nets: [], spare: [], torn: [], bare: [], parcels: [] } }
+
+/// Sides are numbered in pairs, so `d ^ 1` is the opposite side and `d >> 1` the axis.
+pub const SIDES: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+
+/// One side as a bit in a set of sides.
+@inline fn bit(d: u64) -> u8 { (1u32 << d.to_u32()).to_u8() }
+
+/// A place as one number, for maps.
+@inline pub fn spot(x: i32, y: i32, z: i32) -> u64 { ((x + 0x800000).to_u64() << 40) | ((z + 0x800000).to_u64() << 8) | (y & 255).to_u64() }
+@inline pub fn unspot(k: u64) -> (i32, i32, i32) { ((k >> 40).to_i32() - 0x800000, (k & 255).to_i32(), ((k >> 8) & 0xffffffff).to_i32() - 0x800000) }
+/// The place next to `k` on side `d`.
+@inline fn beside(k: u64, d: u64) -> u64 { let (x, y, z) = unspot(k); let (dx, dy, dz) = SIDES[d]; spot(x + dx, y + dy, z + dz) }
+fn middle(k: u64) -> V3 { let (x, y, z) = unspot(k); v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5) }
+
+pub fn Game.unit_at(g: Game, x: i32, y: i32, z: i32) -> Option<u64> { if g.f.at.lookup(spot(x, y, z)) is .Some(i) { .Some(i.to_u64()) } else { .None } }
+
+pub fn Game.machine_of(g: Game, block: u32) -> Option<u64> {
+    let b = (block & ID).to_u64()
+    if b < g.f.kind.len() && g.f.kind[b] > 0 { .Some((g.f.kind[b] - 1).to_u64()) } else { .None }
+}
+
+/// Called for every block that changed, however it changed.
+pub fn Game.factory_edit(mut g: Game, e: Edit) {
+    if !g.f.live { return }
+    let b = e.b & ID
+    let k = spot(e.x, e.y, e.z)
+    let dir = side_in(e.b)
+    if g.f.at.lookup(k) is .Some(i) {
+        if g.f.units[i.to_u64()].block == b { g.f.units[i.to_u64()].dir = dir; g.f.units[i.to_u64()].seen = 0; g.f.torn.push(k); g.rouse(i.to_u64()); return }
+        g.scrap(i.to_u64())
+    }
+    let role = g.r.blocks[b.to_u64()].role
+    if g.f.cells.lookup(k) is .Some(c) {
+        if c.b == b && c.role == role && c.dir == dir { return }
+        if c.b == b && role is .Belt { c.dir = dir; g.f.cells.insert(k, c); g.f.belts[c.slot.to_u64()].dir = dir; if g.f.belts[c.slot.to_u64()].want != 0 { g.set_want(c.slot.to_u64(), g.f.belts[c.slot.to_u64()].want) }; return }
+        g.uncell(k, c)
+    }
+    match role {
+        .Plain | .Signal => {}
+        .Machine => g.add_unit(e.x, e.y, e.z, b, dir)
+        _ => g.add_cell(k, b, role, dir)
+    }
+}
+
+fn Game.add_cell(mut g: Game, k: u64, b: u32, role: Role, dir: u8) {
+    let c = Cell { b, role, dir, form: g.r.blocks[b.to_u64()].form }
+    if role is .Belt { c.slot = g.f.belts.len().to_u32(); g.f.belts.push(Belt { k, dir, form: c.form, speed: g.r.blocks[b.to_u64()].rate }) } else { g.f.bare.push(k) }
+    g.f.cells.insert(k, c)
+    g.f.torn.push(k)
+}
+
+fn Game.uncell(mut g: Game, k: u64, c: Cell) {
+    if c.net != NO_NET { g.dissolve(c.net) }
+    if c.role is .Belt { g.scrap_belt(c.slot.to_u64()) }
+    let _ = g.f.cells.remove(k)
+    g.f.torn.push(k)
+}
+
+fn Game.add_unit(mut g: Game, x: i32, y: i32, z: i32, b: u32, dir: u8) {
+    if g.unit_at(x, y, z).is_some() { return }
+    let .Some(m) = g.machine_of(b) else { return }
+    let n = (g.f.machines[m].ins + g.f.machines[m].outs).to_u64()
+    g.settle_unit(Unit { x, y, z, block: b, dir, slots: Vec.filled<Stack>(n, Stack {}) })
+}
+
+/// Stands a machine in its place, whether new or read from a save, replacing any there already.
+pub fn Game.settle_unit(mut g: Game, move u: Unit) {
+    let k = spot(u.x, u.y, u.z)
+    u.m = (g.machine_of(u.block) ?? 0).to_u32()
+    u.job = -1
+    u.wake = true
+    u.lit = g.signal_near(k)
+    g.fit_unit(mut u)
+    g.f.live = true
+    g.f.torn.push(k)
+    if g.f.at.lookup(k) is .Some(i) { g.f.units[i.to_u64()] = move u; return }
+    if g.f.units.len() >= 60000 { return }
+    g.f.at.insert(k, g.f.units.len().to_u32())
+    g.f.units.push(move u)
+}
+
+/// Gives a machine the slots and tanks its definition calls for. What no longer fits is spilled.
+fn Game.fit_unit(mut g: Game, mut u: Unit) {
+    let m = u.m.to_u64()
+    if m >= g.f.machines.len() { return }
+    let n = (g.f.machines[m].ins + g.f.machines[m].outs).to_u64()
+    let at = middle(spot(u.x, u.y, u.z)).add(v3(0.0, 0.7, 0.0))
+    while u.slots.len() < n { u.slots.push(Stack {}) }
+    while u.slots.len() > n { let s = u.slots.pop() ?? Stack {}; if s.n > 0 { g.spill(at, s) } }
+    while u.plugs.len() < g.f.machines[m].plugs.to_u64() { u.plugs.push(Stack {}) }
+    while u.plugs.len() > g.f.machines[m].plugs.to_u64() { let s = u.plugs.pop() ?? Stack {}; if s.n > 0 { g.spill(at, s) } }
+    while u.tanks.len() < g.f.machines[m].vats.len() { u.tanks.push(Sip {}) }
+    while u.tanks.len() > g.f.machines[m].vats.len() { let _ = u.tanks.pop() ?? Sip {} }
+    if u.pin >= 0 && !g.f.machines[m].does.contains(u.pin.to_u32()) { u.pin = -1 }
+    let (a, b, c) = g.f.plug_sum(u.plugs)
+    u.speed = a
+    u.thrift = b
+    u.luck = c
+}
+
+/// What some upgrades add up to: speed, power used and luck.
+fn Factory.plug_sum(f: Factory, plugs: Vec<Stack>) -> (f32, f32, f32) {
+    let speed: f32 = 1.0
+    let thrift: f32 = 1.0
+    let luck: f32 = 0.0
+    for s in plugs { if s.n > 0 { for p in f.plugs { if p.item == s.item { speed *= p.speed; thrift *= p.power; luck += p.luck } } } }
+    (clampf(speed, 0.1, 16.0), clampf(thrift, 0.05, 64.0), clampf(luck, 0.0, 1.0))
+}
+
+/// Catches up with blocks set since the last tick, so a command can act on a machine just placed.
+fn Game.hear_edits(mut g: Game) {
+    while g.f.heard < g.w.log.len() { let e = g.w.log[g.f.heard]; g.f.heard += 1; g.factory_edit(e) }
+}
+
+/// Takes a machine away and spills what it held.
+fn Game.scrap(mut g: Game, i: u64) {
+    let k = spot(g.f.units[i].x, g.f.units[i].y, g.f.units[i].z)
+    let u = g.f.units.swap_remove(i) ?? Unit { x: 0, y: 0, z: 0, block: 0, slots: [] }
+    let _ = g.f.at.remove(k)
+    g.f.torn.push(k)
+    if i < g.f.units.len() { g.renumber(i) }
+    let at = middle(k).add(v3(0.0, 0.1, 0.0))
+    for s in u.slots { if s.n > 0 { g.spill(at, s) } }
+    for s in u.plugs { if s.n > 0 { g.spill(at, s) } }
+    // A drive holds more than a stack can say, so it falls out in piles.
+    for s in u.cargo { let left = s; while left.n > 0 { g.spill(at, split(mut left, 99)) } }
+}
+
+/// The side a block faces, from its state bits. See `facing_state`.
+@inline pub fn side_in(cell: u32) -> u8 { let d = ((cell >> STATE) & 7).to_u8(); if d == 0 || d > 6 { 4 } else { d - 1 } }
+/// State bits for a block that faces side `d`. Zero is left for blocks placed without a thought.
+@inline pub fn facing_state(d: u8) -> u32 { (d.to_u32() + 1) << STATE }
+
+/// Puts a signal in a place, whatever stands there, until it is set again. Machines beside it, or on it,
+/// can obey, and nerves carry it on. A block that should lose its signal when it goes uses `Game.give_signal`.
+pub fn Game.set_signal(mut g: Game, x: i32, y: i32, z: i32, level: u8) {
+    if g.give_signal(x, y, z, level) { return }
+    let k = spot(x, y, z)
+    let was = g.f.signals.lookup(k) ?? 0
+    let v: u8 = if level > 15 { 15 } else { level }
+    if was == v { return }
+    if v == 0 { let _ = g.f.signals.remove(k) } else { g.f.signals.insert(k, v) }
+    g.obey(k)
+    g.twitch(x, y, z)
+}
+fn Game.obey(mut g: Game, k: u64) {
+    g.rail_heard(k)
+    let .Some(i) = g.f.at.lookup(k) else { return }
+    let lit = g.signal_near(k)
+    if lit != g.f.units[i.to_u64()].lit { g.f.units[i.to_u64()].lit = lit; g.rouse(i.to_u64()) }
+}
+/// Whether a machine at `k` has a signal: put there or beside it, or from a nerve, lever or gate.
+fn Game.signal_near(g: Game, k: u64) -> bool {
+    if g.f.signals.len() > 0 && g.f.signals.contains(k) { return true }
+    let (x, y, z) = unspot(k)
+    g.heard(x, y, z) > 0
+}
+/// Whether a machine's control setting lets it run now.
+@inline fn Unit.allowed(u: Unit) -> bool { u.gate == 0 || (u.gate == 1) == u.lit }
+
+/// How full a machine is, 0 to 15, for anything that reads machines as signals.
+pub fn Game.unit_level(g: Game, i: u64) -> u8 {
+    let m = g.f.units[i].m.to_u64()
+    let have: f32 = 0.0
+    let most: f32 = 0.0
+    if g.f.machines[m].drive > 0 { most = g.f.machines[m].drive.to_f32(); for s in g.f.units[i].cargo { have += s.n.to_f32() } }
+    else if g.f.units[i].slots.len() > 0 { for s in g.f.units[i].slots { most += 99.0; have += s.n.to_f32() } }
+    else if g.f.units[i].tanks.len() > 0 { for t in 0..g.f.units[i].tanks.len() { most += g.f.machines[m].vats[t].cap.to_f32(); have += g.f.units[i].tanks[t].n.to_f32() } }
+    else { most = g.f.machines[m].store; have = g.f.units[i].power }
+    if most <= 0.0 || have <= 0.0 { 0 } else { clampf(1.0 + have / most * 14.0, 1.0, 15.0).to_u8() }
+}
+
+/// The last machine moved into place `i`. Tells everything that knew it by number.
+fn Game.renumber(mut g: Game, i: u64) {
+    let k = spot(g.f.units[i].x, g.f.units[i].y, g.f.units[i].z)
+    g.f.at.insert(k, i.to_u32())
+    for d in 0..6u64 {
+        let .Some(c) = g.f.cells.lookup(beside(k, d)) else { continue }
+        if c.net == NO_NET { continue }
+        let n = c.net.to_u64()
+        if g.f.nets[n].taps_at.lookup(k) is .Some(t) { g.f.nets[n].taps[t.to_u64()].u = i.to_u32() }
+    }
+}
+
+/// Drops what a machine or belt held. Unlike `toss`, this never throws items away for being many.
+fn Game.spill(mut g: Game, at: V3, s: Stack) {
+    let v = v3(g.rng.range(-1.6, 1.6), g.rng.range(1.5, 3.5), g.rng.range(-1.6, 1.6))
+    g.drops.push(Drop { body: Body { p: at, v, half: 0.12, tall: 0.24 }, s })
+}
+
+/// Gives blocks already standing in the world their part in the factory, for when a plugin arrives
+/// after its blocks or a world is loaded.
+fn Game.survey(mut g: Game) {
+    let found: Vec<Edit> = []
+    for i in 0..g.w.edits.len() {
+        let (cx, cz) = key_chunk(g.w.edits.keys_view()[i])
+        let m = g.w.edits.values_view()[i]
+        for k in 0..m.len() {
+            let b = m.values_view()[k]
+            if g.r.blocks[(b & ID).to_u64()].role is .Plain { continue }
+            let c = m.keys_view()[k].to_i32()
+            found.push(Edit { x: cx * 16 + (c & 15), y: c >> 8, z: cz * 16 + ((c >> 4) & 15), b })
+        }
+    }
+    for e in found { g.factory_edit(e) }
+}
+
+/// Lets a machine look for work again after its slots or orders changed.
+@inline fn Game.rouse(mut g: Game, i: u64) { g.f.units[i].wake = true }
+
+/// Works out which processes each machine has and what they take in.
+fn Factory.index_processes(mut f: Factory) {
+    for i in 0..f.machines.len() {
+        f.machines[i].does.clear()
+        f.machines[i].takes.clear()
+        for q in 0..f.processes.len() {
+            let p = f.processes[q]
+            if p.block != f.machines[i].block { continue }
+            f.machines[i].does.push(q.to_u32())
+            for part in [p.a, p.b, p.c] { if part.n > 0 && !f.machines[i].takes.contains(part.item) { f.machines[i].takes.push(part.item) } }
+        }
+        let m = f.machines[i].clone()
+        f.machines[i].box = m.ins > 0 && m.outs == 0 && m.makes <= 0.0 && m.does.len() == 0 && m.arm <= 0.0 && m.mover is .Still && m.post is .None && m.drive == 0 && m.bore < 0 && m.pump == 0
+    }
+    for i in 0..f.units.len() { f.units[i].wake = true; f.units[i].job = -1 }
+}
+
+fn Factory.index_kinds(mut f: Factory) {
+    f.kind = Vec.filled<u32>(IDS, 0)
+    for i in 0..f.machines.len() { f.kind[f.machines[i].block.to_u64()] = i.to_u32() + 1 }
+}

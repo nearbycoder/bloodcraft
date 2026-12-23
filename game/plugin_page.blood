@@ -1,0 +1,257 @@
+/// Plugins, for people: what each one adds, whether it runs, what is wrong with it and where. The
+/// main menu shows what the folder holds; in a world of one's own the same page also says how each is doing.
+namespace game
+
+/// A plugin as its own files describe it.
+pub struct Addon {
+    name: str
+    title: str = ""
+    about: str = ""
+    by: str = ""
+    off: bool = false
+    /// What it brings: (`block`, `item`, `creature`, ..., name, a color for when there is no picture).
+    adds: Vec<(str, str, u32)> = []
+}
+
+const BRINGS: [(str, str); 6] = [("defblock ", "block"), ("defitem ", "item"), ("defmob ", "creature"), ("defrecipe ", "recipe"), ("defrule ", "rule"), ("defgoal ", "goal")]
+
+fn plugins_off(root: str) -> Vec<str> needs { std.sys.Fs } { [l.trim().clone() for l in read_or("$root/plugins/.off").lines() if l.trim().len() > 0] }
+
+/// Turns one on or off for every world on this computer. A running world notices within a moment.
+fn set_plugin(root: str, name: str, on: bool) -> bool needs { std.sys.Fs } {
+    let all = plugins_off(root)
+    all.retain { q => q != name }
+    if !on { all.push(name.clone()) }
+    try { let raw: [u8] = std.text.join(all, "\n"); put_loose("$root/plugins/.off", raw)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Reads what a plugin says about itself: `mod.blood` if it has one, else the words above its code.
+fn read_addon(root: str, name: str, off: bool) -> Addon needs { std.sys.Fs } {
+    let man = read_manifest(read_or("$root/plugins/$name/mod.blood"))
+    let a = Addon { name: name.clone(), title: if man.title.len() > 0 { man.title.clone() } else { capital(name.replace("_", " ")) }, about: man.about.clone(), by: man.author.clone(), off }
+    let texts: Vec<str> = []
+    let one = read_or("$root/plugins/$name.blood")
+    if one.len() > 0 { texts.push(one) } else { for e in list_or("$root/plugins/$name") { if e.name.ends_with(".blood") && e.name != "mod.blood" && texts.len() < 60 { texts.push(read_or("$root/plugins/$name/${e.name}")) } } }
+    for t in texts { a.learn(t) }
+    a
+}
+
+/// Picks up from a source file what it adds, and its opening words if nothing better is known.
+fn Addon.learn(mut a: Addon, src: str) {
+    let head = a.about.len() == 0
+    let said = ""
+    for l in src.lines() {
+        let t = l.trim()
+        if head { if t.starts_with("///") { said.push(" ${t[3..t.len()].trim()}") } else if t.len() > 0 { head = false } }
+        for (word, kind) in BRINGS {
+            // Either a line of its own, or handed to `run` in quotes.
+            let rest = if t.starts_with(word) { t[word.len()..t.len()].clone() } else {
+                match (try t.find("\"$word")).ok() { .Some(k) => t[k + 1 + word.len()..t.len()].clone(), .None => { continue } }
+            }
+            let w = rest.split(" ")
+            let id = if w.len() > 0 { w[0].replace("\"", "").replace(")", "") } else { "" }
+            if id.len() == 0 || id.contains("$") || a.adds.len() > 600 || a.adds.any({ q => q.0 == kind && q.1 == id }) { continue }
+            let c: u32 = 0x8a6a70
+            for q in w { for key in ["base=", "color="] { if q.starts_with(key) { let hex = q.replace(key, "").replace("\"", "").replace(")", ""); c = page_color(hex, c) } } }
+            a.adds.push((kind.clone(), id, c))
+        }
+    }
+    if a.about.len() == 0 {
+        let q = said.trim().clone()
+        // `Name: what it is` reads better without the name, which stands above it already.
+        if q.lower().starts_with("${a.name.replace("_", " ")}: ") { let rest = q[a.name.len() + 2..q.len()].trim().clone(); q = capital(rest) }
+        a.about = q
+    }
+}
+
+/// `4 blocks, 30 items and 2 creatures`, or nothing.
+fn Addon.sums(a: Addon) -> str {
+    let out: Vec<str> = []
+    for (_word, kind) in BRINGS {
+        let n: u64 = 0
+        for q in a.adds { if q.0 == kind { n += 1 } }
+        if n > 0 { out.push("$n $kind${if n == 1 { "" } else { "s" }}") }
+    }
+    if out.len() == 0 { return "Adds no blocks or items of its own" }
+    if out.len() == 1 { return out[0].clone() }
+    let last = out[out.len() - 1].clone()
+    out.truncate(out.len() - 1)
+    "${std.text.join(out, ", ")} and $last"
+}
+
+fn read_addons(root: str) -> Vec<Addon> needs { std.sys.Fs } {
+    let off = plugins_off(root)
+    let names: Vec<str> = []
+    for e in list_or("$root/plugins") {
+        let name = if e.name.ends_with(".blood") { e.name[0..e.name.len() - 6].clone() } else if e.kind is .Dir | .Symlink { e.name.clone() } else { continue }
+        if plugin_name_ok(name) && !names.contains(name) { names.push(name) }
+    }
+    names.sort()
+    [read_addon(root, n, off.contains(n)) for n in names]
+}
+
+/// What the compiler said, as (where, what): the first thing it refused, without its own terms.
+fn plain_fault(log: str) -> (str, str) {
+    // The part that calls a plugin is written by the game: when that fails, the plugin lacks what every one needs.
+    let own = log.lines().any({ l => l.contains("] rejected ") && !l.contains("bc_glue") })
+    if !own && log.contains("bc_glue") && log.contains("on_event") { return ("", "It has no pub fn on_event, which is what the game calls. docs/PLUGINS.md shows the shape of one.") }
+    for l in log.lines() {
+        if own && l.contains("bc_glue") { continue }
+        if (try l.find("] rejected ")).ok() is .Some(k) {
+            let t = l[k + 11..l.len()].clone()
+            let from = ((try t.find(": ")).ok() ?? 0) + 2
+            let to = (try t.find(" at ")).ok() ?? t.len()
+            let what = if from < to { t[from..to].clone() } else { t.clone() }
+            // The function it was found in is for whoever reads the whole log.
+            let lost = t.starts_with("unbound_name") || t.starts_with("unknown_name")
+            if (try what.find(" (")).ok() is .Some(q) && (q > 8 || lost) { what = what[0..q].clone() }
+            if lost && !what.contains(" ") { what = "Nothing here is called `$what`. It may be misspelled, or missing." }
+            let spot = if to + 4 < t.len() { t[to + 4..t.len()].clone() } else { "" }
+            let p = spot.split(" ")[0].split(":")
+            let file = if p.len() > 0 { let f = p[0].split("/"); f[f.len() - 1].clone() } else { "" }
+            return (if p.len() > 1 { "$file, line ${p[1]}" } else { file }, sentence_of(what))
+        }
+    }
+    let t = log.trim().lines()
+    ("", if t.len() > 0 { sentence_of(t[0]) } else { "The compiler gave no reason." })
+}
+
+/// How a plugin is doing, for the page: a mood, a short state, and what to say under it.
+fn health(a: Addon, p: Option<(str, bool)>) -> (Option<Mood>, str, str) {
+    if a.off { return (.None, "Off", "") }
+    let .Some((status, busy)) = p else { return (.None, "On", "") }
+    if status.starts_with("build error: ") { let (at, what) = plain_fault(status[13..status.len()]); return (.Some(.Bad), "Doesn't build", if at.len() > 0 { "$at: $what" } else { what }) }
+    if status.starts_with("not built") { return (.Some(.Bad), "Can't run here", "Plugins need the Blood compiler, and this computer doesn't have it. The game itself works without.") }
+    if busy || status.starts_with("waiting") || status == "building" { return (.None, "Getting ready", "") }
+    if status == "running" { return (.Some(.Good), "Running", "") }
+    if status.starts_with("running; ") { return (.Some(.Care), "Running", sentence_of(status[9..status.len()].clone())) }
+    (.Some(.Bad), "Stopped", sentence_of(status))
+}
+
+/// What a press on the page asked for.
+enum Chore { Nothing, Again, Make }
+
+pub struct Rack { all: Vec<Addon> = [], t: f32 = 0.0, note: str = "" }
+
+/// The list. `live` is each plugin's state in the open world, if there is one.
+fn Ui.plugin_list(mut u: Ui, mut d: Desk, mut k: Rack, root: str, live: Option<[(str, str, bool)]>, reg: core.Registry, r: Body) -> Chore needs { Win, std.sys.Fs } {
+    let s = u.s
+    k.t -= d.dt
+    if k.t <= 0.0 { k.t = 2.0; k.all = read_addons(root) }
+    let out: Chore = .Nothing
+    let here = live.is_some()
+    let foot = 46.0 * s
+    let by = r.y + r.h - 34.0 * s
+    if k.all.len() == 0 {
+        let y = u.nothing_here(r.x, r.y, r.w, "plugin", "No plugins yet", "A plugin is a small program in the plugins folder that adds blocks, items, creatures or rules. ${if here { "Say what you would like and your companion writes one." } else { "Your companion can write one: open a world of your own, press Escape, then Plugins." }}")
+        if here { if u.button(mut d, "plug/make", r.x, y + 4.0 * s, 230.0 * s, 40.0 * s, "Make one with a companion", .Ember) { out = .Make } }
+        return out
+    }
+    if here {
+        if u.button(mut d, "plug/make", r.x, by, 210.0 * s, 34.0 * s, "Make one with a companion", .Plain) { out = .Make }
+        if u.button(mut d, "plug/again", r.x + 220.0 * s, by, 110.0 * s, 34.0 * s, "Reload all", .Quiet) { out = .Again }
+    } else { u.text(r.x, by + 12.0 * s, u.fit("They run in worlds you host. To make one or see how they are doing, open a world and press Escape.", 8.5, r.w), 8.5, u.look.faint, 1.0) }
+    let room = r.h - foot
+    let w = r.w - 14.0 * s
+    let full: f32 = 0.0
+    let tall: Vec<f32> = []
+    let state: Vec<(Option<Mood>, str, str)> = []
+    for a in k.all {
+        let p: Option<(str, bool)> = .None
+        if live is .Some(all) { for q in all { if q.0 == a.name { p = .Some((q.1.clone(), q.2)) } } }
+        let h = health(a, p)
+        let t = 76.0 * s + (if a.adds.any({ q => q.0 == "block" || q.0 == "item" }) { 34.0 * s } else { 0.0 })
+        t += (u.gist(about_of(a), 9.0, w - 36.0 * s).len().to_f32() - 1.0) * 16.0 * s
+        if h.2.len() > 0 { t += (u.wrap(h.2, 9.0, w - 58.0 * s).len().to_f32() * 17.0 + 8.0) * s }
+        state.push(h)
+        tall.push(t)
+        full += t + 8.0 * s
+    }
+    let off = u.scroll(mut d, "plugins", r.x, r.y, r.w + 14.0 * s, room, full)
+    let y = r.y - off
+    let flip: Option<(str, bool)> = .None
+    for i in 0..k.all.len() {
+        let h = tall[i]
+        if y > r.y + room || y + h < r.y { y += h + 8.0 * s; continue }
+        let a = k.all[i].clone()
+        let (mood, word, why) = state[i].clone()
+        u.wash(r.x, y, w, h, 11.0 * s, if a.off { 0.18 } else { 0.36 })
+        let x = r.x + 18.0 * s
+        let faint: f32 = if a.off { 0.6 } else { 1.0 }
+        let sw = u.text_width("Getting ready", 9.0) + 90.0 * s
+        u.text(x, y + 13.0 * s, u.fit(a.title, 11.5, w - sw - 24.0 * s), 11.5, u.look.words, faint)
+        let ls = u.gist(about_of(a), 9.0, w - 36.0 * s)
+        for j in 0..ls.len() { u.text(x, y + (34.0 + 16.0 * j.to_f32()) * s, ls[j], 9.0, u.look.faint, faint) }
+        let more = (ls.len().to_f32() - 1.0) * 16.0 * s
+        u.text(x, y + 53.0 * s + more, u.fit("${a.sums()}${if a.by.len() > 0 { ", by ${a.by}" } else { "" }}", 8.5, w - 36.0 * s), 8.5, u.look.faint, faint)
+        let on = !a.off
+        // The state in words beside the switch, so its color isn't needed.
+        let kx = r.x + w - 58.0 * s
+        let c = match mood { .Some(.Good) => u.look.good, .Some(.Care) => u.look.accent, .Some(.Bad) => u.look.lack, .None => u.look.faint }
+        u.text(kx - 12.0 * s - u.text_width(word, 9.0), y + 15.0 * s, word, 9.0, c, 1.0)
+        if u.toggle_only(mut d, "plug/${a.name}", kx, y + 9.0 * s, mut on) { flip = .Some((a.name.clone(), on)) }
+        let ny = y + 72.0 * s + more
+        if a.adds.any({ q => q.0 == "block" || q.0 == "item" }) {
+            let px = x + 12.0 * s
+            for (kind, id, color) in a.adds {
+                if kind != "block" && kind != "item" { continue }
+                if px + 40.0 * s > r.x + w { break }
+                let shown = false
+                if here && on { if reg.find_item(id) is .Some(it) { u.icon(reg, it, px, ny + 13.0 * s, 11.0 * s); shown = true } }
+                if !shown { u.leaf(px - 9.0 * s, ny + 4.0 * s, 18.0 * s, 18.0 * s, 5.0 * s, 2.0 * s, color, faint) }
+                px += 30.0 * s
+            }
+            ny += 34.0 * s
+        }
+        if why.len() > 0 {
+            let _ = u.word_of(x, ny + 2.0 * s, w - 116.0 * s, mood ?? .Care, why)
+            if mood is .Some(.Bad) { u.copier(mut d, "plug/copy/${a.name}", r.x + w - 82.0 * s, ny - 7.0 * s, 70.0 * s, 28.0 * s, "Plugin ${a.name}: $why") }
+        }
+        y += h + 8.0 * s
+    }
+    u.scroll_end(mut d)
+    if flip is .Some((name, on)) { k.note = if set_plugin(root, name, on) { "" } else { "That couldn't be written to the plugins folder." }; k.t = 0.0 }
+    if k.note.len() > 0 { let _ = u.word_of(r.x + (if here { 344.0 } else { 0.0 }) * s, by - (if here { -10.0 } else { 12.0 }) * s, r.w - (if here { 344.0 } else { 0.0 }) * s, .Bad, k.note) }
+    out
+}
+
+fn about_of(a: Addon) -> str { if a.about.len() > 0 { a.about.clone() } else { "It doesn't say what it is for." } }
+
+/// What a longer text comes down to, in two lines at most: its first sentence if all of it doesn't fit.
+fn Ui.gist(u: Ui, t: str, size: f32, w: f32) -> Vec<str> {
+    let ls = u.wrap(t, size, w)
+    if ls.len() <= 2 { return ls }
+    if (try t.find(". ")).ok() is .Some(k) { let head = t[0..k + 1].clone(); let first = u.wrap(head, size, w); if first.len() <= 2 { return first } }
+    [ls[0].clone(), u.fit("${ls[1]} ${ls[2]}", size, w)]
+}
+
+/// The switch alone.
+fn Ui.toggle_only(mut u: Ui, mut d: Desk, id: str, x: f32, y: f32, mut v: bool) -> bool {
+    let s = u.s
+    let (on, hit) = u.sense(mut d, id, x - 4.0 * s, y - 4.0 * s, 48.0 * s, 28.0 * s)
+    if hit { v = !v; d.cue(.Turn) }
+    if on { u.wash(x - 4.0 * s, y - 4.0 * s, 48.0 * s, 28.0 * s, 12.0 * s, 0.8) }
+    u.switch(mut d, id, x, y, v)
+    u.mark(id, x, y, 40.0 * s, 20.0 * s)
+    u.focus_mark(d, id, x - 4.0 * s, y - 4.0 * s, 48.0 * s, 28.0 * s)
+    hit
+}
+
+test "a plugin's own files say what it adds" {
+    let a = Addon { name: "springs" }
+    a.learn("/// Springs: blocks that throw you up.\nnamespace springs\n    sdk.run(\"defblock spring paint=glow base=1f8f7a\")\n    defitem coil color=ff8a5a\n    defitem coil color=ff8a5a\n")
+    assert a.about == "Blocks that throw you up."
+    assert a.sums() == "1 block and 1 item"
+    assert a.adds[0].2 == 0x1f8f7a && a.adds[0].1 == "spring"
+}
+
+test "a compiler's refusal is said with its file and line" {
+    let (at, what) = plain_fault("[check] rejected dot_call: no method `.contains` on `[str; 5]` (game.x) at plug/springs.blood:12:9 (expr 17)\n  --> x")
+    assert at == "springs.blood, line 12" && what == "No method `.contains` on `[str; 5]`."
+    let (_o, oops) = plain_fault("[check] rejected unbound_name: oops (plug/lamps.blood) at plug/lamps.blood:4:20 (expr 1)")
+    assert oops.starts_with("Nothing here is called `oops`.")
+    let (_n, shape) = plain_fault("[check] rejected unknown_name: on_event (plug/bc_glue.blood) at plug/bc_glue.blood:4:9 (expr 2)")
+    assert shape.starts_with("It has no pub fn on_event")
+    let (_a, none) = plain_fault("")
+    assert none.len() > 0
+}

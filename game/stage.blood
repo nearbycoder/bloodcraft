@@ -1,0 +1,113 @@
+/// Moving between the menu and worlds without leaving the program. The menu is a small world of its
+/// own, never saved and closed to everyone; whatever is open is put away before the next one opens.
+namespace game
+
+/// A server we are trying to enter while the menu stays up.
+struct Calling { plan: Plan, join: Join, t: f32 = 0.0, known: bool = false }
+
+/// Opens a world on this computer. `host` carries the plugins over from the last one, `bind` the
+/// address to host on, and `card` comes back as the world now is.
+fn open_world(mut p: Plan, root: str, sock: str, bind: str, move host: Host) -> Hall needs { Net, Ctl, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let h = Hall.new(root, world_path(root, p.card.slug), sock, p.card.seed, p.scenery || p.card.fresh, if p.scenery || p.card.creative { .Creative } else { .Survival })
+    h.stir_up()
+    h.host = move host
+    if !p.scenery { h.far = Far.new(root, world_of(h.save_path)) }
+    h.quiet = p.scenery
+    h.out.at = bind.clone()
+    h.out.call_to = bind.clone()
+    h.s.title = p.card.title.clone()
+    if p.scenery { h.s.g.time = 0.07; h.borrow_world(root, p.card.slug); return h }
+    let who = p.card.who.clone()
+    if p.solo { p.card.who = ALONE.clone() }
+    if h.obey(mut p.card) is .Err(why) { h.s.g.say("$why Friends can't join yet; press Escape, then Friends, to change that.") }
+    p.card.who = who
+    h
+}
+
+/// Something harmless to hold while playing in someone else's world.
+fn no_world(root: str, sock: str, move host: Host) -> Hall needs { std.sys.Fs, std.sys.Stdio } {
+    let h = Hall.new(root, "", sock, 1, true, .Survival)
+    h.live = false
+    h.host = move host
+    h
+}
+
+/// Fresh randomness, which the door needs before it can let anyone prove who they are.
+fn Hall.stir_up(mut h: Hall) needs { std.sys.Random } { if (try std.sys.Random.bytes(32)).ok() is .Some(luck) { h.s.stir(luck) } }
+
+/// Makes the doors and the lock match the card, and the card forget a password once it is set.
+pub fn Hall.obey(mut h: Hall, mut c: Card) -> Result<bool, str> needs { Net } {
+    if c.password.len() > 0 { h.s.lock(c.password) } else if c.unlock { h.s.lock("") }
+    c.password = ""
+    c.unlock = false
+    c.locked = h.s.locked()
+    if !c.shared() { h.unhost(); return .Ok(false) }
+    match h.host(c.port) { .Ok(_) => .Ok(true), .Err(_) => .Err("Another program is using port ${c.port}.") }
+}
+
+/// Saves and closes whatever is open. Answers what went wrong, if anything, and hands the plugins on.
+fn put_away(mut h: Hall, mut line: Line, mut c: core.Client, card: Card, root: str) -> (str, Host) needs { Net, Plug, Ctl, Win, std.sys.Fs, std.sys.Clock } {
+    let trouble = ""
+    h.host.leave(mut h.s)
+    line.leave(mut c, mut h)
+    if h.live {
+        h.close()
+        h.live = false
+        if !h.quiet {
+            if !h.save() { trouble = "Couldn't save ${h.save_path}. Is the disk full?" }
+            let k = card.clone()
+            k.played = now_secs()
+            // It may have been set from the console.
+            k.locked = h.s.locked()
+            if k.slug.len() > 0 { let _ = k.save(root) }
+        }
+    }
+    Ctl.close()
+    (trouble, std.mem.replace(mut h.host, Host.new(root)))
+}
+
+/// Why a server didn't let us in, as something a player can act on.
+fn why_not(why: core.Refusal, said: str, at: str) -> str {
+    match why {
+        .Unreachable => "Nobody answered at $at. Check the address, that their world is open to friends, and that you are on the same network."
+        .WrongVersion => "$at runs a different version of Bloodcraft, or isn't a Bloodcraft world. Everyone needs the same version."
+        .Full => "$at is full right now. Try again when someone leaves."
+        .Garbled => "$at isn't a Bloodcraft world, or is far older or newer than yours."
+        .TooManyTries => "Too many wrong passwords for $at. Wait a minute, then try again."
+        .NotInvited => "$at only lets in people its host has invited. Ask them to add you."
+        .LostTouch => "$at hung up. It may be another kind of server, or it may have just closed."
+        _ => "$at: $said"
+    }
+}
+
+/// Works on reaching a server for a frame. Answers once it has let us in.
+fn Front.reach(mut f: Front, mut ring: Option<Calling>, dt: f32) -> Option<(Plan, core.Client, Line)> needs { Net } {
+    let .Some(r) = std.mem.take(mut ring) else { return .None }
+    let at = if r.plan.place is .Some(q) { q.shown() } else { "" }
+    if f.cancel { r.join.cancel(); f.cancel = false; f.calling = ""; return .None }
+    r.t += dt
+    let q = r.join.poll(dt)
+    if q is .Ready | .Settling { r.plan.learn_name(r.join.greeting().title) }
+    let why: core.Refusal = .Unreachable
+    match q {
+        .Ready => { f.calling = ""; let (c, l) = r.join.take(); return .Some((r.plan.clone(), move c, move l)) }
+        .Refused(w) => why = w
+        _ => {
+            // Inside already, and only waiting for the ground: the password was right, so keep it now.
+            if q is .Settling && !r.known { r.known = true; f.remember(r.plan); f.forgot = true }
+            f.calling = if q is .Finding { r.join.progress() } else { match q { .Dialling => "Looking for $at", .Knocking => "Knocking at $at", _ => "Stepping into ${if r.join.greeting().title.len() > 0 { tidy(r.join.greeting().title, 60) } else { at }}" } }
+            // A tunnel takes its own time, and says itself when it gives up.
+            if q is .Finding { r.t = 0.0 }
+            if !(q is .Dialling) || r.t < 12.0 { ring = .Some(move r); return .None }
+            r.join.cancel()
+        }
+    }
+    f.calling = ""
+    f.page = .Join
+    let title = r.plan.card.title.clone()
+    if (why is .PasswordNeeded | .PasswordWrong) && r.plan.place is .Some(place) {
+        let g = r.join.greeting()
+        f.ask_password(place, if g.title.len() > 0 { tidy(g.title, 60) } else { title }, r.plan.password.len() > 0)
+    } else { f.fail(r.plan, why, if why is .Unreachable && r.plan.place is .Some(.Code(_)) { r.join.why() } else { why_not(why, r.join.why(), at) }) }
+    .None
+}

@@ -1,0 +1,170 @@
+/// The player's side of building: keys for the mason wand, its outlines in the world, and signs.
+namespace game
+
+/// While the wand is in hand these keys work it, and mean nothing else.
+const WAND_KEYS: [(u64, str); 7] = [(6, "copy"), (27, "cut"), (25, "paste"), (21, "rotate 90"), (5, "mirror"), (29, "undo"), (28, "redo")]
+const WAND_HELP: str = "strike first corner    place second corner    c copy    x cut    v paste    r turn    b mirror    z undo    y redo"
+
+fn sign_text(g: core.Game, t: core.Hit) -> str { if g.sign_at(t.x, t.y, t.z) is .Some(i) { g.signs[i].text.clone() } else { "" } }
+
+/// Runs before the other keys of the play screen; what it returns is what they get to see.
+fn build_keys(mut c: core.Client, mut face: Face, hits: [u8]) -> Vec<u8> {
+    let left: Vec<u8> = [h for h in hits]
+    if !c.g.wields_wand() { return left }
+    for (key, line) in WAND_KEYS { if hits[key] == 1 { let _ = c.ask(line); left[key] = 0 } }
+    left
+}
+
+/// Runs after them. `fresh` is a new press of the place button, not one held down. `waiting` is a press
+/// from an earlier frame that no step has taken yet; it was looked at then.
+fn build_clicks(mut c: core.Client, mut face: Face, mut pad: Desk, mut input: core.Input, fresh: bool, waiting: bool, dt: f32) {
+    face.signing -= dt
+    if waiting { return }
+    if !input.place && face.signing <= 0.0 { return }
+    if input.place && c.g.wields_wand() {
+        if !fresh { input.place = false } else if input.sink { input.place = false; let _ = c.ask("paste") }
+        return
+    }
+    let .Some(t) = c.g.look() else { return }
+    let sign = c.g.is_sign(t.x, t.y, t.z)
+    if (input.place && fresh && !input.sink && sign) || (face.signing > 0.0 && sign && sign_text(c.g, t).len() == 0) {
+        input.place = false
+        face.signing = 0.0
+        face.screen = .Console
+        face.con.open(mut pad, false, "sign ${t.x} ${t.y} ${t.z} ${sign_text(c.g, t)}")
+        face.con.answer("Write on the sign. | starts a new line.")
+        return
+    }
+    // One press works a door once, however long it lasts.
+    if !fresh && c.g.looks_at_use() { input.place = false; return }
+    let h = c.g.held()
+    if fresh && h.n > 0 && h.item < core.ITEM_BASE && c.g.r.blocks[h.item.to_u64()].made.act is .Write { face.signing = 0.8 }
+}
+
+/// Where a point of the world lands on the screen, with its depth last.
+fn Ui.cast(u: Ui, vp: [f32; 16], p: core.V3) -> (f32, f32, f32) {
+    let w = vp[3] * p.x + vp[7] * p.y + vp[11] * p.z + vp[15]
+    let k = if w.abs() < 0.0001 { 0.0001 } else { w }
+    (((vp[0] * p.x + vp[4] * p.y + vp[8] * p.z + vp[12]) / k * 0.5 + 0.5) * u.w, (0.5 - (vp[1] * p.x + vp[5] * p.y + vp[9] * p.z + vp[13]) / k * 0.5) * u.h, w)
+}
+
+/// A straight line through the world, cut off where it passes behind the eye.
+fn Ui.wire(mut u: Ui, vp: [f32; 16], a: core.V3, b: core.V3, c: u32, alpha: f32) {
+    let near: f32 = 0.08
+    let p = a
+    let q = b
+    let wp = u.cast(vp, p).2
+    let wq = u.cast(vp, q).2
+    if wp < near && wq < near { return }
+    if wp < near { p = q.add(p.sub(q).mul((wq - near) / (wq - wp))) } else if wq < near { q = p.add(q.sub(p).mul((wp - near) / (wp - wq))) }
+    let (x0, y0, _w0) = u.cast(vp, p)
+    let (x1, y1, _w1) = u.cast(vp, q)
+    u.stroke(x0, y0, x1, y1, 2.6 * u.s, SHADE, alpha * 0.5)
+    u.stroke(x0, y0, x1, y1, 1.4 * u.s, c, alpha)
+}
+
+fn Ui.cage(mut u: Ui, vp: [f32; 16], lo: core.V3, hi: core.V3, c: u32, alpha: f32) {
+    for k in 0..4u32 {
+        let s = if k & 1 == 1 { 1.0f32 } else { 0.0 }
+        let t = if k & 2 == 2 { 1.0f32 } else { 0.0 }
+        let x = core.mix(lo.x, hi.x, s)
+        let z = core.mix(lo.z, hi.z, t)
+        u.wire(vp, core.v3(x, lo.y, z), core.v3(x, hi.y, z), c, alpha)
+        let y = core.mix(lo.y, hi.y, t)
+        u.wire(vp, core.v3(x, y, lo.z), core.v3(x, y, hi.z), c, alpha)
+        let y2 = core.mix(lo.y, hi.y, s)
+        u.wire(vp, core.v3(lo.x, y2, z), core.v3(hi.x, y2, z), c, alpha)
+    }
+}
+
+fn nook(p: (i32, i32, i32)) -> core.V3 { core.v3(p.0.to_f32(), p.1.to_f32(), p.2.to_f32()) }
+
+/// What building adds to the picture, drawn before the rest of the HUD.
+fn draw_building(mut u: Ui, c: core.Client, f: Face, vp: [f32; 16]) {
+    if f.screen is .Paused { return }
+    u.signs(c.g, vp)
+    if !c.g.wields_wand() { return }
+    let k = c.g.sketch
+    let pad = core.v3(0.01, 0.01, 0.01)
+    let one = core.v3(1.0, 1.0, 1.0)
+    if k.a is .Some(a) { u.cage(vp, nook(a).sub(pad), nook(a).add(one).add(pad), 0xffd070, 0.9) }
+    if k.b is .Some(b) { u.cage(vp, nook(b).sub(pad), nook(b).add(one).add(pad), 0x70e0ff, 0.9) }
+    let size = ""
+    if k.a is .Some(a) { if k.b is .Some(b) {
+        let lo = nook(((if a.0 < b.0 { a.0 } else { b.0 }), (if a.1 < b.1 { a.1 } else { b.1 }), (if a.2 < b.2 { a.2 } else { b.2 })))
+        let hi = nook(((if a.0 > b.0 { a.0 } else { b.0 }), (if a.1 > b.1 { a.1 } else { b.1 }), (if a.2 > b.2 { a.2 } else { b.2 }))).add(one)
+        u.cage(vp, lo.sub(pad), hi.add(pad), BONE, 0.85)
+        let d = hi.sub(lo)
+        size = "marked ${d.x.to_i32()} by ${d.y.to_i32()} by ${d.z.to_i32()}"
+    } }
+    if k.w > 0 {
+        size = if size.len() > 0 { "$size    copied ${k.w} by ${k.h} by ${k.d}" } else { "copied ${k.w} by ${k.h} by ${k.d}" }
+        if core.raycast(c.g.w, c.g.r, c.g.eye(), core.look_dir(c.g.p.yaw, c.g.p.pitch), 90.0) is .Some(t) {
+            let lo = nook(core.paste_spot(t, k.w, k.d))
+            u.cage(vp, lo, lo.add(core.v3(k.w.to_f32(), k.h.to_f32(), k.d.to_f32())), 0x8ff5b6, 0.6)
+        }
+    }
+    let y = u.h - 104.0 * u.s
+    let tw = u.text_width(WAND_HELP, 8.5)
+    u.shadow_text(u.w * 0.5 - tw * 0.5, y, WAND_HELP, 8.5, BONE, 0.85)
+    if size.len() > 0 { let sw = u.text_width(size, 8.5); u.shadow_text(u.w * 0.5 - sw * 0.5, y - 16.0 * u.s, size, 8.5, 0xffd070, 1.0) }
+}
+
+const INKED: u32 = 0x2b161c
+
+/// Writing lies on its sign, letter by letter, so it keeps the board's perspective.
+fn Ui.signs(mut u: Ui, g: core.Game, vp: [f32; 16]) {
+    let eye = g.eye()
+    for s in g.signs {
+        let at = core.v3(s.x.to_f32() + 0.5, s.y.to_f32() + 0.5, s.z.to_f32() + 0.5)
+        if at.sub(eye).len() > 24.0 || !g.is_sign(s.x, s.y, s.z) { continue }
+        let state = g.w.cell(s.x, s.y, s.z) >> core.STATE
+        let d = (state & 3).to_u64()
+        let stands = state & 4 != 0
+        let into = core.v3(core.AHEAD[d][0].to_f32(), 0.0, core.AHEAD[d][1].to_f32())
+        let board = if stands { core.v3(at.x, at.y + 0.156, at.z) } else { at }
+        // A standing sign reads from both sides.
+        let away = eye.sub(at)
+        if away.x * into.x + away.z * into.z > 0.0 { if !stands { continue }; into = into.mul(-1.0) }
+        let mid = board.add(into.mul(if stands { -0.068 } else { 0.432 }))
+        let line = mid.sub(eye)
+        if core.raycast(g.w, g.r, eye, line.unit(), line.len() + 0.1) is .Some(t) { if t.x != s.x || t.y != s.y || t.z != s.z { continue } }
+        u.inscribe(vp, core.sign_lines(s.text), mid, core.v3(-into.z, 0.0, into.x))
+    }
+}
+
+fn Ui.inscribe(mut u: Ui, vp: [f32; 16], lines: Vec<str>, mid: core.V3, right: core.V3) {
+    let widest: f32 = 0.1
+    for l in lines { let w = u.text_width(l, 1.0) / u.s; if w > widest { widest = w } }
+    let pitch = core.clampf(0.5 / lines.len().to_f32(), 0.0, 0.17)
+    let cap = core.clampf(pitch * 0.6, 0.0, 0.86 / widest)
+    let em = cap / u.fonts.cap[0]
+    let white: [f32; 4] = [0.05, 0.0, 0.0, 0.0]
+    for k in 0..lines.len() {
+        let base = ((lines.len() - 1).to_f32() * 0.5 - k.to_f32()) * pitch - cap * 0.5
+        let px = -u.text_width(lines[k], 1.0) / u.s * cap * 0.5
+        let last: u32 = 0
+        for one in lines[k].chars() {
+            let ch: u32 = one
+            let .Some(q) = u.fonts.find(0, ch) else { continue }
+            px += u.fonts.gap(0, last, ch) * em
+            last = ch
+            let x0 = px + q.left * em
+            let y0 = base + q.top * em
+            let x1 = x0 + q.w / u.fonts.em[0] * em
+            let y1 = y0 - q.h / u.fonts.em[0] * em
+            px += q.adv * em
+            if q.w <= 0.0 { continue }
+            let (ax, ay, aw) = u.cast(vp, mid.add(right.mul(x0)).add(core.v3(0.0, y0, 0.0)))
+            let (bx, by, bw) = u.cast(vp, mid.add(right.mul(x1)).add(core.v3(0.0, y0, 0.0)))
+            let (cx, cy, cw) = u.cast(vp, mid.add(right.mul(x1)).add(core.v3(0.0, y1, 0.0)))
+            let (dx, dy, dw) = u.cast(vp, mid.add(right.mul(x0)).add(core.v3(0.0, y1, 0.0)))
+            if aw < 0.1 || bw < 0.1 || cw < 0.1 || dw < 0.1 { continue }
+            let (l, t, r, b) = (q.x / u.fonts.w, q.y / u.fonts.h, (q.x + q.w) / u.fonts.w, (q.y + q.h) / u.fonts.h)
+            u.put(ax, ay, l, t, INKED, 0.95, Q_GLYPH, white)
+            u.put(bx, by, r, t, INKED, 0.95, Q_GLYPH, white)
+            u.put(cx, cy, r, b, INKED, 0.95, Q_GLYPH, white)
+            u.put(dx, dy, l, b, INKED, 0.95, Q_GLYPH, white)
+        }
+    }
+}

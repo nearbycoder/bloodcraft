@@ -1,0 +1,66 @@
+/// How block art lands on the world: no visible repeats, bumps that catch light, and shine.
+namespace game
+
+const SURFACE_FN: str = """
+    uniform sampler2DArray atlas; uniform sampler2DArray relief; uniform usampler2D book;
+    struct Surface { vec3 c; float a; float glow; vec3 n; float rough; float metal; };
+    // The way u and v run along each face.
+    const vec3 FU[7] = vec3[](vec3(1,0,0), vec3(1,0,0), vec3(0,0,-1), vec3(0,0,1), vec3(1,0,0), vec3(-1,0,0), vec3(1,0,0));
+    const vec3 FV[7] = vec3[](vec3(0,0,1), vec3(0,0,-1), vec3(0,-1,0), vec3(0,-1,0), vec3(0,-1,0), vec3(0,-1,0), vec3(0,-1,0));
+    const vec3 FN[7] = vec3[](vec3(0,1,0), vec3(0,-1,0), vec3(1,0,0), vec3(-1,0,0), vec3(0,0,1), vec3(0,0,-1), vec3(0,1,0));
+    float chance(ivec3 p) { uvec3 v = uvec3(p & 255) * uvec3(1597334677u, 3812015801u, 2798796415u); uint h = (v.x ^ v.y ^ v.z) * 1597334677u; h ^= h >> 15u; h *= 2246822519u; return float((h ^ (h >> 13u)) >> 8u) / 16777216.0; }
+    float swell(vec2 p, int k) {
+        vec2 i = floor(p), f = p - i; f = f * f * (3.0 - 2.0 * f); ivec2 c = ivec2(i);
+        return mix(mix(chance(ivec3(c, k)), chance(ivec3(c + ivec2(1, 0), k)), f.x), mix(chance(ivec3(c + ivec2(0, 1), k)), chance(ivec3(c + ivec2(1, 1), k)), f.x), f.y);
+    }
+    // `at` is the place in the world, wrapped every 1024 blocks to stay precise.
+    // `layer` is a word of the book: which layer, and above it how it may be moved about. See stock.blood.
+    Surface surface(uint layer, uint face, vec2 uv, vec3 at, bool plain) {
+        Surface s; uint how = layer >> 16u; if (how == 6u) how = 0u; float l = float(layer & 65535u); vec4 c, m; vec3 N = FN[face], U = FU[face], V = FV[face];
+        vec2 w = vec2(dot(at, U), dot(at, V)), wx = dFdx(w), wy = dFdy(w); bool tiny = max(dot(wx, wx), dot(wy, wy)) > 0.0156; int plane = int(floor(dot(at, abs(N)) + 0.5)); float wide = swell(w * 0.23 + 7.0, plane + 40);
+        if (how == 4u) { ivec3 b = ivec3(floor(at - N * 0.5)); vec2 o = vec2(chance(b), chance(b.zxy + 9)); c = textureGrad(atlas, vec3(uv + o, l), dFdx(uv), dFdy(uv)); m = textureGrad(relief, vec3(uv + o, l), dFdx(uv), dFdy(uv)); }
+        else if (how == 3u) {
+            // Turned and mirrored, a different way on each block.
+            uint k = uint(chance(ivec3(floor(at - N * 0.5))) * 8.0); vec2 q = uv - 0.5; if ((k & 1u) == 1u) q.x = -q.x; if ((k & 2u) == 2u) q.y = -q.y; if ((k & 4u) == 4u) q = q.yx;
+            vec4 d = vec4(dFdx(uv), dFdy(uv)); if ((k & 4u) == 4u) d = d.yxwz; c = textureGrad(atlas, vec3(q + 0.5, l), d.xy, d.zw); m = textureGrad(relief, vec3(q + 0.5, l), d.xy, d.zw);
+            vec2 b = m.xy * 2.0 - 1.0; if ((k & 4u) == 4u) b = b.yx; if ((k & 1u) == 1u) b.x = -b.x; if ((k & 2u) == 2u) b.y = -b.y; m.xy = b * 0.5 + 0.5;
+        }
+        // Eight pixels to a block or fewer: one read of each looks the same as two blended.
+        else if (tiny && how != 0u && how != 7u) { c = textureGrad(atlas, vec3(w, l), wx, wy); m = textureGrad(relief, vec3(w, l), wx, wy); }
+        else if (how == 0u || how == 7u) { c = texture(atlas, vec3(uv, l)); m = texture(relief, vec3(uv, l)); }
+        else {
+            // Two copies of the texture, each slid somewhere at random, trading places in soft patches.
+            vec2 dx = wx, dy = wy; float k = swell(w * (how == 2u ? vec2(0.80, 0.0) : vec2(0.80)), plane) * 7.0, i = floor(k), f = k - i;
+            vec2 a = vec2(chance(ivec3(int(i), 3, 1)), chance(ivec3(int(i), 7, 2))), b = vec2(chance(ivec3(int(i) + 1, 3, 1)), chance(ivec3(int(i) + 1, 7, 2)));
+            if (how == 2u) { a.y = 0.0; b.y = 0.0; }
+            vec4 c1 = textureGrad(atlas, vec3(w + a, l), dx, dy), c2 = textureGrad(atlas, vec3(w + b, l), dx, dy);
+            float t = smoothstep(0.30, 0.70, f - 0.35 * dot(c1.rgb - c2.rgb, vec3(1.0))); c = mix(c1, c2, t);
+            m = mix(textureGrad(relief, vec3(w + a, l), dx, dy), textureGrad(relief, vec3(w + b, l), dx, dy), t);
+        }
+        // Broad, faint changes of tone keep a hillside from looking printed.
+        s.c = c.rgb * (0.86 + 0.28 * wide); s.a = how == 5u ? 0.5 : min(c.a * 2.0, 1.0); s.glow = clamp(c.a * 2.0 - 1.04, 0.0, 1.0); s.rough = m.z; s.metal = m.w;
+        vec2 t = m.xy * 2.0 - 1.0;
+        // Blocks have rounded edges: strong on worked ones, a hint on open ground.
+        bool worked = how == 0u || how > 2u;
+        if (face < 6u && !plain && how != 7u) { vec2 e = (fract(uv) - 0.5) * 2.0, r = smoothstep(vec2(0.93), vec2(1.0), abs(e)) * sign(e) * clamp(1.4 - max(fwidth(uv.x), fwidth(uv.y)) * 14.0, 0.0, 1.0); float k = worked ? 0.45 : 0.10; t += r * k; s.c *= 1.0 - (worked ? 0.16 : 0.07) * max(abs(r.x), abs(r.y)); }
+        s.n = face == 6u ? normalize(vec3(0.0, 1.0, 0.0) + (U * t.x + vec3(0, 0, 1) * t.y) * 0.5) : normalize(U * t.x + V * t.y + N * sqrt(max(1.0 - dot(t, t), 0.05)));
+        return s;
+    }
+    // Ore laid by the land shows the rock it lies in behind its flecks, cracks running on from the next block.
+    // `host` counts from 1 in core.HOSTS. What is rough is rock, and roughest is the rim that sets a fleck off.
+    void lay_in(inout Surface t, uint layer, uint host, uint face, vec2 uv, vec3 at) {
+        if ((layer >> 16u) != 6u) return;
+        Surface q = surface(texelFetch(book, ivec2(int(240u + host), 255), 0).r, face, uv, at, false);
+        float k = smoothstep(0.50, 0.76, t.rough), rim = smoothstep(0.86, 0.95, t.rough);
+        t.c = mix(t.c, q.c * (0.86 - 0.66 * rim), k); t.n = normalize(mix(t.n, q.n, k * (1.0 - 0.5 * rim))); t.rough = mix(t.rough, q.rough, k); t.metal = mix(t.metal, q.metal, k); t.glow = mix(t.glow, q.glow, k);
+    }
+    // Sun and sky caught by smooth or metal surfaces. Call after `light_on`, which finds what sun gets here.
+    vec3 shine(Surface s, vec3 v, vec2 lit) {
+        float g = 1.0 - s.rough; if (g < 0.12 && s.metal < 0.1) return vec3(0.0);
+        vec3 h = normalize(v + sun.xyz), r = reflect(-v, s.n), f0 = mix(vec3(0.04), s.c, s.metal); float p = exp2(1.0 + g * g * 10.0);
+        vec3 f = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, s.n), 0.0), 5.0) * g;
+        vec3 hot = key.rgb * caught * pow(max(dot(s.n, h), 0.0), p) * (p + 8.0) * 0.030 * max(dot(s.n, sun.xyz), 0.0);
+        vec3 room = mix(vec3(0.006, 0.005, 0.007), sky(normalize(vec3(r.x, abs(r.y) * 0.9 + 0.05, r.z))) * smoothstep(-0.7, 0.3, r.y), lit.x * lit.x) + vec3(1.4, 0.75, 0.35) * lit.y * lit.y * (0.4 + 0.6 * max(r.y, 0.0));
+        return f * (min(hot, vec3(6.0)) + room * mix(0.35, 1.0, g));
+    }
+    """

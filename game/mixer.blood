@@ -1,0 +1,376 @@
+/// Plays many clips at once: placed around the listener, dulled by distance and walls, answered by
+/// the room, and held under the point where speakers distort.
+namespace game
+
+/// Where the player's head is, and what the air around it does to sound.
+@derive(Copy) pub struct Hearer {
+    pub at: core.V3 = core.V3 {}
+    pub yaw: f32 = 0.0
+    /// How closed in it is, 0 to 1; how far the walls are; how much they swallow.
+    pub closed: f32 = 0.0
+    pub walls: f32 = 20.0
+    pub soft: f32 = 0.5
+    /// 1 with the head under liquid.
+    pub under: f32 = 0.0
+}
+
+@derive(Copy) pub struct MixVoice {
+    clip: u64
+    /// In samples of the clip. Below zero it has yet to arrive.
+    pos: f64
+    step: f64 = 1.0
+    pub vol: f32 = 1.0
+    pub at: core.V3 = core.V3 {}
+    /// False plays it inside the head, for the interface and for ambience all around.
+    pub placed: bool = false
+    pub range: f32 = 28.0
+    pub bus: u8 = 0
+    /// Loops are told apart by key; 0 is a sound that plays once.
+    pub key: u64 = 0
+    /// Where a loop's volume is heading, and how fast.
+    pub want: f32 = 1.0
+    pub pace: f32 = 1.5
+    /// Solid blocks between it and the ear.
+    pub muffle: f32 = 0.0
+    pub pan: f32 = 0.0
+    pub send: f32 = 0.0
+    pub over: bool = false
+    /// Seconds until it is let go, for held notes; 0 lets it run out by itself.
+    pub stop: f32 = 0.0
+    gl: f32 = -1.0
+    gr: f32 = -1.0
+    s: f32 = 0.0
+    kl: f32 = 1.0
+    kr: f32 = 1.0
+    lagl: f32 = 0.0
+    lagr: f32 = 0.0
+    fl: f32 = 0.0
+    fr: f32 = 0.0
+}
+
+/// How loud each kind of sound is, 0 to 1. `volume` in the console changes them.
+@derive(Copy) pub struct MixLevels { pub all: f32 = 0.8, pub effects: f32 = 1.0, pub music: f32 = 0.7, pub ambience: f32 = 0.8, pub ui: f32 = 1.0 }
+
+struct ClipWork { key: u64, job: ClipJob }
+@derive(Copy) struct LateCue { key: u64, pitch: f32, wait: f32, v: MixVoice }
+
+pub struct Mixer {
+    pub clips: Vec<Vec<f32>>
+    /// Which clip holds a sound's take at a tuning.
+    made: Map<u64, u64>
+    pub voices: Vec<MixVoice>
+    pub work: Vec<ClipWork>
+    late: Vec<LateCue>
+    /// Recordings that stand in for synthesized sounds, and the recorded piece being played.
+    pub shelf: TakeShelf
+    pub tune: TuneStream
+    held: TuneStream
+    pub levels: MixLevels = MixLevels {}
+    pub room: Reverb
+    pub hall: Reverb
+    pub echo: EchoLine
+    /// Fades the music as a whole when its mood changes.
+    pub fade: f32 = 1.0
+    faded: f32 = 1.0
+    l: Vec<f32>
+    r: Vec<f32>
+    ml: Vec<f32>
+    mr: Vec<f32>
+    send: Vec<f32>
+    msend: Vec<f32>
+    now: MixLevels = MixLevels {}
+    under: [f32; 4] = [0.0; 4]
+    deep: f32 = 0.0
+    hold: f32 = 1.0
+    pub rendered: u32 = 0
+    pub quiet: bool = false
+    /// A share of the master volume, for a menu with a world behind it.
+    pub hush: f32 = 1.0
+}
+
+const SND_BLOCK: u64 = 256
+/// Samples of work small enough to do on the spot.
+const SND_SHORT: u64 = 60000
+pub const MOST_VOICES: u64 = 40
+
+pub fn Mixer.new() -> Mixer {
+    let z = Vec.filled<f32>(SND_BLOCK, 0.0)
+    Mixer { clips: [], made: Map.new(), voices: [], work: [], late: [], shelf: TakeShelf.new(), tune: TuneStream { x: [] }, held: TuneStream { x: [] }, room: Reverb.new(1.0), hall: Reverb.new(1.35), echo: EchoLine.new(), l: z.clone(), r: z.clone(), ml: z.clone(), mr: z.clone(), send: z.clone(), msend: move z }
+}
+
+/// Keyed by what a sound is, not by its id: the menus go from world to world, and each numbers its own sounds.
+fn clip_key(q: core.Sound, take: u32, semis: i32) -> u64 { ((if q.mark != 0 { q.mark } else { clip_hash("${q.name} ${q.spec}") }).to_u64() << 32) | ((q.rev & 4095).to_u64() << 20) | (take.to_u64() << 12) | (semis + 100).to_u64() }
+
+/// The clip for a sound if it is ready. A short one is made on the spot; a long one joins the queue
+/// and is made a little at a time.
+pub fn Mixer.clip(mut m: Mixer, q: core.Sound, id: u32, take: u32, semis: i32) -> Option<u64> {
+    let key = clip_key(q, take, semis)
+    if m.made.lookup(key) is .Some(i) { return .Some(i) }
+    for i in 0..m.work.len() {
+        if m.work[i].key != key { continue }
+        // Someone wants it now, so a short one is finished ahead of the rest.
+        if m.work[i].job.size() > SND_SHORT { return .None }
+        m.finish(i)
+        return .Some(m.clips.len() - 1)
+    }
+    let j = ClipJob.new(q, take, (2.0f32).pow(semis.to_f32() / 12.0))
+    if j.size() > SND_SHORT { m.work.push(ClipWork { key, job: move j }); return .None }
+    m.store(key, j.finish())
+    .Some(m.clips.len() - 1)
+}
+
+/// Queues a clip to be made in spare moments. False if it is made or queued already.
+pub fn Mixer.prepare(mut m: Mixer, q: core.Sound, id: u32, take: u32) -> bool {
+    let key = clip_key(q, take, 0)
+    if m.made.contains(key) { return false }
+    for w in m.work { if w.key == key { return false } }
+    m.work.push(ClipWork { key, job: ClipJob.new(q, take, 1.0) })
+    true
+}
+
+/// Moves a finished job out of the queue, and starts whatever was waiting for it.
+fn Mixer.finish(mut m: Mixer, i: u64) {
+    let key = m.work[i].key
+    let x = m.work[i].job.finish()
+    m.store(key, move x)
+    let _ = try { m.work.remove(i)?; 0u8 } catch { std.NotFound { .. } => 1 }
+    let at = m.clips.len() - 1
+    let k: u64 = 0
+    while k < m.late.len() {
+        if m.late[k].key != key { k += 1; continue }
+        let l = m.late.swap_remove(k) ?? m.late[k]
+        m.start(at, l.pitch, l.wait, l.v)
+    }
+}
+
+fn Mixer.store(mut m: Mixer, key: u64, move x: Vec<f32>) {
+    m.rendered += 1
+    m.made.insert(key, m.clips.len())
+    m.clips.push(move x)
+}
+
+/// Spends up to `us` microseconds on whatever is queued, first come first served.
+pub fn Mixer.render_some(mut m: Mixer, us: u64) {
+    let t0 = std.perf.now_ns()
+    while m.work.len() > 0 && (std.perf.now_ns() - t0) / 1000 < us {
+        if !m.work[0].job.work(6000) || !m.work[0].job.polish() { continue }
+        m.finish(0)
+    }
+}
+
+/// Plays a sound as soon as its clip exists, which is nearly always now.
+pub fn Mixer.cue(mut m: Mixer, q: core.Sound, id: u32, take: u32, semis: i32, pitch: f32, wait: f32, v: MixVoice) {
+    if m.clip(q, id, take, semis) is .Some(c) { m.start(c, pitch, wait, v) } else if m.late.len() < 60 { m.late.push(LateCue { key: clip_key(q, take, semis), pitch, wait, v }) }
+}
+
+/// Starts a voice. When too many are playing, the quietest that plays once gives up its place.
+pub fn Mixer.start(mut m: Mixer, clip: u64, pitch: f32, wait: f32, voice: MixVoice) {
+    let v = voice
+    if m.clips[clip].len() < 8 { return }
+    v.clip = clip
+    v.step = core.clampf(pitch, 0.2, 5.0).to_f64()
+    v.pos = -(wait * SND_RATE).to_f64()
+    if v.key != 0 { v.vol = 0.0; v.pos = (m.clips[clip].len() / 3).to_f64() }
+    if m.voices.len() >= MOST_VOICES {
+        let at: Option<u64> = .None
+        let low: f32 = 1000.0
+        for i in 0..m.voices.len() { let q = m.voices[i]; if q.key == 0 && q.bus != core.BUS_MUSIC && q.gl + q.gr < low { low = q.gl + q.gr; at = .Some(i) } }
+        let .Some(i) = at else { return }
+        // Cut short it would click, so it is told to stop and a little crowding is allowed.
+        m.voices[i].over = true
+        if m.voices.len() >= MOST_VOICES + 16 { return }
+    }
+    m.voices.push(v)
+}
+
+/// Holds a loop at a volume, starting it if need be. Loops nobody holds fade out.
+pub fn Mixer.keep(mut m: Mixer, q: core.Sound, id: u32, key: u64, vol: f32, pitch: f32, at: Option<core.V3>) {
+    let real = m.recorded(q, 0)
+    let vol = if real.is_some() { vol * q.vol } else { vol }
+    for i in 0..m.voices.len() {
+        if m.voices[i].key != key || m.voices[i].over { continue }
+        // Its recording has arrived: the one that plays fades under it.
+        if real is .Some(c) { if m.voices[i].clip != c { m.voices[i].key = key | (1 << 63); m.voices[i].want = 0.0; continue } }
+        { m.voices[i].want = vol; m.voices[i].step = pitch.to_f64(); if at is .Some(p) { m.voices[i].at = p }; return }
+    }
+    if vol < 0.004 { return }
+    let made = if real.is_some() { real } else { m.clip(q, id, 0, 0) }
+    let .Some(c) = made else { return }
+    m.start(c, pitch, 0.0, MixVoice { clip: 0, pos: 0.0, key, want: vol, bus: q.bus, range: q.range, placed: at.is_some(), at: at ?? core.V3 {} })
+}
+
+/// Works out how a voice reaches each ear.
+fn mix_aim(mut v: MixVoice, e: Hearer, levels: MixLevels) -> (f32, f32, f32) {
+    let vol = v.vol * (if v.bus == core.BUS_AMBIENCE { levels.ambience } else if v.bus == core.BUS_MUSIC { 1.0 } else if v.bus == core.BUS_INTERFACE { levels.ui } else { levels.effects })
+    if !v.placed {
+        v.kl = 1.0
+        v.kr = 1.0
+        return (vol * (1.0 - v.pan.max(0.0) * 0.8), vol * (1.0 + v.pan.min(0.0) * 0.8), vol * v.send)
+    }
+    let d = v.at.sub(e.at)
+    let far = d.len()
+    let edge = core.clampf(1.0 - far / v.range, 0.0, 1.0)
+    let near = v.range * 0.16
+    let g = vol * near / (near + far) * edge.sqrt() * (0.68f32).pow(v.muffle)
+    // Right of the player is positive. Sounds in front and behind sit in the middle, the ones behind duller.
+    let flat = (d.x * d.x + d.z * d.z).sqrt()
+    let side = if flat > 0.01 { (d.x * e.yaw.cos() + d.z * e.yaw.sin()) / flat } else { 0.0 }
+    let ahead = if flat > 0.01 { (d.x * e.yaw.sin() - d.z * e.yaw.cos()) / flat } else { 1.0 }
+    let close = core.clampf(flat / 1.5, 0.0, 1.0)
+    side *= close
+    // A head never shuts a sound out of the far ear altogether.
+    let turn = (side * 0.76 + 1.0) * 0.7853982
+    let bright = 1.0 / (1.0 + far * 0.035 + v.muffle * 1.6) * (if ahead < 0.0 { 1.0 + ahead * 0.35 * close } else { 1.0 })
+    v.kl = core.clampf(bright * (1.0 - side.max(0.0) * 0.6), 0.012, 1.0)
+    v.kr = core.clampf(bright * (1.0 + side.min(0.0) * 0.6), 0.012, 1.0)
+    v.lagl = side.max(0.0) * 28.0
+    v.lagr = -(side.min(0.0)) * 28.0
+    // The room's share falls more slowly with distance than the sound itself, which is how far off
+    // things sound far off.
+    let wet = vol * edge.sqrt() * (near * 2.2 / (near * 2.2 + far)) * (0.8f32).pow(v.muffle)
+    (g * turn.cos() * 1.2, g * turn.sin() * 1.2, wet)
+}
+
+/// Adds one voice into the block. Returns false once it has nothing left to say.
+fn mix_voice(x: [f32], mut v: MixVoice, tl: f32, tr: f32, ts: f32, n: u64, mut l: [f32], mut r: [f32], mut s: [f32]) -> bool {
+    if v.gl < 0.0 { v.gl = tl; v.gr = tr; v.s = ts }
+    let k = 1.0 / n.to_f32()
+    let dl = (tl - v.gl) * k
+    let dr = (tr - v.gr) * k
+    let ds = (ts - v.s) * k
+    let len = x.len()
+    let size = len.to_f64()
+    let round = v.key != 0
+    let alive = true
+    let near = v.lagl == 0.0 && v.lagr == 0.0 || round
+    for i in 0..n {
+        let p = v.pos
+        v.pos += v.step
+        if p < 0.0 { continue }
+        if round && v.pos >= size { v.pos -= size }
+        if !round && p > size + 32.0 { alive = false; break }
+        let j = p.to_u64()
+        let f = (p - j.to_f64()).to_f32()
+        let a: f32 = 0.0
+        let b: f32 = 0.0
+        if near {
+            if j < len { let y = x[j]; let z = if j + 1 < len { x[j + 1] } else if round { x[0] } else { 0.0 }; a = y + (z - y) * f; b = a }
+            // Ambience all around is one loop heard from two places in it, so it is wide.
+            if round && !v.placed { let h = if j + len / 2 >= len { j + len / 2 - len } else { j + len / 2 }; b = x[h] }
+        } else {
+            // The far ear hears it a moment later.
+            a = tap_at(x, p - v.lagl.to_f64())
+            b = tap_at(x, p - v.lagr.to_f64())
+        }
+        v.fl += (a - v.fl) * v.kl
+        v.fr += (b - v.fr) * v.kr
+        v.gl += dl
+        v.gr += dr
+        v.s += ds
+        l[i] += v.fl * v.gl
+        r[i] += v.fr * v.gr
+        s[i] += (v.fl + v.fr) * 0.5 * v.s
+    }
+    alive
+}
+
+@inline fn tap_at(x: [f32], p: f64) -> f32 {
+    if p < 0.0 { return 0.0 }
+    let j = p.to_u64()
+    if j + 1 >= x.len() { return 0.0 }
+    let f = (p - j.to_f64()).to_f32()
+    x[j] + (x[j + 1] - x[j]) * f
+}
+
+/// Writes `n` pairs of samples to `out`.
+pub fn Mixer.pull(mut m: Mixer, e: Hearer, n: u64, mut out: Vec<f32>) {
+    let left = n
+    while left > 0 { let k = if left < SND_BLOCK { left } else { SND_BLOCK }; m.block(e, k, mut out); left -= k }
+}
+
+fn Mixer.block(mut m: Mixer, e: Hearer, n: u64, mut out: Vec<f32>) {
+    for i in 0..n { m.l[i] = 0.0; m.r[i] = 0.0; m.ml[i] = 0.0; m.mr[i] = 0.0; m.send[i] = 0.0; m.msend[i] = 0.0 }
+    let dt = n.to_f32() / SND_RATE
+    // Levels glide, so turning one down is never a click.
+    let k = 1.0 - (-dt * 12.0).exp()
+    m.now = MixLevels { all: m.now.all + ((if m.quiet { 0.0 } else { m.levels.all * m.hush }) - m.now.all) * k, effects: m.now.effects + (m.levels.effects - m.now.effects) * k, music: m.now.music + (m.levels.music - m.now.music) * k, ambience: m.now.ambience + (m.levels.ambience - m.now.ambience) * k, ui: m.now.ui + (m.levels.ui - m.now.ui) * k }
+    let wet = e.closed * e.closed * (0.75 - e.soft * 0.6) + 0.015
+    let i: u64 = 0
+    while i < m.voices.len() {
+        let v = m.voices[i]
+        if v.stop > 0.0 && v.pos >= 0.0 { v.stop -= dt; if v.stop <= 0.0 { v.stop = -1.0 } }
+        if v.stop < 0.0 { v.vol *= (-dt * 11.0).exp(); if v.vol < 0.0008 { v.over = true } }
+        if v.key != 0 { let d = core.clampf(v.want - v.vol, -v.pace * dt, v.pace * dt); v.vol += d }
+        let (tl, tr, ts) = mix_aim(mut v, e, m.now)
+        if v.over { tl = 0.0; tr = 0.0; ts = 0.0 }
+        // A silent voice need not be mixed, only moved along.
+        let mute = v.gl >= 0.0 && tl + tr + ts + v.gl + v.gr + v.s < 0.00002 && v.key == 0
+        let alive = if mute { v.pos += v.step * n.to_f64(); v.pos < m.clips[v.clip].len().to_f64() }
+            else if v.bus == core.BUS_MUSIC { mix_voice(m.clips[v.clip], mut v, tl, tr, ts, n, mut m.ml, mut m.mr, mut m.msend) }
+            else { mix_voice(m.clips[v.clip], mut v, tl, tr, ts * wet, n, mut m.l, mut m.r, mut m.send) }
+        if v.over || (v.key != 0 && v.want <= 0.0 && v.vol <= 0.0) { alive = false }
+        if alive { m.voices[i] = v; i += 1 } else { let _ = m.voices.swap_remove(i) ?? v }
+    }
+    m.stream(n)
+    m.room.shape(0.25 + e.closed * e.walls * 0.16 * (1.25 - e.soft), 0.2 + e.soft * 0.6)
+    m.room.run(m.send, n, mut m.l, mut m.r)
+    m.echo.gain = core.clampf((e.walls - 7.0) * 0.06, 0.0, 0.8) * e.closed
+    m.echo.late = e.walls * 2.0 / 110.0
+    m.echo.run(m.send, n, mut m.l, mut m.r)
+    m.hall.shape(3.4, 0.45)
+    m.hall.run(m.msend, n, mut m.ml, mut m.mr)
+    let deep = m.deep
+    let sink = (e.under - deep) / n.to_f32() * core.clampf(dt * 14.0, 0.0, 1.0)
+    let fade = m.faded
+    let shift = (m.fade - fade) / n.to_f32() * core.clampf(dt * 6.0, 0.0, 1.0)
+    // Keep the exact end value reachable: a fade that never quite finishes would leave a whisper.
+    for j in 0..n {
+        deep += sink
+        fade += shift
+        let gm = m.now.music * fade * 0.5
+        let x = m.l[j]
+        let y = m.r[j]
+        let mx = m.ml[j] * gm
+        let my = m.mr[j] * gm
+        if deep > 0.001 {
+            // Under liquid, only what is slow gets through.
+            m.under[0] += (x + mx - m.under[0]) * 0.055
+            m.under[1] += (y + my - m.under[1]) * 0.055
+            m.under[2] += (m.under[0] - m.under[2]) * 0.09
+            m.under[3] += (m.under[1] - m.under[3]) * 0.09
+            x = core.mix(x + mx, m.under[2] * 1.9, deep)
+            y = core.mix(y + my, m.under[3] * 1.9, deep)
+        } else { x += mx; y += my }
+        x *= m.now.all * 1.5
+        y *= m.now.all * 1.5
+        // Turns itself down at once when it must, and back up slowly.
+        let top = x.abs().max(y.abs()) * m.hold
+        if top > 0.92 { m.hold *= 0.92 / top } else { m.hold += (1.0 - m.hold) * 0.00006 }
+        out.push(x * m.hold)
+        out.push(y * m.hold)
+    }
+    m.deep = deep
+    m.faded = if (m.fade - fade).abs() < 0.0005 { m.fade } else { fade }
+}
+
+/// The listener is suddenly somewhere else: what sounds in the world comes with them and fades.
+fn Mixer.bring_along(mut m: Mixer, jump: core.V3, secs: f32) {
+    for i in 0..m.voices.len() {
+        if m.voices[i].bus == core.BUS_MUSIC || m.voices[i].bus == core.BUS_INTERFACE { continue }
+        if m.voices[i].placed { m.voices[i].at = m.voices[i].at.add(jump) }
+        if m.voices[i].key != 0 {
+            // A loop that belongs here too starts afresh beside the one that leaves.
+            m.voices[i].key = m.voices[i].key | (1 << 63)
+            m.voices[i].want = 0.0
+            m.voices[i].pace = m.voices[i].vol.max(0.05) / secs
+        } else if m.voices[i].placed && m.voices[i].stop == 0.0 { m.voices[i].stop = 0.02 }
+    }
+}
+
+/// Lets every loop that was not asked for since `drop_loops` fade away.
+pub fn Mixer.drop_loops(mut m: Mixer) { for i in 0..m.voices.len() { if m.voices[i].key != 0 { m.voices[i].want = 0.0 } } }
+
+pub fn Mixer.hush_music(mut m: Mixer) { for i in 0..m.voices.len() { if m.voices[i].bus == core.BUS_MUSIC { m.voices[i].over = true } } }
+
+/// Forgets a finished fade, for music that is about to begin.
+fn Mixer.snap_fade(mut m: Mixer) { m.faded = m.fade }

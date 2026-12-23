@@ -1,0 +1,664 @@
+/// What sets the animals of the surface lands apart: one habit each, wild and kept. See ways.blood
+/// for when each of these is called.
+namespace core
+
+/// Dyes of the madder, in the order of `Mob.sign`, from 1.
+const MADDER_DYES: [str; 4] = ["red", "gold", "teal", "violet"]
+/// How many slots a hodder's bags have, and how far off someone may stand to reach into them.
+pub const HODDER_SLOTS: u64 = 18
+/// Set in `Player.open_ride` when it is a creature's bags that are open and not a cart.
+pub const BAGS_OPEN: u32 = 0x80000000
+/// How far a rootle can smell, and how deep.
+const NOSE: i32 = 14
+const NOSE_DEEP: i32 = 12
+
+fn land_mind(mut g: Game, mut m: Mob, who: Person, far: f32, aware: bool) -> bool {
+    match g.kinds[m.kind.to_u64()].body {
+        TUSSOCK => close_ranks(mut g, mut m, who, far),
+        SALLOW => browse(mut g, mut m),
+        DIBBLE => keep_watch(mut g, mut m, who, far),
+        HODDER => stand_ground(mut g, mut m, who, far, aware),
+        SCARP => scramble(mut g, mut m),
+        HACKLE => bristle(mut g, mut m, who, far, aware),
+        ROOTLE => root_about(mut g, mut m, far),
+        SCRUMP => raid(mut g, mut m, who, far),
+        VIGIL => weigh_up(mut g, mut m, who, far),
+        MADDER => wallow(mut g, mut m),
+        _ => false,
+    }
+}
+
+fn land_kept(mut g: Game, mut m: Mob, k: u64, boss: Option<V3>, dt: f32) -> bool {
+    match g.kinds[m.kind.to_u64()].body {
+        TUSSOCK => { m.sign = if g.herd.pets[k].ready > g.herd.keeps[g.keep_of(m.kind) ?? 0].every * 0.35 { 1 } else { 0 }; false }
+        SALLOW => { m.busy -= dt; g.herd.pets[k].mind is .Roam && browse(mut g, mut m) }
+        DIBBLE => post_guard(mut g, mut m, k, dt),
+        HODDER => bear_bags(mut g, mut m, k),
+        SCARP => { m.sign = if g.herd.pets[k].age >= GROWN { 1 } else { 0 }; false }
+        HACKLE => patrol(mut g, mut m, k),
+        ROOTLE => follow_nose(mut g, mut m, k, dt),
+        MADDER => { m.busy -= dt; g.herd.pets[k].mind is .Roam && wallow(mut g, mut m) }
+        _ => false,
+    }
+}
+
+fn land_use(mut g: Game, i: u64, k: u64) -> bool {
+    match g.kinds[g.mobs[i].kind.to_u64()].body {
+        HODDER => load_up(mut g, i, k),
+        ROOTLE => show_ore(mut g, i, k),
+        MADDER => tint_madder(mut g, i, k),
+        _ => false,
+    }
+}
+
+fn land_hurt(mut g: Game, mut m: Mob, _from: V3) {
+    let body = g.kinds[m.kind.to_u64()].body
+    // A raider hit is a raider that opens its mouth.
+    if body == SCRUMP { drop_haul(mut g, mut m) }
+    // What one of the herd feels, all of them know.
+    if body == TUSSOCK && !m.tame { for j in 0..g.mobs.len() { if g.mobs[j].kind == m.kind && !g.mobs[j].tame && g.mobs[j].body.p.sub(m.body.p).len() < 14.0 { g.mobs[j].mind = 9.0; g.mobs[j].last = m.last } } }
+}
+
+/// What it had on it besides its bags, when it dies.
+fn land_gone(mut g: Game, m: Mob) {
+    if g.kinds[m.kind.to_u64()].body == HODDER && m.sign & 1 == 1 { g.toss(m.body.p.add(v3(0.0, 0.8, 0.0)), Stack { item: HODDER_BAGS, n: 1 }) }
+}
+
+/// Whether someone is going softly.
+fn Game.crouched(g: Game, who: Person) -> bool {
+    if who.seat < 0 || g.turn == who.seat { return g.p.sneak }
+    g.seats[who.seat.to_u64()].p.sneak
+}
+
+/// Whether they are looking straight at it.
+fn stares(m: Mob, who: Person) -> bool {
+    let d = m.body.p.add(v3(0.0, m.body.tall * 0.6, 0.0)).sub(who.p.add(v3(0.0, 1.5, 0.0)))
+    d.x * who.gaze.x + d.y * who.gaze.y + d.z * who.gaze.z > d.len() * 0.93
+}
+
+/// The nearest creature that lives by hunting, wild, within `reach`.
+fn Game.hunter_near(g: Game, at: V3, reach: f32) -> Option<V3> {
+    let near = reach
+    let got: Option<V3> = .None
+    for q in g.mobs {
+        if q.tame || !(g.kinds[q.kind.to_u64()].hostile || g.kinds[q.kind.to_u64()].hunts) { continue }
+        let d = q.body.p.sub(at).len()
+        if d < near { near = d; got = .Some(q.body.p) }
+    }
+    got
+}
+
+// ---- tussock ----
+
+/// A frightened herd closes up, heads out. The young stand in the middle; the ring butts whoever
+/// comes to it.
+fn close_ranks(mut g: Game, mut m: Mob, who: Person, far: f32) -> bool {
+    if m.mind <= 0.0 || m.kin < 2 { return false }
+    let d = m.body.p.sub(m.flock)
+    let gap = flat_len(d)
+    let young = m.size < g.kinds[m.kind.to_u64()].size * 0.8
+    let ring = if young { 0.5f32 } else { clampf(0.9 + m.kin.to_f32() * 0.22, 1.2, 3.0) }
+    if gap > ring + 0.9 { m.hold(.Flee); m.face(m.flock); m.pace = 1.35; return true }
+    m.hold(.Alert)
+    m.pace = 0.0
+    m.aim = if gap > 0.2 { d.x.atan2(-d.z) } else { m.yaw }
+    if !young && who.prey && far < 3.4 { m.face(who.p); m.keen = true; m.mind = m.mind.max(2.0) }
+    true
+}
+
+// ---- sallow ----
+
+/// Goes to leaves it can reach on its hind legs, and shakes something down.
+fn browse(mut g: Game, mut m: Mob) -> bool {
+    if m.mind > 0.0 || !m.tame && bedtime(g.kinds[m.kind.to_u64()], g.daylight()) { return false }
+    if m.busy > 0.0 && m.pose is .Show { m.pace = 0.0; return true }
+    if m.pose is .Show {
+        // Down again, with what came loose.
+        m.hold(.Calm)
+        let at = v3(m.goal.x + 0.5, m.goal.y - 0.4, m.goal.z + 0.5)
+        let b = g.w.get(m.goal.x.to_i32(), m.goal.y.to_i32(), m.goal.z.to_i32())
+        if is_leaf(b) { g.burst(at, m.color_of(g), 12, 1.4, 0.0); g.sound_at("break_leaves", at, 0.6, 0.85); g.maybe_sapling(b, at, 0.35); m.cool = 150.0 }
+        return false
+    }
+    if m.cool > 0.0 || m.think > 0.0 { return false }
+    for _k in 0..4u32 {
+        let a = g.rng.range(-3.1, 3.1)
+        let q = m.body.p.add(heading(a).mul(g.rng.range(0.8, 5.0)))
+        let (x, z) = (q.x.floor().to_i32(), q.z.floor().to_i32())
+        for up in 2..5i32 {
+            let y = m.body.p.y.floor().to_i32() + up
+            if !is_leaf(g.w.get(x, y, z)) { continue }
+            m.goal = v3(x.to_f32(), y.to_f32(), z.to_f32())
+            m.face(v3(x.to_f32() + 0.5, 0.0, z.to_f32() + 0.5))
+            if flat_len(v3(x.to_f32() + 0.5 - m.body.p.x, 0.0, z.to_f32() + 0.5 - m.body.p.z)) < 1.7 { m.hold(.Show); m.busy = g.rng.range(3.0, 5.0); m.pace = 0.0; return true }
+            m.hold(.Calm)
+            m.pace = 0.5
+            m.think = 0.6
+            return true
+        }
+    }
+    false
+}
+
+fn Mob.color_of(m: Mob, g: Game) -> u32 { g.kinds[m.kind.to_u64()].color }
+
+// ---- dibble ----
+
+/// One of them sits up and watches, taking turns. A whistle, and all of them are under the ground.
+fn keep_watch(mut g: Game, mut m: Mob, who: Person, far: f32) -> bool {
+    if m.mind > 0.0 {
+        if soft_ground(g, m) {
+            // The hole is already there: it always knows where the nearest is.
+            if m.pose is .Call && m.pose_t < 0.7 { m.pace = 0.0; return true }
+            m.hold(.Buried)
+            m.pace = 0.0
+            if who.prey && far < 6.0 { m.mind = m.mind.max(1.5) }
+            return true
+        }
+        return false
+    }
+    if m.pose is .Buried { m.hold(.Sit); m.think = 2.0; m.pace = 0.0; return true }
+    if bedtime(g.kinds[m.kind.to_u64()], g.daylight()) { return false }
+    let turn = (m.id + (g.time * 40.0).to_u32()) % 4 == 0 || m.kin == 0 && m.id % 2 == 0
+    if !turn { return false }
+    m.hold(.Sit)
+    m.pace = 0.0
+    if (g.beat + m.id) % 20 != 0 { return true }
+    if g.rng.f() < 0.2 { m.aim = m.yaw + g.rng.range(-1.4, 1.4); m.yaw = m.aim }
+    let seen: Option<V3> = if who.prey && far < 15.0 && !(g.crouched(who) && far > 6.0) { .Some(who.p) } else { g.hunter_near(m.body.p, 15.0) }
+    let .Some(at) = seen else { return true }
+    whistle(mut g, mut m)
+    m.mind = 5.0
+    m.last = at
+    for j in 0..g.mobs.len() { if g.mobs[j].kind == m.kind && !g.mobs[j].tame && g.mobs[j].body.p.sub(m.body.p).len() < 20.0 { g.mobs[j].mind = 5.0; g.mobs[j].last = at } }
+    true
+}
+
+fn whistle(mut g: Game, mut m: Mob) {
+    m.hold(.Call)
+    let top = m.body.p.add(v3(0.0, m.body.tall, 0.0))
+    g.voice(m, ALERT, 1.0)
+    g.burst(top, 0xfff0c0, 4, 1.6, 0.3)
+}
+
+/// A kept one goes on watching, and calls out what it sees. In between it digs, and finds seeds.
+fn post_guard(mut g: Game, mut m: Mob, k: u64, dt: f32) -> bool {
+    m.busy -= dt
+    if m.pose is .Call && m.pose_t < 1.2 || m.pose is .Dig && m.pose_t < 2.2 { m.pace = 0.0; return true }
+    if m.pose is .Dig {
+        m.hold(.Sit)
+        g.herd.pets[k].ready = 260.0 + g.herd_roll() * 120.0
+        g.toss(m.body.p.add(heading(m.yaw).mul(0.5)).add(v3(0.0, 0.3, 0.0)), Stack { item: SEEDS + g.herd_dice() % 8, n: 1 })
+        return true
+    }
+    if (g.beat + m.id) % 30 == 0 && m.busy <= 0.0 && g.herd.pets[k].age >= GROWN && g.threat_near(m.body.p.add(v3(0.0, 0.5, 0.0))) != 0 {
+        m.busy = 12.0
+        whistle(mut g, mut m)
+        let name = if g.herd.pets[k].name.len() > 0 { cap(g.herd.pets[k].name) } else { "Your dibble" }
+        g.whisper(g.herd.pets[k].owner.clone(), "$name whistles: something is coming.")
+        return true
+    }
+    if g.herd.pets[k].mind is .Follow { return false }
+    if g.herd.pets[k].ready <= 0.0 && g.herd.pets[k].age >= GROWN && soft_ground(g, m) { m.hold(.Dig); m.pace = 0.0; return true }
+    if g.herd.pets[k].mind is .Stay || (m.id + (g.time * 60.0).to_u32()) % 3 == 0 { m.hold(.Sit); m.pace = 0.0; return true }
+    false
+}
+
+// ---- hodder ----
+
+/// Too big to run. One that has been hurt turns round.
+fn stand_ground(mut g: Game, mut m: Mob, who: Person, far: f32, aware: bool) -> bool {
+    if !m.angry || !aware || far > 24.0 { return false }
+    chase(mut g, mut m, who, far, 1.7)
+    true
+}
+
+/// Uses on a kept one: bags go on it, and then it kneels and they open. Crouching gives it orders.
+fn load_up(mut g: Game, i: u64, k: u64) -> bool {
+    let m = g.mobs[i]
+    let h = g.held()
+    if m.sign & 1 == 0 {
+        if h.n == 0 || h.item != HODDER_BAGS { return false }
+        g.act_out(DEED_USE)
+        if g.herd.pets[k].age < GROWN { g.tell("${g.title_of(i)} is too young to carry."); return true }
+        g.spend_one()
+        g.mobs[i].sign = 1
+        g.herd.pets[k].bag = Vec.filled<Stack>(HODDER_SLOTS, Stack {})
+        g.sound_at("equip", m.body.p, 1.0, 0.8)
+        g.tell("${g.title_of(i)} will carry for you. Crouch to give it orders.")
+        return true
+    }
+    if g.p.sneak || h.n > 0 && (g.eats(m.kind, h.item) || h.item == NAME_KNOT) { return false }
+    if g.herd.pets[k].owner.len() > 0 && g.herd.pets[k].owner != g.actor() { return false }
+    g.act_out(DEED_USE)
+    while g.herd.pets[k].bag.len() < HODDER_SLOTS { g.herd.pets[k].bag.push(Stack {}) }
+    g.p.open_ride = BAGS_OPEN | m.id
+    g.sound_at("chest_open", m.body.p, 0.8, 1.2)
+    true
+}
+
+fn Game.bags_open(g: Game, id: u32) -> bool {
+    let want = BAGS_OPEN | id
+    if g.p.open_ride == want { return true }
+    for s in g.seats { if s.p.open_ride == want { return true } }
+    false
+}
+
+/// Kneels while someone is at its bags, and hangs lower the fuller they are.
+fn bear_bags(mut g: Game, mut m: Mob, k: u64) -> bool {
+    if m.sign & 1 == 0 { return false }
+    if (g.beat + m.id) % 12 == 0 {
+        let full: u32 = 0
+        for q in g.herd.pets[k].bag { if q.n > 0 { full += 1 } }
+        m.sign = 1 | ((full * 15 / HODDER_SLOTS.to_u32()) << 1)
+    }
+    if !g.bags_open(m.id) { return false }
+    m.hold(.Sit)
+    m.pace = 0.0
+    true
+}
+
+/// The bags someone has open: which creature's, by its place in `g.herd.pets`.
+pub fn Game.open_bags(g: Game) -> Option<u64> {
+    if g.p.open_ride & BAGS_OPEN == 0 { return .None }
+    let id = g.p.open_ride ^ BAGS_OPEN
+    let i = g.mob_at(id)?
+    if g.mobs[i].body.p.sub(g.p.body.p).len() > 6.0 { return .None }
+    let k = g.pet_of(id)?
+    // Not after it has been given away.
+    if g.herd.pets[k].owner.len() > 0 && g.herd.pets[k].owner != g.actor() { return .None }
+    .Some(k)
+}
+
+/// A click on a slot of the bags that are open.
+fn Game.bags_click(mut g: Game, slot: u64, half: bool) {
+    let .Some(k) = g.open_bags() else { return }
+    if slot >= g.herd.pets[k].bag.len() { return }
+    let s = g.herd.pets[k].bag[slot]
+    let c = g.p.carried
+    g.r.click(mut s, mut c, half)
+    g.herd.pets[k].bag[slot] = s
+    g.p.carried = c
+}
+
+// ---- scarp ----
+
+/// Goes up what is in its way.
+fn scramble(mut g: Game, mut m: Mob) -> bool {
+    if m.pace > 0.1 && m.body.bumped && g.crag_ahead(m.body, m.yaw) { m.body.v.y = 6.4 }
+    false
+}
+
+/// Whether there is an edge within three blocks above, straight ahead, with room to stand on it.
+pub fn Game.crag_ahead(g: Game, b: Body, yaw: f32) -> bool {
+    let to = b.p.add(heading(yaw).mul(0.5))
+    for k in 0..4i32 {
+        let q = v3(to.x, b.p.y.floor() + k.to_f32() + 0.05, to.z)
+        if q.y < b.p.y - 0.1 { continue }
+        if !collides(g.w, g.r, q, b.half * 0.7, b.tall) { return k > 0 || q.y > b.p.y }
+        if collides(g.w, g.r, v3(b.p.x, q.y + 0.9, b.p.z), b.half, b.tall) { return false }
+    }
+    false
+}
+
+// ---- hackle ----
+
+/// It tells you to go away before it does anything about it.
+fn bristle(mut g: Game, mut m: Mob, who: Person, far: f32, aware: bool) -> bool {
+    if !aware || g.daylight() > 0.9 && !m.angry { return false }
+    if far < 4.0 || m.angry { chase(mut g, mut m, who, far, 1.25); m.mind = m.mind.max(1.0); return true }
+    if far > 11.0 { return false }
+    if !(m.pose is .Alert) { g.voice(m, ALERT, 1.0) }
+    m.hold(.Alert)
+    m.face(who.p)
+    m.pace = 0.0
+    true
+}
+
+/// Walks the bounds of where it was told to live, and won't have a raider in them.
+fn patrol(mut g: Game, mut m: Mob, k: u64) -> bool {
+    let near: f32 = 15.0
+    let prey: Option<u64> = .None
+    if g.herd.pets[k].age >= GROWN && !(g.herd.pets[k].mind is .Stay) {
+        for j in 0..g.mobs.len() {
+            if g.mobs[j].tame || g.kinds[g.mobs[j].kind.to_u64()].body != SCRUMP { continue }
+            let d = g.mobs[j].body.p.sub(m.body.p).len()
+            if d < near { near = d; prey = .Some(j) }
+        }
+    }
+    if prey is .Some(j) {
+        m.hold(.Chase)
+        m.face(g.mobs[j].body.p)
+        m.pace = 1.5
+        g.mobs[j].mind = 5.0
+        g.mobs[j].last = m.body.p
+        if near < 1.4 && m.cool <= 0.0 {
+            m.cool = 1.0
+            g.mobs[j].hp -= 5.0
+            g.mobs[j].hurt = 1.0
+            let o = g.mobs[j]
+            drop_haul(mut g, mut o)
+            g.mobs[j] = o
+            g.voice(m, ALERT, 0.8); g.voice(o, HURT, 1.0)
+        }
+        return true
+    }
+    match g.herd.pets[k].mind {
+        .Stay => { m.hold(.Sit); m.pace = 0.0; true }
+        .Roam => {
+            if g.daylight() > 0.9 { return false }
+            let h = g.herd.pets[k].home
+            let d = m.body.p.sub(h)
+            let a = d.x.atan2(-d.z) + 0.6
+            if m.pose is .Sniff && m.pose_t < 1.6 { m.pace = 0.0; return true }
+            if m.think <= 0.0 { m.think = g.rng.range(5.0, 9.0); if g.rng.f() < 0.5 { m.hold(.Sniff); m.pace = 0.0; return true } }
+            m.hold(.Calm)
+            m.face(h.add(heading(a).mul(8.0)))
+            if m.body.bumped { m.aim += 1.6 }
+            m.pace = 0.42
+            true
+        }
+        .Follow => false,
+    }
+}
+
+// ---- rootle ----
+
+/// A wild one noses along and turns something up now and then, whoever is there to see it.
+fn root_about(mut g: Game, mut m: Mob, far: f32) -> bool {
+    if m.mind > 0.0 || bedtime(g.kinds[m.kind.to_u64()], g.daylight()) { return false }
+    if m.pose is .Sniff && m.pose_t < 2.5 { m.pace = if m.pose_t < 1.6 { 0.35 } else { 0.0 }; if m.pose_t > 2.4 && soft_ground(g, m) { m.hold(.Dig) }; return true }
+    if m.pose is .Dig {
+        m.pace = 0.0
+        if m.pose_t < 2.6 { return true }
+        m.hold(.Calm)
+        // Found, and left lying if there is somebody about: it was the finding it liked.
+        if m.cool <= 0.0 { m.cool = 220.0; if far < 26.0 { turn_up(mut g, m) } }
+        return true
+    }
+    if m.think <= 0.0 && g.rng.f() < 0.35 { m.hold(.Sniff); m.think = 3.0; m.aim = m.yaw + g.rng.range(-0.8, 0.8); return true }
+    false
+}
+
+fn turn_up(mut g: Game, m: Mob) {
+    let at = m.body.p.add(heading(m.yaw).mul(m.size * 0.8)).add(v3(0.0, 0.3, 0.0))
+    g.toss(at, Stack { item: EARTHNUT, n: 1 })
+    g.burst(at, 0x5b3a3c, 14, 2.0, 0.0)
+    g.sound_at("break_soil", at, 0.8, 1.1)
+}
+
+/// Whether a block is ore that gives `item`.
+fn Game.ore_of(g: Game, b: u32, item: u32) -> bool {
+    let q = g.r.blocks[b.to_u64()]
+    q.shape is .Cube && g.r.texs[q.side.to_u64()].paint is .Ore && (item == b || q.drop == item)
+}
+
+/// Shows it a piece of ore. It takes the scent and leads to the nearest of the same.
+fn show_ore(mut g: Game, i: u64, k: u64) -> bool {
+    let h = g.held()
+    if h.n == 0 || g.eats(g.mobs[i].kind, h.item) { return false }
+    let any = false
+    for b in 0..g.r.blocks.len() { if g.ore_of(b.to_u32(), h.item) { any = true; break } }
+    if !any { return false }
+    g.act_out(DEED_USE)
+    if g.herd.pets[k].age < GROWN { g.tell("${g.title_of(i)} is too young to know what that is."); return true }
+    let p = g.mobs[i].body.p
+    let (x, y, z) = (p.x.floor().to_i32(), p.y.floor().to_i32(), p.z.floor().to_i32())
+    let best: i32 = 100000
+    for dy in -NOSE_DEEP..=3i32 {
+        for dz in -NOSE..=NOSE {
+            for dx in -NOSE..=NOSE {
+                let d = dx * dx + dz * dz + dy * dy * 2
+                if d < best && g.ore_of(g.w.get(x + dx, y + dy, z + dz), h.item) { best = d; g.mobs[i].goal = v3((x + dx).to_f32() + 0.5, (y + dy).to_f32(), (z + dz).to_f32() + 0.5) }
+            }
+        }
+    }
+    let what = label_of(g.r.item_name(h.item))
+    if best == 100000 { g.mobs[i].hold(.Sniff); g.mobs[i].busy = 0.0; g.tell("${g.title_of(i)} smells no $what near here."); return true }
+    g.mobs[i].busy = 45.0
+    g.mobs[i].hold(.Sniff)
+    g.voice(g.mobs[i], ALERT, 0.8)
+    g.tell("${g.title_of(i)} has the scent of $what. Follow it.")
+    true
+}
+
+/// A kept one leads the way to what it was shown, and otherwise digs for earthnuts.
+fn follow_nose(mut g: Game, mut m: Mob, k: u64, dt: f32) -> bool {
+    if m.busy > 0.0 {
+        m.busy -= dt
+        let d = m.goal.sub(m.body.p)
+        let off = flat_len(d)
+        m.sign = (15.0 - clampf(off, 0.0, 15.0)).to_u32()
+        if m.pose is .Sniff && m.pose_t < 1.0 { m.pace = 0.0; return true }
+        if off < 1.1 || m.pose is .Show {
+            // Here. It stands over it and scratches until somebody digs.
+            m.pace = 0.0
+            m.sign = 15
+            if !(m.pose is .Show | .Dig) { m.hold(.Show); m.busy = 20.0; g.whisper(g.herd.pets[k].owner.clone(), "${if g.herd.pets[k].name.len() > 0 { cap(g.herd.pets[k].name) } else { "Your rootle" }} scratches at the ground. Dig here${if d.y < -1.0 { ", about ${(-d.y).to_u32()} blocks down" } else { "" }}.") }
+            else if m.pose is .Show && m.pose_t > 1.5 { m.hold(.Dig); g.burst(m.body.p.add(heading(m.yaw).mul(0.7)), 0x5b3a3c, 6, 1.5, 0.0) }
+            else if m.pose is .Dig && m.pose_t > 1.2 { m.hold(.Show) }
+            return true
+        }
+        m.hold(.Calm)
+        m.face(v3(m.goal.x, 0.0, m.goal.z))
+        m.pace = 0.9
+        if m.body.bumped { if m.body.grounded { m.body.v.y = 7.6 }; m.aim += m.bias * 0.8 }
+        return true
+    }
+    m.sign = 0
+    if m.pose is .Sniff && m.pose_t < 2.0 || m.pose is .Dig && m.pose_t < 2.4 { m.pace = 0.0; return true }
+    if m.pose is .Dig { m.hold(.Calm); g.herd.pets[k].ready = 300.0 + g.herd_roll() * 120.0; turn_up(mut g, m); return true }
+    if m.pose is .Sniff && g.herd.pets[k].ready <= 0.0 { m.hold(.Dig); m.pace = 0.0; return true }
+    if g.herd.pets[k].mind is .Roam && g.herd.pets[k].ready <= 0.0 && g.herd.pets[k].age >= GROWN && soft_ground(g, m) { m.hold(.Sniff); m.pace = 0.0; return true }
+    false
+}
+
+// ---- scrump ----
+
+/// Fewer ripe plants together than this are not worth its trouble: a first small patch is left in peace.
+const WORTH_ROBBING: u32 = 4
+/// How long it sits up in sight of a field and chitters before it goes in.
+const SIZING_UP: f32 = 5.0
+
+/// What a scrump would find to eat on this plant: any ripe food someone has sown. Fiber, ink and wax it leaves alone.
+fn Game.ripe(g: Game, x: i32, y: i32, z: i32) -> Option<u32> {
+    let cell = g.w.cell(x, y, z)
+    if crop_of(cell & ID) is .Some((c, s)) { return if s == 3 { .Some(YIELDS + c.to_u32()) } else { .None } }
+    let q = g.r.breed_of(cell & ID)?
+    let s = sprout_of(cell)
+    if s.wild || s.up > 0 || s.stage < q.ripe() || q.way is .Pool { return .None }
+    if g.r.item(q.gives) is .Some(it) { if it.kind is .Food { return .Some(q.gives) } }
+    .None
+}
+
+/// Sets a plant back as picking would. It never digs one out: a root it has gnawed starts over.
+fn Game.gnaw(mut g: Game, x: i32, y: i32, z: i32) {
+    let b = g.w.get(x, y, z)
+    if crop_of(b) is .Some((c, _)) { let _ = g.w.set(x, y, z, CROPS + (c * 4).to_u32()); return }
+    if g.r.breed_of(b) is .Some(q) { g.set_stage(q, x, y, z, 0, if q.keeps < 0 { 0 } else { q.keeps.to_u32() }) }
+}
+
+/// Whether enough stands ripe around a plant.
+fn Game.worth_robbing(g: Game, x: i32, y: i32, z: i32) -> bool {
+    let n: u32 = 0
+    for dz in -4..=4i32 { for dx in -4..=4i32 { if g.ripe(x + dx, y, z + dz).is_some() { n += 1; if n >= WORTH_ROBBING { return true } } } }
+    false
+}
+
+/// Anyone a crop thief keeps away from: a hackle that is awake, or whatever someone keeps as a guard. Those
+/// doze with one ear up, or most would sleep through the very hour they are needed.
+fn Game.guards(g: Game, q: Mob) -> bool {
+    if !q.tame { return g.kinds[q.kind.to_u64()].body == HACKLE && !(q.pose is .Sleep) }
+    if g.keep_of(q.kind) is .Some(k) { g.herd.keeps[k].guard } else { false }
+}
+
+/// Comes for ripe crops when the light goes. It sits up and sizes the field up first, for all to see and
+/// hear, then goes in, fills its cheeks with one kind and is off. A fence keeps it out, and so does a guard.
+fn raid(mut g: Game, mut m: Mob, who: Person, far: f32) -> bool {
+    if (g.beat + m.id) % 16 == 0 {
+        for q in g.mobs { if q.body.p.sub(m.body.p).len() < 13.0 && g.guards(q) { m.mind = 4.0; m.last = q.body.p; break } }
+        if far < 5.0 && who.prey && !(g.crouched(who) && far > 2.5) { m.mind = m.mind.max(3.0); m.last = who.p }
+    }
+    if m.mind > 0.0 || bedtime(g.kinds[m.kind.to_u64()], g.daylight()) { m.mark = 0; return false }
+    let full = m.sign >= 15
+    if full { if far < 30.0 { flee(mut m, who.p); m.pace = 0.9; return true }; return false }
+    // `mark` is 3 while it sizes up the field, 1 on the way to a plant it has seen, 2 while it eats.
+    if m.mark == 0 {
+        if m.cool > 0.0 || m.think > 0.0 && (g.beat + m.id) % 30 != 0 { return false }
+        for _k in 0..14u32 {
+            let (x, z) = ((m.body.p.x + g.rng.range(-9.0, 9.0)).floor().to_i32(), (m.body.p.z + g.rng.range(-9.0, 9.0)).floor().to_i32())
+            let y = m.body.p.y.floor().to_i32()
+            for dy in -1..2i32 {
+                let .Some(food) = g.ripe(x, y + dy, z) else { continue }
+                if g.warded(x, z) || m.loot.n > 0 && m.loot.item != food || m.loot.n == 0 && !g.worth_robbing(x, y + dy, z) { continue }
+                m.goal = v3(x.to_f32(), (y + dy).to_f32(), z.to_f32())
+                m.busy = 9.0
+                m.mark = if m.sign == 0 { 3 } else { 1 }
+                m.pose_t = 0.0
+            }
+            if m.mark != 0 { break }
+        }
+        return m.mark != 0
+    }
+    if m.mark == 3 {
+        m.pace = 0.0
+        m.face(v3(m.goal.x + 0.5, 0.0, m.goal.z + 0.5))
+        if !(m.pose is .Sit) { m.hold(.Sit); g.voice(m, ALERT, 1.0) }
+        // `busy` counts down from 9 to when it goes in.
+        if m.busy > 9.0 - SIZING_UP { if (g.beat + m.id) % 110 == 0 { g.voice(m, ALERT, 1.0) }; return true }
+        m.mark = 1
+        m.busy = 9.0
+    }
+    let (x, y, z) = (m.goal.x.to_i32(), m.goal.y.to_i32(), m.goal.z.to_i32())
+    let .Some(item) = g.ripe(x, y, z) else { m.mark = 0; m.hold(.Alert); return true }
+    if m.mark == 2 {
+        m.pace = 0.0
+        m.hold(.Feed)
+        if m.pose_t < 1.6 { return true }
+        g.gnaw(x, y, z)
+        let at = v3(x.to_f32() + 0.5, y.to_f32() + 0.4, z.to_f32() + 0.5)
+        g.burst(at, 0xd9b26a, 8, 1.3, 0.0)
+        g.sound_at("break_leaves", at, 0.6, 1.3)
+        if m.loot.n == 0 { m.loot = Stack { item, n: 1 } } else if m.loot.item == item { m.loot.n += 1 }
+        m.sign = if m.sign >= 10 { 15 } else { m.sign + 5 }
+        m.mark = 0
+        m.pose_t = 0.0
+        return true
+    }
+    let to = v3(m.goal.x + 0.5, 0.0, m.goal.z + 0.5)
+    // Fenced off: it gives up for a while.
+    if m.busy <= 0.0 { m.mark = 0; m.cool = 25.0; return false }
+    if flat_len(to.sub(m.body.p)) < 0.8 { m.mark = 2; m.pace = 0.0; m.hold(.Feed); m.pose_t = 0.0; return true }
+    m.hold(.Calm)
+    m.face(to)
+    m.pace = 0.6
+    true
+}
+
+/// Everything in its cheeks, on the ground.
+fn drop_haul(mut g: Game, mut m: Mob) {
+    if m.loot.n > 0 { g.toss(m.body.p.add(v3(0.0, 0.5, 0.0)), m.loot) }
+    m.loot = Stack {}
+    m.sign = 0
+}
+
+// ---- vigil ----
+
+/// It decides about you. Going softly and looking elsewhere wins it over a little at a time; a stare or
+/// a step upright loses it all. `goal.x` is how sure it is of you, from 0 to 10.
+fn weigh_up(mut g: Game, mut m: Mob, who: Person, far: f32) -> bool {
+    if m.pose is .Sleep && far > 9.0 { bed_flowers(mut g, mut m); return false }
+    if m.angry { m.goal.x = 0.0 }
+    // Even one with its back to a wall calms down before someone small who looks elsewhere.
+    if m.mind <= 3.0 && !m.angry && g.crouched(who) && !stares(m, who) { m.mind = 0.0 }
+    if m.mind > 0.0 {
+        if m.pose is .Flee || m.goal.x < 1.0 { flee(mut m, m.last); m.pace = 1.6; return true }
+    }
+    if far > 24.0 || !who.prey { m.goal.x = clampf(m.goal.x - STEP * 0.1, 0.0, 10.0); return false }
+    let soft = g.crouched(who)
+    let stare = stares(m, who) && far < 14.0 && m.goal.x < 6.0
+    if soft && !stare && far < 14.0 { m.goal.x = (m.goal.x + STEP * 0.7).min(10.0) }
+    if !soft && far < 15.0 && m.goal.x < 8.0 || stare && far < 8.0 {
+        // A moment to think better of it.
+        m.hold(.Alert)
+        m.face(who.p)
+        m.pace = 0.0
+        if m.pose_t > (if soft { 1.6f32 } else { 0.7 }) { m.goal.x = 0.0; m.mind = 6.0; m.last = who.p; m.hold(.Flee); g.voice(m, ALERT, 0.9) }
+        return true
+    }
+    if m.goal.x < 6.0 { if far < 14.0 { m.hold(.Alert); m.face(who.p); m.pace = 0.0; m.pose_t = m.pose_t.min(0.4); return true }; return false }
+    // It comes to see for itself, and leaves a thread behind.
+    if far > 2.8 { m.hold(.Calm); m.face(who.p); m.pace = 0.35; return true }
+    m.hold(.Sniff)
+    m.face(who.p)
+    m.pace = 0.0
+    if m.cool <= 0.0 && m.pose_t > 1.5 {
+        m.cool = 900.0
+        g.toss(m.body.p.add(v3(0.0, 0.9, 0.0)), Stack { item: VIGIL_THREAD, n: 1 })
+        g.burst(m.body.p.add(v3(0.0, m.body.tall, 0.0)), 0x9fe4ff, 24, 1.2, 0.9)
+        g.sound_at("vigil_gift", m.body.p.add(v3(0.0, m.body.tall, 0.0)), 1.0, 1.0)
+    }
+    true
+}
+
+/// A few flowers come up around where it lies, once in each sleep.
+fn bed_flowers(mut g: Game, mut m: Mob) {
+    if m.pose_t < 4.0 || m.goal.y > 0.5 && m.goal.y < 9.0 { return }
+    m.goal.y = 1.0
+    let (x, y, z) = (m.body.p.x.floor().to_i32(), m.body.p.y.floor().to_i32(), m.body.p.z.floor().to_i32())
+    let there: u32 = 0
+    for dx in -3..=3i32 { for dz in -3..=3i32 { if g.w.get(x + dx, y, z + dz) == GLOWCAP { there += 1 } } }
+    for k in 0..6u32 {
+        if there >= 4 { return }
+        let a = k.to_f32() * 1.047 + (m.id % 7).to_f32()
+        let (fx, fz) = ((m.body.p.x + a.cos() * 2.2).floor().to_i32(), (m.body.p.z + a.sin() * 2.2).floor().to_i32())
+        let under = g.r.blocks[g.w.get(fx, y - 1, fz).to_u64()]
+        if g.w.get(fx, y, fz) != AIR || g.warded(fx, fz) || !(under.shape is .Cube) || !g.r.texs[under.side.to_u64()].paint.loose() { continue }
+        let _ = g.w.set(fx, y, fz, GLOWCAP)
+        there += 1
+    }
+}
+
+// ---- madder ----
+
+/// Lies down and rolls, for the joy of it.
+fn wallow(mut g: Game, mut m: Mob) -> bool {
+    if m.sign == 0 { m.sign = (1 + m.id % 4) }
+    if m.mind > 0.0 || !m.tame && bedtime(g.kinds[m.kind.to_u64()], g.daylight()) { return false }
+    if m.pose is .Play { m.pace = 0.0; if m.pose_t < 4.2 { return true }; m.hold(.Calm); m.think = 2.0; m.busy = 25.0; return true }
+    if m.busy <= 0.0 && m.think <= 0.0 && m.body.grounded && g.rng.f() < 0.25 { m.hold(.Play); m.pace = 0.0; return true }
+    false
+}
+
+/// What it eats comes out along its back; a comb takes the color off as dye.
+fn tint_madder(mut g: Game, i: u64, k: u64) -> bool {
+    let h = g.held()
+    if h.n == 0 { return false }
+    let top = g.mobs[i].body.p.add(v3(0.0, g.mobs[i].body.tall, 0.0))
+    if h.item == SILK_COMB {
+        g.act_out(DEED_USE)
+        if g.herd.pets[k].age < GROWN { g.tell("${g.title_of(i)} is too young."); return true }
+        if g.herd.pets[k].ready > 0.0 { g.tell("The color on ${g.title_of(i)} has not grown back yet."); return true }
+        g.herd.pets[k].ready = g.herd.keeps[g.keep_of(g.mobs[i].kind) ?? 0].every
+        g.wear_held(1)
+        let c = clampf(g.mobs[i].sign.to_f32(), 1.0, 4.0).to_u32()
+        let s = Stack { item: MADDER_DYE + c - 1, n: 2 + g.herd_dice() % 2 }
+        g.burst(top, DYE_COLORS[(c - 1).to_u64()], 16, 1.2, 0.1)
+        g.sound_at("pickup", top, 1.0, 0.8)
+        g.stash(mut s)
+        if s.n > 0 { g.toss(top, s) }
+        return true
+    }
+    let c: u32 = if h.item == PETAL { 1 } else if h.item == GOLDPETAL { 2 } else if h.item == YIELDS + FROSTBEAN { 3 } else if h.item == YIELDS + GLOAMCAP { 4 } else if h.item == VEINCHARD { 1 } else if h.item == INKBULB { 4 } else { return false }
+    // Of what it is fond of it has more for the sake of it, once it has the color.
+    if g.mobs[i].sign == c && g.eats(g.mobs[i].kind, h.item) { return false }
+    g.act_out(DEED_USE)
+    if g.mobs[i].sign == c { g.tell("${g.title_of(i)} is as ${MADDER_DYES[(c - 1).to_u64()]} as it gets."); return true }
+    g.spend_one()
+    g.mobs[i].sign = c
+    g.herd.pets[k].ready = g.herd.pets[k].ready.max(60.0)
+    g.voice(g.mobs[i], IDLE, 1.0)
+    g.burst(top, DYE_COLORS[(c - 1).to_u64()], 14, 1.0, 0.2)
+    g.tell("${g.title_of(i)} is turning ${MADDER_DYES[(c - 1).to_u64()]}.")
+    true
+}

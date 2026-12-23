@@ -1,0 +1,411 @@
+/// Changing plugins from elsewhere: `plugin put`, `get`, `list`, `enable`, `disable`, `remove`,
+/// `log` and `rollback`, for people and programs that may run commands here but cannot reach the disk.
+///
+/// A change is written to `plugins/`, built and put on trial like a local edit. If it does not come up,
+/// the files go back to what they were and whoever sent it is told why. Every version that ran is kept
+/// in `plugins/.history/NAME/N`, the last ten of each; one that is switched off lies in `plugins/.off`.
+namespace game
+
+const HELP_PLUGIN: str = """
+    plugin list                          every plugin, as JSON
+    plugin get NAME [PATH [FROM]]        its files, or one file in base64, from a byte on
+    plugin put NAME [from=REV]           begin sending a new version, which replaces every file
+    plugin edit NAME from=REV            begin with the files it has now, to send only some
+    plugin file NAME PATH BASE64 ...     add to files; a line holds up to 250000 letters, so send long ones in pieces
+    plugin cut NAME PATH                 leave a file out
+    plugin commit NAME [NOTE]            build it, swap it in, and say how it went
+    plugin abort NAME                    forget what was sent
+    plugin outcome NAME                  how the last change went, or `ok building`
+    plugin enable|disable NAME           switch it on or off, keeping its files
+    plugin remove NAME [from=REV]        take it out; `rollback` can bring it back
+    plugin config NAME [OPTION [VALUE]]  what can be set, or set it; `usual` goes back
+    plugin settings [NAME]               the same on your screen
+    plugin log NAME                      its last ten versions: who, when and why
+    plugin rollback NAME [REV]           run an earlier version again, the one before by default
+    """
+
+const FILE_MOST: u64 = 2000000
+const ALL_MOST: u64 = 8000000
+const KEEP: u64 = 10
+/// All of `.history` together.
+const HISTORY_MOST: u64 = 500000000
+
+pub struct Leaf { pub path: str, pub data: Vec<u8> }
+
+/// What someone is sending. `rev` is the version they started from.
+pub struct Draft { name: str, who: str, rev: u32, files: Vec<Leaf> = [], fresh: Vec<str> = [], at: i64 }
+
+/// A change that is being built.
+struct Job { name: str, by: str, who: str, to: core.Errand, act: str, note: str, gen: u32, was: Vec<Leaf>, had: bool, at: i64 }
+
+/// One line of a plugin's history.
+pub struct Past { pub rev: u32, pub at: i64, pub by: str, pub act: str, pub hash: str, pub note: str }
+
+pub struct Office { pub drafts: Vec<Draft> = [], pub jobs: Vec<Job> = [], pub said: Map<str, str> }
+
+fn part_ok(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 48 || b[0] == '.' { return false }
+    for c in b { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-') { return false } }
+    true
+}
+
+/// Why a file may not have this name, or nothing. Only names of our own shape get anywhere near the disk.
+pub fn path_fault(p: str) -> str {
+    let s = p.split("/")
+    if s.len() > 2 || !s.all({ q => part_ok(q) }) { return "error: `$p` is not a file name a plugin can have; use letters, digits, _ - and . in at most one folder" }
+    let leaf = s[s.len() - 1].clone()
+    let dir = if s.len() == 2 { s[0].clone() } else { "" }
+    let good = if dir == "" { leaf.ends_with(".blood") || leaf.ends_with(".md") || leaf.ends_with(".txt") } else if dir == "api" { leaf.ends_with(".blood") } else if dir == "textures" { leaf.ends_with(".png") } else if dir == "sounds" { leaf.ends_with(".wav") || leaf.ends_with(".ogg") } else if dir == "music" { leaf.ends_with(".ogg") } else { false }
+    if !good { return "error: `$p` has no place in a plugin: code is *.blood or api/*.blood, pictures are textures/*.png, sounds are sounds/*.ogg or *.wav, songs are music/*.ogg, and notes are *.md or *.txt" }
+    if leaf == "package.blood" || leaf == "workspace.blood" || leaf == "bc_glue.blood" { return "error: `$leaf` is written by the game" }
+    ""
+}
+
+fn is_link(dir: str, name: str) -> bool needs { std.sys.Fs } { for e in list_or(dir) { if e.name == name { return e.kind is .Symlink } }; false }
+
+/// The files of a plugin where it lies, or why they can't be handled from afar.
+fn files_at(base: str, name: str) -> Result<Vec<Leaf>, str> needs { std.sys.Fs } {
+    let out: Vec<Leaf> = []
+    if is_link(base, name) || is_link(base, "$name.blood") { return .Err("error: $name is a link on the server, so it can only be changed there") }
+    if there_file("$base/$name.blood") { out.push(Leaf { path: "$name.blood", data: (try std.sys.Fs.read("$base/$name.blood")).ok() ?? [] }); return .Ok(out) }
+    for d in ["", "api/", "textures/", "sounds/", "music/"] {
+        for e in list_or("$base/$name/$d") {
+            if e.name.starts_with(".") || (d.len() == 0 && e.kind is .Dir && (e.name == "api" || e.name == "textures" || e.name == "sounds" || e.name == "music")) { continue }
+            let p = "$d${e.name}"
+            if !(e.kind is .File) || path_fault(p).len() > 0 { return .Err("error: $name holds `$p`, which can only be handled on the server itself") }
+            out.push(Leaf { path: p, data: (try std.sys.Fs.read("$base/$name/$p")).ok() ?? [] })
+        }
+    }
+    out.sort_by({ (a: Leaf, b: Leaf) -> Ordering => std.text.cmp(a.path, b.path) })
+    .Ok(out)
+}
+
+fn there_file(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
+
+/// Puts files where a plugin lies, all or none: they are written beside it and then renamed.
+fn lay_files(base: str, name: str, files: Vec<Leaf>) -> bool needs { std.sys.Fs, Plug } {
+    try {
+        let one = files.len() == 1 && files[0].path == "$name.blood"
+        let new = "$base/.new-$name"
+        wipe(new)
+        if one { std.sys.Fs.make_dir_all(base)?; put_loose(new, files[0].data)? } else {
+            std.sys.Fs.make_dir_all(new)?
+            for f in files {
+                if path_fault(f.path).len() > 0 { continue }
+                let cut: Option<u64> = (try f.path.find("/")).ok()
+                if cut is .Some(k) { std.sys.Fs.make_dir_all("$new/${f.path[0..k]}")? }
+                put_loose("$new/${f.path}", f.data)?
+            }
+        }
+        wipe("$base/$name")
+        wipe("$base/$name.blood")
+        if files.len() == 0 { wipe(new) } else {
+            std.sys.Fs.rename(new, if one { "$base/$name.blood" } else { "$base/$name" })?
+            for f in files { Plug.flush(if one { "$base/$name.blood" } else { "$base/$name/${f.path}" }) }
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Removes a file or folder. A link is refused long before this.
+fn wipe(path: str) needs { std.sys.Fs } {
+    let dir = (try std.sys.Fs.stat(path)).ok()
+    let .Some(st) = dir else { return }
+    let _ = try { if st.kind is .Dir { std.sys.Fs.remove_tree(path)? } else { std.sys.Fs.remove(path)? }; 0u8 } catch { std.sys.IoError { .. } => 1 }
+}
+
+/// How many bytes a folder holds.
+fn bulk(dir: str, deep: u32) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for e in list_or(dir) {
+        if e.kind is .Dir && deep < 4 { n += bulk("$dir/${e.name}", deep + 1) } else if e.kind is .File { n += if (try std.sys.Fs.stat("$dir/${e.name}")).ok() is .Some(st) { st.len } else { 0 } }
+    }
+    n
+}
+
+fn hash_of(files: Vec<Leaf>) -> str {
+    let all: Vec<u8> = []
+    for f in files { all.push_str(f.path); all.push(0); all.push_u64_le(f.data.len()); all.push_bytes(f.data) }
+    hex(std.crypto.sha256(all))
+}
+fn hex(b: [u8]) -> str { let v: Vec<u8> = []; for x in b { v.push_hex(x.to_u64(), 2, .Lower) }; std.text.from_utf8_lossy(v) }
+
+fn js(s: str) -> str { std.json.encode(s.clone()) }
+fn note_line(s: str) -> str { s.replace("\t", " ").replace("\n", " ") }
+
+// ---- history ----
+
+fn Hall.past(h: Hall, name: str) -> Vec<Past> needs { std.sys.Fs } {
+    let out: Vec<Past> = []
+    for l in read_or("${h.root}/plugins/.history/$name/log").lines() {
+        let p = l.splitn("\t", 6)
+        if p.len() == 6 { out.push(Past { rev: (std.num.parse_u64(p[0]) ?? 0).to_u32(), at: (std.num.parse_u64(p[1]) ?? 0).to_i64(), by: p[2].clone(), act: p[3].clone(), hash: p[4].clone(), note: p[5].clone() }) }
+    }
+    out
+}
+
+/// Adds a version and forgets the eleventh.
+fn Hall.record(h: Hall, name: str, by: str, act: str, note: str, files: Vec<Leaf>) -> u32 needs { std.sys.Fs, Plug } {
+    let dir = "${h.root}/plugins/.history/$name"
+    let all = h.past(name)
+    let rev = if all.len() > 0 { all[all.len() - 1].rev + 1 } else { 1 }
+    if files.len() > 0 { let _ = lay_files(dir, "$rev", files) }
+    all.push(Past { rev, at: Plug.clock(), by: note_line(by), act: act.clone(), hash: if files.len() > 0 { hash_of(files) } else { "-" }, note: note_line(note) })
+    while all.len() > KEEP { let old = all.remove(0) ?? Past { rev: 0, at: 0, by: "", act: "", hash: "", note: "" }; wipe("$dir/${old.rev}"); wipe("$dir/${old.rev}.blood") }
+    let text = ""
+    for p in all { text.push("${p.rev}\t${p.at}\t${p.by}\t${p.act}\t${p.hash}\t${p.note}\n") }
+    let _ = try { std.sys.Fs.make_dir_all(dir)?; put_soon("$dir/log", text)?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+    rev
+}
+
+/// The version a plugin is at. A change made on the server itself is noticed here and becomes one too.
+fn Hall.rev_of(h: Hall, name: str, files: Vec<Leaf>) -> u32 needs { std.sys.Fs, Plug } {
+    let all = h.past(name)
+    let last = if all.len() > 0 { all[all.len() - 1].hash.clone() } else { "" }
+    if files.len() == 0 { return if all.len() > 0 { all[all.len() - 1].rev } else { 0 } }
+    if last == hash_of(files) { all[all.len() - 1].rev } else { h.record(name, "server", "changed on the server", "", files) }
+}
+
+/// Where a plugin lies and what is in it: `plugins`, or `plugins/.off`.
+fn Hall.find_plugin(h: Hall, name: str) -> Result<(bool, Vec<Leaf>), str> needs { std.sys.Fs } {
+    let on = match files_at("${h.root}/plugins", name) { .Ok(f) => f, .Err(e) => return .Err(e) }
+    if on.len() > 0 { return .Ok((true, on)) }
+    match files_at("${h.root}/plugins/.off", name) { .Ok(f) => .Ok((false, f)), .Err(e) => .Err(e) }
+}
+
+// ---- requests ----
+
+/// Answers a `plugin ...` line. `later` means the answer follows when the build is done.
+fn Hall.office_hears(mut h: Hall, e: core.Errand) -> str needs { Plug, std.sys.Fs } {
+    let a = core.words(e.line)
+    if a.len() < 2 || a[1] == "help" { return "ok\n$HELP_PLUGIN" }
+    // Their line went before their turn came.
+    if e.id != 0 && h.s.peer(e.id).is_none() { return "error: whoever asked is gone" }
+    let c = a[1].clone()
+    if c == "list" { return h.office_list() }
+    if c == "config" || c == "settings" { return h.settings_hear(e, a) }
+    if a.len() < 3 { return "error: plugin $c NAME; `plugin help` shows how" }
+    let name = a[2].clone()
+    if !plugin_name_ok(name) { return "error: a plugin's name is up to 32 lowercase letters, digits and _, and starts with a letter" }
+    let now = Plug.clock()
+    h.desk.drafts.retain { d => now - d.at < 900 }
+    let from: Option<u32> = if a.find_index({ w => w.starts_with("from=") }) is .Some(k) { .Some((std.num.parse_u64(a[k][5..a[k].len()]) ?? 0).to_u32()) } else { .None }
+    let mine = h.desk.drafts.find_index { d => d.name == name && d.who == h.s.sender(e.id) }
+    if c == "file" || c == "cut" || c == "commit" || c == "abort" {
+        let .Some(k) = mine else { return "error: begin with `plugin put $name` or `plugin edit $name from=REV`" }
+        h.desk.drafts[k].at = now
+        if c == "abort" { h.desk.drafts.retain { d => !(d.name == name && d.who == h.s.sender(e.id)) }; return "ok" }
+        if c == "commit" { return h.office_commit(k, e, std.text.join([a[q].clone() for q in 3..a.len()], " ")) }
+        if a.len() < 4 { return "error: plugin $c $name PATH" }
+        if c == "cut" { return h.desk.drafts[k].take(c, a[3], "") }
+        if a.len() % 2 == 0 { return "error: plugin file $name PATH BASE64, and more pairs if you like" }
+        let said = ""
+        let n: u64 = 3
+        while n < a.len() {
+            said = h.desk.drafts[k].take(c, a[n], a[n + 1])
+            if said.starts_with("error") { return "$said (${a[n]})" }
+            n += 2
+        }
+        return said
+    }
+    if c == "outcome" {
+        if h.desk.jobs.any({ j => j.name == name }) { return "ok building" }
+        return h.desk.said.lookup(name) ?? "error: nothing was changed here lately"
+    }
+    if c == "log" {
+        let all = h.past(name)
+        if all.len() == 0 { return "error: $name has no history" }
+        return "ok [${std.text.join(["{\"rev\":${p.rev},\"at\":${p.at},\"by\":${js(p.by)},\"what\":${js(p.act)},\"note\":${js(p.note)}}" for p in all], ",")}]"
+    }
+    let (on, files) = match h.find_plugin(name) { .Ok(q) => q, .Err(why) => return why }
+    if files.len() == 0 && !(c == "put" || c == "rollback") { return "error: no plugin named $name${if h.past(name).len() > 0 { "; it was removed, and `plugin rollback $name` brings it back" } else { "" }}" }
+    let rev = h.rev_of(name, files)
+    if c == "get" { return get_files(name, rev, on, files, a) }
+    if h.desk.jobs.find_index({ j => j.name == name }) is .Some(k) { return "error: ${h.desk.jobs[k].by} is changing $name right now; try again in a moment" }
+    // Whoever changes something must know what it is.
+    let stale = if from is .Some(r) { r != rev } else { files.len() > 0 && (c == "put" || c == "edit") }
+    if stale {
+        let all = h.past(name)
+        if files.len() == 0 { return "error: there is no plugin named $name here, and you started from version ${from ?? 0}. Leave out from= to add it" }
+        if all.len() == 0 { return "error: $name was put here by hand and has no history yet. Read it with `plugin get $name`, then say from=$rev" }
+        let p = all[all.len() - 1].clone()
+        return "error: $name is at version $rev, by ${p.by} ${ago(now - p.at)}${if from is .Some(r) { ", and you started from $r" } else { "" }}. Read it with `plugin get $name`, then say from=$rev"
+    }
+    if c == "put" || c == "edit" {
+        if Plug.compiler() == 0 { return NO_COMPILER }
+        if bulk("${h.root}/plugins/.history", 0) > HISTORY_MOST { return "error: the server keeps ${HISTORY_MOST / 1000000} MB of old versions already; whoever runs it must clear plugins/.history" }
+        if h.desk.drafts.len() >= 8 && mine.is_none() { return "error: eight changes are being sent already; try again later" }
+        h.desk.drafts.retain { d => !(d.name == name && d.who == h.s.sender(e.id)) }
+        h.desk.drafts.push(Draft { name: name.clone(), who: h.s.sender(e.id), rev, files: if c == "edit" { files.clone() } else { [] }, at: now })
+        return "ok send the files, then `plugin commit $name`"
+    }
+    if c == "disable" || c == "enable" {
+        let want = c == "enable"
+        if on == want { return "ok $name is already ${if on { "on" } else { "off" }}" }
+        if want && Plug.compiler() == 0 { return NO_COMPILER }
+        let needed = h.needed_by(name)
+        if !want && needed.len() > 0 { return "error: $needed needs $name; switch that off first" }
+        let (here, there) = if want { ("${h.root}/plugins", "${h.root}/plugins/.off") } else { ("${h.root}/plugins/.off", "${h.root}/plugins") }
+        if !lay_files(here, name, files) { return "error: the server could not write its plugins folder" }
+        let none: Vec<Leaf> = []
+        let _ = lay_files(there, name, none)
+        h.host.scan = 0.0
+        if !want { return "ok $name is off" }
+        return h.begin_job(name, e, "enabled", "", files, false)
+    }
+    if c == "remove" {
+        let needed = h.needed_by(name)
+        if needed.len() > 0 { return "error: $needed needs $name; remove that first" }
+        let none: Vec<Leaf> = []
+        if !lay_files("${h.root}/plugins", name, none) || !lay_files("${h.root}/plugins/.off", name, none) { return "error: the server could not write its plugins folder" }
+        let _ = h.record(name, h.s.sender(e.id), "removed", "", none)
+        h.host.scan = 0.0
+        return "ok $name is gone; `plugin rollback $name` brings it back"
+    }
+    if c == "rollback" {
+        if Plug.compiler() == 0 { return NO_COMPILER }
+        let all = [p.clone() for p in h.past(name) if p.hash != "-"]
+        let want = if a.len() > 3 { (std.num.parse_u64(a[3]) ?? 0).to_u32() } else {
+            // The newest version that is not what runs now.
+            let k = all.len()
+            while k > 0 && files.len() > 0 && all[k - 1].hash == hash_of(files) { k -= 1 }
+            if k == 0 { return "error: $name has no earlier version" }
+            all[k - 1].rev
+        }
+        if !all.any({ p => p.rev == want }) { return "error: $name has no version $want to go back to; it has ${std.text.join(["${p.rev}" for p in all], ", ")}" }
+        let old = match files_at("${h.root}/plugins/.history/$name", "$want") { .Ok(f) => f, .Err(why) => return why }
+        return h.change(name, e, "rollback to $want", "", files, old)
+    }
+    "error: `plugin $c` is not a thing; `plugin help` shows what is"
+}
+
+const NO_COMPILER: str = "error: this server has no Blood compiler, so it cannot build plugins. Install Blood there (the `blood` program on its PATH or in ~/.blood/bin); nothing needs restarting"
+
+fn ago(secs: i64) -> str { if secs < 90 { "just now" } else if secs < 5400 { "${secs / 60} minutes ago" } else if secs < 172800 { "${secs / 3600} hours ago" } else { "${secs / 86400} days ago" } }
+
+/// Adds to a file of a draft, or drops it.
+fn Draft.take(mut d: Draft, c: str, path: str, b64: str) -> str {
+    let bad = path_fault(path)
+    if bad.len() > 0 { return bad }
+    if c == "cut" { d.files.retain { f => f.path != path }; return "ok" }
+    let raw: Vec<u8> = (try std.enc.base64_decode_vec(b64, .Standard)).ok() ?? []
+    if raw.len() == 0 && b64.len() > 0 { return "error: that is not base64" }
+    // The first piece of a file replaces what was there.
+    if !d.fresh.contains(path) { d.fresh.push(path.clone()); d.files.retain { f => f.path != path } }
+    let all: u64 = 0
+    for f in d.files { all += f.data.len() }
+    if all + raw.len() > ALL_MOST { return "error: a plugin may hold up to ${ALL_MOST / 1000000} MB" }
+    let k = d.files.find_index({ f => f.path == path }) ?? d.files.len()
+    if k == d.files.len() { if k >= 200 { return "error: a plugin may have up to 200 files" }; d.files.push(Leaf { path: path.clone(), data: [] }) }
+    if d.files[k].data.len() + raw.len() > FILE_MOST { return "error: a file may hold up to ${FILE_MOST / 1000000} MB" }
+    d.files[k].data.append_copy(raw)
+    "ok ${d.files[k].data.len()}"
+}
+
+fn Hall.office_commit(mut h: Hall, k: u64, e: core.Errand, note: str) -> str needs { Plug, std.sys.Fs } {
+    let name = h.desk.drafts[k].name.clone()
+    if h.desk.jobs.find_index({ j => j.name == name }) is .Some(q) { return "error: ${h.desk.jobs[q].by} is changing $name right now; try again in a moment" }
+    let (on, was) = match h.find_plugin(name) { .Ok(q) => q, .Err(why) => return why }
+    let rev = h.rev_of(name, was)
+    if rev != h.desk.drafts[k].rev {
+        let all = h.past(name)
+        return "error: ${if all.len() > 0 { all[all.len() - 1].by.clone() } else { "someone" }} changed $name to version $rev while you were at version ${h.desk.drafts[k].rev}. Read it with `plugin get $name`, then begin again from=$rev"
+    }
+    if was.len() > 0 && !on { return "error: $name is switched off; `plugin enable $name` first" }
+    let files = h.desk.drafts[k].files.clone()
+    // After a failure the draft is still here, and sending a file again replaces it.
+    h.desk.drafts[k].fresh.clear()
+    if !files.any({ f => f.path.ends_with(".blood") && f.path != "mod.blood" && !f.path.starts_with("api/") }) { return "error: $name has no code: send at least one *.blood file with `pub fn on_event(e: sdk.Event) needs { sdk.Game }`" }
+    for f in files { let why = art_fault(f.path, f.data); if why.len() > 0 { return why } }
+    files.sort_by({ (a: Leaf, b: Leaf) -> Ordering => std.text.cmp(a.path, b.path) })
+    if was.len() > 0 && hash_of(files) == hash_of(was) { h.desk.drafts.retain { d => !(d.name == name && d.who == h.s.sender(e.id)) }; return "ok $name is already exactly that, version $rev" }
+    h.change(name, e, if was.len() > 0 { "changed" } else { "added" }, note, was, files)
+}
+
+/// Writes a new version and waits to see it run.
+fn Hall.change(mut h: Hall, name: str, e: core.Errand, act: str, note: str, was: Vec<Leaf>, files: Vec<Leaf>) -> str needs { Plug, std.sys.Fs } {
+    if !lay_files("${h.root}/plugins", name, files) { let _ = lay_files("${h.root}/plugins", name, was); return "error: the server could not write its plugins folder" }
+    h.begin_job(name, e, act, note, was, was.len() > 0)
+}
+
+fn Hall.begin_job(mut h: Hall, name: str, e: core.Errand, act: str, note: str, was: Vec<Leaf>, had: bool) -> str needs { Plug } {
+    h.host.scan = 0.0
+    let gen = if h.host.list.find_index({ p => p.name == name }) is .Some(k) { h.host.list[k].gen } else { 0 }
+    let _ = h.desk.said.shift_remove(name)
+    h.desk.jobs.push(Job { name: name.clone(), by: h.s.sender(e.id), who: h.s.sender(e.id), to: e.clone(), act: act.clone(), note: note.clone(), gen, was: was.clone(), had, at: Plug.clock() })
+    if e.to == 0 { "ok building; `plugin outcome $name` says how it went" } else { "later" }
+}
+
+/// Finishes changes whose builds are done.
+fn Hall.office_ticks(mut h: Hall) needs { Plug, std.sys.Fs } {
+    let k: u64 = 0
+    while k < h.desk.jobs.len() {
+        let age = Plug.clock() - h.desk.jobs[k].at
+        let at = h.host.list.find_index { p => p.name == h.desk.jobs[k].name }
+        let new = if at is .Some(i) { h.host.list[i].gen > h.desk.jobs[k].gen } else { false }
+        let end = if at is .Some(i) && new { if h.host.list[i].verdict.len() > 0 { h.host.list[i].verdict.clone() } else if h.host.list[i].so.len() > 0 && h.host.list[i].status.starts_with("waiting") { h.host.list[i].status.clone() } else { "" } } else if age > 10 { "the server did not pick it up" } else { "" }
+        if end.len() == 0 {
+            // A build that hangs is ended, and then reported like any other that failed.
+            if age > 90 { if at is .Some(i) { if h.host.list[i].pid != 0 { Plug.stop(h.host.list[i].pid) } } }
+            k += 1
+            continue
+        }
+        let j = h.desk.jobs.remove(k) ?? Job { name: "", by: "", who: "", to: core.Errand { id: 0, line: "" }, act: "", note: "", gen: 0, was: [], had: false, at: 0 }
+        let said = h.settle_job(j, at, end)
+        h.desk.said.insert(j.name.clone(), said.clone())
+        h.s.finish(j.to, said)
+    }
+}
+
+fn Hall.settle_job(mut h: Hall, j: Job, at: Option<u64>, end: str) -> str needs { Plug, std.sys.Fs } {
+    let name = j.name.clone()
+    let base = "${h.root}/plugins"
+    if end == "running" || end.starts_with("waiting") {
+        let files = files_at(base, name).ok() ?? []
+        let rev = if j.act == "enabled" { h.rev_of(name, files) } else { h.record(name, j.by, j.act, j.note, files) }
+        h.desk.drafts.retain { d => !(d.name == name && d.who == j.who) }
+        return if end == "running" { "ok $name is running, version $rev" } else { "ok $name is in place as version $rev, $end" }
+    }
+    // It did not come up: the files go back too, so a restart finds what was running.
+    let old = j.was.clone()
+    if j.act == "enabled" { let none: Vec<Leaf> = []; let _ = lay_files("$base/.off", name, old); let _ = lay_files(base, name, none) } else { let _ = lay_files(base, name, old) }
+    if at is .Some(i) && j.had {
+        let man = read_manifest(read_or("$base/$name/mod.blood"))
+        h.host.list[i].stamp = h.host.stamp_of(name, man)
+        h.host.list[i].man = man.clone()
+        if h.host.list[i].handle != 0 { h.host.list[i].status = "running" }
+    }
+    h.host.scan = 0.0
+    let before = if j.had { "version ${h.rev_of(name, old)} is still running" } else { "nothing was kept" }
+    if end.starts_with("build error: ") { "error: $name did not build; $before\n${end[13..end.len()]}" } else { "error: $name did not last its first second; $before\n$end" }
+}
+
+/// The plugins that would stop working without this one.
+fn Hall.needed_by(h: Hall, name: str) -> str { std.text.join([p.name.clone() for p in h.host.list if p.man.needs.any({ n => n.name == name })], ", ") }
+
+fn Hall.office_list(h: Hall) -> str needs { Plug, std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in h.host.list {
+        let state = if p.pid != 0 { "building" } else if p.handle != 0 { "running" } else if p.queued == 1 { "building" } else if p.status.starts_with("waiting") { "waiting" } else if p.status.starts_with("build error") { "broken" } else { "stopped" }
+        let all = h.past(p.name)
+        let rev = if all.len() > 0 { all[all.len() - 1].rev } else { 0 }
+        let by = if all.len() > 0 { all[all.len() - 1].by.clone() } else { "" }
+        out.push("{\"name\":${js(p.name)},\"state\":\"$state\",\"rev\":$rev,\"by\":${js(by)},\"title\":${js(p.man.title)},\"version\":${js(p.man.version)},\"about\":${js(p.man.about)},\"needs\":[${std.text.join([js(n.name) for n in p.man.needs], ",")}],\"status\":${js(p.status)}}")
+    }
+    for e in list_or("${h.root}/plugins/.off") {
+        let name = if e.name.ends_with(".blood") { e.name[0..e.name.len() - 6].clone() } else { e.name.clone() }
+        if plugin_name_ok(name) { out.push("{\"name\":${js(name)},\"state\":\"off\"}") }
+    }
+    "ok [${std.text.join(out, ",")}]"
+}
+
+fn get_files(name: str, rev: u32, on: bool, files: Vec<Leaf>, a: Vec<str>) -> str {
+    if a.len() < 4 { return "ok {\"name\":${js(name)},\"rev\":$rev,\"on\":$on,\"files\":[${std.text.join(["{\"path\":${js(f.path)},\"bytes\":${f.data.len()},\"sha256\":\"${hex(std.crypto.sha256(f.data))}\"}" for f in files], ",")}]}" }
+    let .Some(k) = files.find_index({ f => f.path == a[3] }) else { return "error: $name has no file ${a[3]}; it has ${std.text.join([f.path.clone() for f in files], ", ")}" }
+    let all = files[k].data.len()
+    let from = if a.len() > 4 { std.num.parse_u64(a[4]) ?? 0 } else { 0 }
+    if from > all { return "error: ${a[3]} is only $all bytes" }
+    let to = if from + 300000 < all { from + 300000 } else { all }
+    "ok {\"name\":${js(name)},\"rev\":$rev,\"path\":${js(a[3])},\"bytes\":$all,\"from\":$from,\"to\":$to,\"base64\":\"${std.enc.base64_str(files[k].data.view_of()[from..to], .Standard)}\"}"
+}

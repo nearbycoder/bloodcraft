@@ -1,0 +1,209 @@
+/// Everything done to the finished picture: soft occlusion and light shafts at half size, blending
+/// over time, bloom, exposure, tone and sharpening.
+namespace game
+
+/// Depth in blocks at half size, for the passes that need many looks at it.
+const HALF_FS: str = """
+    in vec2 q; out vec4 o; uniform sampler2D depth;
+    void main() { o = vec4(deep(texelFetch(depth, ivec2(gl_FragCoord.xy) * 2 + ivec2(int(clock.y) & 1, (int(clock.y) >> 1) & 1), 0).r)); }
+    """
+
+/// rgb is light scattered toward the eye by dusty air; a is how open the point is to its surroundings.
+const VEIL_FS: str = """
+    in vec2 q; out vec4 o; uniform sampler2D near_far;
+    #if AO_TAPS
+    vec3 at(vec2 p) { return ray(p) * textureLod(near_far, p, 0.0).r; }
+    float occlusion(float z) {
+        if (z > 180.0) return 1.0;
+        vec2 px = 1.0 / vec2(textureSize(near_far, 0)); vec3 c = ray(q) * z, l = at(q - vec2(px.x, 0.0)) - c, r = at(q + vec2(px.x, 0.0)) - c, d = at(q - vec2(0.0, px.y)) - c, u = at(q + vec2(0.0, px.y)) - c;
+        vec3 n = normalize(cross(dot(l, l) < dot(r, r) ? -l : r, dot(d, d) < dot(u, u) ? -d : u));
+        float turn = ign(gl_FragCoord.xy) * 6.2831853, R = 1.4, s = 0.0; vec2 wide = min(vec2(R / (2.0 * z)) / vec2(length(side.xyz), length(upv.xyz)), vec2(0.22));
+        for (int i = 0; i < AO_TAPS; i++) {
+            float a = (float(i) + fract(turn * 3.7)) / float(AO_TAPS), g = turn + float(i) * 2.399963; vec3 v = at(q + vec2(cos(g), sin(g)) * wide * a) - c;
+            float vv = dot(v, v), f = max(1.0 - vv / (R * R), 0.0); s += f * f * max(dot(v, n) - 0.010 * z * 0.4 - 0.02, 0.0) / (sqrt(vv) + 0.04);
+        }
+        return clamp(1.0 - s * 2.3 / float(AO_TAPS), 0.0, 1.0);
+    }
+    #endif
+    #if SHAFT_STEPS
+    float open_to_sun(vec3 r) {
+        for (int i = 0; i < CASCADES; i++) { if (casc_k[i].w < 0.5) continue; vec3 s = (casc[i] * vec4(r, 1.0)).xyz; vec2 e = abs(s.xy - 0.5); if (max(e.x, e.y) < 0.49) return texture(shadow, vec4(s.xy, float(i), s.z - 0.05 / casc_k[i].z)); }
+        return 1.0;
+    }
+    vec3 shafts(float z) {
+        vec3 v = ray(q); float len = length(v); v /= len; float far = min(z * len, fog.y > 0.5 ? 24.0 : 120.0), j = ign(gl_FragCoord.xy + 17.0), was_t = 0.0; vec3 L = vec3(0.0); vec3 sz = vec3(textureSize(lightvol, 0));
+        float c = dot(v, sun.xyz), ph = 0.10 + 0.75 / pow(1.6 - 1.5 * c, 1.5) * 0.30; float T = 1.0;
+        for (int i = 0; i < SHAFT_STEPS; i++) {
+            float t = far * pow((float(i) + j) / float(SHAFT_STEPS), 1.6), dt = far * (pow((float(i) + 1.0) / float(SHAFT_STEPS), 1.6) - pow(float(i) / float(SHAFT_STEPS), 1.6)); vec3 r = v * t, w = eye.xyz + r;
+            vec4 cell = texture(lightvol, w.xzy / sz); vec2 lit = cell.rg / max(cell.b, 0.25);
+            float k = fog.y > 0.5 ? murk.w * 0.6 : max(fog.z, 0.0028) * exp(-0.030 * max(w.y - 46.0, -20.0)); T *= exp(-k * dt * 0.5);
+            float s = lit.x > 0.02 || w.y > sz.z - 2.0 ? open_to_sun(r) * cloud_shade(w) * smoothstep(0.0, 0.2, max(lit.x, step(sz.z - 2.0, w.y))) : 0.0;
+            if (fog.y > 0.5) { vec2 p = (w.xz - sun.xz / max(sun.y, 0.2) * w.y) * 0.16; s *= 0.4 + 2.4 * smoothstep(0.55, 0.85, textureLod(noise, p + clock.x * 0.012, 0.0).g); }
+            L += T * k * dt * (key.rgb * ph * s * (fog.y > 0.5 ? murk.rgb * 2.0 : tint.rgb) + vec3(1.55, 0.82, 0.38) * lit.y * lit.y * lit.y * 0.55); T *= exp(-k * dt * 0.5);
+        }
+        return L;
+    }
+    #endif
+    void main() {
+        float z = texture(near_far, q).r; o = vec4(0.0, 0.0, 0.0, 1.0);
+    #if AO_TAPS
+        o.a = occlusion(z);
+    #endif
+    #if SHAFT_STEPS
+        o.rgb = shafts(z);
+    #endif
+    }
+    """
+
+const SMOOTH_FS: str = """
+    in vec2 q; out vec4 o; uniform sampler2D shafts; uniform sampler2D near_far; uniform vec4 dir;
+    void main() {
+        float z = texture(near_far, q).r; vec4 s = vec4(0.0); float w = 0.0;
+        for (int i = -3; i <= 3; i++) { vec2 p = q + dir.xy * float(i); float k = exp(-float(i * i) * 0.16) / (1.0 + abs(texture(near_far, p).r - z) * 14.0 / (0.4 + z * 0.12)); s += texture(shafts, p) * k; w += k; }
+        o = s / w;
+    }
+    """
+
+/// Puts the half-size veil onto the full-size picture without bleeding over edges.
+const RESOLVE_FS: str = """
+    in vec2 q; out vec4 o; uniform sampler2D scene; uniform sampler2D depth; uniform sampler2D near_far; uniform sampler2D shafts;
+    void main() {
+        vec4 c = texelFetch(scene, ivec2(gl_FragCoord.xy), 0);
+    #if AO_TAPS || SHAFT_STEPS
+        float z = deep(texelFetch(depth, ivec2(gl_FragCoord.xy), 0).r); vec2 sz = vec2(textureSize(near_far, 0)), p = q * sz - 0.5, i = floor(p), f = p - i; vec4 s = vec4(0.0); float w = 1e-4;
+        for (int k = 0; k < 4; k++) { vec2 g = vec2(k & 1, k >> 1), t = (i + g + 0.5) / sz; float b = (0.02 + abs(1.0 - g.x - f.x)) * (0.02 + abs(1.0 - g.y - f.y)) / (0.02 + abs(textureLod(near_far, t, 0.0).r - z) / (0.05 + z * 0.03)); s += textureLod(shafts, t, 0.0) * b; w += b; }
+        s /= w; c.rgb = c.rgb * (1.0 - c.a * (1.0 - s.a)) + s.rgb
+    #ifdef SHAFTS
+            * SHAFTS
+    #endif
+            ;
+    #endif
+        o = vec4(max(c.rgb, 0.0), 1.0);
+    }
+    """
+
+/// Blends this frame with the ones before, which smooths edges and settles noise.
+const BLEND_FS: str = """
+    in vec2 q; out vec4 o; uniform sampler2D scene; uniform sampler2D past; uniform sampler2D depth;
+    vec3 squash(vec3 c) { return c / (1.0 + max(c.r, max(c.g, c.b))); } vec3 undo(vec3 c) { return c / max(1.0 - max(c.r, max(c.g, c.b)), 1e-3); }
+    vec3 ycc(vec3 c) { return vec3(dot(c, vec3(0.25, 0.5, 0.25)), dot(c, vec3(0.5, 0.0, -0.5)), dot(c, vec3(-0.25, 0.5, -0.25))); } vec3 rgb(vec3 c) { return vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z); }
+    void main() {
+        ivec2 i = ivec2(gl_FragCoord.xy), top = textureSize(scene, 0) - 1; vec3 a = vec3(0.0), b = vec3(0.0), mid = vec3(0.0), lo = vec3(9.0), hi = vec3(-9.0); float z = 1.0;
+        for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
+            ivec2 p = clamp(i + ivec2(x, y), ivec2(0), top); vec3 c = ycc(squash(max(texelFetch(scene, p, 0).rgb, 0.0))); a += c; b += c * c; if (x == 0 && y == 0) mid = c; lo = min(lo, c); hi = max(hi, c); z = min(z, texelFetch(depth, p, 0).r);
+        }
+        a /= 9.0; b = sqrt(max(b / 9.0 - a * a, 0.0)); float d = deep(z);
+        // Where this point was last frame. What you hold moves with the camera.
+        vec2 n = q * 2.0 - 1.0; vec4 w = was * vec4((fwd.xyz + side.xyz * n.x + upv.xyz * n.y) * d, 1.0); vec2 p = d < 1.35 ? q : w.xy / w.w * 0.5 + 0.5;
+        if (shift.z < 0.5 || p.x < 0.0 || p.y < 0.0 || p.x > 1.0 || p.y > 1.0 || w.w <= 0.0) { o = vec4(undo(rgb(mid)), 1.0); return; }
+        // Five looks make a sharp cubic filter.
+        vec2 sz = screen.xy, s = p * sz, c1 = floor(s - 0.5) + 0.5, f = s - c1, w0 = f * (-0.5 + f * (1.0 - 0.5 * f)), w1 = 1.0 + f * f * (-2.5 + 1.5 * f), w2 = f * (0.5 + f * (2.0 - 1.5 * f)), w3 = f * f * (-0.5 + 0.5 * f), w12 = w1 + w2, t0 = (c1 - 1.0) * screen.zw, t3 = (c1 + 2.0) * screen.zw, t12 = (c1 + w2 / w12) * screen.zw;
+        vec4 h = vec4(texture(past, vec2(t12.x, t0.y)).rgb, 1.0) * w12.x * w0.y + vec4(texture(past, vec2(t0.x, t12.y)).rgb, 1.0) * w0.x * w12.y + vec4(texture(past, t12).rgb, 1.0) * w12.x * w12.y + vec4(texture(past, vec2(t3.x, t12.y)).rgb, 1.0) * w3.x * w12.y + vec4(texture(past, vec2(t12.x, t3.y)).rgb, 1.0) * w12.x * w3.y;
+        vec3 old = ycc(squash(max(h.rgb / h.a, 0.0))); float move = length((p - q) * sz), k = mix(1.35, 0.85, clamp(move * 0.25, 0.0, 1.0));
+        vec3 e = max(b * k, 0.0), l1 = max(a - e, lo), h1 = min(a + e, hi), m = (l1 + h1) * 0.5, r = (h1 - l1) * 0.5 + 1e-4, v = (old - m) / r; float far = max(abs(v.x), max(abs(v.y), abs(v.z))); if (far > 1.0) old = m + (old - m) / far;
+        vec3 c = undo(max(rgb(mix(old, mid, mix(0.07, 0.16, clamp(move * 0.12, 0.0, 1.0)))), 0.0)); if (any(isnan(c)) || any(isinf(c))) c = vec3(0.0);
+        o = vec4(c, 1.0);
+    }
+    """
+
+const DOWN_FS: str = """
+    in vec2 q; out vec4 o; uniform sampler2D scene; uniform vec4 dir;
+    vec3 g(vec2 p) { vec3 c = texture(scene, q + p * dir.xy).rgb; return dir.z > 0.5 ? c / (1.0 + max(c.r, max(c.g, c.b)) * 0.06) : c; }
+    void main() { o = vec4(g(vec2(0.0)) * 0.25 + (g(vec2(-1.0, -1.0)) + g(vec2(1.0, -1.0)) + g(vec2(-1.0, 1.0)) + g(vec2(1.0, 1.0))) * 0.125 + (g(vec2(-2.0, 0.0)) + g(vec2(2.0, 0.0)) + g(vec2(0.0, -2.0)) + g(vec2(0.0, 2.0))) * 0.0625, 1.0); }
+    """
+const UP_FS: str = """
+    in vec2 q; out vec4 o; uniform sampler2D scene; uniform vec4 dir;
+    vec3 g(float x, float y) { return texture(scene, q + vec2(x, y) * dir.xy).rgb; }
+    void main() { o = vec4((g(0.0, 0.0) * 4.0 + (g(-1.0, 0.0) + g(1.0, 0.0) + g(0.0, -1.0) + g(0.0, 1.0)) * 2.0 + g(-1.0, -1.0) + g(1.0, -1.0) + g(-1.0, 1.0) + g(1.0, 1.0)) / 16.0 * dir.z, 1.0); }
+    """
+
+/// One pixel that remembers how bright things have been. Eyes open further in a cave than at noon,
+/// but never so far that night looks like day.
+const EXPOSE_FS: str = """
+    in vec2 q; out vec4 o; uniform sampler2D glare;
+    void main() {
+        float s = 0.0, w = 0.0; for (int y = 0; y < 8; y++) for (int x = 0; x < 12; x++) { vec2 p = (vec2(x, y) + 0.5) / vec2(12.0, 8.0), c = p - 0.5; float k = exp(-dot(c, c) * 3.0); s += k * log(lum(texture(glare, p).rgb) + 0.0006); w += k; }
+        o = vec4(clamp(0.52 * pow(exp(s / w), -0.42), 0.50, 2.7));
+    }
+    """
+
+/// The tools a shader file's `picture` part works with.
+const FINAL_FN: str = """
+    in vec2 q; out vec4 o; uniform sampler2D scene; uniform sampler2D glare; uniform sampler2D expo; uniform sampler2D depth; uniform vec4 fx;
+    vec2 at;
+    vec3 get(ivec2 d) { return max(texture(scene, at + vec2(d) * screen.zw).rgb, 0.0); }
+    vec3 film(vec3 c) {
+        c = mat3(0.842479, 0.042328, 0.042376, 0.078434, 0.878469, 0.078434, 0.079224, 0.079166, 0.879143) * c;
+        c = clamp((log2(max(c, 1e-7)) + 11.6) / 15.4, 0.0, 1.0); vec3 a = c * c, b = a * a;
+        c = 15.5 * b * a - 40.14 * b * c + 31.96 * b - 6.868 * a * c + 0.4298 * a + 0.1191 * c - 0.00232;
+        // Film's own look: deeper shadows and richer color than the bare curve.
+        c = pow(max(c, 0.0), vec3(1.22)); c = max(mix(vec3(lum(c)), c, 1.24), 0.0);
+        return mat3(1.196879, -0.052897, -0.052972, -0.098021, 1.151903, -0.098043, -0.099030, -0.098961, 1.151074) * c;
+    }
+    float open_eye() {
+    #ifdef EXPOSURE
+        return EXPOSURE;
+    #else
+        return texelFetch(expo, ivec2(0), 0).r;
+    #endif
+    }
+    // The picture before the shader file touched it, anywhere on the screen, as colors from 0 to 1.
+    // `raw` is the light itself, and `develop` turns light into color: average many raws, then develop once.
+    vec3 raw(vec2 p) { return max(texture(scene, p).rgb, 0.0); }
+    vec3 develop(vec3 c) { return clamp(film(c * open_eye()), 0.0, 1.0); }
+    vec3 see(vec2 p) { return develop(raw(p)); }
+    // Blocks from the eye; the place in the world; which way its surface faces.
+    float far(vec2 p) { return deep(textureLod(depth, p + shift.xy * 0.5, 0.0).r); }
+    vec3 place(vec2 p) { vec2 n = p * 2.0 - 1.0; return eye.xyz + (fwd.xyz + side.xyz * n.x + upv.xyz * n.y) * far(p); }
+    vec3 facing(vec2 p) {
+        vec3 c = place(p); vec2 e = screen.zw; vec3 l = place(p - vec2(e.x, 0.0)) - c, r = place(p + vec2(e.x, 0.0)) - c, d = place(p - vec2(0.0, e.y)) - c, u = place(p + vec2(0.0, e.y)) - c;
+        return normalize(cross(dot(l, l) < dot(r, r) ? -l : r, dot(d, d) < dot(u, u) ? -d : u));
+    }
+    // Hot air bends light: strongest near the horizon, and not at all on what is close.
+    void shimmer() {
+        at = q; if (star_c.w < 0.01) return;
+        vec3 v = normalize(ray(q)); float low = exp(-abs(v.y + 0.04) * 9.0), far = smoothstep(6.0, 60.0, deep(texture(depth, q).r)); if (low * far < 0.01) return;
+        float t = clock.x * 1.7, y = v.y * 160.0; vec2 s = vec2(sin(y - t * 3.1 + q.x * 24.0) + sin(y * 2.3 - t * 4.7 - q.x * 41.0) * 0.6, sin(y * 1.4 - t * 2.3 + q.x * 17.0) * 0.7) * 0.0024 * low * far * star_c.w;
+        if (deep(texture(depth, q + s).r) > 5.0) at = q + s;
+    }
+    """
+
+const FINAL_FS: str = """
+    void main() {
+        shimmer(); vec3 c = get(ivec2(0));
+        if (shift.w > 0.0) {
+            vec3 n = get(ivec2(0, 1)), s = get(ivec2(0, -1)), e = get(ivec2(1, 0)), w = get(ivec2(-1, 0)); float l = lum(c), a = min(l, min(min(lum(n), lum(s)), min(lum(e), lum(w)))), b = max(l, max(max(lum(n), lum(s)), max(lum(e), lum(w))));
+            float k = sqrt(clamp(min(a, 1.0) / (b + 0.02), 0.0, 1.0)) * shift.w; vec3 d = c * 4.0 - n - s - e - w; c = clamp(c + d * k * 0.25, min(c, min(min(n, s), min(e, w))), max(c, max(max(n, s), max(e, w))));
+        }
+        c = mix(c, texture(glare, q).rgb, fx.z);
+        float ex = open_eye(); c *= ex;
+        // In the dark, eyes lose color before they lose light.
+        float l = lum(c), dim = (1.0 - smoothstep(0.004, 0.16, l)) * smoothstep(0.9, 1.8, ex) * (1.0 - mood.x * 0.8); c = mix(c, lum(c * vec3(0.55, 1.0, 1.9)) * vec3(0.62, 0.86, 1.28), dim * 0.72);
+        vec2 v = q - 0.5; float r = dot(v, v); c *= 1.0 - r * 0.38; c = film(c);
+    #ifdef HAS_PICTURE
+        c = picture(clamp(c, 0.0, 1.0), q);
+    #endif
+        // Pain and cold show through any shader.
+        c = mix(c, vec3(0.42, 0.01, 0.04), clamp(fx.x * r * 2.6, 0.0, 0.8)); c = mix(c, den.w > 0.5 ? vec3(0.95, 0.34, 0.07) : vec3(0.62, 0.80, 0.95), clamp(fx.y * (r - 0.12) * 2.2, 0.0, 0.7));
+        // A grain of static hides the steps in smooth skies.
+        o = vec4(clamp(c, 0.0, 1.0) + (fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0, 1.0);
+    }
+    """
+
+/// Smooths edges in one finished picture: walks along each edge to its ends to learn its slope.
+const EDGE_FS: str = """
+    in vec2 q; out vec4 o; uniform sampler2D scene;
+    float l(vec2 p) { vec3 c = textureLod(scene, p, 0.0).rgb; return dot(c, vec3(0.299, 0.587, 0.114)); }
+    void main() {
+        vec2 px = screen.zw; float m = l(q), n = l(q + vec2(0.0, px.y)), s = l(q - vec2(0.0, px.y)), e = l(q + vec2(px.x, 0.0)), w = l(q - vec2(px.x, 0.0)), hi = max(m, max(max(n, s), max(e, w))), lo = min(m, min(min(n, s), min(e, w))), range = hi - lo;
+        vec3 mid = textureLod(scene, q, 0.0).rgb; if (range < max(0.045, hi * 0.125)) { o = vec4(mid, 1.0); return; }
+        float ne = l(q + px), sw = l(q - px), nw = l(q + vec2(-px.x, px.y)), se = l(q + vec2(px.x, -px.y));
+        bool across = abs(nw + sw - 2.0 * w) + 2.0 * abs(n + s - 2.0 * m) + abs(ne + se - 2.0 * e) >= abs(nw + ne - 2.0 * n) + 2.0 * abs(w + e - 2.0 * m) + abs(sw + se - 2.0 * s);
+        float a = across ? s : w, b = across ? n : e, step_n = across ? px.y : px.x; bool first = abs(a - m) >= abs(b - m); float g = 0.25 * max(abs(a - m), abs(b - m)), avg = first ? (a + m) * 0.5 : (b + m) * 0.5; if (first) step_n = -step_n;
+        vec2 p = q + (across ? vec2(0.0, step_n * 0.5) : vec2(step_n * 0.5, 0.0)), d = across ? vec2(px.x, 0.0) : vec2(0.0, px.y), p1 = p - d, p2 = p + d; float e1 = l(p1) - avg, e2 = l(p2) - avg; bool d1 = abs(e1) >= g, d2 = abs(e2) >= g;
+        float go[8] = float[](1.0, 1.5, 2.0, 2.0, 2.0, 4.0, 6.0, 8.0); for (int i = 0; i < 8 && !(d1 && d2); i++) { if (!d1) { p1 -= d * go[i]; e1 = l(p1) - avg; d1 = abs(e1) >= g; } if (!d2) { p2 += d * go[i]; e2 = l(p2) - avg; d2 = abs(e2) >= g; } }
+        float r1 = across ? q.x - p1.x : q.y - p1.y, r2 = across ? p2.x - q.x : p2.y - q.y; bool near1 = r1 < r2; float off = 0.5 - min(r1, r2) / (r1 + r2); if (((near1 ? e1 : e2) < 0.0) == (m < avg)) off = 0.0;
+        float sub = clamp(abs((2.0 * (n + s + e + w) + ne + nw + se + sw) / 12.0 - m) / range, 0.0, 1.0); sub = (3.0 - 2.0 * sub) * sub * sub; off = max(off, sub * sub * 0.6);
+        o = vec4(textureLod(scene, q + (across ? vec2(0.0, off * step_n) : vec2(off * step_n, 0.0)), 0.0).rgb, 1.0);
+    }
+    """

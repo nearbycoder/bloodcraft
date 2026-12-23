@@ -1,0 +1,149 @@
+/// `query`: the same facts the other commands print for people, as one line of JSON for programs.
+namespace core
+
+const QUERY: str = "error: query player [NAME] | players | world | region X Y Z X Y Z | creatures [RADIUS] | machines [RADIUS] | registry blocks|items|kinds|recipes|machines | spot X Y Z | commands"
+/// Blocks in the largest box one question may ask about.
+const REGION_MOST: i64 = 262144
+
+fn js(s: str) -> str { std.json.encode(s.clone()) }
+fn rgb(c: u32) -> str { let v: Vec<u8> = []; v.push_hex((c & 0xffffff).to_u64(), 6, .Lower); std.text.from_utf8_lossy(v) }
+/// Two decimals are plenty, and never an `inf` that JSON has no word for.
+fn jf(x: f32) -> str { if !x.is_finite() { return "0" }; let n = (x * 100.0).round().to_i64(); "${if n < 0 { "-" } else { "" }}${n.abs() / 100}.${if n.abs() % 100 < 10 { "0" } else { "" }}${n.abs() % 100}" }
+fn list(v: Vec<str>) -> str { "[${std.text.join(v, ",")}]" }
+
+/// The way someone faces, by compass. Yaw 0 looks north.
+pub fn compass(yaw: f32) -> str { let d = look_dir(yaw, 0.0); if d.x.abs() > d.z.abs() { if d.x > 0.0 { "east" } else { "west" } } else if d.z > 0.0 { "south" } else { "north" } }
+
+fn Game.stack_json(g: Game, s: Stack) -> str { "{\"item\":${js(g.r.item_name(s.item))},\"count\":${s.n}}" }
+
+fn Game.player_json(g: Game, name: str, p: Player) -> str {
+    let eye = v3(p.body.p.x, p.body.p.y + p.body.tall - BROW, p.body.p.z)
+    let at = if raycast(g.w, g.r, eye, look_dir(p.yaw, p.pitch), 90.0) is .Some(h) { "{\"block\":${js(g.r.blocks[g.w.get(h.x, h.y, h.z).to_u64()].name)},\"x\":${h.x},\"y\":${h.y},\"z\":${h.z}}" } else { "null" }
+    let bag: Vec<str> = []
+    for i in 0..p.bag.len() { if p.bag[i].n > 0 { let j = g.stack_json(p.bag[i]); bag.push("{\"slot\":$i,${j[1..j.len()]}") } }
+    let held = if p.held < p.bag.len() && p.bag[p.held].n > 0 { g.stack_json(p.bag[p.held]) } else { "null" }
+    "{\"name\":${js(name)},\"x\":${jf(p.body.p.x)},\"y\":${jf(p.body.p.y)},\"z\":${jf(p.body.p.z)},\"yaw\":${jf(p.yaw)},\"pitch\":${jf(p.pitch)},\"facing\":\"${compass(p.yaw)}\",\"mode\":\"${if p.mode is .Creative { "creative" } else { "survival" }}\",\"flying\":${p.flying},\"health\":${jf(p.health)},\"food\":${jf(p.food)},\"warmth\":${jf(p.warmth)},\"held\":$held,\"bag\":${list(bag)},\"looking_at\":$at}"
+}
+
+fn Game.players_json(g: Game) -> Vec<(str, str)> {
+    if g.seats.len() == 0 { return [("player", g.player_json("player", g.p))] }
+    let out: Vec<(str, str)> = []
+    for i in 0..g.seats.len() { let n = g.seats[i].name.clone(); out.push((n.clone(), if g.turn == i.to_i32() { g.player_json(n, g.p) } else { g.player_json(n, g.seats[i].p) })) }
+    out
+}
+
+fn Game.exec_query(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 { return QUERY }
+    let what = a[1].clone()
+    if what == "player" {
+        let all = g.players_json()
+        if a.len() < 3 { let k: u64 = if g.turn > 0 { g.turn.to_u64() } else { 0 }; return "ok ${all[k].1}" }
+        for (n, j) in all { if n == a[2] { return "ok $j" } }
+        return "error: no player named ${a[2]}${hint(a[2], [n.clone() for (n, _j) in all])}"
+    }
+    if what == "players" { return "ok {\"players\":${list([j.clone() for (_n, j) in g.players_json()])}}" }
+    if what == "world" {
+        let rules = ["${js(q.name)}:${js(q.value)}" for q in g.rules]
+        return "ok {\"seed\":${g.w.seed},\"day\":${g.day},\"time\":${jf(g.time)},\"daylight\":${jf(g.daylight())},\"day_seconds\":${jf(g.day_len)},\"sea\":$SEA,\"height\":$CH,\"players\":${g.seats.len()},\"creatures\":${g.mobs.len()},\"machines\":${g.f.units.len()},\"rules\":{${std.text.join(rules, ",")}}}"
+    }
+    if what == "commands" { return "ok {\"commands\":${list([js(c) for c in commands()])}}" }
+    if what == "region" { return g.region_json(a) }
+    if what == "spot" {
+        let .Some(p) = g.point(a, 2) else { return "error: query spot X Y Z" }
+        return "ok {\"x\":${fi(p.x)},\"y\":${fi(p.y)},\"z\":${fi(p.z)},\"facing\":\"${g.toward_me(p)}\"}"
+    }
+    if what == "creatures" || what == "machines" {
+        let far = if a.len() > 2 { num(a[2]) ?? -1.0 } else { 100000000.0 }
+        if far < 0.0 { return "error: query $what RADIUS" }
+        return if what == "creatures" { g.creatures_json(far) } else { g.machines_json(far) }
+    }
+    if what == "registry" { return g.registry_json(if a.len() > 2 { a[2].clone() } else { "blocks" }) }
+    "$QUERY${hint(what, ["player", "players", "world", "region", "creatures", "machines", "registry", "spot", "commands"])}"
+}
+
+/// Blocks as a palette and runs: x runs fastest, then z, then y, the order schematic files use.
+fn Game.region_json(mut g: Game, a: Vec<str>) -> str {
+    let .Some(p) = g.point(a, 2) else { return "error: query region X Y Z X Y Z" }
+    let .Some(q) = g.point(a, 5) else { return "error: query region X Y Z X Y Z" }
+    let (x0, x1) = order(fi(p.x), fi(q.x))
+    let (y0, y1) = order(fi(p.y), fi(q.y))
+    let (z0, z1) = order(fi(p.z), fi(q.z))
+    let (w, h, l) = (x1 - x0 + 1, y1 - y0 + 1, z1 - z0 + 1)
+    let all = w.to_i64() * h.to_i64() * l.to_i64()
+    if all > REGION_MOST { return "error: that is $all blocks; the limit is $REGION_MOST. Ask for smaller boxes" }
+    for cz in (z0 >> 4)..=(z1 >> 4) { for cx in (x0 >> 4)..=(x1 >> 4) { if !g.w.fetch(g.r, cx * 16, cz * 16) { return "error: that is outside the world" } } }
+    let names: Vec<u32> = []
+    let counts: Vec<u64> = []
+    let runs: Vec<str> = []
+    let last: u64 = 0
+    let run: u64 = 0
+    for y in y0..=y1 { for z in z0..=z1 { for x in x0..=x1 {
+        let c = g.r.without_rock(g.w.cell(x, y, z))
+        let k: u64 = 0
+        if run > 0 && names[last] == c { k = last } else { while k < names.len() && names[k] != c { k += 1 } }
+        if k == names.len() { names.push(c); counts.push(0) }
+        counts[k] += 1
+        if k == last { run += 1; continue }
+        if run > 0 { runs.push("[$run,$last]") }
+        last = k
+        run = 1
+    } } }
+    runs.push("[$run,$last]")
+    // A block's own state, such as a liquid's level, follows its name after a colon.
+    let pal = [js(cell_name(g.r, c)) for c in names]
+    let sums = ["${js(cell_name(g.r, names[k]))}:${counts[k]}" for k in 0..names.len()]
+    "ok {\"from\":[$x0,$y0,$z0],\"size\":[$w,$h,$l],\"order\":\"x, then z, then y\",\"palette\":${list(pal)},\"runs\":${list(runs)},\"counts\":{${std.text.join(sums, ",")}}}"
+}
+
+fn cell_name(r: Registry, c: u32) -> str { let n = r.blocks[(c & ID).to_u64()].name.clone(); if c > ID { "$n:${c >> STATE}" } else { n } }
+
+fn Game.creatures_json(g: Game, far: f32) -> str {
+    let me = g.p.body.p
+    let near: Vec<(i64, u64)> = []
+    for i in 0..g.mobs.len() { let d = g.mobs[i].body.p.sub(me).len(); if d <= far { near.push(((d * 100.0).to_i64(), i)) } }
+    near.sort()
+    let out: Vec<str> = []
+    for (d, i) in near {
+        if out.len() >= 500 { break }
+        let m = g.mobs[i]
+        out.push("{\"id\":${m.id},\"kind\":${js(g.kinds[m.kind.to_u64()].name)},\"x\":${jf(m.body.p.x)},\"y\":${jf(m.body.p.y)},\"z\":${jf(m.body.p.z)},\"health\":${jf(m.hp)},\"size\":${jf(m.size)},\"tame\":${m.tame},\"angry\":${m.angry},\"distance\":${jf(d.to_f32() / 100.0)}}")
+    }
+    "ok {\"total\":${near.len()},\"creatures\":${list(out)}}"
+}
+
+fn Game.machines_json(g: Game, far: f32) -> str {
+    let me = g.p.body.p
+    let out: Vec<str> = []
+    let total: u64 = 0
+    for u in g.f.units {
+        if v3(u.x.to_f32(), u.y.to_f32(), u.z.to_f32()).sub(me).len() > far { continue }
+        total += 1
+        if out.len() >= 500 { continue }
+        out.push("{\"block\":${js(g.r.blocks[u.block.to_u64()].name)},\"x\":${u.x},\"y\":${u.y},\"z\":${u.z},\"power\":${jf(u.power)},\"progress\":${jf(u.done)},\"busy\":${u.busy},\"note\":${js(u.note)},\"slots\":${list([if s.n > 0 { g.stack_json(s) } else { "null" } for s in u.slots])}}")
+    }
+    "ok {\"total\":$total,\"machines\":${list(out)}}"
+}
+
+fn Game.part_json(g: Game, p: Part) -> str { "{\"item\":${js(g.r.item_name(p.item))},\"count\":${p.n}}" }
+
+fn Game.registry_json(g: Game, what: str) -> str {
+    let out: Vec<str> = []
+    if what == "blocks" {
+        for b in g.r.blocks {
+            let shape = match b.shape { .Air => "air", .Liquid => "liquid", .Plant => "plant", .Rig => "rig", _ => "cube" }
+            let role = match b.role { .Plain => "plain", .Machine => "machine", .Wire => "wire", .Pipe => "pipe", .Tube => "tube", .Shaft => "shaft", .Belt => "belt", .Link => "link", .Signal => "signal" }
+            let t = b.side.to_u64()
+            let color = if t < g.r.texs.len() { rgb(g.r.texs[t].base) } else { "000000" }
+            out.push("{\"name\":${js(b.name)},\"shape\":\"$shape\",\"color\":\"$color\",\"glow\":${b.glow},\"hardness\":${jf(b.hard)},\"clear\":${!b.opaque},\"role\":\"$role\"}")
+        }
+    } else if what == "items" {
+        for b in g.r.items { out.push("{\"name\":${js(b.name)},\"kind\":\"${match b.kind { .Material => "material", .Tool => "tool", .Food => "food", .Blade => "blade", .Armor => "armor", .Bow => "bow", .Throw => "throw" }}\",\"tier\":${b.tier},\"power\":${jf(b.power)},\"color\":\"${rgb(b.color)}\",\"fuel_seconds\":${jf(b.fuel)}}") }
+    } else if what == "kinds" {
+        for k in g.kinds { out.push("{\"name\":${js(k.name)},\"health\":${jf(k.hp)},\"speed\":${jf(k.speed)},\"size\":${jf(k.size)},\"damage\":${jf(k.damage)},\"hostile\":${k.hostile},\"color\":\"${rgb(k.color)}\"}") }
+    } else if what == "recipes" {
+        for c in g.r.recipes { out.push("{\"makes\":${g.part_json(c.out)},\"from\":${list([g.part_json(p) for p in [c.a, c.b, c.c] if p.n > 0])},\"forge\":${c.forge}}") }
+    } else if what == "machines" {
+        for m in g.f.machines { out.push("{\"block\":${js(g.r.blocks[m.block.to_u64()].name)},\"title\":${js(m.title)},\"in\":${m.ins},\"out\":${m.outs},\"store\":${jf(m.store)},\"makes\":${jf(m.makes)},\"burns\":${m.burns},\"battery\":${m.battery},\"buttons\":${list([js(b) for b in m.buttons])}}") }
+    } else { return "error: query registry blocks|items|kinds|recipes|machines" }
+    "ok {\"$what\":${list(out)}}"
+}

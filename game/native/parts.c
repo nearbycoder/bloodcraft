@@ -1,0 +1,48 @@
+// Particles live on the GPU: each is written once, when it is born, and the vertex shader works out
+// where it is from its age. The buffer is a ring; game/particles.blood says what each word means.
+#define GL_GLEXT_PROTOTYPES
+#include <SDL3/SDL_opengl.h>
+#include <SDL3/SDL_opengl_glext.h>
+#include <stddef.h>
+#include <stdint.h>
+
+enum { ROOM = 65536, WORDS = 20 };
+static GLuint va, vb;
+static void ready(void) {
+  if (va) return;
+  glGenVertexArrays(1, &va); glGenBuffers(1, &vb); glBindVertexArray(va); glBindBuffer(GL_ARRAY_BUFFER, vb);
+  glBufferData(GL_ARRAY_BUFFER, ROOM * WORDS * 4, NULL, GL_DYNAMIC_DRAW);
+  for (GLuint i = 0; i < 5; i++) { glEnableVertexAttribArray(i); glVertexAttribDivisor(i, 1); }
+}
+void hg_parts_put(uint32_t at, const uint32_t *d, size_t n) {
+  ready(); if (at >= ROOM || n / WORDS > ROOM - at) return;
+  glBindBuffer(GL_ARRAY_BUFFER, vb); glBufferSubData(GL_ARRAY_BUFFER, (GLintptr)at * WORDS * 4, (GLsizeiptr)(n * 4), d);
+}
+void hg_parts_draw(uint32_t first, uint32_t count) {
+  ready(); if (!count || first >= ROOM || count > ROOM - first) return;
+  glBindVertexArray(va); glBindBuffer(GL_ARRAY_BUFFER, vb);
+  for (GLuint i = 0; i < 5; i++) {
+    const void *o = (const void *)((uintptr_t)first * WORDS * 4 + i * 16);
+    if (i == 4) glVertexAttribIPointer(i, 4, GL_UNSIGNED_INT, WORDS * 4, o); else glVertexAttribPointer(i, 4, GL_FLOAT, GL_FALSE, WORDS * 4, o);
+  }
+  // Colors arrive already multiplied by coverage, so glowing and covering particles share one draw.
+  glEnable(GL_BLEND); glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA); glDisable(GL_CULL_FACE);
+  glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)count);
+  glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+}
+// Textured quads for what is held and what lies about: pos3 normal3 color4 uv2 layer1.
+void hg_stuff(const float *d, size_t n) {
+  enum { ST = 13 }; static GLuint a, b, ib; static size_t cap; size_t q = n / ST / 4; if (!q) return;
+  if (!a) { glGenVertexArrays(1, &a); glGenBuffers(1, &b); glGenBuffers(1, &ib); }
+  glBindVertexArray(a); glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ib);
+  if (q > cap) {
+    cap = q < 2048 ? 2048 : q * 2; glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)(cap * 24), NULL, GL_STATIC_DRAW);
+    uint32_t *o = glMapBuffer(GL_ELEMENT_ARRAY_BUFFER, GL_WRITE_ONLY); if (!o) { cap = 0; return; }
+    for (size_t i = 0; i < cap; i++) { uint32_t v = (uint32_t)i * 4, *p = o + i * 6; p[0] = v; p[1] = v + 1; p[2] = v + 2; p[3] = v; p[4] = v + 2; p[5] = v + 3; }
+    glUnmapBuffer(GL_ELEMENT_ARRAY_BUFFER);
+  }
+  glBindBuffer(GL_ARRAY_BUFFER, b); glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(n * 4), d, GL_STREAM_DRAW);
+  static const int sz[5] = {3, 3, 4, 2, 1}; int off = 0;
+  for (GLuint i = 0; i < 5; i++) { glEnableVertexAttribArray(i); glVertexAttribPointer(i, sz[i], GL_FLOAT, GL_FALSE, ST * 4, (const void *)(uintptr_t)(off * 4)); off += sz[i]; }
+  glDrawElements(GL_TRIANGLES, (GLsizei)(q * 6), GL_UNSIGNED_INT, 0);
+}

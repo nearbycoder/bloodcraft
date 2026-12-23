@@ -1,0 +1,98 @@
+namespace cli
+
+/// Everything a script says and sends, one per line.
+fn played(src: str, given: Vec<(str, f64)>) -> str {
+    let s = Script.new(src, given)
+    let out: Vec<str> = []
+    loop {
+        match s.next() {
+            .Send(_n, t) => out.push(t.clone()),
+            .Print(t) => out.push("> $t"),
+            .Wait(x) => out.push("wait ${plain(x)}"),
+            .Fail(n, why) => { out.push("line $n: $why"); break },
+            .Done => break,
+        }
+    }
+    std.text.join(out, "\n")
+}
+
+test "scripts count, choose, loop and call" {
+    let none: Vec<(str, f64)> = []
+    assert played("let a = 2 + 3 * 4\nset {a} {-a / 4} {(a - 1) % 5} moss", none) == "set 14 -3.500 3 moss"
+    assert played("for i = 3 to 1\nfor j = 0 to 4 step 2\ngo {i} {j}\nend\nend", none) == "go 3 0\ngo 3 2\ngo 3 4\ngo 2 0\ngo 2 2\ngo 2 4\ngo 1 0\ngo 1 2\ngo 1 4"
+    assert played("repeat 2\nif n > 1 and not n == 3\nprint big {n}\nelse\nprint small\nend\nlet n = n - 1\nend", [("n", 2.0)]) == "> big 2\n> small"
+    assert played("define post x h\nfor y = 1 to h\nset {x} {y} 0 moss\nend\nend\ncall post 5, 1 + 1\ncall post 6, 1\nwait 0.5", none) == "set 5 1 0 moss\nset 5 2 0 moss\nset 6 1 0 moss\nwait 0.500"
+    assert played("let k = 0\nwhile k < 3\nlet k = k + 1\nend\nprint {k} {round(sin(90))} {max(2, 7)} {atan2(1, 1)}", none) == "> 3 1 7 45"
+    assert played("repeat 0\nno\nend\nfor i = 2 to 1 step 1\nno\nend", none) == ""
+    let a = played("repeat 20\np {random(1, 6)}\nend", none)
+    assert a == played("repeat 20\np {random(1, 6)}\nend", none)
+    for l in a.lines() { let n = std.num.parse_i64(l[2..l.len()])?; assert n >= 1 && n <= 6 }
+}
+
+test "a script's mistakes name the line and the cure" {
+    let none: Vec<(str, f64)> = []
+    let cases: Vec<(str, str)> = [("ok\nend", "line 2: end without"), ("\nrepeat 3\nx", "line 2: repeat has no end"), ("set {width} 1", "nothing called width"), ("let wide = 1\nset {wdie}", "did you mean wide?"), ("p {1 / 0}", "line 1"), ("p {sine(3)}", "no function called sine"), ("p {(1}", "with no )"), ("p {1", "with no }"), ("call x 1", "no routine called x"), ("define f a\nend\ncall f", "takes 1 values"), ("for i = 1 to 5 step 0\nend", "never arrives"), ("while 1\nend", "endless"), ("define f\ncall f\nend\ncall f", "too deep"), ("else", "else without"), ("let x 3", "write: let")]
+    for (src, want) in cases {
+        let r = played(src, none)
+        assert r.contains(want)
+    }
+}
+
+fn small_grid() -> Grid {
+    // 3 wide, 2 high, 2 long: a floor of moss with one lamp on it.
+    let c: Vec<u32> = [0, 0, 0, 0, 0, 0, NOTHING, NOTHING, 1, NOTHING, NOTHING, NOTHING]
+    Grid { w: 3, h: 2, l: 2, names: ["moss", "lampstone"], cells: c }
+}
+
+test "boxes are merged, and turning keeps every block" {
+    let g = small_grid()
+    let f = g.fills(Spot { x: 10, y: 5, z: -2 })
+    assert f.len() == 2
+    assert f.any({ l => l.contains("10 5 -2 12 5 -1 moss") }) && f.any({ l => l.contains("12 6 -2") && l.contains("lampstone") })
+    let t = g.turned(1)
+    assert t.w == 2 && t.l == 3 && t.h == 2
+    let back = t.turned(3)
+    for i in 0..g.cells.len() { assert back.cells[i] == g.cells[i] }
+    let lamps: u32 = 0
+    for c in t.cells { if c == 1 { lamps += 1 } }
+    assert lamps == 1
+}
+
+test "a schematic reads back as it was written, and a damaged one is refused" {
+    let g = small_grid()
+    let raw = write_schem(g)
+    let why = ""
+    let b_ = read_schem(raw, mut why)
+    assert why == ""
+    let .Some(b) = b_ else { return }
+    assert b.w == 3 && b.h == 2 && b.l == 2
+    for y in 0..2u64 { for z in 0..2u64 { for x in 0..3u64 {
+        let (m, n) = (g.at(x, y, z), b.at(x, y, z))
+        let want = if m == NOTHING { "air" } else { g.names[m.to_u64()].clone() }
+        let got = if n == NOTHING { "air" } else { b.names[n.to_u64()].clone() }
+        assert got.contains(want)
+    } } }
+    // Cut short anywhere, or with any byte changed, it may be refused but never crashes.
+    for n in 0..raw.len() { let cut = [raw[i] for i in 0..n]; let w = ""; assert read_schem(cut, mut w) is .None && w.len() > 0 }
+    for i in 0..raw.len() { let odd = raw.clone(); odd[i] = odd[i] ^ 0x55; let w = ""; let _ = read_schem(odd, mut w) }
+}
+
+test "every verb is in the usage text, and names are safe" {
+    for v in spaced(VERBS) { assert USAGE.contains("bcraft $v") }
+    for k in spaced(STARTERS) { let s = starter(k).replace("NAME", "abc"); assert s.contains("namespace abc") && !s.contains("NAME") && !s.contains("$$$$") }
+    assert name_ok("a_1") && !name_ok("../a") && !name_ok("A") && !name_ok("") && !name_ok("1a")
+}
+
+test "ores and metals keep their kind on the way in and out" {
+    let all: Vec<BlockInfo> = []
+    for n in ["bonestone", "obsidian", "iron_ore", "copper_ore", "gold_ore", "sunshard_ore", "steel_block", "green_copper", "copper_tiles", "copper_block", "iron_block", "quartz_tile", "obsidian_brick", "bonebrick"] { all.push(BlockInfo { name: n.clone(), shape: "cube", color: 0, glow: 0, clear: false, role: "plain" }) }
+    for p in ["obsidian obsidian", "minecraft:deepslate_iron_ore iron_ore", "minecraft:diamond_ore sunshard_ore", "netherite_block steel_block", "waxed_oxidized_copper[x=1] green_copper", "waxed_cut_copper copper_tiles", "quartz_pillar quartz_tile", "polished_blackstone_bricks obsidian_brick", "stone_bricks bonebrick"] {
+        let w = p.split(" ")
+        let known = true
+        assert translate(w[0], all, [], mut known) == w[1] && known
+    }
+    for n in ["obsidian", "iron_ore", "copper_ore", "gold_ore", "sunshard_ore", "green_copper", "copper_tiles", "steel_block", "obsidian_brick"] {
+        let known = true
+        assert translate(abroad(n), all, [], mut known) == n && known
+    }
+}

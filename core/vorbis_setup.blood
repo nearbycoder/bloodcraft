@@ -1,0 +1,251 @@
+/// What an Ogg Vorbis file says about itself before its sound starts: its codebooks, floors, residues
+/// and modes. Everything here may come from a stranger, so every count has a limit and every number
+/// that is later used as an index is checked once, here. See vorbis.blood.
+namespace core
+
+/// Bits of one packet, lowest first. Past the end it reads zeros and remembers.
+struct OggBits { b: Vec<u8> = [], at: u64 = 0, acc: u64 = 0, n: u64 = 0, over: bool = false }
+
+@inline fn OggBits.fill(mut s: OggBits) { while s.n <= 56 && s.at < s.b.len() { s.acc = s.acc | (s.b[s.at].to_u64() << s.n); s.at += 1; s.n += 8 } }
+
+/// Up to 32 bits.
+@inline fn OggBits.take(mut s: OggBits, k: u64) -> u32 {
+    if s.n < k { s.fill(); if s.n < k { s.over = true; s.n = 0; s.acc = 0; return 0 } }
+    let v = s.acc & ((1u64 << k) - 1)
+    s.acc = s.acc >> k
+    s.n -= k
+    v.to_u32()
+}
+@inline fn OggBits.flag(mut s: OggBits) -> bool { s.take(1) == 1 }
+
+/// How many bits a number needs.
+fn ogg_ilog(x: u32) -> u64 { let n: u64 = 0; let v = x; while v > 0 { n += 1; v = v >> 1 }; n }
+
+const OGG_QUICK: u64 = 10
+
+/// A Huffman code and the vectors its words stand for.
+struct OggBook {
+    dims: u64 = 1
+    entries: u64 = 0
+    /// For the next ten bits: entry << 6 | length + 1, or 0 when the word is longer or doesn't exist.
+    quick: Vec<u32> = []
+    /// Two to a node: another node, or -(entry + 2), or 0 for nothing.
+    tree: Vec<i32> = []
+    vals: Vec<f32> = []
+}
+
+/// The next word's entry, or -1 when the packet ends or holds no such word.
+@inline fn OggBook.word(k: OggBook, mut s: OggBits) -> i32 {
+    if s.n < 32 { s.fill() }
+    if k.quick.len() == 0 { s.over = true; return -1 }
+    let q = k.quick[s.acc & 1023]
+    if q != 0 {
+        let len = ((q & 63) - 1).to_u64()
+        if len > s.n { s.over = true; s.n = 0; return -1 }
+        s.acc = s.acc >> len
+        s.n -= len
+        return (q >> 6).to_i32()
+    }
+    let at: u64 = 0
+    for _i in 0..32u32 {
+        if s.n == 0 { s.over = true; return -1 }
+        let to = k.tree[at * 2 + (s.acc & 1)]
+        s.acc = s.acc >> 1
+        s.n -= 1
+        if to < 0 { return -to - 2 }
+        if to == 0 { break }
+        at = to.to_u64()
+    }
+    s.over = true
+    s.n = 0
+    -1
+}
+
+/// Hangs the words on their tree, shortest code first come first served, as the format lays down.
+fn OggBook.plant(mut k: OggBook, lens: [u8]) -> Option<()> {
+    let used: u64 = 0
+    for l in lens { if l > 0 { used += 1 } }
+    if used == 0 { return .Some(()) }
+    k.tree = [0, 0]
+    // The next free word of each length, counted from the top bit.
+    let free: [u32; 33] = [0; 33]
+    let first = true
+    for e in 0..lens.len() {
+        let l = lens[e].to_u64()
+        if l == 0 { continue }
+        let word: u32 = 0
+        if first {
+            first = false
+            for i in 1..=l { free[i] = 1u32 << (32 - i).to_u32() }
+        } else {
+            let z = l
+            while z > 0 && free[z] == 0 { z -= 1 }
+            // More words than the lengths leave room for.
+            if z == 0 { return .None }
+            word = free[z]
+            free[z] = 0
+            let y = l
+            while y > z { if free[y] != 0 { return .None }; free[y] = word | (1u32 << (32 - y).to_u32()); y -= 1 }
+        }
+        let at: u64 = 0
+        for i in 0..l {
+            let slot = at * 2 + ((word >> (31 - i).to_u32()) & 1).to_u64()
+            if i + 1 == l { if k.tree[slot] != 0 { return .None }; k.tree[slot] = -(e.to_i32()) - 2; break }
+            if k.tree[slot] < 0 { return .None }
+            if k.tree[slot] == 0 { k.tree[slot] = (k.tree.len() / 2).to_i32(); k.tree.push(0); k.tree.push(0) }
+            at = k.tree[slot].to_u64()
+        }
+    }
+    // A book of a single word may be read with either bit.
+    if used == 1 { for i in 0..2u64 { if k.tree[i] == 0 { k.tree[i] = k.tree[1 - i] } } }
+    k.quick = Vec.filled<u32>(1024, 0)
+    for v in 0..1024u64 {
+        let at: u64 = 0
+        for i in 0..OGG_QUICK {
+            let to = k.tree[at * 2 + ((v >> i) & 1)]
+            if to == 0 { break }
+            if to < 0 { k.quick[v] = ((-to - 2).to_u32() << 6) | (i + 2).to_u32(); break }
+            at = to.to_u64()
+        }
+    }
+    .Some(())
+}
+
+/// The format's own way to write a fraction.
+fn ogg_float(x: u32) -> f32 {
+    let m = (x & 0x1fffff).to_f64()
+    let e = ((x >> 21) & 1023).to_i32() - 788
+    let v = (if x >> 31 == 1 { -m } else { m }) * (2.0f64).pow(e.to_f64())
+    if v.is_finite() && v.abs() < 1.0e12 { v.to_f32() } else { 0.0 }
+}
+
+const OGG_VALUES_MOST: u64 = 2000000
+
+fn ogg_book(mut s: OggBits, mut room: u64) -> Option<OggBook> {
+    if s.take(24) != 0x564342 { return .None }
+    let k = OggBook { dims: s.take(16).to_u64(), entries: s.take(24).to_u64() }
+    if k.dims < 1 || k.dims > 256 || k.entries > 65536 { return .None }
+    let lens = Vec.filled<u8>(k.entries, 0)
+    if s.flag() {
+        let l = s.take(5) + 1
+        let i: u64 = 0
+        while i < k.entries {
+            let n = s.take(ogg_ilog((k.entries - i).to_u32())).to_u64()
+            if l > 32 || n > k.entries - i || s.over { return .None }
+            for j in i..i + n { lens[j] = l.to_u8() }
+            i += n
+            l += 1
+        }
+    } else {
+        let sparse = s.flag()
+        for i in 0..k.entries { if !sparse || s.flag() { lens[i] = (s.take(5) + 1).to_u8() }; if s.over { return .None } }
+    }
+    k.plant(lens)?
+    let how = s.take(4)
+    if how > 2 { return .None }
+    if how > 0 {
+        let low = ogg_float(s.take(32))
+        let step = ogg_float(s.take(32))
+        let bits = s.take(4).to_u64() + 1
+        let runs = s.flag()
+        let all = k.entries * k.dims
+        if all > room { return .None }
+        room -= all
+        let n = all
+        if how == 1 {
+            // The most steps a side whose cube still fits in the book.
+            n = 0
+            loop { let cube: u64 = 1; for _i in 0..k.dims { cube *= n + 1; if cube > k.entries { break } }; if cube > k.entries { break }; n += 1 }
+            if n == 0 && k.entries > 0 { return .None }
+        }
+        let steps: Vec<f32> = []
+        for _i in 0..n { steps.push(s.take(bits).to_f32() * step + low); if s.over { return .None } }
+        k.vals = Vec.filled<f32>(all, 0.0)
+        for e in 0..k.entries {
+            let last: f32 = 0.0
+            let d = e
+            for j in 0..k.dims {
+                let v = (if how == 1 { let q = d % n; d = d / n; steps[q] } else { steps[e * k.dims + j] }) + last
+                if runs { last = v }
+                k.vals[e * k.dims + j] = v
+            }
+        }
+    }
+    if s.over { .None } else { .Some(k) }
+}
+
+/// The shape of the spectrum, drawn as a line through a few points.
+struct OggFloor { parts: Vec<u8> = [], dims: [u8; 16] = [0; 16], subs: [u8; 16] = [0; 16], master: [u8; 16] = [0; 16], books: Vec<i32> = [], mul: u32 = 1, xs: Vec<u32> = [], order: Vec<u64> = [], low: Vec<u64> = [], high: Vec<u64> = [] }
+
+fn ogg_floor(mut s: OggBits, books: [OggBook]) -> Option<OggFloor> {
+    // Kind 0 has not been written by any encoder since 2001.
+    if s.take(16) != 1 { return .None }
+    let f = OggFloor {}
+    let n = s.take(5)
+    let kinds: u64 = 0
+    for _i in 0..n { let c = s.take(4); f.parts.push(c.to_u8()); if c.to_u64() + 1 > kinds { kinds = c.to_u64() + 1 } }
+    f.books = Vec.filled<i32>(16 * 8, -1)
+    for c in 0..kinds {
+        f.dims[c] = (s.take(3) + 1).to_u8()
+        f.subs[c] = s.take(2).to_u8()
+        if f.subs[c] > 0 { f.master[c] = s.take(8).to_u8(); if f.master[c].to_u64() >= books.len() { return .None } }
+        for j in 0..(1u64 << f.subs[c].to_u64()) { let b = s.take(8).to_i32() - 1; if b >= 0 && b.to_u64() >= books.len() { return .None }; f.books[c * 8 + j] = b }
+    }
+    f.mul = s.take(2) + 1
+    let bits = s.take(4).to_u64()
+    f.xs = [0, 1u32 << bits.to_u32()]
+    for p in f.parts { for _j in 0..f.dims[p.to_u64()] { f.xs.push(s.take(bits)) } }
+    if s.over || f.xs.len() > 65 { return .None }
+    f.order = [i for i in 0..f.xs.len()]
+    for i in 1..f.order.len() { let k = i; while k > 0 && f.xs[f.order[k]] < f.xs[f.order[k - 1]] { let t = f.order[k]; f.order[k] = f.order[k - 1]; f.order[k - 1] = t; k -= 1 } }
+    for i in 1..f.order.len() { if f.xs[f.order[i]] == f.xs[f.order[i - 1]] { return .None } }
+    // The nearest points on each side among those already drawn.
+    f.low = [0, 0]
+    f.high = [1, 1]
+    for i in 2..f.xs.len() {
+        let lo: u64 = 0
+        let hi: u64 = 1
+        for j in 0..i { if f.xs[j] < f.xs[i] && f.xs[j] > f.xs[lo] { lo = j }; if f.xs[j] > f.xs[i] && f.xs[j] < f.xs[hi] { hi = j } }
+        // Points past the end of the line have nobody on their right.
+        if f.xs[hi] <= f.xs[i] { return .None }
+        f.low.push(lo)
+        f.high.push(hi)
+    }
+    .Some(f)
+}
+
+struct OggResidue { kind: u32 = 0, from: u64 = 0, to: u64 = 0, size: u64 = 1, kinds: u64 = 1, class: u64 = 0, books: Vec<i32> = [] }
+
+fn ogg_residue(mut s: OggBits, books: [OggBook]) -> Option<OggResidue> {
+    let q = OggResidue { kind: s.take(16), from: s.take(24).to_u64(), to: s.take(24).to_u64(), size: s.take(24).to_u64() + 1, kinds: s.take(6).to_u64() + 1, class: s.take(8).to_u64() }
+    if q.kind > 2 || q.to < q.from || q.class >= books.len() { return .None }
+    let rows: Vec<u32> = []
+    for _i in 0..q.kinds { let low = s.take(3); let high = if s.flag() { s.take(5) } else { 0 }; rows.push(high * 8 + low) }
+    q.books = Vec.filled<i32>(q.kinds * 8, -1)
+    for i in 0..q.kinds { for j in 0..8u64 {
+        if rows[i] & (1u32 << j.to_u32()) == 0 { continue }
+        let b = s.take(8).to_u64()
+        // A book without vectors has nothing to add, and one that doesn't fit would run over.
+        if b >= books.len() || books[b].vals.len() == 0 || q.size % books[b].dims != 0 { return .None }
+        q.books[i * 8 + j] = b.to_i32()
+    } }
+    if s.over { .None } else { .Some(q) }
+}
+
+/// How channels share a floor and a residue.
+struct OggMap { pairs: Vec<(u64, u64)> = [], mux: [u64; 2] = [0; 2], floor: Vec<u64> = [], residue: Vec<u64> = [] }
+
+fn ogg_map(mut s: OggBits, ch: u64, floors: u64, residues: u64) -> Option<OggMap> {
+    if s.take(16) != 0 { return .None }
+    let m = OggMap {}
+    let n: u32 = if s.flag() { s.take(4) + 1 } else { 1 }
+    if s.flag() {
+        let k = s.take(8) + 1
+        let bits = ogg_ilog((ch - 1).to_u32())
+        for _i in 0..k { let a = s.take(bits).to_u64(); let b = s.take(bits).to_u64(); if a == b || a >= ch || b >= ch || s.over { return .None }; m.pairs.push((a, b)) }
+    }
+    if s.take(2) != 0 { return .None }
+    if n > 1 { for c in 0..ch { m.mux[c] = s.take(4).to_u64(); if m.mux[c] >= n.to_u64() { return .None } } }
+    for _i in 0..n { let _ = s.take(8); let f = s.take(8).to_u64(); let r = s.take(8).to_u64(); if f >= floors || r >= residues { return .None }; m.floor.push(f); m.residue.push(r) }
+    if s.over { .None } else { .Some(m) }
+}

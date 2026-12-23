@@ -1,0 +1,308 @@
+namespace core
+
+/// Drives `n` steps with 100 ms each way and returns the furthest the driver's own view jumped in one
+/// step beyond what its speed explains.
+fn drive_far(mut s: Server, mut cs: Vec<Client>, ids: [u32], mut ls: Vec<Lane>, n: u32, input: Input) -> f32 {
+    let worst: f32 = 0.0
+    for _i in 0..n {
+        let a = cs[0].view_at(1.0)
+        far_turns(mut s, mut cs, ids, mut ls, 1, input)
+        let b = cs[0].view_at(1.0)
+        let jump = b.sub(a).len() - cs[0].g.p.body.v.len() * STEP
+        if jump > worst { worst = jump }
+    }
+    worst
+}
+
+fn seated(mut s: Server, craft: str, at: V3) -> u32 {
+    let k = s.g.fleet.crafts.find_index { q => q.name == craft } ?? 0
+    let id = s.g.park(k.to_u32(), at, 0.0)
+    s.g.sit(0)
+    s.g.p.perch = Perch {}
+    assert s.g.mount(id, 0)
+    s.g.sit(-1)
+    id
+}
+
+test "a skiff floats, turns and goes, and its driver sees no rubber-banding at 100 ms" {
+    let (s, cs, ids, ls) = stage(1)
+    assert s.command(0, "fill -40 61 -40 40 63 40 ichor").starts_with("ok")
+    let id = seated(mut s, "rindskiff", v3(0.5, 63.6, 20.5))
+    far_turns(mut s, mut cs, ids, mut ls, 40, Input {})
+    cs[0].jolt = 0.0
+    let a = drive_far(mut s, mut cs, ids, mut ls, 150, Input { fwd: 1.0 })
+    let b = drive_far(mut s, mut cs, ids, mut ls, 150, Input { fwd: 1.0, side: 1.0 })
+    assert cs[0].jolt < 0.03
+    assert a < 0.08 && b < 0.08
+    let i = s.g.fleet.find(id) ?? 0
+    let p = s.g.fleet.list[i].m.body.p
+    assert (p.y - 63.65).abs() < 0.25
+    assert p.sub(v3(0.5, 63.6, 20.5)).len() > 6.0
+    assert s.g.fleet.list[i].m.yaw > 0.8
+    // And the client's own copy is where the server's will be.
+    far_turns(mut s, mut cs, ids, mut ls, 40, Input {})
+    assert cs[0].g.p.body.p.sub(s.g.seats[0].p.body.p).len() < 1.2
+}
+
+test "a skiff on land hardly moves" {
+    let g = arena()
+    let id = g.park(0, v3(0.5, 41.2, 0.5), 0.0)
+    assert g.mount(id, 0)
+    run(mut g, Input { fwd: 1.0 }, 3.0)
+    assert g.p.body.p.z > -4.0
+    g.dismount()
+    assert g.p.perch.on == 0 && !collides(g.w, g.r, g.p.body.p, 0.3, TALL)
+}
+
+/// A loop of rail eight by six with its north side raised by two.
+fn loop_line(mut g: Game) {
+    for l in ["fill -4 40 -4 4 40 4 bonestone", "line -4 41 4 4 41 4 spinerail", "line 4 41 4 4 41 -4 spinerail", "line 4 41 -4 -4 41 -4 spinerail", "line -4 41 -4 -4 41 4 spinerail"] { assert g.exec(l).starts_with("ok") }
+    // A hill in the middle of the north side: up, across and down.
+    for l in ["set -1 41 -4 bonestone", "set 0 41 -4 bonestone", "set 1 41 -4 bonestone", "set -1 42 -4 spinerail", "set 0 42 -4 spinerail", "set 1 42 -4 spinerail"] { assert g.exec(l).starts_with("ok") }
+}
+
+test "a cart follows a loop over a hill and never leaves it" {
+    let g = arena()
+    loop_line(mut g)
+    let id = g.park(1, v3(0.5, 41.1, 4.5), 1.5708)
+    let i = g.fleet.find(id) ?? 0
+    assert g.fleet.on_rail(i).is_some()
+    assert g.mount(id, 0)
+    let laps: u32 = 0
+    let was: f32 = 0.0
+    let last = g.fleet.list[i].m.body.p
+    let high: f32 = 0.0
+    for _i in 0..1500u32 {
+        // Always looking the way it rolls keeps the pedals going forward.
+        let v = g.fleet.list[i].m.body.v
+        if v.len() > 0.2 { g.p.yaw = v.x.atan2(-v.z) } else { g.p.yaw = 1.5708 }
+        g.tick(Input { fwd: 1.0 }, STEP)
+        let m = g.fleet.list[i].m
+        assert g.fleet.on_rail(i).is_some()
+        assert m.body.p.sub(last).len() < 18.0 * STEP + 0.02
+        last = m.body.p
+        if m.body.p.y > high { high = m.body.p.y }
+        let a = m.body.p.x.atan2(m.body.p.z)
+        if was < -2.5 && a > 2.5 || was > 2.5 && a < -2.5 { laps += 1 }
+        was = a
+    }
+    assert laps >= 3 && high > 41.9
+    assert g.p.perch.on == id
+}
+
+test "a cart is predicted through 100 ms, forks and leaning included" {
+    let (s, cs, ids, ls) = stage(1)
+    for l in ["line 0 61 20 0 61 -30 spinerail", "set 0 61 0 forkrail", "line 1 61 0 20 61 0 spinerail"] { assert s.command(0, l).starts_with("ok") }
+    let id = seated(mut s, "trundle", v3(0.5, 61.1, 18.5))
+    far_turns(mut s, mut cs, ids, mut ls, 40, Input {})
+    cs[0].jolt = 0.0
+    let a = drive_far(mut s, mut cs, ids, mut ls, 420, Input { fwd: 1.0, side: 1.0 })
+    assert cs[0].jolt < 0.03 && a < 0.1
+    let i = s.g.fleet.find(id) ?? 0
+    // Leaning right took the branch.
+    assert s.g.fleet.list[i].m.body.p.x > 3.0
+}
+
+test "a fork sends unmanned carts where it is set" {
+    for set in [false, true] {
+        let g = arena()
+        for l in ["line 0 41 8 0 41 -8 spinerail", "set 0 41 0 forkrail", "line 1 41 0 8 41 0 spinerail"] { assert g.exec(l).starts_with("ok") }
+        if set { let _ = g.w.set(0, 41, 0, FORKRAIL | LIVE) }
+        let id = g.park(2, v3(0.5, 41.1, 6.5), 0.0)
+        let i = g.fleet.find(id) ?? 0
+        g.fleet.trains[0].v = 7.0
+        run(mut g, Input {}, 2.0)
+        let p = g.fleet.list[i].m.body.p
+        if set { assert p.x > 2.0 } else { assert p.x < 1.0 && p.z < -2.0 }
+    }
+}
+
+test "a cargo cart loads from one crate, rides a powered rail and fills another" {
+    let g = arena()
+    g.p.body.p = v3(-12.5, 41.0, 12.5)
+    for l in ["defblock crate", "defmachine crate in=9", "defblock cell", "defmachine cell store=100000 makes=200 fuel=none", "defblock wire", "defwire wire rate=500",
+        "line 0 41 10 0 41 -10 spinerail", "set 0 41 8 loadrail", "set 1 41 8 crate", "set 0 41 -8 droprail", "set 1 41 -8 crate", "set 0 41 4 pulserail", "set 1 41 4 wire", "set 2 41 4 cell"] { let r = g.exec(l); assert r.starts_with("ok") }
+    run(mut g, Input {}, 0.5)
+    assert g.exec("put 1 41 8 coal 40") == "ok"
+    run(mut g, Input {}, 2.0)
+    assert g.w.cell(0, 41, 4) & LIVE != 0
+    let id = g.park(2, v3(0.5, 41.1, 8.5), 0.0)
+    run(mut g, Input {}, 20.0)
+    assert g.exec("unit 1 41 -8").contains("coal:40")
+    let i = g.fleet.find(id) ?? 0
+    for s in g.fleet.list[i].hold { assert s.n == 0 }
+}
+
+test "a dead pulse rail stops a cart" {
+    let g = arena()
+    for l in ["line 0 41 8 0 41 -8 spinerail", "fill 0 41 0 0 41 -2 pulserail"] { assert g.exec(l).starts_with("ok") }
+    let id = g.park(2, v3(0.5, 41.1, 6.5), 0.0)
+    let i = g.fleet.find(id) ?? 0
+    g.fleet.trains[0].v = 6.0
+    run(mut g, Input {}, 4.0)
+    assert g.fleet.list[i].m.body.p.z > -3.0 && g.fleet.trains[0].v.abs() < 0.1
+}
+
+test "a walking machine climbs two blocks, stands level with the ground and is predicted at 100 ms" {
+    let (s, cs, ids, ls) = stage(1)
+    assert s.command(0, "fill -38 61 -4 38 62 -38 bonestone").starts_with("ok")
+    let id = seated(mut s, "palanquin", v3(0.5, 61.0 + LEGS, 10.5))
+    far_turns(mut s, mut cs, ids, mut ls, 60, Input {})
+    cs[0].jolt = 0.0
+    let i = s.g.fleet.find(id) ?? 0
+    assert (s.g.fleet.list[i].m.body.p.y - 61.0 - LEGS).abs() < 0.1
+    let a = drive_far(mut s, mut cs, ids, mut ls, 220, Input { fwd: 1.0 })
+    let b = drive_far(mut s, mut cs, ids, mut ls, 60, Input { fwd: 1.0, side: 1.0, jump: true })
+    assert cs[0].jolt < 0.03 && a < 0.12 && b < 0.2
+    far_turns(mut s, mut cs, ids, mut ls, 90, Input {})
+    let p = s.g.fleet.list[i].m.body.p
+    assert p.z < -5.0 && (p.y - 63.0 - LEGS).abs() < 0.15
+    // Feet stand on ground, not in it or over it.
+    let k = cs[0].g.fleet.find(id) ?? 0
+    assert cs[0].g.fleet.list[k].feet.len() == 4
+    for f in cs[0].g.fleet.list[k].feet { if f.t >= 1.0 { assert (f.at.y - 63.0).abs() < 0.05 || (f.at.y - 61.0).abs() < 0.05 } }
+}
+
+test "a passenger sits still in a skiff someone else drives" {
+    let (s, cs, ids, ls) = stage(2)
+    assert s.command(0, "fill -40 61 -40 40 63 40 ichor").starts_with("ok")
+    let id = seated(mut s, "rindskiff", v3(0.5, 63.6, 20.5))
+    s.g.sit(1)
+    assert s.g.mount(id, 1) && !s.g.mount(id, 0)
+    s.g.sit(-1)
+    far_turns(mut s, mut cs, ids, mut ls, 60, Input {})
+    let worst: f32 = 0.0
+    let last = V3 {}
+    for i in 0..240u32 {
+        far_turns(mut s, mut cs, ids, mut ls, 1, Input { fwd: 1.0, side: if i > 120 { 1.0 } else { 0.0 } })
+        let _ = cs[1].view_at(1.0)
+        let k = cs[1].g.fleet.find(id) ?? 0
+        let v = cs[1].g.fleet.list[k].show
+        // Each step moves about as far as the one before it: that is what smooth means.
+        let step = v.sub(cs[1].wake.before)
+        cs[1].wake.before = v
+        if i > 2 { let d = step.sub(last).len(); if d > worst { worst = d } }
+        last = step
+        assert cs[1].wake.seen.sub(v).len() < 1.6
+    }
+    assert worst < 0.03
+}
+
+test "someone walking on a flying ship's deck is never corrected by its flight" {
+    let (s, cs, ids, ls) = stage(2)
+    let id = seated(mut s, "skyraft", v3(0.5, 70.0, 0.5))
+    s.g.seats[1].p.body.p = v3(0.5, 71.01, 2.2)
+    s.g.seats[1].p.body.v = V3 {}
+    far_turns(mut s, mut cs, ids, mut ls, 60, Input {})
+    assert s.g.seats[1].p.perch.on == id && s.g.seats[1].p.perch.seat == -1
+    cs[0].jolt = 0.0
+    cs[1].jolt = 0.0
+    for i in 0..360u32 {
+        let go = Input { fwd: 1.0, jump: i < 200 }
+        for k in 0..2u64 {
+            // The passenger paces to and fro and hops.
+            let pace = if i / 25 % 2 == 0 { 1.0 } else { -1.0 }
+            cs[k].step(if k == 0 { go } else { Input { side: pace, jump: i % 90 == 0 } })
+            let _ = cs[k].stream(3, 4)
+            ls[k].pass(mut s, mut cs[k], ids[k])
+            cs[k].animate(STEP)
+        }
+        s.step()
+        assert s.g.seats[1].p.perch.on == id
+    }
+    let v = s.g.fleet.find(id) ?? 0
+    assert s.g.fleet.list[v].m.body.p.z < -10.0 && s.g.fleet.list[v].m.body.p.y > 73.0
+    assert cs[0].jolt < 0.03 && cs[1].jolt < 0.03
+    let rel = s.g.seats[1].p.perch.rel
+    assert (rel.y - 1.0).abs() < 1.6 && rel.x.abs() < 2.0
+}
+
+test "blocks go onto a ship and come off, it stays inside its bounds, and too much weight sinks it" {
+    let g = arena()
+    g.p.mode = .Creative
+    let id = g.park(4, v3(0.5, 50.0, 0.5), 0.0)
+    let i = g.fleet.find(id) ?? 0
+    let n = hull_cells(g.fleet.list[i].hull[0]).len()
+    g.p.body.p = v3(0.5, 51.01, 1.5)
+    run(mut g, Input {}, 0.2)
+    assert g.p.perch.on == id && g.p.body.grounded
+    let _ = g.give(BONEBRICK, 99)
+    g.p.yaw = 3.14159
+    g.p.pitch = -1.2
+    g.tick(Input { place: true }, STEP)
+    assert hull_cells(g.fleet.list[i].hull[0]).len() == n + 1
+    g.tick(Input { mine: true, hit: true }, STEP)
+    assert hull_cells(g.fleet.list[i].hull[0]).len() == n
+    let y = g.fleet.list[i].m.body.p.y
+    run(mut g, Input {}, 2.0)
+    assert (g.fleet.list[i].m.body.p.y - y).abs() < 0.05
+    // Weigh it down and it settles on the ground, without going into it.
+    for x in -4..=4i32 { for z in 3..=5i32 { let _ = g.fleet.list[i].hull[0].set(KEEL + x, KEEL_Y, KEEL + z, BONEBRICK); let _ = g.fleet.list[i].hull[0].set(KEEL + x, KEEL_Y + 1, KEEL + z, BONEBRICK) } }
+    reweigh(mut g, i)
+    run(mut g, Input {}, 12.0)
+    let k = g.fleet.find(id) ?? 0
+    assert g.fleet.list[k].lift < g.fleet.list[k].mass
+    assert (g.fleet.list[k].m.body.p.y - 41.0).abs() < 0.1
+    assert !hull_hits(g.w, g.r, g.fleet.list[k].hull[0], g.fleet.list[k].m.body.p)
+    assert !hull_fits(KEEL + HULL_WIDE + 1, KEEL_Y, KEEL) && !hull_fits(KEEL, KEEL_Y + HULL_TALL + 1, KEEL)
+}
+
+test "a ship stops at a cliff and never enters it" {
+    let g = arena()
+    let _ = g.exec("fill -12 41 -14 12 80 -12 bonestone")
+    let id = g.park(4, v3(0.5, 50.0, 0.5), 0.0)
+    assert g.mount(id, 0)
+    let i = g.fleet.find(id) ?? 0
+    for _i in 0..400u32 { g.tick(Input { fwd: 1.0, sprint: true }, STEP); assert !hull_hits(g.w, g.r, g.fleet.list[i].hull[0], g.fleet.list[i].m.body.p) }
+    assert g.fleet.list[i].m.body.p.z < -7.0
+}
+
+test "vehicles, their cargo and their hulls survive a save" {
+    let (s, cs, ids) = party(1)
+    let at = s.g.seats[0].p.body.p.add(v3(0.0, 30.0, 0.0))
+    let a = s.g.park(2, at, 0.4)
+    let i = s.g.fleet.find(a) ?? 0
+    s.g.fleet.list[i].hold[3] = Stack { item: COAL, n: 12 }
+    let b = s.g.park(4, at.add(v3(0.0, 9.0, 0.0)), 0.0)
+    let j = s.g.fleet.find(b) ?? 0
+    let _ = s.g.fleet.list[j].hull[0].set(KEEL + 3, KEEL_Y, KEEL, EMBERLAMP)
+    let raw = s.save()
+    let .Some(t) = Server.load(raw) else { assert false; return }
+    assert t.g.fleet.list.len() == 2
+    assert t.g.fleet.list[0].hold[3].n == 12 && t.g.fleet.list[0].hold[3].item == COAL
+    assert t.g.fleet.list[1].hull[0].get(KEEL + 3, KEEL_Y, KEEL) == EMBERLAMP
+    assert hull_cells(t.g.fleet.list[1].hull[0]).len() == hull_cells(s.g.fleet.list[j].hull[0]).len()
+}
+
+test "a plugin's vehicle has an item that sets it down, and breaks back into it" {
+    let g = arena()
+    assert g.exec("defvehicle bonesled drive=skiff speed=12 color=ffffff") == "ok added"
+    assert g.exec("defvehicle bonesled drive=skiff speed=6") == "ok updated"
+    assert g.exec("defvehicle bonesled drive=ship").starts_with("error")
+    for bad in ["defvehicle", "defvehicle Bad!", "defvehicle x drive=dragon", "defvehicle loam", "park", "park nope 1 2 3", "board 9", "wreck 0"] { assert g.exec(bad).starts_with("error") }
+    assert g.exec("give bonesled") == "ok"
+    g.p.pitch = -0.5
+    g.tick(Input { place: true }, STEP)
+    assert g.fleet.list.len() == 1
+    assert g.held().n == 0
+    run(mut g, Input {}, 0.5)
+    for _i in 0..3u32 { g.tick(Input { hit: true }, STEP) }
+    assert g.fleet.list.len() == 0 && g.drops.len() == 1
+}
+
+test "garbage about vehicles from the network never traps" (seed: u64) {
+    let q = Rng { s: seed.to_u32() | 1 }
+    let c = Client.new()
+    c.joined = true
+    for _k in 0..60u32 {
+        let b: Vec<u8> = []
+        let n = q.next() % 90
+        for _j in 0..n { b.push(if q.next() % 3 == 0 { 0 } else { (q.next() >> 9).to_u8() }) }
+        let r = std.bytes.Reader.new(b.view_of())
+        let pick = q.next() % 3
+        if pick == 0 { let _ = c.take_fleet(mut r) } else if pick == 1 { let _ = c.take_hull(mut r) } else { let _ = c.take_ride(mut r) }
+        c.step(Input { fwd: 1.0, jump: q.next() % 2 == 0 })
+        c.animate(STEP)
+        let _ = c.view_at(0.5)
+    }
+}

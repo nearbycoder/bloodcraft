@@ -1,0 +1,198 @@
+namespace core
+
+/// A straight line from z = 14 to z = -14 with one rail of another kind at z = 0, and a cart coming.
+fn works_line(rail: str, craft: u32) -> Game {
+    let g = arena()
+    g.p.body.p = v3(-12.5, 41.0, 12.5)
+    say_all(mut g, ["line 0 41 14 0 41 -14 spinerail", "set 0 41 0 $rail"])
+    let _ = g.park(craft, v3(0.5, 41.1, 9.5), 0.0)
+    g.fleet.trains[0].v = 7.0
+    g
+}
+/// What a block gives now.
+fn Game.given(g: Game, x: i32, y: i32, z: i32) -> u8 { let .Some(i) = g.node_at(x, y, z) else { return 0 }; g.s.nodes[i].level }
+fn cart_z(g: Game) -> f32 { g.fleet.list[0].m.body.p.z }
+
+test "a sensing rail gives a pulse while a cart is on it, and minds what it is set to mind" {
+    let g = works_line("senserail", 2)
+    let pulses: u32 = 0
+    let on = false
+    for _i in 0..240u32 {
+        g.tick(Input {}, STEP)
+        let v = g.given(0, 41, 0)
+        if v > 0 && !on { pulses += 1; assert (cart_z(g) - 0.5).abs() < 1.6 && v == 15 }
+        on = v > 0
+        assert on == (g.w.cell(0, 41, 0) & LIVE != 0)
+    }
+    assert pulses == 1 && !on
+    // How full: empty says nothing, a stack in one of eighteen places a little, all of it 15.
+    let i: u64 = 0
+    assert g.cart_level(i) == 0
+    g.fleet.list[i].hold[0] = Stack { item: COAL, n: 1 }
+    assert g.cart_level(i) == 1 && g.sensed(i, 3) == 1 && g.sensed(i, 2) == 15 && g.sensed(i, 1) == 0 && g.sensed(i, 4) == 0
+    for k in 0..18u64 { g.fleet.list[i].hold[k] = Stack { item: COAL, n: 99 } }
+    assert g.sensed(i, 3) == 15
+}
+
+test "a holding rail stops a cart gently, keeps it, and sends it where it is set to on a pulse" {
+    for mode in [0u32, 1, 5, 4] {
+        let g = works_line("holdrail", 2)
+        let _ = g.w.set(0, 41, 0, with_mode(HOLDRAIL, mode))
+        let v = g.fleet.trains[0].v
+        for _i in 0..300u32 { g.tick(Input {}, STEP); let now = g.fleet.trains[0].v; assert (now - v).abs() < 0.6; v = now }
+        assert (cart_z(g) - 0.5).abs() < 0.05 && g.fleet.trains[0].duty.held != 0
+        g.set_signal(1, 41, 0, 9)
+        run(mut g, Input {}, 0.2)
+        g.set_signal(1, 41, 0, 0)
+        run(mut g, Input {}, 1.0)
+        if mode == 0 || mode == 5 { assert cart_z(g) < -3.0 } else { assert cart_z(g) > 4.0 }
+    }
+}
+
+test "a fork is thrown by a signal and by hand" {
+    let g = arena()
+    say_all(mut g, ["line 0 41 8 0 41 -8 spinerail", "set 0 41 0 forkrail", "line 1 41 0 8 41 0 spinerail"])
+    g.set_signal(-1, 41, 0, 3)
+    run(mut g, Input {}, 0.3)
+    assert g.w.cell(0, 41, 0) & LIVE != 0
+    g.set_signal(-1, 41, 0, 12)
+    run(mut g, Input {}, 0.3)
+    assert g.w.cell(0, 41, 0) & LIVE != 0
+    g.set_signal(-1, 41, 0, 0)
+    run(mut g, Input {}, 0.3)
+    assert g.w.cell(0, 41, 0) & LIVE == 0
+    assert g.rail_click(0, 41, 0) && g.w.cell(0, 41, 0) & LIVE != 0
+}
+
+test "a pulse runs eight along pulse rails and drives carts; dark ones brake" {
+    let g = arena()
+    say_all(mut g, ["line 0 41 14 0 41 -14 pulserail"])
+    g.set_signal(1, 41, 10, 15)
+    run(mut g, Input {}, 0.3)
+    let lit: u32 = 0
+    for z in -14..=14i32 { if g.w.cell(0, 41, z) & LIVE != 0 { lit += 1; assert z >= 2 } }
+    assert lit == 13
+    let _ = g.park(2, v3(0.5, 41.1, 8.5), 0.0)
+    run(mut g, Input {}, 0.8)
+    assert g.fleet.trains[0].v > 4.0
+    run(mut g, Input {}, 4.0)
+    assert g.fleet.trains[0].v == 0.0 && cart_z(g) < 2.5 && cart_z(g) > -6.0
+    g.set_signal(1, 41, 10, 0)
+    run(mut g, Input {}, 0.3)
+    for z in -14..=14i32 { assert g.w.cell(0, 41, z) & LIVE == 0 }
+    // A rail taken out of the middle cuts what comes after it off.
+    g.set_signal(1, 41, 10, 15)
+    run(mut g, Input {}, 0.3)
+    let _ = g.w.set(0, 41, 8, SPINERAIL)
+    run(mut g, Input {}, 0.1)
+    assert g.w.cell(0, 41, 9) & LIVE != 0 && g.w.cell(0, 41, 7) & LIVE == 0
+}
+
+test "a pulse turns a one-way rail round, stops a gripping one, and opens a loading one" {
+    let g = works_line("spinerail", 2)
+    let _ = g.w.set(0, 41, 0, with_mode(WAYRAIL, 3))
+    g.set_signal(1, 41, 0, 15)
+    run(mut g, Input {}, 2.0)
+    assert cart_z(g) > 0.9
+    let h = works_line("griprail", 2)
+    h.set_signal(1, 41, 0, 15)
+    run(mut h, Input {}, 3.0)
+    assert (cart_z(h) - 0.5).abs() < 0.8 && h.fleet.trains[0].v == 0.0
+    h.set_signal(1, 41, 0, 0)
+    run(mut h, Input {}, 2.0)
+    assert cart_z(h) < -2.0
+    let l = works_line("loadrail", 2)
+    l.set_signal(1, 41, 0, 15)
+    run(mut l, Input {}, 2.0)
+    assert cart_z(l) < -2.0
+}
+
+test "a tipping rail lets riders off and tips cargo into a box or beside the line" {
+    let g = works_line("tiprail", 2)
+    g.fleet.list[0].hold[2] = Stack { item: COAL, n: 30 }
+    run(mut g, Input {}, 2.0)
+    assert cart_z(g) < -2.0 && g.fleet.list[0].hold[2].n == 30
+    g.set_signal(1, 41, 0, 15)
+    g.fleet.trains[0].v = -7.0
+    g.fleet.trains[0].calm = 0
+    run(mut g, Input {}, 1.5)
+    let n: u32 = 0
+    for d in g.drops { n += d.s.n }
+    assert cart_z(g) > 3.0 && g.fleet.list[0].hold[2].n == 0 && n == 30
+    let h = works_line("tiprail", 1)
+    h.set_signal(1, 41, 0, 15)
+    assert h.mount(h.fleet.list[0].id, 0)
+    run(mut h, Input {}, 2.0)
+    assert h.p.perch.on == 0 && h.p.body.p.z > -2.0
+}
+
+test "loading rails fill every cargo cart of a train in turn, and a set one waits until each is full" {
+    let g = arena()
+    g.p.body.p = v3(-12.5, 41.0, 12.5)
+    say_all(mut g, ["defblock crate", "defmachine crate in=9", "line 0 41 18 0 41 -14 spinerail", "set 0 41 0 loadrail", "set 1 41 0 crate"])
+    run(mut g, Input {}, 0.2)
+    assert g.exec("put 1 41 0 coal 60") == "ok"
+    let _ = string(mut g, [2, 1, 2], 8.5)
+    let a = g.fleet.trains[0].cars[0].id
+    g.fleet.trains[0].v = if g.fleet.list[g.fleet.find(a) ?? 0].m.body.p.z < 9.5 { 6.0 } else { -6.0 }
+    run(mut g, Input {}, 16.0)
+    let n = [0u32, 0, 0]
+    for k in 0..3u64 { for s in g.fleet.list[k].hold { n[k] += s.n } }
+    assert n[0] == 60 && n[2] == 0
+    for v in g.fleet.list { assert v.m.body.p.z < -1.0 }
+}
+
+test "an engine burns coal from the cart behind it, pulls a train up a slope, and stops without fuel" {
+    let g = arena()
+    g.p.body.p = v3(-12.5, 41.0, 12.5)
+    say_all(mut g, ["line 0 41 20 0 41 -20 spinerail", "fill -1 41 0 1 41 -20 bonestone", "line 0 42 0 0 42 -20 spinerail"])
+    let _ = string(mut g, [5, 2, 6], 8.5)
+    if g.fleet.trains[0].cars[0].haul == 0.0 { g.fleet.trains[0].about() }
+    g.fleet.trains[0].throttle = 0.6
+    run(mut g, Input {}, 1.0)
+    assert g.fleet.trains[0].v == 0.0
+    let i = g.fleet.find(g.fleet.trains[0].cars[1].id) ?? 0
+    g.fleet.list[i].hold[0] = Stack { item: COAL, n: 2 }
+    run(mut g, Input {}, 6.0)
+    assert g.fleet.list[i].hold[0].n == 1
+    assert g.fleet.list[0].m.body.p.y > 42.0 && g.fleet.list[0].m.body.p.z < -10.0
+}
+
+test "a lever at the end of a nerve works every rail that hears, and a sensing rail lights a lamp down one" {
+    let g = arena()
+    g.p.body.p = v3(-12.5, 41.0, 12.5)
+    say_all(mut g, ["line 0 41 14 0 41 -14 spinerail", "set 0 41 0 holdrail", "line 1 41 0 9 41 0 nerve", "set 10 41 0 bone_lever",
+        "set 0 41 -8 senserail", "line -1 41 -8 -6 41 -8 nerve", "set -7 41 -8 pulse_lamp"])
+    let lamp = g.w.get(-7, 41, -8)
+    let _ = g.park(2, v3(0.5, 41.1, 9.5), 0.0)
+    g.fleet.trains[0].v = 7.0
+    run(mut g, Input {}, 5.0)
+    assert (cart_z(g) - 0.5).abs() < 0.05
+    assert g.signal_click(10, 41, 0)
+    let lit = false
+    for _i in 0..240u32 { g.tick(Input {}, STEP); if g.w.get(-7, 41, -8) != lamp { lit = true } }
+    assert cart_z(g) < -9.0 && lit
+    assert g.w.get(-7, 41, -8) == lamp
+    for rail in ["pulserail", "forkrail", "loadrail", "droprail", "tiprail", "wayrail", "griprail"] {
+        let _ = g.exec("set 0 41 0 $rail")
+        run(mut g, Input {}, 0.3)
+        assert g.w.cell(0, 41, 0) & LIVE != 0
+        let _ = g.signal_click(10, 41, 0)
+        run(mut g, Input {}, 1.6)
+        assert g.w.cell(0, 41, 0) & LIVE == 0
+        let _ = g.signal_click(10, 41, 0)
+        run(mut g, Input {}, 1.6)
+        assert g.w.cell(0, 41, 0) & LIVE != 0
+    }
+}
+
+test "a gut eye beside a rail tells how full the cart on it is" {
+    let g = works_line("spinerail", 2)
+    g.fleet.trains[0].v = 0.0
+    say_all(mut g, ["set 1 41 9 gut_eye"])
+    run(mut g, Input {}, 1.0)
+    assert g.given(1, 41, 9) == 0
+    for k in 0..9u64 { g.fleet.list[0].hold[k] = Stack { item: COAL, n: 99 } }
+    run(mut g, Input {}, 1.0)
+    assert g.given(1, 41, 9) == 8
+}

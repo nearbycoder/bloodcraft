@@ -1,0 +1,233 @@
+/// Land too far away to see its blocks. A chunk out there is a mesh and nothing more: `mesh_far`
+/// joins columns of 2x2 or 4x4 blocks, keeps heights exact, merges faces, and leaves out plants and
+/// whatever daylight doesn't come near, so it has a fifth to a twentieth of the usual faces. The
+/// world holds only the chunks nearby; `Terrain` in game/terrain.blood says which far ones it lacks.
+namespace core
+
+/// Chunks out to here are whole, held in the world, and meshed block by block.
+pub const NEAR_RING: i32 = 12
+/// From here on, four blocks to a column instead of two.
+pub const FAR_RING: i32 = 24
+
+/// How far still liquid stands below the top of its cell, in 32nds, as `pour` has it for a source.
+const LAKE_DIP: u32 = 4
+
+/// How far chunks are kept whole for a view this wide. Only the surface has a far.
+pub fn near_ring(radius: i32, realm: i32) -> i32 {
+    if realm != 0 { return if radius > FAR_RING { FAR_RING } else { radius } }
+    if radius > NEAR_RING { NEAR_RING } else { radius }
+}
+
+/// Whether the chunk this far off is meshed block by block when the world holds chunks out to `near`.
+/// That takes its four neighbours, so the outermost ones the world holds are drawn as far land.
+pub fn whole(x: i32, z: i32, near: i32) -> bool {
+    let a = x.abs() + 1
+    let b = z.abs() + 1
+    a * a + z * z <= near * near + 2 && x * x + b * b <= near * near + 2
+}
+
+/// How many blocks a column of the chunk this far off (squared, in chunks) should have.
+pub fn step_for(d: i32) -> i32 { if d <= NEAR_RING * NEAR_RING + 2 { 1 } else if d <= FAR_RING * FAR_RING { 2 } else { 4 } }
+
+/// Which faces of a far chunk its surroundings hide: for each side (+x, -x, +z, -z) and column along
+/// it, up to what height the neighbour is solid. A changed neighbour hides nothing. After those, up to
+/// what height the chunk's own columns along each side are ground, unless `mine` says it was changed:
+/// what is open below both was carved out, and has to end at the border.
+pub fn far_edges(seed: u32, cx: i32, cz: i32, step: i32, changed: [bool; 4], mine: bool) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let land = Chart.new(seed, cx * 16 - 1, cz * 16 - 1, cx * 16 + 16, cz * 16 + 16)
+    for own in [false, true] { for side in 0..4u64 { for k in 0..16 / step {
+        if (if own { mine } else { changed[side] }) { out.push(-1); continue }
+        let at = k * step + step / 2
+        let x = cx * 16 + (if side == 0 { if own { 15 } else { 16 } } else if side == 1 { if own { 0 } else { -1 } } else { at })
+        let z = cz * 16 + (if side == 2 { if own { 15 } else { 16 } } else if side == 3 { if own { 0 } else { -1 } } else { at })
+        // Two less, as the far side may be meshed in finer or coarser columns.
+        out.push(land.column(x, z).h - 2)
+    } } }
+    out
+}
+
+/// Meshes a far chunk from its cells alone.
+pub fn mesh_far(cells: Vec<u32>, r: Registry, step: i32, edges: Vec<i32>) -> Mesh {
+    let m = Mesh { solid: [], liquid: [], links: [ALL_LINKS; 8], sunny: 255 }
+    let n = 16 / step
+    let top: i32 = CH - 1
+    let clear = true
+    while top > 0 && clear {
+        for i in 0..256u64 { if cells[(top * 256).to_u64() + i] != AIR { clear = false; break } }
+        if clear { top -= 1 }
+    }
+    // What each column is at each height: its block, how lit the cell is, and which of the two it is.
+    let high = top + 2
+    let nn = (n * n).to_u64()
+    let id: Vec<u32> = Vec.filled<u32>(nn * high.to_u64(), AIR)
+    let kind: Vec<u8> = Vec.filled<u8>(nn * high.to_u64(), 0)
+    let lit: Vec<u8> = Vec.filled<u8>(nn * high.to_u64(), 0)
+    // Where in its column something thin stands, such as a trunk: x0, x1, z0 and z1, four bits each.
+    let thin: Vec<u32> = Vec.filled<u32>(nn * high.to_u64(), 0)
+    let slim = false
+    let sort = Vec.zeroed_u8(IDS)
+    for i in 0..r.blocks.len() { sort[i] = if r.blocks[i].shape is .Cube || r.blocks[i].dim { 1 } else if r.blocks[i].shape is .Liquid { 2 } else { 0 } }
+    let half = (step * step + 1) / 2
+    for y in 0..=top { for j in 0..n { for i in 0..n {
+        let solid: i32 = 0
+        let wet: i32 = 0
+        let a: u32 = AIR
+        let w: u32 = AIR
+        let lo: [i32; 2] = [step, step]
+        let hi: [i32; 2] = [0, 0]
+        for z in 0..step { for x in 0..step {
+            let c = cell_at(i * step + x, y, j * step + z)
+            // From this far, ore is the rock it lies in.
+            let b = if cells[c] >> STATE != 0 && r.texs[r.blocks[(cells[c] & ID).to_u64()].side.to_u64()].paint is .Ore { HOSTS[((cells[c] >> STATE) - 1).to_u64() % 14] } else { cells[c] & ID }
+            let k = sort[b.to_u64()]
+            if k == 1 {
+                solid += 1
+                if x < lo[0] { lo[0] = x }
+                if z < lo[1] { lo[1] = z }
+                if x >= hi[0] { hi[0] = x + 1 }
+                if z >= hi[1] { hi[1] = z + 1 }
+                // The ground's own cover counts for more than what lies under a neighbour's.
+                if a == AIR || (y + 1 < CH && sort[(cells[c + 256] & ID).to_u64()] == 0) { a = b }
+            } else if k == 2 { wet += 1; w = b }
+        } }
+        let at = (y * n * n + j * n + i).to_u64()
+        if solid >= half { id[at] = a; kind[at] = 1 } else if solid + wet >= half && wet > 0 { id[at] = w; kind[at] = 2 } else if solid > 0 { id[at] = a; kind[at] = 3; slim = true; thin[at] = (lo[0] | (hi[0] << 4) | (lo[1] << 8) | (hi[1] << 12)).to_u32() }
+    } } }
+    // Daylight, straight down and then a little way in under things.
+    let q: Vec<u32> = []
+    for c in 0..nn {
+        let y = high.to_u64()
+        while y > 0 { y -= 1; if kind[y * nn + c] == 1 { break }; lit[y * nn + c] = 15 }
+    }
+    let row = n.to_u64()
+    for at in 0..nn * high.to_u64() {
+        if lit[at] != 15 { continue }
+        let i = at % row
+        let j = at / row % row
+        if (i > 0 && kind[at - 1] != 1 && lit[at - 1] == 0) || (i + 1 < row && kind[at + 1] != 1 && lit[at + 1] == 0) || (j > 0 && kind[at - row] != 1 && lit[at - row] == 0) || (j + 1 < row && kind[at + row] != 1 && lit[at + row] == 0) { q.push(at.to_u32()) }
+    }
+    let head: u64 = 0
+    let cost = step.to_u8()
+    while head < q.len() {
+        let at = q[head].to_u64()
+        head += 1
+        let l = lit[at]
+        let i = at % row
+        let j = at / row % row
+        if l > cost {
+            if i > 0 { reach(kind, mut lit, mut q, at - 1, l - cost) }
+            if i + 1 < row { reach(kind, mut lit, mut q, at + 1, l - cost) }
+            if j > 0 { reach(kind, mut lit, mut q, at - row, l - cost) }
+            if j + 1 < row { reach(kind, mut lit, mut q, at + row, l - cost) }
+        }
+        if l > 1 {
+            if at >= nn { reach(kind, mut lit, mut q, at - nn, l - 1) }
+            if at + nn < lit.len() { reach(kind, mut lit, mut q, at + nn, l - 1) }
+        }
+    }
+    // Caves end in rock where daylight does, or one could look through the land.
+    for at in 0..kind.len() { if kind[at] != 1 && lit[at] == 0 { kind[at] = 1; id[at] = BONESTONE } }
+    for part in 0..8i32 {
+        m.cuts[part.to_u64()] = m.solid.len().to_u32()
+        let from = part * 16
+        let to = if from + 16 > top + 1 { top + 1 } else { from + 16 }
+        if from >= to { continue }
+        for y in from..to { for j in 0..n { for f in 0..2u64 {
+            if f == 1 && y == 0 { continue }
+            let run: i32 = 0
+            for i in 0..n {
+                let at = (y * n * n + j * n + i).to_u64()
+                let next = if f == 0 { at + nn } else { at - nn }
+                if !level_shows(kind, lit, at, next, nn, f) { continue }
+                run += 1
+                // Joined with the next along x when that shows too and looks the same.
+                if i + 1 < n && id[at + 1] == id[at] && kind[at + 1] == kind[at] && lit[next + 1] == lit[next] && level_shows(kind, lit, at + 1, next + 1, nn, f) { continue }
+                slab(mut m, r, id[at], kind[at] == 2, f, (i + 1 - run) * step, y, j * step, (i + 1) * step, y + 1, (j + 1) * step, lit[next])
+                run = 0
+            }
+        } } }
+        if slim { for c in 0..nn { thin_ones(mut m, r, id, kind, lit, thin, c, nn, from, to, step) } }
+        for j in 0..n { for i in 0..n { for side in 0..4u64 {
+            let ox: i32 = if side == 0 { 1 } else if side == 1 { -1 } else { 0 }
+            let oz: i32 = if side == 2 { 1 } else if side == 3 { -1 } else { 0 }
+            let out = i + ox < 0 || i + ox >= n || j + oz < 0 || j + oz >= n
+            let along = side * row + (if side < 2 { j } else { i }).to_u64()
+            let wall: i32 = if out { edges[along] } else { 0 }
+            let ground: i32 = if out { edges[4 * row + along] } else { -1 }
+            let begun: i32 = -1
+            let was: u32 = AIR
+            let glow: u8 = 0
+            for y in from..=to {
+                let b: u32 = AIR
+                let l: u8 = 0
+                if y < to {
+                    let at = (y * n * n + j * n + i).to_u64()
+                    if kind[at] == 1 {
+                        if out { if y > wall { b = id[at]; l = 15 } } else {
+                            let next = (y * n * n + (j + oz) * n + i + ox).to_u64()
+                            if kind[next] != 1 && lit[next] > 0 && !deep(kind, next, nn) { b = id[at]; l = lit[next] }
+                        }
+                    } else if y <= wall && y <= ground { b = BONESTONE; l = lit[at] }
+                }
+                if b == was && l == glow { continue }
+                if was != AIR { slab(mut m, r, was, false, side + 2, i * step, begun, j * step, (i + 1) * step, y, (j + 1) * step, glow) }
+                begun = y
+                was = b
+                glow = l
+            }
+        } } }
+    }
+    m.cuts[8] = m.solid.len().to_u32()
+    let seen: Vec<bool> = []
+    m.list_pics(r, mut seen)
+    m
+}
+
+/// The four sides of whatever thin stands in one column, joined upward.
+fn thin_ones(mut m: Mesh, r: Registry, id: [u32], kind: [u8], lit: [u8], thin: [u32], c: u64, nn: u64, from: i32, to: i32, step: i32) {
+    let row = (16 / step).to_u64()
+    let x = (c % row).to_i32() * step
+    let z = (c / row).to_i32() * step
+    let y = from
+    while y < to {
+        let at = y.to_u64() * nn + c
+        if kind[at] != 3 || lit[at] == 0 { y += 1; continue }
+        let end = y + 1
+        while end < to && kind[end.to_u64() * nn + c] == 3 && id[end.to_u64() * nn + c] == id[at] && thin[end.to_u64() * nn + c] == thin[at] { end += 1 }
+        let b = thin[at].to_i32()
+        for f in 2..6u64 { slab(mut m, r, id[at], false, f, x + (b & 15), y, z + ((b >> 8) & 15), x + ((b >> 4) & 15), end, z + (b >> 12), lit[at]) }
+        y = end
+    }
+}
+
+/// Whether a cell's top (`f` 0) or bottom can be seen from the cell it faces.
+@inline
+fn level_shows(kind: [u8], lit: [u8], at: u64, next: u64, nn: u64, f: u64) -> bool {
+    if kind[at] == 1 { kind[next] != 1 && lit[next] > 0 && !deep(kind, next, nn) } else { kind[at] == 2 && f == 0 && kind[next] != 1 && kind[next] != 2 && lit[next] > 0 }
+}
+
+/// Under more than three blocks of liquid nothing below shows.
+@inline fn deep(kind: [u8], at: u64, nn: u64) -> bool { at + nn * 3 < kind.len() && kind[at] == 2 && kind[at + nn * 3] == 2 }
+
+@inline
+fn reach(kind: [u8], mut lit: [u8], mut q: Vec<u32>, at: u64, l: u8) {
+    if kind[at] == 1 || lit[at] >= l { return }
+    lit[at] = l
+    q.push(at.to_u32())
+}
+
+/// One face of a box. Bit 26 has the texture laid over it block by block instead of stretched.
+fn slab(mut m: Mesh, r: Registry, id: u32, wet: bool, f: u64, x0: i32, y0: i32, z0: i32, x1: i32, y1: i32, z1: i32, lit: u8) {
+    let b = r.blocks[id.to_u64()]
+    let layer = if f == 0 { b.top } else if f == 1 { b.bottom } else { b.side }
+    let hi = pic_hi(layer) | (lit.to_u32() * 4 << 10) | (if b.glow > 0 { 60u32 << 16 } else { 0 }) | (if wet { LAKE_DIP << DIP } else if r.rock(id) { ROCK } else { 0 })
+    for c in 0..4u64 {
+        let v = FACE_V[f][c]
+        let x = if v[0] == 1 { x1 } else { x0 }
+        let y = if v[1] == 1 { y1 } else { y0 }
+        let z = if v[2] == 1 { z1 } else { z0 }
+        let lo = x.to_u32() | (y.to_u32() << 5) | (z.to_u32() << 13) | (f.to_u32() << 18) | (3u32 << 21) | (c.to_u32() << 23) | (if wet { 1u32 << 25 } else { 0 }) | (1u32 << 26) | pic_lo(layer)
+        if wet { m.liquid.push(lo); m.liquid.push(hi) } else { m.solid.push(lo); m.solid.push(hi) }
+    }
+}

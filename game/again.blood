@@ -1,0 +1,103 @@
+/// Finding a world again after the line to it dropped. The server keeps a player's place for them,
+/// so all it takes is to knock again; the old picture stays on screen until the new one is ready.
+namespace game
+
+/// Where we are playing, and how to get back in. The password is kept only here, in memory.
+pub struct Again {
+    pub place: Option<Place> = .None
+    word: str = ""
+    tries: u32 = 0
+    wait: f32 = 0.0
+    join: Option<Join> = .None
+    /// It is up to the player now.
+    pub gave_up: bool = false
+    /// A new session was just swapped in: the screen has to start over (`gpu.renew`). Set back by whoever does.
+    pub swapped: bool = false
+    /// How often that was needed.
+    pub times: i32 = 0
+}
+
+/// Seconds without a word before a line counts as dead.
+const HUSH: f32 = 8.0
+const TRIES: u32 = 9
+
+pub fn Again.to(place: Place, word: str) -> Again { Again { place: .Some(place.clone()), word: word.clone() } }
+
+/// Whether a world is being looked for.
+pub fn Again.busy(a: Again) -> bool { a.tries > 0 && !a.gave_up }
+
+/// Whether a lost line may still come back by itself.
+pub fn Again.hopes(a: Again, c: core.Client) -> bool { a.place.is_some() && !a.gave_up && (c.refusal ?? .LostTouch).passing() }
+
+/// Call it once a frame while playing on another machine. Swaps in the new session when there is
+/// one, and returns what to show meanwhile, or nothing while all is well.
+pub fn Again.tend(mut a: Again, me: Me, mut c: core.Client, mut line: Line, mut hall: Hall, dt: f32) -> str needs { Net } {
+    let .Some(place) = a.place.clone() else { return "" }
+    if line.peer != 0 { return "" }
+    if line.wire >= 0 && c.refusal is .None {
+        line.quiet += dt
+        line.still += dt
+        if line.quiet > 1.0 { a.tries = 0 }
+        if line.quiet < HUSH { return if line.still > 2.5 { "Waiting for ${place.label()}..." } else { "" } }
+        Net.close(line.wire)
+        line.wire = -1
+        c.refuse(.LostTouch, "")
+    }
+    // Sent away, or a world that closed: that is an answer, not an accident.
+    if c.refusal is .Some(why) { if !why.passing() { return "" } }
+    if a.gave_up { return "The connection to ${place.label()} is lost.\nPress Enter to try again." }
+    if a.join is .None {
+        a.wait -= dt
+        if a.wait > 0.0 { return "Lost touch with ${place.label()}.\nTrying again in ${a.wait.ceil().to_i32()}..." }
+        a.tries += 1
+        let j = Join.start(place, me, a.word)
+        j.c.count_past(c)
+        a.join = .Some(move j)
+    }
+    let j = std.mem.replace(mut a.join, .None) ?? Join.start(place, me, a.word)
+    let q = j.poll(dt)
+    if q is .Ready {
+        line.leave(mut c, mut hall)
+        let (c2, l2) = j.take()
+        // Eyes and hands stay where the player had them.
+        c2.g.p.yaw = c.g.p.yaw
+        c2.g.p.pitch = c.g.p.pitch
+        c2.g.p.held = c.g.p.held
+        c2.g.msgs = std.mem.take(mut c.g.msgs)
+        // One talk that goes on, so what was heard stays heard.
+        c2.g.spoken = c.g.spoken
+        // What was asked and not answered yet is asked again; the server knows it by its mark.
+        c2.resume(mut c)
+        l2.hush = longer(l2.hush, line.heard, std.perf.now_ns())
+        l2.hush = if line.hush > l2.hush { line.hush } else { l2.hush }
+        l2.wait = if line.wait > l2.wait { line.wait } else { l2.wait }
+        c2.g.art_dirty = true
+        c2.g.say("Found the world again.")
+        c = move c2
+        line = move l2
+        a.tries = 0
+        a.wait = 0.0
+        a.swapped = true
+        a.times += 1
+        return ""
+    }
+    if q is .Refused(why) {
+        // The server may not have noticed yet that our old line is dead.
+        if !why.passing() && why != .AlreadyHere && why != .Full { a.tries = 0; c.refusal = .Some(why); c.ended = j.why(); return "" }
+        if a.tries >= TRIES { a.gave_up = true; return "" }
+        a.wait = if a.tries < 5 { (1u32 << (a.tries - 1)).to_f32() * 0.75 } else { 10.0 }
+        return "Lost touch with ${place.label()}."
+    }
+    a.join = .Some(move j)
+    "Lost touch with ${place.label()}.\nKnocking again..."
+}
+
+/// The player asks for another go.
+pub fn Again.retry(mut a: Again) { if a.gave_up { a.gave_up = false; a.tries = 0; a.wait = 0.0 } }
+
+/// Stops looking, letting go of any half-made connection.
+pub fn Again.stop(mut a: Again) needs { Net } {
+    if std.mem.replace(mut a.join, .None) is .Some(j) { let k = j; k.cancel() }
+    a.place = .None
+    a.tries = 0
+}

@@ -1,0 +1,89 @@
+/// Glyphs: blocks that go on saying one word to whatever is near them.
+namespace arcana
+
+/// Every glyph near somebody does its work. `turn` counts quarter seconds.
+fn glyph_beat(turn: i32) needs { sdk.Game } {
+    let all = sdk.everyone()
+    for key in sdk.kept_keys("") {
+        if !key.starts_with("glyph:") { continue }
+        let w = key.split(":")
+        let x = whole(w[1])
+        let y = whole(w[2])
+        let z = whole(w[3])
+        let at = middle(x, y, z)
+        let near: f32 = 1000.0
+        for q in all { near = small(near, q.at.sub(at).len()) }
+        if near > 48.0 { continue }
+        let v = sdk.kept(key).split(" ")
+        let kind = v[0].clone()
+        // Only this one works between the whole seconds; a lift has to be smooth.
+        if kind == "lift" { if near < 16.0 { lift_up(all, x, y, z) }; if turn % 4 != 0 { continue } }
+        if turn % 4 != 0 { continue }
+        if sdk.block_at(x, y, z) != sdk.id_of("glyph_$kind") { if near < 24.0 { sdk.keep(key, "") }; continue }
+        glyph(kind, if v.len() > 1 { v[1].clone() } else { "" }, x, y, z, at, all, turn / 4)
+    }
+}
+
+fn lift_up(all: Vec<sdk.Player>, x: i32, y: i32, z: i32) needs { sdk.Game } {
+    for q in all {
+        if cell(q.at.x) != x || cell(q.at.z) != z || q.at.y < y.to_f32() || q.at.y > y.to_f32() + 11.0 || q.sneaking { continue }
+        sdk.run("as ${q.name} launch ${q.v.x} 9 ${q.v.z}")
+        sdk.after(0.4, "fall ${q.name} 60")
+    }
+}
+
+fn glyph(kind: str, owner: str, x: i32, y: i32, z: i32, at: sdk.V, all: Vec<sdk.Player>, secs: i32) needs { sdk.Game } {
+    let floor = at.add(sdk.v(0.0, 0.56, 0.0))
+    if kind == "hearth" {
+        sdk.run("fx sigil ${floor.text()} ff8fb0 size=1.1 secs=1.6 key=g$x,$y,$z")
+        for q in all { if q.at.sub(at).len() < 6.0 && (q.health < 99.0 || q.warmth < 90.0) { sdk.run("as ${q.name} mend 2 0 4\nfx flow ${floor.text()} ${q.at.add(sdk.v(0.0, 1.0, 0.0)).text()} ff8fb0 secs=0.9") } }
+    } else if kind == "thorn" {
+        sdk.run("fx sigil ${floor.text()} e0203c size=1.1 secs=1.6 key=g$x,$y,$z")
+        for c in sdk.creatures_near(at, 6.0) { if c.hostile { sdk.run("${by(owner)}mob ${c.id} hurt 5\nfx beam ${floor.text()} ${c.middle().text()} e0203c secs=0.4") } }
+    } else if kind == "gather" {
+        sdk.run("pull ${at.add(sdk.v(0.0, 0.8, 0.0)).text()} 9\nfx sigil ${floor.text()} c090ff size=1.1 secs=1.6 key=g$x,$y,$z")
+        if secs % 3 == 0 { sdk.run("fx implode ${floor.text()} c090ff size=2 secs=0.9") }
+    } else if kind == "growth" {
+        sdk.run("fx sigil ${floor.text()} 8fe070 size=1.1 secs=1.6 key=g$x,$y,$z")
+        if secs % 4 == 0 { sdk.run("ripen 4 3 $x ${y + 1} $z\nfx ring ${floor.text()} 8fe070 size=4 secs=1.2") }
+    } else if kind == "bar" {
+        sdk.run("fx ring ${floor.text()} 8ff5e6 size=1.2 secs=1.4 key=g$x,$y,$z")
+        for c in sdk.creatures_near(at, 10.0) { if c.hostile { let d = c.at.sub(at).unit(); sdk.run("mob ${c.id} push ${d.x * 9.0} 4 ${d.z * 9.0}\nmob ${c.id} go ${at.add(d.mul(20.0)).text()} 2\nfx orb ${c.middle().text()} 8ff5e6 size=${c.size * 0.7} secs=0.4") } }
+    } else if kind == "well" {
+        let has = sdk.kept_num(sdk.of_block(x, y, z), "tide", 0.0).to_f32()
+        if sdk.daylight() < 0.2 && has < 120.0 && sdk.ray(floor, sdk.v(0.0, 1.0, 0.0), 50.0).is_none() { has += 0.8 }
+        for q in all {
+            if has < 3.0 || q.at.sub(at).len() > 5.0 { continue }
+            let .Some(k) = mage(q.name) else { continue }
+            if k.tide > k.deep - 3.0 { continue }
+            let m = k
+            m.tide += 3.0
+            has -= 3.0
+            m.save()
+            m.show()
+            sdk.run("fx flow ${floor.text()} ${q.at.add(sdk.v(0.0, 1.0, 0.0)).text()} c2304e secs=0.9")
+        }
+        let _ = sdk.keep_on(sdk.of_block(x, y, z), "tide", "$has")
+        sdk.run("fx sigil ${floor.text()} 8090ff size=${0.5 + has * 0.012} secs=1.6 key=g$x,$y,$z")
+    } else if kind == "way" { sdk.run("fx helix ${floor.text()} ${floor.add(sdk.v(0.0, 1.8, 0.0)).text()} b070ff size=0.4 secs=1.4 key=g$x,$y,$z") }
+    else { sdk.run("fx sigil ${floor.text()} d8f0ff size=1.1 secs=1.6 key=g$x,$y,$z") }
+}
+
+/// Steps from one of someone's ways to their next.
+fn step_way(who: str, x: i32, y: i32, z: i32) needs { sdk.Game } {
+    let here = "glyph:$x:$y:$z"
+    let owner = sdk.kept(here).split(" ")
+    if owner.len() < 2 { return }
+    if owner[1] != who { tell(who, "This way was not cut for you."); return }
+    let ways = [k.clone() for k in sdk.kept_keys("") if k.starts_with("glyph:") && sdk.kept(k) == "way $who"]
+    ways.sort()
+    if ways.len() < 2 { tell(who, "A way needs another to lead to."); return }
+    let i = ways.find_index({ k => k == here }) ?? 0
+    let to = ways[(i + 1) % ways.len()].split(":")
+    let .Some(m) = mage(who) else { return }
+    if m.tide < 10.0 { tell(who, "The way asks ten tide."); return }
+    m.tide -= 10.0
+    m.save()
+    m.show()
+    sdk.run("fx implode ${middle(x, y + 1, z).text()} b070ff size=1.4 secs=0.4\nas $who tp ${to[1]} ${whole(to[2]) + 1} ${to[3]}\nfx orb ${middle(whole(to[1]), whole(to[2]) + 2, whole(to[3])).text()} b070ff size=1.4 secs=0.6")
+}

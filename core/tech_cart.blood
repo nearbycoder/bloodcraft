@@ -1,0 +1,120 @@
+/// Works and railways: belts, arms and ducts fill a cargo cart that stands at a loading rail and
+/// empty one that stands at a dropping rail. The cart waits for as long as something still moves.
+namespace core
+
+/// How long a cart waits after the last thing moved.
+const DWELL: f32 = 1.2
+
+/// The cargo cart standing at `k`, if it is there to be filled (or emptied).
+fn Game.cart_at(g: Game, k: u64, fill: bool) -> Option<u64> {
+    if g.fleet.list.len() == 0 { return .None }
+    let (x, y, z) = unspot(k)
+    if g.w.get(x, y, z) != (if fill { LOADRAIL } else { DROPRAIL }) { return .None }
+    for i in 0..g.fleet.list.len() {
+        if g.fleet.list[i].dock <= 0.0 || g.fleet.list[i].hold.len() == 0 { continue }
+        let .Some((t, c)) = g.fleet.on_rail(i) else { continue }
+        let (q, _t) = g.fleet.trains[t].spot(c)
+        let at = g.fleet.trains[t].path[q].at
+        if at.x == x && at.y == y && at.z == z { return .Some(i) }
+    }
+    .None
+}
+
+fn Game.cart_room(g: Game, i: u64, item: u32) -> u32 {
+    let n: u32 = 0
+    let most = g.r.most(item)
+    for s in g.fleet.list[i].hold { if s.n == 0 { n += most } else if s.item == item && s.wear == 0 && s.n < most { n += most - s.n } }
+    n
+}
+
+/// Puts what fits into a cart; the rest stays in `s`.
+fn Game.into_cart(mut g: Game, i: u64, mut s: Stack) {
+    let was = s.n
+    stow_in(g.r, mut g.fleet.list[i].hold, mut s)
+    if s.n < was { g.fleet.list[i].dock = DWELL }
+}
+
+/// Takes up to `n` of the first thing in a cart that `sieve` allows and that whatever stands at `to` wants.
+fn Game.from_cart(mut g: Game, i: u64, sieve: Vec<u32>, n: u32, to: u64, side: u8) -> Option<Stack> {
+    for s in 0..g.fleet.list[i].hold.len() {
+        let st = g.fleet.list[i].hold[s]
+        if st.n == 0 || (sieve.len() > 0 && !sieve.contains(st.item)) || !g.welcome(to, side, st.item) { continue }
+        let out = split(mut st, n)
+        g.fleet.list[i].hold[s] = st
+        g.fleet.list[i].dock = DWELL
+        return .Some(out)
+    }
+    .None
+}
+
+/// Lets the ducts that end at a dock trade with the cart there, and wakes the arms around it.
+fn Game.dock_works(mut g: Game, i: u64, k: u64, fill: bool) {
+    for d in 0..6u64 {
+        let q = beside(k, d)
+        if g.f.at.lookup(q) is .Some(u) { g.rouse(u.to_u64()); continue }
+        let .Some(c) = g.f.cells.lookup(q) else { continue }
+        if !(c.role is .Pipe) || c.net == NO_NET { continue }
+        if fill { g.call_goods(i, k, c.net.to_u64()) } else { g.unload_into(i, q, (d ^ 1).to_u8(), c.net.to_u64()) }
+    }
+}
+
+/// Sends for something from a machine or box on network `n`.
+fn Game.call_goods(mut g: Game, i: u64, k: u64, n: u64) {
+    let coming: u32 = 0
+    for p in g.f.parcels { if p.to == k { coming += p.s.n } }
+    if coming > 0 { g.fleet.list[i].dock = DWELL }
+    if coming > 64 || !g.way_to(n, k) { return }
+    for t in 0..g.f.nets[n].taps.len() {
+        let u = g.f.nets[n].taps[t].u.to_u64()
+        let m = g.f.units[u].m.to_u64()
+        if g.f.nets[n].taps[t].gives == 0 || g.f.machines[m].arm > 0.0 { continue }
+        let first = if g.f.machines[m].is_box() { 0 } else { g.f.machines[m].ins.to_u64() }
+        for s in first..g.f.units[u].slots.len() {
+            let st = g.f.units[u].slots[s]
+            if st.n == 0 { continue }
+            let room = g.cart_room(i, st.item)
+            if room <= coming { continue }
+            let at = spot(g.f.units[u].x, g.f.units[u].y, g.f.units[u].z)
+            let side: u64 = 0
+            let best = NO_NET
+            for d in 0..6u64 {
+                if g.f.nets[n].taps[t].gives & bit(d) == 0 { continue }
+                let far = g.steps_to(n, k, beside(at, d))
+                if far < best { best = far; side = d }
+            }
+            if best == NO_NET { continue }
+            let go = split(mut st, if room - coming < 8 { room - coming } else { 8 })
+            g.f.units[u].slots[s] = st
+            g.rouse(u)
+            let id = g.parcel_id()
+            g.f.parcels.push(Parcel { id, s: go, at, d: side.to_u8(), to: k })
+            g.fleet.list[i].dock = DWELL
+            return
+        }
+    }
+}
+
+/// Puts something from the cart into duct cell `q`, if anyone on network `n` wants it.
+fn Game.unload_into(mut g: Game, i: u64, q: u64, _side: u8, n: u64) {
+    for s in 0..g.fleet.list[i].hold.len() {
+        let st = g.fleet.list[i].hold[s]
+        if st.n == 0 { continue }
+        let .Some((_u, room)) = g.find_taker(n, st.item, NO_NET.to_u64(), false) else { continue }
+        let go = split(mut st, if room < 8 { room } else { 8 })
+        g.fleet.list[i].hold[s] = st
+        g.fleet.list[i].dock = DWELL
+        let id = g.parcel_id()
+        g.f.parcels.push(Parcel { id, s: go, at: q, t: 1.0 })
+        return
+    }
+}
+
+/// A number for a docking rail among the goals of network `n`, apart from those of its machines.
+fn Game.dock_key(g: Game, n: u64, goal: u64) -> Option<u32> {
+    let (x, y, z) = unspot(goal)
+    if g.w.get(x, y, z) != LOADRAIL { return .None }
+    for d in 0..6u64 {
+        if g.f.cells.lookup(beside(goal, d)) is .Some(c) { if c.role is .Pipe && c.net.to_u64() == n { return .Some(0x80000000 | (c.slot * 8) | d.to_u32()) } }
+    }
+    .None
+}

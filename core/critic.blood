@@ -1,0 +1,80 @@
+/// Looks at a moving body the way a fussy animator would, and keeps count: feet that slide while they
+/// stand, parts that jump, joints that bend the wrong way. The tests use it, and so does the film of
+/// one player watching another.
+namespace core
+
+pub struct Critic {
+    was: Bones = Bones {}
+    kept: [bool; 2] = [false; 2]
+    toe: [bool; 2] = [false; 2]
+    from: [V3; 2] = [V3 {}; 2]
+    pub slid: [f32; 2] = [0.0; 2]
+    /// The most any foot slid while it stood, metres.
+    pub worst: f32 = 0.0
+    pub steps: u32 = 0
+    /// The most any part turned in one frame, degrees, and what it was.
+    pub snap: f32 = 0.0
+    pub snapped: str = ""
+    /// How far a standing sole was from the ground at worst.
+    pub gap: f32 = 0.0
+    pub frames: u32 = 0
+    /// Frames in which something was not a number, not square, or bent the wrong way.
+    pub broken: u32 = 0
+}
+
+fn Critic.clear(mut k: Critic) { k.worst = 0.0; k.steps = 0; k.snap = 0.0; k.gap = 0.0; k.kept = [false; 2]; k.broken = 0 }
+
+/// Where the sole touches: the ball of the foot, or the heel.
+fn sole_at(b: Bones, i: u64, tilt: f32) -> V3 {
+    let f = b.part[PART_FOOT_L + i * 3]
+    f.p(v3(0.0, -1.5 * PX, (if tilt > 0.0 { BALL } else { -HEEL }) - 1.5 * PX))
+}
+
+/// One frame.
+pub fn Critic.see(mut k: Critic, m: Poser, b: Bones) {
+    k.frames += 1
+    for i in 0..2u64 {
+        let f = m.foot[i]
+        let on = f.q >= 1.0 && m.loose < 0.02
+        let toe = f.tilt > 0.0
+        let at = sole_at(b, i, f.tilt)
+        if !on || !k.kept[i] { k.slid[i] = 0.0; if on { k.steps += 1 } }
+        // Rolling from heel to ball moves the point that touches, not the foot.
+        if on && (!k.kept[i] || toe != k.toe[i]) { k.from[i] = at }
+        if on {
+            k.slid[i] = std.f32.max(k.slid[i], v3(at.x - k.from[i].x, 0.0, at.z - k.from[i].z).len())
+            k.worst = std.f32.max(k.worst, k.slid[i])
+            k.gap = std.f32.max(k.gap, (at.y - f.at.y).abs())
+        }
+        k.toe[i] = toe
+        k.kept[i] = on
+    }
+    for i in 0..16u64 {
+        let p = b.part[i]
+        let whole = p.o.len().is_finite() && (p.x.len() - 1.0).abs() < 0.01 && (p.y.len() - 1.0).abs() < 0.01 && p.x.dot(p.y).abs() < 0.01 && p.y.dot(p.z).abs() < 0.01
+        if !whole { k.broken += 1 }
+        if k.frames > 1 { let a = p.angle(k.was.part[i]) * 57.29578; if a > k.snap { k.snap = a; k.snapped = "${PART_NAMES[i]} at frame ${k.frames}" } }
+    }
+    for i in 0..2u64 { if b.part[PART_SHIN_L + i * 3].y.dot(b.part[PART_THIGH_L + i * 3].z) < -0.05 { k.broken += 1 } }
+    k.was = b
+}
+
+/// How a path looked frame by frame. A jolt is how far a frame was from carrying on as the two before
+/// it: none at all for anything that moves smoothly.
+pub struct Path { was: V3 = V3 {}, before: V3 = V3 {}, n: u32 = 0, sum: f32 = 0.0, pub worst: f32 = 0.0, pub bad: u32 = 0, pub moved: f32 = 0.0, pub when: f32 = 0.0 }
+
+pub fn Path.add(mut p: Path, at: V3, t: f32) {
+    if p.n > 1 {
+        let j = v3(at.x - 2.0 * p.was.x + p.before.x, 0.0, at.z - 2.0 * p.was.z + p.before.z).len()
+        p.sum += j * j
+        if j > p.worst { p.worst = j; p.when = t }
+        if j > 0.03 { p.bad += 1 }
+        p.moved += v3(at.x - p.was.x, 0.0, at.z - p.was.z).len()
+    }
+    p.before = p.was
+    p.was = at
+    p.n += 1
+}
+
+/// The usual jolt, in centimetres.
+pub fn Path.rough(p: Path) -> f32 { (p.sum / (p.n + 1).to_f32()).sqrt() * 100.0 }

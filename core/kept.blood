@@ -1,0 +1,81 @@
+/// What became of a question whose asker lost their line before the answer came.
+///
+/// Every question carries a mark. The server keeps what it answered for a while, so when a player comes back in and asks
+/// again under the same mark (`Client.resume`), they get the answer the first asking had, or the one still being worked
+/// on, and nothing is done twice. A server that started in between says so rather than guess.
+namespace core
+
+/// `from` is who asked first and their number for it, `now` who is to be told.
+struct Kept { token: str, mark: u64, from: (u32, u32), now: (u32, u32), done: bool = false, ok: bool = false, body: Vec<u8> = [], lost: bool = false, age: f32 = 0.0 }
+
+/// How long an answer is kept, how many of each player's and how many bytes in all.
+const TOLD_FOR: f32 = 300.0
+const TOLD_EACH: u64 = 32
+const TOLD_MOST: u64 = 8000000
+
+/// Seconds by the clock on the wall, since steps fall behind when a machine is busy.
+fn wall() -> f64 { std.perf.now_ns().to_f64() / 1000000000.0 }
+
+/// Takes over what the old session was still waiting for, and asks it all again.
+pub fn Client.resume(mut c: Client, mut old: Client) {
+    for q in std.mem.take(mut old.answers) { c.answers.push(q.clone()) }
+    for q in std.mem.take(mut old.asks) {
+        if q.kind == ASK_BUNDLE { continue }
+        c.asks.push(Asked { id: q.id, kind: q.kind, body: q.body.clone(), mark: q.mark, born: q.born })
+    }
+}
+
+/// Numbers this session's questions past those of the one it replaces.
+pub fn Client.count_past(mut c: Client, old: Client) { c.ask_id = old.ask_id.wrapping_add(1000000) }
+
+/// Whether this question was asked before; then it is answered from here and must not be carried out again. `age` is how
+/// many seconds ago it was first asked.
+fn Server.asked_before(mut s: Server, i: u64, ask: u32, mark: u64, age: u32) -> bool {
+    let (id, token) = (s.peers[i].id, s.peers[i].token.clone())
+    if s.told.find_index({ q => q.mark == mark && q.token == token }) is .Some(k) {
+        s.told[k].now = (id, ask)
+        if s.told[k].done {
+            if s.told[k].lost { s.deliver(id, ask, false, bytes_of("error: this was carried out, but its answer is gone")) } else { let b = s.told[k].body.clone(); s.deliver(id, ask, s.told[k].ok, move b) }
+        }
+        return true
+    }
+    // Asked of a server that has since stopped. Nobody knows how far it got.
+    if age > 0 && age.to_f64() > wall() - s.up_since + 1.0 {
+        s.deliver(id, ask, false, bytes_of("error: the server started again before it answered; look whether this was carried out"))
+        return true
+    }
+    s.told.push(Kept { token, mark, from: (id, ask), now: (id, ask) })
+    false
+}
+
+/// Keeps an answer for whoever may have to ask again. Returns who is to be told now.
+fn Server.note_told(mut s: Server, id: u32, ask: u32, ok: bool, b: Vec<u8>) -> (u32, u32) {
+    let .Some(k) = s.told.find_index({ q => q.from == (id, ask) && !q.done }) else { return (id, ask) }
+    s.told[k].done = true
+    s.told[k].ok = ok
+    s.told[k].body = b.clone()
+    s.told[k].age = 0.0
+    let token = s.told[k].token.clone()
+    let mine: u64 = 0
+    let bytes: u64 = 0
+    // From the newest back: whatever is too much is forgotten, or at least its text.
+    let keep: Vec<bool> = [true for _q in s.told]
+    for n in 0..s.told.len() {
+        let q = s.told.len() - 1 - n
+        if !s.told[q].done { continue }
+        if s.told[q].token == token { mine += 1; if mine > TOLD_EACH { keep[q] = false; continue } }
+        bytes += s.told[q].body.len()
+        if bytes > TOLD_MOST && q != k { s.told[q].body.clear(); s.told[q].lost = true }
+    }
+    let now = s.told[k].now
+    let all = std.mem.take(mut s.told)
+    let at: u64 = 0
+    for q in all { if keep[at] { s.told.push(q.clone()) }; at += 1 }
+    now
+}
+
+fn Server.age_told(mut s: Server) {
+    if s.told.len() == 0 { return }
+    for k in 0..s.told.len() { s.told[k].age += STEP }
+    s.told.retain { q => q.age < (if q.done { TOLD_FOR } else { ASK_LASTS }) }
+}

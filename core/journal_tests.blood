@@ -1,0 +1,241 @@
+namespace core
+
+fn recipe_for(g: Game, item: u32) -> u64 { g.r.recipes.find_index({ c => c.out.item == item }) ?? 99999 }
+
+/// Someone's server on the flat test floor, with one player sitting in it.
+fn hearth() -> Server {
+    let s = Server.new(7)
+    s.g = arena()
+    s.g.serving = true
+    s.g.seats.push(Seat { id: 1, name: "ann", p: Player.new() })
+    s.g.seats[0].p.body.p = v3(0.5, 41.0, 0.5)
+    s.g.seats[0].p.spawn = v3(8.5, 41.0, 8.5)
+    s.g.sit(0)
+    s
+}
+
+test "death leaves a cairn that gives everything back where it was" {
+    let g = hearth().g
+    g.p.bag[3] = Stack { item: COAL, n: 5 }
+    g.p.bag[20] = Stack { item: RIB_PICK, n: 1 }
+    g.p.carried = Stack { item: SPLINTER, n: 7 }
+    g.p.body.p = v3(3.5, 41.0, 3.5)
+    g.p.worn[1] = Stack { item: HEMITE_ARMOR + 1, n: 1, wear: 9 }
+    g.hurt_player(500.0, "a test")
+    assert g.p.deaths == 1 && g.p.health == 100.0 && g.count(COAL) == 0 && g.p.carried.n == 0 && g.p.worn[1].n == 0
+    assert g.drops.len() == 0 && g.p.body.p.x == 8.5
+    assert g.p.graves == [(3, 41, 3)] && g.w.get(3, 41, 3) == CAIRN
+    // It stands through blasts.
+    g.explode(v3(3.5, 42.0, 3.5), 3.0)
+    g.tick_world(STEP)
+    assert g.w.get(3, 41, 3) == CAIRN
+    g.p.health = 100.0
+    assert g.reach_for(3, 41, 3)
+    assert g.p.bag[3].n == 5 && g.p.bag[20].item == RIB_PICK && g.count(SPLINTER) == 7 && g.p.worn[1] == Stack { item: HEMITE_ARMOR + 1, n: 1, wear: 9 }
+    assert g.w.get(3, 41, 3) == AIR
+    g.tick_world(STEP)
+    g.tend_graves()
+    assert g.p.graves.len() == 0 && g.f.units.len() == 0 && g.drops.len() == 0
+}
+
+test "a full satchel leaves the rest under the stones, and breaking a cairn spills it" {
+    let g = hearth().g
+    let _ = g.give(COAL, 90)
+    g.hurt_player(500.0, "a test")
+    let (x, y, z) = g.p.graves[0]
+    for i in 0..32u64 { g.p.bag[i] = Stack { item: LOAM, n: 99 } }
+    g.p.bag[5] = Stack { item: COAL, n: 49 }
+    g.open_cairn(x, y, z)
+    assert g.p.bag[5].n == 99 && g.w.get(x, y, z) == CAIRN
+    g.break_block(x, y, z, 0, true)
+    g.tick_world(STEP)
+    assert g.drops.len() == 1 && g.drops[0].s.n == 40
+}
+
+test "rules decide what death costs" {
+    let g = hearth().g
+    let _ = g.give(COAL, 5)
+    let _ = g.set_rule("keep_satchel", "on")
+    g.hurt_player(500.0, "a test")
+    assert g.count(COAL) == 5 && g.p.graves.len() == 0
+    let _ = g.set_rule("keep_satchel", "off")
+    let _ = g.set_rule("cairn", "off")
+    g.hurt_player(500.0, "a test")
+    assert g.count(COAL) == 0 && g.p.graves.len() == 0 && g.drops.len() == 1
+}
+
+test "a cairn floats on ichor and never lands inside someone" {
+    let g = hearth().g
+    let _ = g.exec("fill -3 41 -3 3 46 3 ichor")
+    g.p.body.p = v3(9.5, 41.0, 9.5)
+    let at = g.resting_place(v3(0.5, 42.0, 0.5))
+    assert at == .Some((0, 47, 0))
+    let .Some((x, _y, z)) = g.resting_place(v3(9.5, 41.0, 9.5)) else { assert false; return }
+    assert x != 9 || z != 9
+}
+
+test "a forge takes an order, burns fuel for it and takes its time" {
+    let g = hearth().g
+    let _ = g.w.set(2, 41, 0, FORGE)
+    g.tick_world(STEP)
+    let u = g.unit_at(2, 41, 0) ?? 99
+    let i = recipe_for(g, HEMITE_PICK)
+    assert !g.forge_order(u, i)
+    let _ = g.give(HEMITE, 7)
+    let _ = g.give(SPLINTER, 9)
+    assert g.forge_order(u, i)
+    assert g.count(HEMITE) == 4 && g.count(SPLINTER) == 7
+    for _k in 0..600u32 { g.tick_world(STEP) }
+    // No fuel, no work.
+    assert g.f.units[u].slots[FORGE_FUEL + 1].n == 0
+    assert g.stoke(u) && g.f.units[u].slots[FORGE_FUEL].item == SPLINTER
+    for _k in 0..60u32 { g.tick_world(STEP) }
+    assert g.f.units[u].busy && g.f.units[u].done > 0.05
+    for _k in 0..200u32 { g.tick_world(STEP) }
+    // One splinter does not last a whole pick.
+    assert !g.f.units[u].busy && g.f.units[u].done > 0.2
+    assert g.stoke(u) && g.stoke(u) && g.stoke(u)
+    for _k in 0..600u32 { g.tick_world(STEP) }
+    assert g.f.units[u].slots[FORGE_FUEL + 1].item == HEMITE_PICK
+    g.unit_click(u, FORGE_FUEL + 1, false)
+    assert g.p.carried.item == HEMITE_PICK
+    // Changing your mind hands back what the last order left.
+    g.stow()
+    let had = g.count(HEMITE)
+    assert g.forge_order(u, i) && g.count(HEMITE) == had - 3
+    let _ = g.give(RAW_HAUNCH, 1)
+    assert g.forge_order(u, recipe_for(g, SEARED_HAUNCH)) && g.count(HEMITE) == had
+}
+
+test "pipes keep a forge fed with what it was asked for" {
+    let g = hearth().g
+    for l in ["defblock duct", "defpipe duct rate=10", "defblock crate", "defmachine crate in=9", "set 4 41 4 forge", "set 5 41 4 duct", "set 6 41 4 crate"] { assert g.exec(l).starts_with("ok") }
+    g.tick_world(STEP)
+    let u = g.unit_at(4, 41, 4) ?? 99
+    g.f.units[u].want = CLEARGLASS
+    assert g.exec("put 6 41 4 coal 20").starts_with("ok") && g.exec("put 6 41 4 ashsand 20").starts_with("ok") && g.exec("put 6 41 4 loam 9").starts_with("ok")
+    assert g.exec("put 4 41 4 ribwood 12").starts_with("ok")
+    for _k in 0..4200u32 { g.tick_world(STEP) }
+    assert g.exec("unit 6 41 4").contains("clearglass:20") && g.exec("unit 6 41 4").contains("loam:9")
+}
+
+test "every goal names things that exist, once, in a chapter that exists" {
+    let g = arena()
+    let keys: Vec<str> = []
+    for q in g.goals {
+        assert !keys.contains(q.key)
+        keys.push(q.key.clone())
+        assert g.chapters.any({ c => c.key == q.chapter })
+        assert q.hint.len() > 10 && q.hint.len() < 210
+        if q.gift.len() > 0 { assert g.r.find_item(split_at(q.gift, ":").0).is_some() }
+        let (verb, what) = split_at(q.on, ":")
+        for w in what.split(",") {
+            if w == "*" || w.len() == 0 { continue }
+            if verb == "kill" { assert g.find_kind(w).is_some() }
+            if verb == "break" || verb == "place" || verb == "near" { assert g.r.find_block(w).is_some() }
+            if verb == "make" || verb == "have" || verb == "eat" { assert g.r.find_item(w).is_some() }
+            // Nobody can make what has no recipe.
+            if verb == "make" { let id = g.r.find_item(w) ?? 0; assert g.r.recipes.any({ c => c.out.item == id }) }
+        }
+    }
+}
+
+test "goals are met by what a player does, once, and pay for it" {
+    let s = hearth()
+    s.peers.push(Peer { id: 1, link: -1, joined: true })
+    let _ = s.g.give(RIBWOOD, 4)
+    assert s.g.craft(0)
+    s.g.hear_events()
+    assert s.g.p.journal.progress("plank") == 4
+    assert s.g.craft(0)
+    s.g.hear_events()
+    assert s.g.p.journal.has("plank") && s.g.p.journal.progress("plank") == 0
+    let _ = s.g.give(BONESTONE, 12)
+    let planks = s.g.count(RIBPLANK)
+    s.g.tend_journal()
+    s.g.tend_journal()
+    assert s.g.p.journal.has("stone") && s.g.count(RIBPLANK) == planks + 4
+    // A kill belongs to everyone who was near.
+    s.g.events.push("kill siphon 3 41 3")
+    s.g.events.push("kill clot 300 41 3")
+    s.g.hear_events()
+    assert s.g.p.journal.has("siphon") && s.g.p.journal.progress("clots") == 0
+    assert s.g.next_goal().is_some()
+}
+
+test "nothing counts in creative or with the journal off" {
+    let g = hearth().g
+    g.p.mode = .Creative
+    g.events.push("make splinter 4 ann")
+    g.hear_events()
+    assert !g.p.journal.has("splinter")
+    g.p.mode = .Survival
+    let _ = g.set_rule("journal", "off")
+    g.events.push("make splinter 4 ann")
+    g.hear_events()
+    assert !g.p.journal.has("splinter")
+}
+
+test "a plugin adds a chapter, and names with spaces and signs come out right" {
+    let g = hearth().g
+    assert g.exec("defchapter bees Keeping bees | They are not really bees") == "ok"
+    assert g.exec("defgoal hive chapter=bees on=place:loam,petal count=2 gift=coal:3 A home for them | Two of either") == "ok"
+    for bad in ["defgoal", "defgoal x chapter=bees on=a:b", "defgoal x chapter=bees Title | no trigger", "defgoal x chapter=bees on=a:b gift=nothing:2 T | h", "defchapter x"] { assert g.exec(bad).starts_with("error") }
+    let q = g.goals[g.goals.len() - 1].title.clone()
+    assert q == "A home for them"
+    g.events.push("place loam 1 2 3 ann")
+    g.events.push("place petal 1 2 3 ann")
+    g.hear_events()
+    assert g.p.journal.has("hive") && g.count(COAL) == 3
+}
+
+test "a shelter has walls on every side and a roof" {
+    let g = arena()
+    assert !g.sheltered()
+    assert g.exec("hollow -3 40 -3 3 44 3 loam").starts_with("ok")
+    assert g.sheltered()
+    let _ = g.exec("fill 1 41 -3 1 43 -3 air")
+    assert g.sheltered()
+    let _ = g.exec("fill -1 41 -3 1 43 -3 air")
+    assert !g.sheltered()
+}
+
+test "a journal reaches its player's screen and outlives a save" {
+    let (s, cs, ids) = party(2)
+    turns(mut s, mut cs, ids, 4, Input {})
+    s.g.seats[0].p.bag[0] = Stack { item: COAL, n: 9 }
+    turns(mut s, mut cs, ids, 70, Input {})
+    assert cs[0].g.p.journal.has("coal") && !cs[1].g.p.journal.has("coal")
+    assert cs[0].news.len() == 1 && cs[1].news.len() == 0
+    assert cs[0].g.p.journal.seen.contains(COAL)
+    cs[0].act(ACT_PIN_RECIPE, FORGE, false)
+    turns(mut s, mut cs, ids, 4, Input {})
+    assert cs[0].g.p.journal.pins == [FORGE]
+    s.g.seats[1].p.graves.push((4, 50, 6))
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    assert t.vault[0].p.journal.has("coal") && t.vault[0].p.journal.seen.contains(COAL) && t.vault[0].p.journal.pins == [FORGE]
+    assert t.vault[1].p.graves == [(4, 50, 6)] && !t.vault[1].p.journal.has("coal")
+}
+
+test "goals that say how deep an ore lies say what is true" {
+    let g = Game.new(1)
+    for (ore, key) in [(HEMITE_ORE, "hemite"), (SUNSHARD_ORE, "sunshard"), (COPPER_ORE, "copper"), (GOLD_ORE, "gold")] {
+        let words = ""
+        for v in LODES { if v.block == ore { words = if ore == COPPER_ORE { "from height ${v.low} up" } else { "below height ${v.high}" } } }
+        let hint = g.goals[g.goals.find_index({ q => q.key == key }) ?? 0].hint
+        assert words.len() > 0 && (try hint.find(words)).ok() is .Some(_)
+    }
+}
+
+test "going down into the Morrowless is noticed, and so is each part of it" {
+    let g = Game.new(7)
+    g.p.body.p = v3(REALM_WIDTH.to_f32() + 0.5, 60.0, 0.5)
+    g.tend_journal()
+    assert g.p.journal.has("morrowless") && !g.p.journal.has("alveola") && !g.p.journal.has("goldwood")
+    // Walk east until the ground belongs to the lungs.
+    let x = REALM_WIDTH
+    while !(organ_at(7, x, 0) is .Alveola) && x < REALM_WIDTH + 12000 { x += 16 }
+    g.p.body.p.x = x.to_f32() + 0.5
+    g.tend_journal()
+    assert g.p.journal.has("alveola")
+}

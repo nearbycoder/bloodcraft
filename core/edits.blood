@@ -1,0 +1,95 @@
+/// Block changes on their way to clients. A flood or a fire changes thousands of cells a second, so a
+/// single change costs three bytes or four, and neighbours that became the same thing share one entry.
+namespace core
+
+const RUN: u16 = 0x8000
+
+/// What changed in one chunk, ready to send to whoever has that chunk.
+struct Blob { key: u64, b: Vec<u8> }
+
+/// These changes, chunk by chunk. A cell changed more than once is sent as it ended up.
+fn blobs_of(move e: Vec<Edit>) -> Vec<Blob> {
+    let out: Vec<Blob> = []
+    e.sort_by_key({ q => ((q.x >> 4) + 0x80000).to_u64() << 40 | ((q.z >> 4) + 0x80000).to_u64() << 16 | cell_at(q.x & 15, q.y, q.z & 15) })
+    let i: u64 = 0
+    while i < e.len() {
+        let cx = e[i].x >> 4
+        let cz = e[i].z >> 4
+        let b: Vec<u8> = []
+        put_i(mut b, cx)
+        put_i(mut b, cz)
+        b.push_u16_le(0)
+        let n: u32 = 0
+        while i < e.len() && e[i].x >> 4 == cx && e[i].z >> 4 == cz {
+            while same_cell(e, i, i + 1) { i += 1 }
+            let c = place_of(e[i])
+            let v = e[i].b
+            let run: u64 = 1
+            let j = i + 1
+            while j < e.len() && run < 256 && e[j].x >> 4 == cx && e[j].z >> 4 == cz && place_of(e[j]) <= c + run {
+                // The last word on a cell decides whether the run may take it.
+                while same_cell(e, j, j + 1) { j += 1 }
+                if place_of(e[j]) != c + run || e[j].b != v { break }
+                run += 1
+                j += 1
+            }
+            if run > 1 { b.push_u16_le(c.to_u16() | RUN); b.push((run - 1).to_u8()) } else { b.push_u16_le(c.to_u16()) }
+            put_cell(mut b, v)
+            n += 1
+            i = if run > 1 { skip_to(e, i, c + run, cx, cz) } else { i + 1 }
+        }
+        b[8] = (n & 255).to_u8()
+        b[9] = (n >> 8).to_u8()
+        out.push(Blob { key: chunk_key(cx, cz), b: move b })
+    }
+    out
+}
+
+/// Frames of the changes in the chunks someone holds.
+fn put_blobs(mut b: Vec<u8>, all: Vec<Blob>, holds: Map<u64, u8>) {
+    let at: Option<u64> = .None
+    for q in all {
+        if !holds.contains(q.key) { continue }
+        let from = at ?? begin(mut b, EDITS)
+        b.append_copy(q.b)
+        at = .Some(from)
+        if b.len() - from > 60000 { end(mut b, from); at = .None }
+    }
+    if at is .Some(from) { end(mut b, from) }
+}
+
+@inline fn place_of(e: Edit) -> u64 { cell_at(e.x & 15, e.y, e.z & 15) }
+@inline fn same_cell(e: Vec<Edit>, i: u64, j: u64) -> bool { j < e.len() && e[i].x == e[j].x && e[i].z == e[j].z && e[i].y == e[j].y }
+
+/// The first change at or past cell `c` of this chunk.
+fn skip_to(e: Vec<Edit>, from: u64, c: u64, cx: i32, cz: i32) -> u64 {
+    let i = from
+    while i < e.len() && e[i].x >> 4 == cx && e[i].z >> 4 == cz && place_of(e[i]) < c { i += 1 }
+    i
+}
+
+fn Client.take_edits(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    while !r.is_empty() {
+        let cx = get_i(mut r)?
+        let cz = get_i(mut r)?
+        if cx.abs() > 500000 || cz.abs() > 500000 { return .None }
+        for _i in 0..r.u16_le()? {
+            let at = r.u16_le()?
+            let run: u32 = if at & RUN != 0 { r.u8()?.to_u32() + 1 } else { 1 }
+            let v = get_cell(mut r)?
+            let from = (at & 0x7fff).to_u32()
+            if from + run > 32768 || (v & ID).to_u64() >= c.g.r.blocks.len() { return .None }
+            for k in from..from + run { let (x, y, z) = (cx * 16 + (k & 15).to_i32(), (k >> 8).to_i32(), cz * 16 + ((k >> 4) & 15).to_i32()); c.forget_look(x, y, z); c.edit_said(x, y, z, v) }
+        }
+    }
+    .Some(())
+}
+
+/// Applies a change the server reported. One that lets light through as before, like liquid running
+/// into air, spares the eight chunks around it a remesh.
+fn Game.edit_seen(mut g: Game, x: i32, y: i32, z: i32, b: u32) {
+    let was = g.w.get(x, y, z).to_u64()
+    let now = (b & ID).to_u64()
+    let wide = g.r.blocks[was].opaque != g.r.blocks[now].opaque || g.r.blocks[was].glow != g.r.blocks[now].glow || g.r.blocks[was].dim != g.r.blocks[now].dim
+    let _ = g.w.write(x, y, z, b, wide)
+}

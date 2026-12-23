@@ -1,0 +1,210 @@
+/// What can be heard: a table of named sounds that plugins can extend, which sound a material makes,
+/// and the calls that make them. The server says what happened and where; each client decides how
+/// it sounds from where its player stands.
+namespace core
+
+pub const BUS_EFFECTS: u8 = 0
+pub const BUS_AMBIENCE: u8 = 1
+pub const BUS_MUSIC: u8 = 2
+pub const BUS_INTERFACE: u8 = 3
+
+pub struct Sound {
+    pub name: str
+    /// The layers, still as text.
+    pub spec: str
+    pub vol: f32 = 1.0
+    /// How much pitch varies from one hearing to the next.
+    pub jitter: f32 = 0.05
+    /// Blocks away at which it fades to nothing.
+    pub range: f32 = 28.0
+    pub bus: u8 = BUS_EFFECTS
+    /// Seconds before it repeats without a seam; 0 plays once.
+    pub cycle: f32 = 0.0
+    /// How many different takes to choose from.
+    pub takes: u32 = 1
+    /// A recording a plugin brought, as PLUGIN/NAME, which is played once it has arrived.
+    pub file: str = ""
+    /// Goes up when the sound is redefined, so nobody keeps playing the old one.
+    pub rev: u32 = 0
+    /// A number made from the whole line. Two worlds can give one id to different sounds; this tells them apart.
+    pub mark: u32 = 0
+}
+
+/// A piece of music a plugin or an admin brings for some moments. `defmusic PLUGIN/NAME for=day,night title=.. loop=yes`
+pub struct Tune { pub file: str, pub title: str, pub moods: Vec<str>, pub loops: bool }
+
+pub struct Sounds { pub list: Vec<Sound>, by: Map<str, u32>, pub tunes: Vec<Tune> = [], pub tune_rev: u32 = 0 }
+
+pub fn Sounds.standard() -> Sounds {
+    let t = Sounds { list: [], by: Map.new() }
+    t.list.push(Sound { name: "silence", spec: "" })
+    for text in [BANK_WORLD, BANK_THINGS, BANK_LIFE, BANK_BEASTS, BANK_HERDS, BANK_MUSIC] { for line in text.lines() { if line.trim().len() > 0 { let _ = t.define(line.trim()) } } }
+    t
+}
+
+pub fn Sounds.find(t: Sounds, name: str) -> Option<u32> { t.by.lookup(name) }
+
+/// `NAME [vol= jitter= range= bus= loop= takes=] | LAYER | LAYER`. `.Some` is what is wrong with it.
+pub fn Sounds.define(mut t: Sounds, line: str) -> Option<str> {
+    let cut = (try line.find("|")).ok() ?? line.len()
+    let head = words(line[0..cut].clone())
+    if head.len() == 0 || !valid_name(head[0]) || cut == line.len() && opt(head, "file").is_none() { return .Some("defsound NAME [vol= jitter= range= bus= loop= takes= file=PLUGIN/NAME] | LAYER key=value ... | LAYER ...") }
+    let q = Sound { name: head[0].clone(), spec: if cut < line.len() { line[cut + 1..line.len()].trim().clone() } else { "" }, mark: hash_text(line) }
+    q.vol = clampf(optf(head, "vol", 1.0), 0.0, 4.0)
+    q.jitter = clampf(optf(head, "jitter", 0.05), 0.0, 0.5)
+    q.range = clampf(optf(head, "range", 28.0), 2.0, 300.0)
+    q.cycle = clampf(optf(head, "loop", 0.0), 0.0, 12.0)
+    q.takes = clampf(optf(head, "takes", 1.0), 1.0, 6.0).to_u32()
+    if opt(head, "bus") is .Some(b) { q.bus = if b == "ambience" { BUS_AMBIENCE } else if b == "music" { BUS_MUSIC } else if b == "interface" { BUS_INTERFACE } else { BUS_EFFECTS } }
+    if opt(head, "file") is .Some(f) { if !asset_name_ok(f) { return .Some("file= is PLUGIN/NAME, for plugins/PLUGIN/sounds/NAME.ogg") }; q.file = f }
+    if t.find(q.name) is .Some(id) {
+        q.rev = t.list[id.to_u64()].rev + 1
+        t.list[id.to_u64()] = move q
+        return .None
+    }
+    if t.list.len() >= 4000 { return .Some("the sound table is full") }
+    t.by.insert(q.name.clone(), t.list.len().to_u32())
+    t.list.push(move q)
+    .None
+}
+
+/// Makes a named sound at a place. A name nobody defined is silent, so callers needn't check.
+pub fn Game.sound_at(mut g: Game, name: str, at: V3, vol: f32, pitch: f32) {
+    if g.replica { return }
+    if g.sounds.find(name) is .Some(id) { g.hear_id(id, at, vol, pitch) }
+}
+
+pub fn Game.hear_id(mut g: Game, id: u32, at: V3, vol: f32, pitch: f32) {
+    if g.replica || id == 0 { return }
+    if g.serving { if g.fx.len() < 600 { g.fx.push(Fx { at, a: id, v: vol, pitch }) } }
+    else if g.notes.len() < 40 { g.notes.push(Note { kind: id, vol, at, pitch }) }
+}
+
+/// Ids from FX_FALL up to VOICE_BASE are not sounds: they are blocks that began to fall.
+/// Creatures without sounds of their own get a voice made from their name and build. Its id says
+/// whose and which mood, so both sides agree without a table.
+pub const VOICE_BASE: u32 = 0x100000
+pub const IDLE: u32 = 0
+pub const ALERT: u32 = 1
+pub const HURT: u32 = 2
+pub const DEATH: u32 = 3
+pub const MOODS: [str; 4] = ["idle", "alert", "hurt", "death"]
+
+pub fn Game.voice_id(g: Game, kind: u32, mood: u32) -> u32 {
+    let name = "${g.kinds[kind.to_u64()].name}_${MOODS[mood.to_u64()]}"
+    g.sounds.find(name) ?? (VOICE_BASE + kind * 4 + mood)
+}
+
+/// Whether a name is a creature's voice. Those are made when first heard: most worlds hold a few kinds.
+pub fn is_voice(name: str) -> bool { for m in MOODS { if name.ends_with("_$m") { return true } }; name.ends_with("_call") || name.ends_with("_breath") || name.ends_with("_tap") }
+
+/// Small ones squeak and big ones rumble.
+pub fn Game.voice_pitch(g: Game, m: Mob) -> f32 { clampf((g.kinds[m.kind.to_u64()].size / m.size).sqrt(), 0.45, 1.7) }
+
+pub fn Game.voice(mut g: Game, m: Mob, mood: u32, vol: f32) {
+    if g.replica { return }
+    let id = g.voice_id(m.kind, mood)
+    let pitch = g.voice_pitch(m)
+    g.hear_id(id, m.body.p.add(v3(0.0, m.body.tall * 0.7, 0.0)), vol, pitch)
+}
+
+/// One of the calls a kind has beside its four moods: `g.call_out(m, "lull_call", 1.0)`.
+pub fn Game.call_out(mut g: Game, m: Mob, name: str, vol: f32) { let pitch = g.voice_pitch(m); g.sound_at(name, m.body.p.add(v3(0.0, m.body.tall * 0.7, 0.0)), vol, pitch) }
+
+/// What a block is made of, for footsteps, breaking and placing. 0 leaves it to the block's look.
+pub const MATERIALS: [str; 13] = ["", "stone", "wood", "soil", "sand", "glass", "metal", "leaves", "bone", "snow", "moss", "flesh", "liquid"]
+
+pub fn material_named(s: str) -> u8 { for i in 1..MATERIALS.len() { if MATERIALS[i] == s { return i.to_u8() } }; 0 }
+
+pub fn Registry.material(r: Registry, b: u32) -> str {
+    if b.to_u64() >= r.blocks.len() { return "stone" }
+    if r.blocks[b.to_u64()].mat > 0 { return MATERIALS[r.blocks[b.to_u64()].mat.to_u64()].clone() }
+    let n = r.blocks[b.to_u64()].name.clone()
+    // What grows is leafy whatever it is called: a frostbean is not snow, nor is a goldtuft metal.
+    if r.blocks[b.to_u64()].shape is .Plant && r.blocks[b.to_u64()].role is .Plain && !n.ends_with("_lamp") && !n.contains("fire") && !n.contains("rail") && !n.contains("rope") { return "leaves" }
+    // The name is the better witness; the paint decides when it says nothing.
+    let cut = r.blocks[b.to_u64()].shape is .Model    // a gate to walk through is what its name begins with, not bone like a gate for signals
+    for (hint, mat) in HINTS { if n.contains(hint) && !(cut && hint == "_gate") { return mat.clone() } }
+    if r.blocks[b.to_u64()].role is .Signal { return "flesh" }
+    if !(r.blocks[b.to_u64()].role is .Plain) { return "metal" }
+    if r.blocks[b.to_u64()].shape is .Plant { return "leaves" }
+    if r.blocks[b.to_u64()].shape is .Liquid { return "liquid" }
+    match r.texs[r.blocks[b.to_u64()].side.to_u64()].paint {
+        .Bark | .Rings | .Plank => "wood"
+        .Moss | .MossSide => "moss"
+        .Soil => "soil"
+        .Leaf | .Plant => "leaves"
+        .Glass | .Glow | .Crystal => "glass"
+        .Metal => "metal"
+        .Liquid => "liquid"
+        _ => "stone"
+    }
+}
+
+const HINTS: [(str, str); 61] = [("_cloth", "moss"), ("fleece", "moss"), ("gilt", "metal"), ("_pane", "glass"), ("_carpet", "moss"), ("thatch", "leaves"), ("frostwood", "wood"), ("siltclay", "soil"), ("tarmud", "soil"), ("synapsoil", "soil"), ("peat", "soil"), ("coralfrond", "leaves"), ("rimeneedle", "leaves"), ("lampleaf", "leaves"), ("cap_gill", "flesh"), ("shardstem", "glass"), ("embercrack", "stone"), ("pleura", "flesh"), ("sleep_mat", "moss"), ("songbell", "metal"), ("reedroof", "leaves"), ("mossbrick", "stone"), ("chalkwall", "stone"), ("ossein", "bone"), ("sinew", "flesh"), ("podskin", "flesh"), ("nervestalk", "flesh"), ("lamp", "glass"), ("membrane", "flesh"), ("tendon", "flesh"), ("lever", "bone"), ("_gate", "bone"), ("paydirt", "soil"), ("furrow", "soil"), ("honey", "flesh"), ("glass", "glass"), ("sand", "sand"), ("frost", "snow"), ("snow", "snow"), ("ice", "glass"), ("rib", "wood"), ("plank", "wood"), ("wood", "wood"), ("bonestone", "stone"), ("bone", "bone"), ("marrow", "flesh"), ("flesh", "flesh"), ("moss", "moss"), ("petal", "leaves"), ("_ore", "stone"), ("hemite", "metal"), ("metal", "metal"), ("iron", "metal"), ("steel", "metal"), ("copper", "metal"), ("bronze", "metal"), ("gold", "metal"), ("silver", "metal"), ("lead_", "metal"), ("rail", "metal"), ("loam", "soil")]
+
+/// A block being broken, placed or struck.
+pub fn Game.hear_block(mut g: Game, what: str, b: u32, at: V3, vol: f32) {
+    if g.replica { return }
+    let m = g.r.material(b)
+    g.sound_at("${what}_$m", at, vol, 1.0)
+}
+
+fn Game.exec_defsound(mut g: Game, line: str) -> str {
+    let rest = line.trim()[8..line.trim().len()].trim().clone()
+    let cut = (try rest.find("|")).ok() ?? rest.len()
+    if cut < rest.len() { if read_layers(rest[cut + 1..rest.len()]) is .Err(why) { return "error: $why" } }
+    if g.sounds.define(rest) is .Some(why) { return "error: $why" }
+    "ok"
+}
+
+/// Music for everyone here. It needs the power every definition needs, so on a server only operators and plugins have it.
+fn Game.exec_defmusic(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 || !asset_name_ok(a[1]) { return "error: defmusic PLUGIN/NAME for=day,night title=A_name loop=yes, or defmusic PLUGIN/NAME off" }
+    g.sounds.tune_rev += 1
+    g.sounds.tunes.retain { t => t.file != a[1] }
+    if a.len() == 3 && a[2] == "off" { return "ok" }
+    if g.sounds.tunes.len() >= 200 { return "error: 200 pieces is the most" }
+    let moods: Vec<str> = []
+    for m in (opt(a, "for") ?? "any").split(",") { if moods.len() < 16 && valid_name(m) { moods.push(m.clone()) } }
+    let title = (opt(a, "title") ?? a[1].clone()).replace("_", " ")
+    g.sounds.tunes.push(Tune { file: a[1].clone(), title: title[0..title.floor_char_boundary(if title.len() < 60 { title.len() } else { 60 })].clone(), moods: move moods, loops: optb(a, "loop") })
+    "ok"
+}
+
+/// `sound NAME [X Y Z] [VOLUME] [PITCH]`
+fn Game.exec_sound(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 { return "error: sound NAME [X Y Z] [VOLUME] [PITCH]" }
+    if g.sounds.find(a[1]).is_none() { return "error: no sound named ${a[1]}; try sounds" }
+    let at: Option<V3> = if a.len() >= 5 { g.point(a, 2) } else { .Some(g.eye()) }
+    let .Some(p) = at else { return "error: sound NAME [X Y Z] [VOLUME] [PITCH]" }
+    let vol = if a.len() > 5 { num(a[5]) ?? 1.0 } else { 1.0 }
+    let pitch = if a.len() > 6 { num(a[6]) ?? 1.0 } else { 1.0 }
+    g.sound_at(a[1], p, clampf(vol, 0.0, 2.0), clampf(pitch, 0.25, 4.0))
+    "ok"
+}
+
+/// Machines at work near a player, so their client can let them hum.
+fn Server.put_hum(s: Server, mut b: Vec<u8>, k: u64) {
+    let me = s.g.seats[k].p.body.p
+    let near: Vec<u64> = []
+    for i in 0..s.g.f.units.len() {
+        if near.len() >= 24 { break }
+        if !s.g.f.units[i].busy { continue }
+        let p = v3(s.g.f.units[i].x.to_f32(), s.g.f.units[i].y.to_f32(), s.g.f.units[i].z.to_f32())
+        if p.sub(me).len() < 26.0 { near.push(i) }
+    }
+    let at = begin(mut b, HUM)
+    b.push(near.len().to_u8())
+    for i in near { put_i(mut b, s.g.f.units[i].x); b.push(s.g.f.units[i].y.to_u8()); put_i(mut b, s.g.f.units[i].z) }
+    end(mut b, at)
+}
+
+fn Client.take_hum(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    c.hums.clear()
+    for _i in 0..r.u8()? { let x = get_i(mut r)?; let y = r.u8()?.to_i32(); let z = get_i(mut r)?; c.hums.push((x, y, z)) }
+    .Some(())
+}
+
+/// How far off a sound is worth telling anyone about.
+fn Game.carries(g: Game, id: u32) -> f32 { if id.to_u64() < g.sounds.list.len() { clampf(g.sounds.list[id.to_u64()].range, 40.0, 300.0) } else { 100.0 } }

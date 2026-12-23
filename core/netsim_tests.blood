@@ -1,0 +1,294 @@
+namespace core
+
+/// 150 milliseconds there and back, give or take.
+const FAR: Road = Road { delay: 0.075, jitter: 0.015 }
+
+/// A flat quiet place with one player from far away, standing before a wall.
+fn far_player(road: Road, mode: Mode) -> Sim {
+    let s = Server.make(7, mode)
+    s.g.time = 0.25
+    s.g.spawn_t = 1000000.0
+    let n = Sim { s: move s }
+    let _ = n.add(road, 1, "ruth")
+    n.run(150)
+    assert n.all[0].c.joined && n.all[0].c.settled(2)
+    let p = n.s.g.seats[0].p.body.p
+    let x = p.x.floor().to_i32()
+    let y = p.y.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    assert n.s.command(0, "fill ${x - 6} ${y - 1} ${z - 9} ${x + 6} ${y - 1} ${z + 6} loam").starts_with("ok")
+    assert n.s.command(0, "fill ${x - 6} $y ${z - 9} ${x + 6} ${y + 5} ${z + 6} air").starts_with("ok")
+    assert n.s.command(0, "fill ${x - 3} $y ${z - 3} ${x + 3} ${y + 3} ${z - 3} loam").starts_with("ok")
+    n.run(60)
+    n.all[0].c.g.p.yaw = 0.0
+    n.all[0].c.g.p.pitch = 0.0
+    n.all[0].c.g.p.held = 0
+    move n
+}
+
+/// Every cell near a player, as they see it and as it is.
+fn ground_agrees(n: Sim, i: u64) -> bool {
+    let p = n.s.g.seats[i].p.body.p
+    for dy in -3..=6i32 { for dz in -8..=8i32 { for dx in -8..=8i32 {
+        let x = p.x.floor().to_i32() + dx
+        let y = p.y.floor().to_i32() + dy
+        let z = p.z.floor().to_i32() + dz
+        if n.s.g.w.cell(x, y, z) != n.all[i].c.g.w.cell(x, y, z) { return false }
+    } } }
+    true
+}
+
+fn same_bag(n: Sim, i: u64) -> bool {
+    for k in 0..32u64 { let a = n.s.g.seats[i].p.bag[k]; let b = n.all[i].c.g.p.bag[k]; if a.n != b.n || (a.n > 0 && a != b) { return false } }
+    n.s.g.seats[i].p.carried == n.all[i].c.g.p.carried
+}
+
+test "at 150 ms a placed block shows at once, and nothing flickers when the server agrees" {
+    let n = far_player(FAR, .Survival)
+    assert n.s.command(0, "give loam 20").starts_with("ok")
+    n.run(30)
+    let had = n.all[0].c.g.held().n
+    let .Some(t) = n.all[0].c.g.look() else { assert false; return }
+    n.all[0].c.g.w.noting = true
+    n.all[0].input = Input { place: true }
+    n.step()
+    n.all[0].input = Input {}
+    // Here before a single byte could have come back, and paid for.
+    assert n.all[0].c.g.w.get(t.x + t.nx, t.y + t.ny, t.z + t.nz) == LOAM && n.all[0].c.g.held().n == had - 1
+    assert n.s.g.w.get(t.x + t.nx, t.y + t.ny, t.z + t.nz) == AIR
+    for _k in 0..40u32 { n.step(); assert n.all[0].c.g.w.get(t.x + t.nx, t.y + t.ny, t.z + t.nz) == LOAM && n.all[0].c.g.held().n == had - 1 }
+    assert n.s.g.w.get(t.x + t.nx, t.y + t.ny, t.z + t.nz) == LOAM && n.all[0].c.guess.cells.len() == 0
+    assert ground_agrees(n, 0) && same_bag(n, 0)
+    // Whoever draws the map hears of it too, though the server's word changed nothing.
+    assert n.all[0].c.g.w.changed.contains(chunk_key((t.x + t.nx) >> 4, (t.z + t.nz) >> 4))
+}
+
+test "at 150 ms a block breaks on the same step on both sides, with one sound" {
+    let n = far_player(FAR, .Survival)
+    let .Some(t) = n.all[0].c.g.look() else { assert false; return }
+    let broke: u32 = 0
+    let sounds: u32 = 0
+    let stuff = n.s.g.r.material(n.s.g.w.get(t.x, t.y, t.z))
+    let .Some(crack) = n.s.g.sounds.find("break_$stuff") else { assert false; return }
+    n.all[0].input = Input { mine: true, hit: true }
+    for k in 0..400u32 {
+        n.step()
+        n.all[0].input = Input { mine: broke == 0 }
+        for q in n.all[0].c.g.notes { if q.kind == crack { sounds += 1 } }
+        n.all[0].c.g.notes.clear()
+        if broke == 0 && n.all[0].c.g.w.get(t.x, t.y, t.z) == AIR { broke = k; assert n.s.g.w.get(t.x, t.y, t.z) != AIR }
+        if broke > 0 { assert n.all[0].c.g.w.get(t.x, t.y, t.z) == AIR; if k > broke + 60 { break } }
+    }
+    assert broke > 0 && sounds == 1 && n.s.g.w.get(t.x, t.y, t.z) == AIR
+    assert ground_agrees(n, 0)
+}
+
+test "when the server disagrees the world and the satchel go back as they were" {
+    let n = far_player(FAR, .Survival)
+    assert n.s.command(0, "give loam 5").starts_with("ok")
+    n.run(30)
+    let .Some(t) = n.all[0].c.g.look() else { assert false; return }
+    let (x, y, z) = (t.x + t.nx, t.y + t.ny, t.z + t.nz)
+    // Someone else took the wall away, and the player couldn't know: there is nothing to build on.
+    assert n.s.command(0, "set ${t.x} ${t.y} ${t.z} air").starts_with("ok")
+    n.all[0].input = Input { place: true }
+    n.step()
+    n.all[0].input = Input {}
+    assert n.all[0].c.g.w.get(x, y, z) == LOAM && n.all[0].c.g.held().n == 4
+    n.run(30)
+    assert n.all[0].c.g.w.get(x, y, z) == AIR && n.all[0].c.g.w.get(t.x, t.y, t.z) == AIR && n.all[0].c.g.held().n == 5
+    assert ground_agrees(n, 0) && same_bag(n, 0)
+    // The satchel is emptied under their hands while they fill the air with blocks.
+    for k in 0..40u32 {
+        n.all[0].input = Input { place: k % 4 == 0, sink: true }
+        n.all[0].c.g.p.yaw = k.to_f32() * 0.05 - 1.0
+        if k == 10 { n.s.g.seats[0].p.bag[0] = Stack {} }
+        n.step()
+    }
+    n.all[0].input = Input {}
+    n.run(40)
+    assert n.all[0].c.guess.cells.len() == 0 && ground_agrees(n, 0) && same_bag(n, 0)
+}
+
+test "clicks in the satchel show at once and end where the server has them" {
+    let n = far_player(FAR, .Survival)
+    for l in ["give loam 40", "give coal 9", "give marrow 7"] { assert n.s.command(0, l).starts_with("ok") }
+    n.run(30)
+    n.all[0].c.act(ACT_BAG, 0, false)
+    assert n.all[0].c.g.p.carried.n == 40 && n.s.g.seats[0].p.carried.n == 0
+    let q = Rng { s: 5 }
+    for _k in 0..120u32 {
+        if q.f() < 0.4 { n.all[0].c.act(if q.f() < 0.9 { ACT_BAG } else { ACT_TOSS }, q.next() % 12, q.f() < 0.4) }
+        n.step()
+    }
+    n.all[0].c.act(ACT_CLOSE, 0, false)
+    n.run(40)
+    assert n.all[0].c.guess.clicks.len() == 0 && same_bag(n, 0)
+}
+
+test "a line that stalls and floods catches up instead of living in the past" {
+    let n = far_player(Road { delay: 0.05, jitter: 0.03 }, .Survival)
+    n.all[0].input = Input { fwd: -1.0 }
+    n.run(30)
+    // Three quarters of a second of nothing, then all of it at once.
+    n.all[0].wire.delay = 0.8
+    n.run(45)
+    n.all[0].wire.delay = 0.05
+    n.run(240)
+    n.all[0].input = Input {}
+    let i = n.s.peer(n.all[0].id) ?? 0
+    assert n.s.peers[i].steps.len() <= 8
+    n.run(60)
+    assert n.all[0].c.g.p.body.p.sub(n.s.g.seats[0].p.body.p).len() < 0.05
+}
+
+test "a narrow line carries blocks and words, and doesn't build up a queue" {
+    let n = far_player(Road { delay: 0.04, rate: 12000.0 }, .Survival)
+    let p = n.s.g.seats[0].p.body.p
+    for k in 0..60u32 { let a = k.to_f32() * 0.3; let _ = n.s.command(0, "spawn loper ${(p.x + a.cos() * 9.0).to_i32()} ${p.y.to_i32() + 1} ${(p.z + a.sin() * 9.0).to_i32()}") }
+    let i = n.s.peer(n.all[0].id) ?? 0
+    let worst: u64 = 0
+    for _k in 0..240u32 { n.step(); if n.s.peers[i].out.len() > worst { worst = n.s.peers[i].out.len() } }
+    assert worst < LATE + 12000
+    assert n.s.command(0, "set ~1 ~4 ~1 emberlamp").starts_with("ok")
+    n.run(150)
+    let q = n.s.g.seats[0].p.body.p
+    assert n.all[0].c.g.w.get(q.x.floor().to_i32() + 1, q.y.floor().to_i32() + 4, q.z.floor().to_i32() + 1) == EMBERLAMP
+}
+
+test "what everyone sees of creatures, people and drops is where they are" {
+    let n = far_player(Road { delay: 0.02 }, .Survival)
+    let _ = n.add(Road { delay: 0.03 }, 2, "anna")
+    n.run(120)
+    let p = n.s.g.seats[0].p.body.p
+    for k in 0..24u32 { let a = k.to_f32() * 0.7; let r = 6.0 + k.to_f32() * 4.0; let _ = n.s.command(0, "spawn loper ${(p.x + a.cos() * r).to_i32()} ${p.y.to_i32() + 12} ${(p.z + a.sin() * r).to_i32()}") }
+    n.s.g.toss(p.add(v3(4.0, 3.0, 0.0)), Stack { item: COAL, n: 3 })
+    n.all[1].input = Input { fwd: 1.0, jump: true }
+    n.run(120)
+    n.all[1].input = Input {}
+    n.run(60)
+    for i in 0..2u64 {
+        let me = n.s.g.seats[i].p.body.p
+        let near: u64 = 0
+        for m in n.s.g.mobs {
+            let far = m.body.p.sub(me).len()
+            if far > SIGHT_RANGE - 4.0 { continue }
+            near += 1
+            let .Some(k) = n.all[i].c.g.mobs.find_index({ q => q.id == m.id }) else { assert false; continue }
+            let c = n.all[i].c.g.mobs[k]
+            assert c.kind == m.kind && (c.size - m.size).abs() < 0.02
+            assert c.body.p.sub(m.body.p).len() < 1.5 + far * 0.06
+        }
+        assert near > 5
+        for q in n.all[i].c.g.mobs { assert n.s.g.mobs.any({ m => m.id == q.id }) || n.s.g.fallen.any({ m => m.id == q.id }) }
+        assert n.all[i].c.others.len() == 1 && n.all[i].c.others[0].p.sub(n.s.g.seats[1 - i].p.body.p).len() < 0.3
+        assert n.all[i].c.g.drops.len() == n.s.g.drops.len()
+    }
+}
+
+test "a strike lands on what the striker saw, and no further back than allowed" {
+    let n = far_player(FAR, .Survival)
+    let _ = n.s.command(0, "rule difficulty calm")
+    let p = n.s.g.seats[0].p.body.p
+    let ids = n.s.command(0, "spawn loper ${p.x.floor().to_i32()} ${p.y.to_i32()} ${p.z.floor().to_i32() - 2} ids=yes")
+    n.run(40)
+    assert n.s.g.mobs.len() == 1 && ids.starts_with("ok")
+    // It crosses the player's view fast enough that a strike judged now would miss.
+    let hits: u32 = 0
+    for turn in 0..6u32 {
+        n.s.g.mobs[0].hp = 1000.0
+        n.s.g.mobs[0].held = true
+        let hp = n.s.g.mobs[0].hp
+        for k in 0..60u32 {
+            let x = p.x - 4.0 + k.to_f32() * 0.14
+            n.s.g.mobs[0].body.p = v3(x, p.y, p.z - 2.0)
+            n.s.g.mobs[0].body.v = V3 {}
+            let seen = n.all[0].c.g.mobs[0].body.p
+            n.all[0].input = Input { hit: (seen.x - p.x).abs() < 0.1 + turn.to_f32() * 0.01 }
+            n.step()
+        }
+        n.all[0].input = Input {}
+        for _k in 0..40u32 { n.s.g.mobs[0].body.p = v3(p.x + 5.0, p.y, p.z - 2.0); n.step() }
+        if n.s.g.mobs[0].hp < hp { hits += 1 }
+    }
+    assert hits >= 5
+    // Asking for a picture from long ago gets the oldest allowed.
+    let k = n.s.g.seats[0].id
+    n.s.g.sit(0)
+    n.s.g.mobs[0].body.p = p.add(v3(3.0, 0.0, 0.0))
+    let there = n.s.g.mobs[0].body.p
+    for back in [0u32, 5, 18, 60, 5000, 40000] {
+        let moved = n.s.rewind(((n.s.beat + 0x10000 - back) & 0xffff).to_u16())
+        for q in moved { assert q.p.len() < 60.0 }
+        n.s.unwind(moved)
+        assert n.s.g.mobs[0].body.p.sub(there).len() < 0.001
+    }
+    n.s.g.sit(-1)
+    assert k != 0 && n.s.past.len() <= (REWIND / 2 + 2).to_u64()
+}
+
+test "a client is told only of blocks in chunks it holds" {
+    let n = far_player(Road {}, .Survival)
+    let c = chunk_key(n.s.g.seats[0].p.body.p.x.floor().to_i32() >> 4, n.s.g.seats[0].p.body.p.z.floor().to_i32() >> 4)
+    let i = n.s.peer(n.all[0].id) ?? 0
+    assert n.s.peers[i].holds.contains(c)
+    n.run(30)
+    let _ = n.traffic(0)
+    let p = n.s.g.seats[0].p.body.p
+    // Ten thousand changes far away cost nothing.
+    for k in 0..20i32 { let _ = n.s.command(0, "fill ${p.x.to_i32() + 400} 60 $k ${p.x.to_i32() + 410} 100 $k ${if k % 2 == 0 { "loam" } else { "coal_ore" }}"); n.step() }
+    n.run(10)
+    let (down, _) = n.traffic(0)
+    assert down < 4000
+    // Letting go of a chunk stops its changes, and asking again brings them.
+    let _ = n.s.command(0, "set ~2 ~3 ~2 emberlamp")
+    n.run(6)
+    n.all[0].reach = 0
+    n.all[0].c.trim(-1, -1)
+    n.run(4)
+    assert n.s.peers[i].holds.len() <= 1
+    n.all[0].reach = 3
+    n.run(60)
+    assert ground_agrees(n, 0)
+}
+
+test "land seen only from afar hears of its changes, until it is let go" {
+    let n = far_player(Road {}, .Survival)
+    let p = n.s.g.seats[0].p.body.p
+    let cx = (p.x.floor().to_i32() >> 4) + 20
+    let cz = p.z.floor().to_i32() >> 4
+    assert !n.all[0].c.knows(cx, cz)
+    n.run(6)
+    assert n.all[0].c.knows(cx, cz) && !n.all[0].c.g.w.has(cx, cz)
+    n.all[0].c.g.w.away.clear()
+    let line = "set ${cx * 16 + 3} 90 ${cz * 16 + 3} emberlamp"
+    let _ = n.s.command(0, line)
+    n.run(4)
+    assert n.all[0].c.g.w.away.contains(chunk_key(cx, cz)) && n.all[0].c.g.w.edits.contains(chunk_key(cx, cz))
+    // Still in the far view when the near chunks are trimmed; gone once out of that too.
+    n.all[0].c.trim(6, 30)
+    n.run(2)
+    let i = n.s.peer(n.all[0].id) ?? 0
+    assert n.all[0].c.knows(cx, cz) && n.s.peers[i].holds.contains(chunk_key(cx, cz))
+    n.all[0].c.trim(6, 12)
+    n.run(2)
+    assert !n.s.peers[i].holds.contains(chunk_key(cx, cz)) && !n.all[0].c.g.w.edits.contains(chunk_key(cx, cz)) && !n.all[0].c.knows(cx, cz)
+}
+
+test "a dropped player comes back to the same place, and one who is cut off is let go" {
+    let n = far_player(Road { delay: 0.02 }, .Survival)
+    let _ = n.s.command(0, "give coal 7")
+    n.all[0].input = Input { fwd: -1.0 }
+    n.run(60)
+    let was = n.s.g.seats[0].p.body.p
+    n.all[0].wire.cut = true
+    n.run(150)
+    // The old connection is still there, silent. The same player on a new one takes over.
+    let k = n.add(Road { delay: 0.02 }, 1, "ruth")
+    n.run(60)
+    assert n.all[k].c.joined && n.s.crowd() == 1 && n.s.g.seats[0].name == "ruth"
+    assert n.s.g.seats[0].p.body.p.sub(was).len() < 2.0 && n.s.g.seats[0].p.bag.any({ q => q.item == COAL && q.n == 7 })
+    n.all[k].wire.cut = true
+    n.run(1300)
+    assert n.s.crowd() == 0 && n.s.vault.len() == 1
+}

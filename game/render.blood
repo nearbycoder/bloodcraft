@@ -1,0 +1,280 @@
+/// What gets drawn: chunk meshes, bodies built from boxes, and the HUD. frame.blood says how.
+namespace game
+
+pub struct Gpu {
+    pub ui: u32
+    pub land: Terrain
+    pub scratch: core.Scratch
+    pub yard: Yard
+    /// Parts of factories. See works.blood.
+    pub shop: Shop
+    /// Everyone in sight. See person.blood.
+    pub troupe: Troupe
+    pub geo: Vec<f32>
+    /// Creatures in sight. See fauna.blood.
+    pub fauna: Fauna
+    /// Meshes for loose blocks, by block and whether it is under a roof.
+    loose: Map<u64, u64> = Map.new()
+    pub feel: Feel
+    pub drawn: u32 = 0
+    /// The last camera, for placing name tags.
+    pub vp: [f32; 16] = [0.0; 16]
+    /// Beacons over waypoints, as quads. See waymarks.blood.
+    pub beams: Vec<f32> = []
+    beam: u32 = 0
+    mist: u32 = 0
+    /// Programs and memory of the frame passes. See frame.blood.
+    pub lab: Lab
+    /// What worn packs add. See pictures.blood.
+    pub packs: PackView
+}
+
+pub fn Gpu.new() -> Gpu needs { Gl } {
+    Gpu {
+        ui: Gl.program(numbered(UI_VS), numbered(UI_FS.replace("//HUD", UI_HUD))), mist: Gl.program(SCREEN_VS, MIST_FS), lab: Lab.new(), packs: PackView.new(),
+        land: Terrain.new(), scratch: core.Scratch.new(), yard: Yard.new(), shop: Shop.new(), troupe: Troupe.new(), geo: [], fauna: Fauna.new(), feel: Feel.new(),
+    }
+}
+
+// ---- matrices, column major ----
+pub fn mul(a: [f32; 16], b: [f32; 16]) -> [f32; 16] {
+    let o: [f32; 16] = [0.0; 16]
+    for c in 0..4u64 { for r in 0..4u64 { for k in 0..4u64 { o[c * 4 + r] += a[k * 4 + r] * b[c * 4 + k] } } }
+    o
+}
+
+fn perspective(fov: f32, aspect: f32, near: f32, far: f32) -> [f32; 16] {
+    let f = 1.0 / (fov * 0.5).tan()
+    [f / aspect, 0.0, 0.0, 0.0, 0.0, f, 0.0, 0.0, 0.0, 0.0, (far + near) / (near - far), -1.0, 0.0, 0.0, 2.0 * far * near / (near - far), 0.0]
+}
+
+fn cross(a: core.V3, b: core.V3) -> core.V3 { core.v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+fn dot(a: core.V3, b: core.V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+fn norm(a: core.V3) -> core.V3 { a.mul(1.0 / (a.len() + 0.000001)) }
+
+/// A view matrix looking along `f` from `e`. Axes are stored too, for the frustum test.
+fn view(e: core.V3, f: core.V3, up: core.V3) -> [f32; 16] {
+    let s = norm(cross(f, up))
+    let u = cross(s, f)
+    [s.x, u.x, -f.x, 0.0, s.y, u.y, -f.y, 0.0, s.z, u.z, -f.z, 0.0, -dot(s, e), -dot(u, e), dot(f, e), 1.0]
+}
+
+// ---- bodies ----
+@derive(Copy) struct Frame { o: core.V3, x: core.V3, y: core.V3, z: core.V3 }
+
+fn yaw_frame(o: core.V3, yaw: f32) -> Frame { Frame { o, x: core.v3(yaw.cos(), 0.0, yaw.sin()), y: core.v3(0.0, 1.0, 0.0), z: core.v3(yaw.sin(), 0.0, -(yaw.cos())) } }
+fn Frame.p(f: Frame, x: f32, y: f32, z: f32) -> core.V3 { f.o.add(f.x.mul(x)).add(f.y.mul(y)).add(f.z.mul(z)) }
+/// Tips a frame about its own x axis, for legs, wings and heads.
+fn Frame.tip(f: Frame, at: core.V3, a: f32) -> Frame { Frame { o: at, x: f.x, y: f.y.mul(a.cos()).add(f.z.mul(a.sin())), z: f.z.mul(a.cos()).sub(f.y.mul(a.sin())) } }
+fn Frame.roll(f: Frame, at: core.V3, a: f32) -> Frame { Frame { o: at, x: f.x.mul(a.cos()).add(f.y.mul(a.sin())), y: f.y.mul(a.cos()).sub(f.x.mul(a.sin())), z: f.z } }
+
+/// A box centred at c, with its top pulled in by `taper` for organic shapes.
+fn boxy(mut g: Vec<f32>, f: Frame, c: core.V3, h: core.V3, taper: f32, color: u32, glow: f32) {
+    let sides: [[u64; 4]; 6] = [[7, 6, 5, 4], [0, 1, 2, 3], [2, 1, 5, 6], [0, 3, 7, 4], [3, 2, 6, 7], [1, 0, 4, 5]]
+    let ns = [f.y, f.y.mul(-1.0), f.x, f.x.mul(-1.0), f.z, f.z.mul(-1.0)]
+    let r = channel(color, 0) / 255.0
+    let gr = channel(color, 1) / 255.0
+    let b = channel(color, 2) / 255.0
+    // Eight corners, each shared by three faces: the bottom four, then the top.
+    let low = f.p(c.x, c.y - h.y, c.z)
+    let top = f.p(c.x, c.y + h.y, c.z)
+    let x = f.x.mul(h.x)
+    let z = f.z.mul(h.z)
+    let u = x.mul(1.0 - taper)
+    let w = z.mul(1.0 - taper)
+    let q = [low.sub(x).sub(z), low.add(x).sub(z), low.add(x).add(z), low.sub(x).add(z), top.sub(u).sub(w), top.add(u).sub(w), top.add(u).add(w), top.sub(u).add(w)]
+    g.reserve(240)
+    for s in 0..6u64 {
+        let n = ns[s]
+        for k in 0..4u64 {
+            let p = q[sides[s][k]]
+            g.push(p.x)
+            g.push(p.y)
+            g.push(p.z)
+            g.push(n.x)
+            g.push(n.y)
+            g.push(n.z)
+            g.push(r)
+            g.push(gr)
+            g.push(b)
+            g.push(glow)
+        }
+    }
+}
+
+fn blend(a: u32, b: u32, t: f32) -> u32 {
+    let o: u32 = 0
+    for i in 0..3u32 { o = (o << 8) | core.mix(channel(a, i), channel(b, i), t).to_u32() }
+    o
+}
+
+/// Things on the ground turn slowly and bob, drawn as they look in the hand.
+fn draw_drop(mut g: Vec<f32>, r: core.Registry, d: core.Drop, eye: core.V3) {
+    let f = yaw_frame(d.body.p.sub(eye), d.age * 1.6)
+    let y = 0.10 + (d.age * 2.4).sin() * 0.05
+    let k: f32 = if d.s.item < core.ITEM_BASE { 1.35 } else { 1.5 }
+    let q = Frame { o: f.p(0.0, y, 0.0), x: f.x.mul(k), y: f.y.mul(k), z: f.z.mul(k) }
+    draw_item(mut g, q, r, d.s, 0.0)
+}
+
+/// Twelve thin bars around the block in reach. Cracks show how far along it is.
+fn draw_target(mut g: Vec<f32>, game: core.Game) {
+    if draw_ship_target(mut g, game) { return }
+    let .Some(h) = game.look() else { return }
+    let (lo, hi) = core.bounds_at(game.w, game.r, h.x, h.y, h.z)
+    draw_bars(mut g, core.v3(h.x.to_f32(), h.y.to_f32(), h.z.to_f32()).add(lo.add(hi).mul(0.5)), hi.sub(lo).mul(0.5), 0.0)
+}
+
+fn draw_bars(mut g: Vec<f32>, c: core.V3, half: core.V3, done: f32) {
+    let f = yaw_frame(c, 0.0)
+    let e = half.add(core.v3(0.004, 0.004, 0.004))
+    let t: f32 = 0.0055 + done * 0.03
+    let color = blend(0x2a1018, 0xff5a3c, core.clampf(done * 1.4, 0.0, 1.0))
+    for a in [-1.0f32, 1.0] { for b in [-1.0f32, 1.0] {
+        boxy(mut g, f, core.v3(0.0, a * e.y, b * e.z), core.v3(e.x, t, t), 0.0, color, done)
+        boxy(mut g, f, core.v3(a * e.x, 0.0, b * e.z), core.v3(t, e.y, t), 0.0, color, done)
+        boxy(mut g, f, core.v3(a * e.x, b * e.y, 0.0), core.v3(t, t, e.z), 0.0, color, done)
+    } }
+}
+
+/// Uploads up to `budget` chunk meshes: edits first, then the nearest.
+pub fn Gpu.upload(mut u: Gpu, mut g: core.Game, budget: u32) -> u32 needs { Gl } {
+    let px = g.p.body.p.x.floor().to_i32() >> 4
+    let pz = g.p.body.p.z.floor().to_i32() >> 4
+    let done: u32 = 0
+    u.recall(mut g.w, px, pz)
+    while done < budget {
+        let best: Option<u64> = .None
+        let score: i32 = 1000000
+        for i in 0..g.w.slots.len() {
+            let s = g.w.slots[i]
+            if !s.ready || !s.dirty { continue }
+            let d = (s.cx - px) * (s.cx - px) + (s.cz - pz) * (s.cz - pz)
+            // Wait for neighbours, or the border would be meshed twice.
+            if !s.urgent && !(g.w.has(s.cx - 1, s.cz) && g.w.has(s.cx + 1, s.cz) && g.w.has(s.cx, s.cz - 1) && g.w.has(s.cx, s.cz + 1)) { continue }
+            let k = if s.urgent { d - 100000 } else { d }
+            if k < score { score = k; best = .Some(i) }
+        }
+        let .Some(i) = best else { return done }
+        let s = g.w.slots[i]
+        let m = core.build_mesh(g.w, g.r, s.cx, s.cz, mut u.scratch)
+        u.lab.keep(u.scratch.light(u.scratch.tall(), g.r), s.cx, s.cz, px, pz)
+        u.land.show(s.cx, s.cz, 1, m)
+        u.yard.lay(g, s.cx, s.cz, mut u.land.stock)
+        u.shop.set_up(g, s.cx, s.cz)
+        g.w.slots[i].dirty = false
+        g.w.slots[i].urgent = false
+        done += 1
+    }
+    done
+}
+
+/// Shows meshes the crew has made, until its share of the frame is up.
+pub fn Gpu.take(mut u: Gpu, mut g: core.Game, mut d: core.Desk, until: u64) needs { Gl } {
+    let px = g.p.body.p.x.floor().to_i32() >> 4
+    let pz = g.p.body.p.z.floor().to_i32() >> 4
+    u.recall(mut g.w, px, pz)
+    let k: u64 = 0
+    while k < d.fresh.len() {
+        if d.fresh[k].work is .Far { u.land.show_far(d.fresh[k]) } else if g.w.has(d.fresh[k].cx, d.fresh[k].cz) { u.lab.keep(d.fresh[k].light, d.fresh[k].cx, d.fresh[k].cz, px, pz); u.land.show(d.fresh[k].cx, d.fresh[k].cz, 1, d.fresh[k].mesh); u.yard.lay(g, d.fresh[k].cx, d.fresh[k].cz, mut u.land.stock); u.shop.set_up(g, d.fresh[k].cx, d.fresh[k].cz) }
+        k += 1
+        if std.perf.now_ns() > until { break }
+    }
+    if k == d.fresh.len() { d.fresh.clear(); return }
+    let rest = std.mem.take(mut d.fresh)
+    let n: u64 = 0
+    for m in move rest { if n >= k { d.fresh.push(move m) }; n += 1 }
+}
+
+/// Whether every chunk within `radius` of the player is loaded and drawn as it is now.
+pub fn Gpu.shown(u: Gpu, g: core.Game, radius: i32) -> bool {
+    let px = g.p.body.p.x.floor().to_i32() >> 4
+    let pz = g.p.body.p.z.floor().to_i32() >> 4
+    for dz in -radius..=radius { for dx in -radius..=radius {
+        if dx * dx + dz * dz > radius * radius + 2 { continue }
+        let i = g.w.find(px + dx, pz + dz)
+        if i == core.TABLE || g.w.slots[i].dirty || u.land.find(px + dx, pz + dz).is_none() { return false }
+    } }
+    true
+}
+
+pub fn Gpu.megabytes(u: Gpu) -> u64 needs { Gl } { Gl.used().to_u64() / 32768 }
+
+/// Everything that moves, as boxes. What comes before the returned length casts a shadow.
+fn Gpu.gather(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, eye: core.V3, fwd: core.V3) -> u64 needs { Gl } {
+    let geo: Vec<f32> = std.mem.take(mut u.geo)
+    geo.clear()
+    let scope = Scope.of(u.vp, eye, u.lab.maps, u.lab.gfx.shadows.to_u64())
+    scope.bent = u.lab.look.has(0)
+    u.fauna.gather(g, c.clock, scope, u.land)
+    u.troupe.draw(mut geo, g, others, c, eye, fwd)
+    for i in 0..g.fleet.list.len() { if in_view(g.fleet.list[i].show, eye, fwd) { draw_vehicle(mut geo, g.fleet.list[i], g.fleet.craft_of(i), c.clock) } }
+    u.shop.tidy(g.w)
+    draw_shots(mut geo, g, others, eye, norm(cross(fwd, core.v3(0.0, 1.0, 0.0))), c.clock)
+    u.shop.draw_moving(mut geo, g, eye, fwd, c.clock, u.vp)
+    draw_titans(mut geo, g, c.clock)
+    let cast = geo.len()
+    draw_hazards(mut geo, g, c.clock)
+    for s in g.shows { draw_show(mut geo, g.r, s, c.clock) }
+    if c.hand { draw_target(mut geo, g); draw_track(mut geo, g.fleet.track) }
+    if c.hand && c.sight == 0 { u.troupe.first_person(mut geo, g, c, eye, u.feel.set.hand) }
+    u.geo = move geo
+    cast
+}
+
+/// Loose things, cracks and whatever is in anyone's hand.
+fn Gpu.draw_shapes(mut u: Gpu, g: core.Game, eye: core.V3, fwd: core.V3, cam: [f32; 16]) needs { Gl } {
+    let shapes: Vec<f32> = std.mem.take(mut u.feel.shapes)
+    shapes.clear()
+    for d in g.drops { if d.body.p.sub(eye).len() < 48.0 { draw_drop(mut shapes, g.r, d, eye) } }
+    show_items(mut shapes, g, eye)
+    // What people hold, and what is in your own hand.
+    shapes.append_copy(u.troupe.gear)
+    // A pack that brings cracks of its own shows those instead.
+    if u.packs.w.cracks == 0 { draw_cracks(mut shapes, g, eye, fwd) }
+    Gl.use_program(u.lab.stuff)
+    Gl.mat("vp", cam)
+    Gl.vec("close", 0.0, 0.0, 0.0, 0.0)
+    if shapes.len() > 0 { Gl.stuff(shapes) }
+    u.feel.shapes = move shapes
+}
+
+/// Paints whatever block pictures this frame is the first to need. See stock.blood.
+fn Gpu.stock_up(mut u: Gpu, g: core.Game, others: Vec<core.Other>, mut art: Painter) needs { Gl, Art, std.tasks.Tasks } {
+    u.yard.refit(g, mut u.scratch, mut u.land.stock)
+    for f in g.flow.fallers { u.land.stock.want(g.r, f.b & core.ID) }
+    // What lies about and what is in hands shows its picture too.
+    for d in g.drops { u.land.stock.want(g.r, d.s.item) }
+    for s in g.shows { if s.shine is .Item { u.land.stock.want(g.r, s.item) } }
+    let h = g.held()
+    if h.n > 0 { u.land.stock.want(g.r, h.item) }
+    for q in others { if q.held.n > 0 { u.land.stock.want(g.r, q.held.item) } }
+    art.serve(g.r, u.land.stock, u.land.stock.wants)
+    u.land.stock.wants.clear()
+}
+
+pub fn Gpu.hud(mut u: Gpu, r: core.Registry, mut art: Painter, ui: Ui) needs { Gl, Art, std.tasks.Tasks } {
+    art.serve(r, u.land.stock, ui.wants)
+    u.flat(ui)
+}
+
+fn Gpu.flat(mut u: Gpu, ui: Ui) needs { Gl } {
+    if ui.panes && !ui.solid && !ui.same { u.haze(ui.w.to_i32(), ui.h.to_i32(), ui.s, ui.clock) }
+    Gl.state(4)
+    Gl.use_program(u.ui)
+    Gl.int("atlas", 0)
+    Gl.int("relief", RELIEF_UNIT)
+    Gl.int("icons", ICON_UNIT)
+    Gl.int("type", 16)
+    Gl.int("book", BOOK_UNIT)
+    Gl.int("pics0", 20)
+    Gl.int("pics1", 21)
+    Gl.int("wall", 28)
+    Gl.int("shelf", 29)
+    Gl.int("live", 30)
+    Gl.vec("size", ui.w, ui.h, 0.0, 0.0)
+    Gl.vec("made", ui.s, if ui.solid { 1.0 } else { 0.0 }, 0.0, ui.clock)
+    Gl.int("veil", HAZE_UNIT)
+    ui.flush()
+    Gl.mark(17)
+}

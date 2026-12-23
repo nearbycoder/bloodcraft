@@ -1,0 +1,87 @@
+namespace core
+
+/// A host and their server with a crew of one, who works only when told to.
+struct Yard { s: Server, c: Client, id: u32, d: Desk, hands: Scratch }
+
+fn yard() -> Yard {
+    let s = Server.new(11)
+    s.away = true
+    s.g.spawn_t = 1000000.0
+    let id = s.open(-1)
+    let c = Client.new()
+    let token: [u8; 16] = [9; 16]
+    c.hello(token, "Player", "")
+    Yard { s, c, id, d: Desk.new(4), hands: Scratch.new() }
+}
+
+/// One frame. The crew finishes at most `n` chores in it.
+fn Yard.frame(mut y: Yard, w: Crew, chores: std.sync.Channel<Chore>, rush: std.sync.Channel<Chore>, out: std.sync.Sink<Made>, n: u32) {
+    for _k in 0..2u32 {
+        let .Some(i) = y.s.peer(y.id) else { return }
+        y.s.peers[i].inb.append_copy(y.c.out)
+        y.c.out.clear()
+        y.s.step()
+        y.c.inb.append_copy(y.s.peers[i].out)
+        y.s.peers[i].out.clear()
+        assert y.c.receive()
+    }
+    y.c.animate(0.03)
+    y.c.seek(4, 64)
+    y.d.turn(w, mut y.c, mut y.s, true, 4, std.u64.MAX)
+    for k in 0..n {
+        let job = if k % 2 == 0 && rush.len() > 0 { rush.try_recv() } else { chores.try_recv() }
+        match move job { .Ok(j) => { let r = if j.shelf == 0 { y.c.g.r.clone() } else { y.s.g.r.clone() }; let _ = out.send(do_chore(move j, r, mut y.hands)) }, .Err(_) => {} }
+    }
+}
+
+test "a crew builds the same world and the same meshes, whatever happens meanwhile" {
+    let chores = std.sync.Channel.unbounded<Chore>()
+    let rush = std.sync.Channel.unbounded<Chore>()
+    let made = std.sync.Channel.unbounded<Made>()
+    let out = made.sink()
+    let book = std.sync.Shared.new_mutex(blank_book())
+    let w = Crew.new(chores, rush, move made, book)
+    let y = yard()
+    let shown: Map<u64, Mesh> = Map.new()
+    for i in 0..400u32 {
+        y.frame(w, chores, rush, out, if i < 40 { 3 } else { 40 })
+        // Edits land while chunks are being made, and once all terrain is thrown away.
+        if i > 10 && i < 200 && i % 5 == 0 {
+            let p = y.c.g.p.body.p
+            let x = p.x.floor().to_i32() + (i % 31).to_i32() - 15
+            let z = p.z.floor().to_i32() + (i % 23).to_i32() - 11
+            assert y.s.command(0, "set $x ${40 + (i % 20).to_i32()} $z emberlamp").starts_with("ok")
+        }
+        if i == 60 { assert y.s.command(0, "defvein emberlamp count=3 low=5 high=60").starts_with("ok") }
+        // As when another client takes over: what was being made for the old one must not turn up.
+        if i == 230 { y.c.g.w.forget(); y.s.g.w.forget(); y.c.asked = Map.new(); y.frame(w, chores, rush, out, 0); y.frame(w, chores, rush, out, 0); assert chores.len() > 0; y.d.renew(); y.c.asked = Map.new(); y.c.ripe.clear() }
+        for m in y.d.fresh { shown.insert(chunk_key(m.cx, m.cz), m.mesh.clone()) }
+        y.d.fresh.clear()
+    }
+    assert y.d.idle() && y.c.settled(4)
+    assert y.d.shared > 0
+    let px = y.c.g.p.body.p.x.floor().to_i32() >> 4
+    let pz = y.c.g.p.body.p.z.floor().to_i32() >> 4
+    let plain = World.new(11)
+    for z in -4..=4i32 { for x in -4..=4i32 {
+        let i = y.c.g.w.find(px + x, pz + z)
+        if i == TABLE { continue }
+        let j = y.s.g.w.find(px + x, pz + z)
+        assert j != TABLE
+        plain.edits = y.s.g.w.edits.clone()
+        assert plain.install(px + x, pz + z, generate_with(11, px + x, pz + z, y.s.g.r))
+        let k = plain.find(px + x, pz + z)
+        for q in 0..CELLS { let b = plain.cells[plain.base(k) + q]; assert y.c.g.w.cells[y.c.g.w.base(i) + q] == b && y.s.g.w.cells[y.s.g.w.base(j) + q] == b }
+        if x.abs() < 3 && z.abs() < 3 {
+            let m = build_mesh(y.c.g.w, y.c.g.r, px + x, pz + z, mut y.hands)
+            let .Some(have) = shown.get_view(chunk_key(px + x, pz + z)) else { assert false; return }
+            assert have.solid == m.solid && have.liquid == m.liquid
+        }
+    } }
+    w.dismiss()
+    w.close()
+    std.sync.Sink.release(move out)
+    std.sync.Channel.release(move chores)
+    std.sync.Channel.release(move rush)
+    std.sync.Shared.release_mutex(move book)
+}

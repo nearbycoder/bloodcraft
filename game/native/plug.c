@@ -1,0 +1,187 @@
+// Loading, running and stopping plugins. A plugin sees the game through one small table: queue a
+// command, ask a question, read a block, read a number. It never holds a pointer into the game.
+//
+// Each plugin runs on a stack of its own. When it asks something, it is set aside where it stands,
+// the game answers in Blood with nothing borrowed, and the plugin carries on. The same stack is what
+// lets a crash, a trap or an endless loop be abandoned without touching the game's.
+#undef _FORTIFY_SOURCE // its longjmp check forbids leaving a stack, which is the point here
+#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <setjmp.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <ucontext.h>
+#include <unistd.h>
+
+typedef const uint8_t *B;
+static char *cstr(char *o, size_t cap, B p, size_t n) { if (n >= cap) n = cap - 1; memcpy(o, p, n); o[n] = 0; return o; }
+
+enum { DONE, TRAPPED, SLOW, CRASHED, ASKING, GREEDY };
+enum { STACK = 1 << 20, OUT_MOST = 1 << 20, SLOTS = 256, NUMBERS = 64, MOST_MB = 512 };
+#define SLOW_NS 1000000000ll
+
+struct Plug {
+  void *dl; int32_t (*event)(B, size_t); const char *(*why)(void);
+  uint8_t *stack; sigjmp_buf host, self; ucontext_t at; int begun, slot, busy;
+  B ev; size_t ev_n; int32_t result;
+  uint8_t *out; size_t out_n, out_cap; B ask; size_t ask_n; uint8_t *ans; size_t ans_n, ans_cap;
+};
+static struct Plug *cur; // the plugin running this instant, if any
+static const uint32_t *cells; static size_t cells_n; static const int32_t *slots; static const char *names; static size_t names_n;
+static float stats[32]; static double mem[SLOTS][NUMBERS];
+
+// ---- the watch ----
+// A second thread looks at the clock, so an ordinary event costs no system call.
+static volatile sig_atomic_t inside; static volatile int64_t since; static volatile int lives; static volatile pthread_t runner; static volatile sig_atomic_t greedy;
+static int64_t now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ll + t.tv_nsec; }
+static long resident_mb(void) { char b[128]; int f = open("/proc/self/statm", O_RDONLY | O_CLOEXEC); if (f < 0) return 0; ssize_t n = read(f, b, sizeof b - 1); close(f); if (n <= 0) return 0; b[n] = 0; char *p = strchr(b, ' '); return p ? atol(p) * (sysconf(_SC_PAGESIZE) / 1024) / 1024 : 0; }
+static void *watch(void *x) {
+  int64_t seen = 0; long had = 0; (void)x;
+  for (;;) {
+    struct timespec t = {0, lives ? 20000000 : 200000000}; nanosleep(&t, NULL); if (!inside) { seen = 0; continue; }
+    int64_t s = since; if (s != seen) { seen = s; had = resident_mb(); }
+    greedy = resident_mb() - had > MOST_MB;
+    if (inside && since == s && (greedy || now_ns() - s > SLOW_NS)) pthread_kill(runner, SIGALRM);
+  }
+  return NULL;
+}
+static void on_sig(int s) {
+  if (inside && cur && pthread_equal(pthread_self(), runner)) { inside = 0; cur->result = s != SIGALRM ? CRASHED : greedy ? GREEDY : SLOW; siglongjmp(cur->host, 1); }
+  if (s == SIGALRM) return;
+  signal(s, SIG_DFL); raise(s);
+}
+static void guard(void) {
+  static int done; static _Thread_local int here;
+  if (!here) { here = 1; stack_t st = {.ss_size = 65536}; st.ss_sp = malloc(st.ss_size); sigaltstack(&st, NULL); }
+  if (done) return;
+  done = 1;
+  struct sigaction a = {0}; a.sa_handler = on_sig; a.sa_flags = SA_ONSTACK | SA_NODEFER | SA_RESTART;
+  int l[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT, SIGALRM}; for (int i = 0; i < 6; i++) sigaction(l[i], &a, NULL);
+  pthread_t t; sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_SETMASK, &all, &old); if (!pthread_create(&t, NULL, watch, NULL)) pthread_detach(t); pthread_sigmask(SIG_SETMASK, &old, NULL);
+}
+
+// ---- switching stacks ----
+static void leave(struct Plug *p, int32_t r) { inside = 0; p->result = r; if (!sigsetjmp(p->self, 0)) siglongjmp(p->host, 1); }
+static void body(void) { struct Plug *p = cur; for (;;) { int32_t v = p->event(p->ev, p->ev_n); leave(p, v == 7 ? DONE : TRAPPED); } }
+static int32_t enter(struct Plug *p) {
+  guard(); cur = p; runner = pthread_self(); since = now_ns();
+  if (!sigsetjmp(p->host, 0)) {
+    inside = 1;
+    if (p->begun) siglongjmp(p->self, 1);
+    p->begun = 1; getcontext(&p->at); p->at.uc_stack.ss_sp = p->stack; p->at.uc_stack.ss_size = STACK; p->at.uc_link = NULL; makecontext(&p->at, body, 0); setcontext(&p->at);
+  }
+  inside = 0; cur = NULL; if (p->result == DONE || p->result == TRAPPED) p->busy = 0; return p->result;
+}
+
+// ---- what a plugin can call ----
+static B p_ask(B q, size_t n, size_t *an) {
+  struct Plug *p = cur; if (!p) { *an = 0; return NULL; }
+  p->ask = q; p->ask_n = n; p->ans_n = 0; leave(p, ASKING); *an = p->ans_n; return p->ans;
+}
+static void p_send(B s, size_t n) {
+  struct Plug *p = cur; size_t an; if (!p || n > 4096) return;
+  if (p->out_n + n + 1 > OUT_MOST) p_ask(NULL, 0, &an); // full: let the game work through it
+  if (p->out_n + n + 1 > p->out_cap) { p->out_cap = (p->out_n + n + 1) * 2; p->out = realloc(p->out, p->out_cap); }
+  for (size_t i = 0; i < n; i++) p->out[p->out_n++] = s[i] == '\n' ? ' ' : s[i];
+  p->out[p->out_n++] = '\n';
+}
+// Reads see the plugin's own commands: anything still queued runs first.
+static void settle(void) { size_t n; if (cur && cur->out_n) p_ask(NULL, 0, &n); }
+static int32_t p_block(int32_t x, int32_t y, int32_t z) {
+  settle(); if (y < 0 || y > 127 || !cells) return 0;
+  int32_t cx = x >> 4, cz = z >> 4; size_t h = (cx & 63) + (cz & 63) * 64;
+  for (int k = 0; k < 8; k++) {
+    const int32_t *s = slots + ((h + k * 521) & 4095) * 4; if (s[0] != cx || s[1] != cz || !s[2]) continue;
+    size_t i = (size_t)s[3] * 32768 + (x & 15) + (z & 15) * 16 + y * 256; return i < cells_n ? cells[i] & 0xffff : 0;
+  }
+  return 0;
+}
+static int32_t p_id(B p, size_t n) {
+  settle(); int32_t id = 0; const char *s = names, *e = names + names_n;
+  while (s && s < e) { const char *q = memchr(s, '\n', e - s); if (!q) q = e; if ((size_t)(q - s) == n && !memcmp(s, p, n)) return id; id++; s = q + 1; }
+  return -1;
+}
+static float p_stat(uint32_t i) { return i < 32 ? stats[i] : 0; }
+static double p_load(uint32_t i) { return i < NUMBERS && cur ? mem[cur->slot][i] : 0; }
+static void p_store(uint32_t i, double v) { if (i < NUMBERS && cur) mem[cur->slot][i] = v; }
+static int32_t *traits; static size_t traits_n, traits_cap;
+static int32_t p_trait(int32_t id) { settle(); return id >= 0 && (size_t)id < traits_n ? traits[id] : 0; }
+static const void *table[] = {p_send, p_block, p_id, p_stat, p_load, p_store, p_ask, p_trait};
+
+// ---- what the game calls ----
+uint64_t hp_open(B path, size_t n, uint32_t slot, uint8_t *err, size_t en, uint32_t *el) {
+  char b[4096]; guard(); dlerror(); void *h = dlopen(cstr(b, sizeof b, path, n), RTLD_NOW | RTLD_LOCAL); *el = 0;
+  void (*bind)(uint64_t) = h ? dlsym(h, "plugin_bind") : NULL; void *ev = h ? dlsym(h, "plugin_event") : NULL;
+  uint8_t *st = bind && ev && slot < SLOTS ? mmap(NULL, STACK + 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_NORESERVE, -1, 0) : MAP_FAILED;
+  if (st == MAP_FAILED) { const char *m = dlerror(); if (!m) m = "not a plugin"; size_t c = strlen(m); if (c > en) c = en; memcpy(err, m, c); *el = (uint32_t)c; if (h) dlclose(h); return 0; }
+  mprotect(st, 65536, PROT_NONE);
+  struct Plug *p = calloc(1, sizeof *p); p->dl = h; p->event = ev; p->why = dlsym(h, "blood_last_trap_msg"); p->stack = st + 65536; p->slot = (int)slot;
+  bind((uint64_t)table); lives++; return (uint64_t)p;
+}
+// Only for a plugin that is not in the middle of something. One that crashed is left where it lies.
+void hp_close(uint64_t h) { struct Plug *p = (void *)h; if (!p || p->busy) return; dlclose(p->dl); munmap(p->stack - 65536, STACK + 65536); free(p->out); free(p->ans); free(p); lives--; }
+int32_t hp_busy(uint64_t h) { return h && ((struct Plug *)h)->busy; }
+void hp_view(const uint32_t *c, size_t cn, const int32_t *s, size_t sn, B nm, size_t nn, const float *st, size_t stn) {
+  cells = sn >= 16384 ? c : NULL; cells_n = cn; slots = s; names = (const char *)nm; names_n = nn; for (size_t i = 0; i < 32; i++) stats[i] = i < stn ? st[i] : 0;
+}
+void hp_traits(const int32_t *t, size_t n) { if (n > traits_cap) { traits_cap = n * 2; traits = realloc(traits, traits_cap * 4); } if (n) memcpy(traits, t, n * 4); traits_n = n; }
+// 0 finished, 1 trapped, 2 took over a second, 3 crashed, 4 has a question, 5 took too much memory
+int32_t hp_event(uint64_t h, B e, size_t n) {
+  struct Plug *p = (void *)h; if (p->busy) return CRASHED;
+  p->busy = 1; p->ev = e; p->ev_n = n; p->out_n = 0; return enter(p);
+}
+int32_t hp_question(uint64_t h, uint8_t *o, size_t n) { struct Plug *p = (void *)h; if (p->ask_n > n) return -(int32_t)p->ask_n; if (p->ask_n) memcpy(o, p->ask, p->ask_n); return (int32_t)p->ask_n; }
+int32_t hp_answer(uint64_t h, B a, size_t n) {
+  struct Plug *p = (void *)h; if (n > p->ans_cap) { p->ans_cap = n * 2; p->ans = realloc(p->ans, p->ans_cap); }
+  if (n) memcpy(p->ans, a, n);
+  p->ans_n = n; return enter(p);
+}
+int32_t hp_drain(uint64_t h, uint8_t *o, size_t n) { struct Plug *p = (void *)h; if (p->out_n > n) return -(int32_t)p->out_n; size_t c = p->out_n; if (c) memcpy(o, p->out, c); p->out_n = 0; return (int32_t)c; }
+int32_t hp_reason(uint64_t h, uint8_t *o, size_t n) { struct Plug *p = (void *)h; const char *m = p->why ? p->why() : NULL; size_t c = m ? strlen(m) : 0; if (c > n) c = n; if (c) memcpy(o, m, c); return (int32_t)c; }
+void hp_numbers(uint32_t slot, double *v, size_t n, int32_t put) { if (slot < SLOTS && n >= NUMBERS) { if (put) memcpy(mem[slot], v, sizeof mem[slot]); else memcpy(v, mem[slot], sizeof mem[slot]); } }
+
+// Runs `blood build` beside the game, so a slow compile never drops a frame. `quick` skips the optimizer.
+int32_t hp_build(B dir, size_t dn, B name, size_t nn, B so, size_t sn, B log, size_t ln, int32_t quick) {
+  char d[4096], a[128], o[4096], l[4096], np[8192]; cstr(d, sizeof d, dir, dn); cstr(a, sizeof a, name, nn); cstr(o, sizeof o, so, sn); cstr(l, sizeof l, log, ln);
+  const char *home = getenv("HOME"), *path = getenv("PATH"); snprintf(np, sizeof np, "%s/.blood/bin:%s", home ? home : "", path ? path : "");
+  pid_t p = fork(); if (p) return p;
+  setpgid(0, 0);
+  if (!quick) setpriority(PRIO_PROCESS, 0, 10);
+  int fd = open(l, O_CREAT | O_TRUNC | O_WRONLY, 0644); dup2(fd, 1); dup2(fd, 2);
+  if (chdir(d)) _exit(126);
+  setenv("PATH", np, 1);
+  execlp("blood", "blood", "build", a, "--emit", "cdylib", "-o", o, quick ? "--dev" : "--release", (char *)0); dprintf(2, "error: could not run blood; is it installed?\n"); _exit(127);
+}
+// Whether hp_build has a compiler to run.
+int32_t hp_compiler(void) {
+  const char *home = getenv("HOME"), *path = getenv("PATH"); char f[8192];
+  snprintf(f, sizeof f, "%s/.blood/bin/blood", home ? home : ""); if (!access(f, X_OK)) return 1;
+  for (const char *p = path; p && *p;) { size_t n = strcspn(p, ":"); snprintf(f, sizeof f, "%.*s/blood", (int)n, p); if (n && !access(f, X_OK)) return 1; p += n; if (*p) p++; }
+  return 0;
+}
+int64_t hp_clock(void) { return (int64_t)time(NULL); }
+
+// -1 still running, otherwise the exit code
+int32_t hp_built(int32_t pid) { int s; pid_t r = waitpid(pid, &s, WNOHANG); if (r == 0) return -1; return r < 0 ? 255 : WIFEXITED(s) ? WEXITSTATUS(s) : 254; }
+
+// Starts a helper program with its output in a file. `args` are separated by byte 1.
+int32_t hp_run(B dir, size_t dn, B args, size_t an, B env, size_t en, B log, size_t ln) {
+  char d[4096], l[4096], *v[64], *e[16]; int n = 0, m = 0; cstr(d, sizeof d, dir, dn); cstr(l, sizeof l, log, ln);
+  char *a = malloc(an + 1), *q = malloc(en + 1); memcpy(a, args, an); a[an] = 0; memcpy(q, env, en); q[en] = 0;
+  for (char *p = a; p && n < 63;) { v[n++] = p; p = strchr(p, 1); if (p) *p++ = 0; } v[n] = NULL;
+  for (char *p = q; p && m < 15;) { e[m++] = p; p = strchr(p, 1); if (p) *p++ = 0; }
+  pid_t p = fork(); if (p) { free(a); free(q); return p; }
+  setpgid(0, 0); int fd = open(l, O_CREAT | O_TRUNC | O_WRONLY, 0600), in = open("/dev/null", O_RDONLY); dup2(in, 0); dup2(fd, 1); dup2(fd, 2);
+  for (int i = 0; i < m; i++) if (e[i][0]) putenv(e[i]);
+  if (chdir(d)) _exit(126); execvp(v[0], v); dprintf(2, "could not run %s", v[0]); _exit(127);
+}
+void hp_stop(int32_t pid) { if (pid > 0) kill(-pid, SIGTERM); }

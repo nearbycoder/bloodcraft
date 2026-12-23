@@ -1,0 +1,563 @@
+/// Trees and giant plants. Each species is a pure function of a hash that writes blocks through
+/// `put`, which ignores cells outside the chunk. So a tree is run once for every chunk it might
+/// touch and comes out whole across borders: never read the chunk to decide what to write.
+namespace core
+
+@derive(Copy, Eq) pub enum Species { Ribwood, Goldwood, Coilwood, Shadecrown, Weeper, Coralfan, Tiercap, Elderhusk, Cliffclaw, Shardbush, Pipereed, Lampwillow, Ringwood, Cinderspike, Rimequill, Gourdwood }
+
+/// Every species, in the order of their saplings.
+pub const ALL_SPECIES: [Species; 16] = [.Ribwood, .Goldwood, .Coilwood, .Shadecrown, .Weeper, .Coralfan, .Tiercap, .Elderhusk, .Cliffclaw, .Shardbush, .Pipereed, .Lampwillow, .Ringwood, .Cinderspike, .Rimequill, .Gourdwood]
+
+/// The furthest any species may stretch sideways from its root. Looking one chunk around is enough.
+pub const MAX_REACH: i32 = 15
+
+/// How far each one does. A test holds them to it.
+pub fn Species.reach(s: Species) -> i32 {
+    match s {
+        .Ribwood => 5, .Goldwood => 8, .Coilwood => 6, .Shadecrown => 10, .Weeper => 9, .Coralfan => 10, .Tiercap => 7, .Elderhusk => 15,
+        .Cliffclaw => 15, .Shardbush => 6, .Pipereed => 3, .Lampwillow => 9, .Ringwood => 9, .Cinderspike => 6, .Rimequill => 6, .Gourdwood => 8,
+    }
+}
+
+/// Share of the places it is offered that a species takes in the wild. Wide ones need room, and a
+/// giant should be a find.
+fn Species.takes(s: Species) -> f32 {
+    match s {
+        .Elderhusk => 0.35, .Tiercap => 0.42, .Shadecrown => 0.45, .Cliffclaw => 0.5, .Lampwillow => 0.55, .Goldwood => 0.6, .Weeper => 0.65, .Coralfan => 0.7, .Ringwood => 0.8, _ => 1.0,
+    }
+}
+
+/// Offers a wild tree a place: `grow_one`, thinned so that crowns meet now and then, not always.
+pub fn grow(mut c: [u32], s: Species, x: i32, y: i32, z: i32, h: u32) {
+    let r = s.reach()
+    if x + r < 0 || z + r < 0 || x - r > 15 || z - r > 15 || unit(hash3(h, 5, 5, 5)) > s.takes() { return }
+    grow_one(mut c, s, x, y, z, h)
+}
+
+/// Grows one tree. `x`, `z` are local to the chunk and may lie outside it; `y` is the first cell
+/// above the soil. The same hash always gives the same tree.
+pub fn grow_one(mut c: [u32], s: Species, x: i32, y: i32, z: i32, h: u32) {
+    let r = s.reach()
+    if x + r < 0 || z + r < 0 || x - r > 15 || z - r > 15 { return }
+    let o = Root { x, y, z, h }
+    match s {
+        .Ribwood => o.ribwood(mut c)
+        .Goldwood => o.goldwood(mut c)
+        .Coilwood => o.coilwood(mut c)
+        .Shadecrown => o.shadecrown(mut c)
+        .Weeper => o.weeper(mut c)
+        .Coralfan => o.coralfan(mut c)
+        .Tiercap => o.tiercap(mut c)
+        .Elderhusk => o.elderhusk(mut c)
+        .Cliffclaw => o.cliffclaw(mut c)
+        .Shardbush => o.shardbush(mut c)
+        .Pipereed => o.pipereed(mut c)
+        .Lampwillow => o.lampwillow(mut c)
+        .Ringwood => o.ringwood(mut c)
+        .Cinderspike => o.cinderspike(mut c)
+        .Rimequill => o.rimequill(mut c)
+        .Gourdwood => o.gourdwood(mut c)
+    }
+}
+
+/// How thick woodland is here, 0 to 1. Below about 0.3 lies an open glade where nothing tall should
+/// stand, so even the deepest forest has clearings to walk, build and spawn in.
+pub fn woods_at(seed: u32, x: i32, z: i32) -> f32 {
+    clampf(0.55 + fbm2(seed ^ 0x6a7, x.to_f32() / 58.0, z.to_f32() / 58.0, 2) * 1.9, 0.0, 1.0)
+}
+
+/// Whether a tree that wants to stand here should. `density` is the biome's own, 0 to 1.
+pub fn may_grow(seed: u32, x: i32, z: i32, density: f32, h: u32) -> bool {
+    let w = woods_at(seed, x, z)
+    w > 0.3 && unit(hash3(h, x, 11, z)) < density * w
+}
+
+/// Where a tree stands and the hash it grows from. Offsets below are from here.
+@derive(Copy) struct Root { x: i32, y: i32, z: i32, h: u32 }
+
+const TURN: f32 = 6.2831853
+const BESIDE: [(i32, i32); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+const PLUS: [(i32, i32); 5] = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1)]
+
+/// A number from 0 to `n - 1`, different for each question `k`.
+@inline fn Root.roll(o: Root, k: i32, n: u32) -> i32 { (hash3(o.h, k, 77, 5) % n).to_i32() }
+@inline fn Root.frac(o: Root, k: i32) -> f32 { unit(hash3(o.h, k, 78, 5)) }
+
+@inline fn Root.wood(o: Root, mut c: [u32], dx: i32, dy: i32, dz: i32, b: u32) { put(mut c, o.x + dx, o.y + dy, o.z + dz, b, true) }
+@inline fn Root.leaf(o: Root, mut c: [u32], dx: i32, dy: i32, dz: i32, b: u32) { put(mut c, o.x + dx, o.y + dy, o.z + dz, b, false) }
+
+@inline fn sign(x: i32) -> i32 { if x > 0 { 1 } else if x < 0 { -1 } else { 0 } }
+@inline fn near(x: f32) -> i32 { x.round().to_i32() }
+
+/// A straight run of wood that never leaves a gap you can see through.
+fn Root.limb(o: Root, mut c: [u32], a: V3, b: V3, block: u32) {
+    let d = b.sub(a)
+    let n = (d.len() * 1.6).ceil().to_i32() + 1
+    for i in 0..=n {
+        let p = a.add(d.mul(i.to_f32() / n.to_f32()))
+        o.wood(mut c, near(p.x), near(p.y), near(p.z), block)
+    }
+}
+
+/// A run of leaves whose blocks always share a face, so each holds up the next.
+fn Root.frond(o: Root, mut c: [u32], a: V3, b: V3, block: u32) {
+    let d = b.sub(a)
+    let n = (d.len() * 1.6).ceil().to_i32() + 1
+    let x = near(a.x)
+    let y = near(a.y)
+    let z = near(a.z)
+    o.leaf(mut c, x, y, z, block)
+    for i in 1..=n {
+        let p = a.add(d.mul(i.to_f32() / n.to_f32()))
+        if near(p.y) != y { y = near(p.y); o.leaf(mut c, x, y, z, block) }
+        if near(p.x) != x { x = near(p.x); o.leaf(mut c, x, y, z, block) }
+        if near(p.z) != z { z = near(p.z); o.leaf(mut c, x, y, z, block) }
+    }
+}
+
+/// A trunk that is a plus sign across, sunk a little so slopes don't leave it standing on air.
+fn Root.stout(o: Root, mut c: [u32], tall: i32, block: u32) {
+    for y in -3..tall { for (dx, dz) in PLUS { o.wood(mut c, dx, y, dz, block) } }
+}
+
+/// Whether a leaf at the ragged edge of a clump is there: by chance, and only with one behind it.
+fn Root.rim(o: Root, ax: i32, ay: i32, az: i32, x: i32, y: i32, z: i32, kw: f32, kh: f32) -> bool {
+    let dx = x
+    let dy = y
+    let dz = z
+    loop {
+        let a = (dx * dx).to_f32() * kw
+        let b = (dy * dy).to_f32() * kh
+        let e = (dz * dz).to_f32() * kw
+        if a + b + e <= 0.72 { return true }
+        if hash3(o.h, ax + dx, ay + dy, az + dz) & 3 == 0 { return false }
+        if a >= b && a >= e { dx -= sign(dx) } else if b >= e { dy -= sign(dy) } else { dz -= sign(dz) }
+    }
+}
+
+/// A ragged ball of leaves, wider than tall or the other way round.
+fn Root.clump(o: Root, mut c: [u32], at: V3, wide: f32, high: f32, leaf: u32) {
+    let ax = near(at.x)
+    let ay = near(at.y)
+    let az = near(at.z)
+    let r = wide.ceil().to_i32()
+    let v = high.ceil().to_i32()
+    // Only the part inside this chunk: most of a big crown usually isn't.
+    let x0 = if -(o.x + ax) > -r { -(o.x + ax) } else { -r }
+    let x1 = if 15 - o.x - ax < r { 15 - o.x - ax } else { r }
+    let z0 = if -(o.z + az) > -r { -(o.z + az) } else { -r }
+    let z1 = if 15 - o.z - az < r { 15 - o.z - az } else { r }
+    if x0 > x1 || z0 > z1 { return }
+    let kw = 1.0 / (wide * wide)
+    let kh = 1.0 / (high * high)
+    for dy in -v..=v {
+        for dz in z0..=z1 {
+            for dx in x0..=x1 {
+                let d = (dx * dx + dz * dz).to_f32() * kw + (dy * dy).to_f32() * kh
+                if d > 1.0 { continue }
+                if d > 0.72 && !o.rim(ax, ay, az, dx, dy, dz, kw, kh) { continue }
+                o.leaf(mut c, ax + dx, ay + dy, az + dz, leaf)
+            }
+        }
+    }
+}
+
+/// A strand hanging from a leaf, with an optional tip. The leaf is written too, so it never floats.
+fn Root.hang(o: Root, mut c: [u32], dx: i32, dy: i32, dz: i32, n: i32, leaf: u32, strand: u32, tip: u32) {
+    o.leaf(mut c, dx, dy, dz, leaf)
+    for i in 1..=n {
+        if dy - i < 1 { return }
+        o.leaf(mut c, dx, dy - i, dz, if i == n { tip } else { strand })
+    }
+}
+
+/// Ribwood: a pale trunk that leans as it climbs and ends in a drooping canopy.
+fn Root.ribwood(o: Root, mut c: [u32]) {
+    let tall = 6 + (o.h & 3).to_i32()
+    let lx = ((o.h >> 4) % 3).to_i32() - 1
+    let lz = ((o.h >> 7) % 3).to_i32() - 1
+    let tx: i32 = 0
+    let tz: i32 = 0
+    for i in -1..tall {
+        if i == tall / 2 { tx += lx }
+        if i == tall / 2 + 2 { tz += lz }
+        o.wood(mut c, tx, i, tz, RIBWOOD)
+    }
+    for dy in -1..=2i32 { for dz in -3..=3i32 { for dx in -3..=3i32 {
+        let d = dx * dx + dz * dz + dy * dy * 3
+        let rim = hash3(o.h, dx, dy, dz) & 3
+        if d <= 8 || (d <= 11 && rim != 0) { o.leaf(mut c, tx + dx, tall + dy, tz + dz, PETAL) }
+        if dy == -1 && d > 8 && d <= 13 && rim == 1 { for k in 0..=2i32 { o.leaf(mut c, tx + dx, tall - 1 - k, tz + dz, PETAL) } }
+    } } }
+}
+
+/// Goldwood: a tall clean trunk and a few golden clouds on long arms, high enough to walk under.
+fn Root.goldwood(o: Root, mut c: [u32]) {
+    let tall = 9 + o.roll(0, 5)
+    for y in -1..tall { o.wood(mut c, 0, y, 0, RIBWOOD) }
+    let top = tall.to_f32()
+    let arms = 2 + o.roll(1, 3)
+    let spin = o.frac(2) * TURN
+    for k in 0..arms {
+        let a = spin + k.to_f32() * TURN / arms.to_f32() + o.frac(10 + k) * 0.7
+        let out = 3.0 + o.frac(20 + k) * 2.0
+        let from = top * (0.5 + 0.12 * k.to_f32())
+        let end = v3(a.cos() * out, from + 2.0 + o.frac(30 + k) * 1.5, a.sin() * out)
+        o.limb(mut c, v3(0.0, from, 0.0), end, RIBWOOD)
+        o.clump(mut c, end.add(v3(0.0, 0.6, 0.0)), 2.5, 1.5, GOLDPETAL)
+    }
+    o.clump(mut c, v3(0.0, top, 0.0), 3.4, 2.2, GOLDPETAL)
+}
+
+/// Coilwood: a dark spire with one rib winding up around it, leafed along its outer edge.
+fn Root.coilwood(o: Root, mut c: [u32]) {
+    let tall = 14 + o.roll(0, 6)
+    for y in -2..tall { o.wood(mut c, 0, y, 0, DUSKWOOD) }
+    let spin = o.frac(1) * TURN
+    let way: f32 = if o.h & 1 == 0 { 1.0 } else { -1.0 }
+    let steps = tall * 5
+    for i in 10..steps {
+        let t = i.to_f32() / steps.to_f32()
+        let r = 3.6 * (1.0 - t * 0.72)
+        let a = spin + way * t * tall.to_f32() * 0.8
+        let y = near(t * tall.to_f32())
+        o.wood(mut c, near(a.cos() * r), y, near(a.sin() * r), DUSKWOOD)
+        o.leaf(mut c, near(a.cos() * (r + 1.0)), y, near(a.sin() * (r + 1.0)), COILLEAF)
+        o.leaf(mut c, near(a.cos() * r), y + 1, near(a.sin() * r), COILLEAF)
+        if i % 11 == 0 { o.limb(mut c, v3(0.0, y.to_f32(), 0.0), v3(a.cos() * r, y.to_f32(), a.sin() * r), DUSKWOOD) }
+        if i % 7 == 0 { o.hang(mut c, near(a.cos() * (r + 1.0)), y, near(a.sin() * (r + 1.0)), 1 + o.roll(100 + i, 2), COILLEAF, CANOPY_VINE, CANOPY_VINE) }
+    }
+    o.clump(mut c, v3(0.0, tall.to_f32() + 0.6, 0.0), 1.9, 2.4, COILLEAF)
+}
+
+/// Shadecrown: a bare rust trunk holding one enormous umbrella, ribbed below, fringed with vines.
+fn Root.shadecrown(o: Root, mut c: [u32]) {
+    let tall = 11 + o.roll(0, 5)
+    for y in -2..tall { o.wood(mut c, 0, y, 0, RUSTWOOD) }
+    for (dx, dz) in BESIDE { for y in -2..(1 + o.roll(40 + dx * 2 + dz, 3)) { o.wood(mut c, dx, y, dz, RUSTWOOD) } }
+    let r = 7.0 + o.frac(1) * 1.8
+    let spin = o.frac(2) * TURN
+    for k in 0..7i32 {
+        let a = spin + k.to_f32() * TURN / 7.0
+        o.limb(mut c, v3(0.0, tall.to_f32() - 3.0, 0.0), v3(a.cos() * 3.0, tall.to_f32() - 0.6, a.sin() * 3.0), RUSTWOOD)
+        o.limb(mut c, v3(a.cos() * 3.0, tall.to_f32() - 0.6, a.sin() * 3.0), v3(a.cos() * (r - 1.6), tall.to_f32() - 0.6, a.sin() * (r - 1.6)), RUSTWOOD)
+    }
+    let n = r.ceil().to_i32() + 1
+    for dz in -n..=n { for dx in -n..=n {
+        let d = (dx * dx + dz * dz).to_f32().sqrt()
+        if d > r + 0.4 { continue }
+        let q = hash3(o.h, dx, 3, dz)
+        o.leaf(mut c, dx, tall, dz, SHADELEAF)
+        if d < r * 0.55 { o.leaf(mut c, dx, tall + 1, dz, SHADELEAF) }
+        if d < r * 0.25 { o.leaf(mut c, dx, tall + 2, dz, SHADELEAF) }
+        if d > r - 0.8 {
+            o.leaf(mut c, dx, tall - 1, dz, SHADELEAF)
+            if q & 3 == 0 { o.hang(mut c, dx, tall - 1, dz, 1 + ((q >> 4) % 4).to_i32(), SHADELEAF, CANOPY_VINE, CANOPY_VINE) }
+        }
+    } }
+}
+
+/// Weeper: arms that arch over and let pale strands fall almost to the ground, a curtain to walk through.
+fn Root.weeper(o: Root, mut c: [u32]) {
+    let tall = 8 + o.roll(0, 4)
+    let t = tall.to_f32()
+    for y in -2..tall { o.wood(mut c, 0, y, 0, FROSTWOOD) }
+    let arms = 5 + o.roll(1, 3)
+    let spin = o.frac(2) * TURN
+    for k in 0..arms {
+        let a = spin + k.to_f32() * TURN / arms.to_f32()
+        let out = 4.0 + o.frac(10 + k) * 1.6
+        let knee = v3(a.cos() * out * 0.55, t + 1.5, a.sin() * out * 0.55)
+        let end = v3(a.cos() * out, t + 0.6, a.sin() * out)
+        o.limb(mut c, v3(0.0, t - 2.0, 0.0), knee, FROSTWOOD)
+        o.limb(mut c, knee, end, FROSTWOOD)
+        o.clump(mut c, end.add(v3(0.0, 0.8, 0.0)), 2.3, 1.4, WEEPLEAF)
+        for i in 0..9i32 {
+            let q = hash3(o.h, k, i, 9)
+            let b = a + (unit(q) - 0.5) * 0.66
+            let far = out + 1.3 - (q & 3).to_f32() * 0.7
+            o.frond(mut c, end, v3(b.cos() * far, t, b.sin() * far), WEEPLEAF)
+            o.hang(mut c, near(b.cos() * far), tall, near(b.sin() * far), tall - 1 - ((q >> 3) % 5).to_i32(), WEEPLEAF, WEEPSTRAND, WEEPSTRAND)
+        }
+    }
+    o.clump(mut c, v3(0.0, t + 1.6, 0.0), 3.6, 1.9, WEEPLEAF)
+}
+
+/// Coralfan: a sea fan the size of a house, one block thick, its lace held between spreading arms.
+fn Root.coralfan(o: Root, mut c: [u32]) {
+    let r = 7.0 + o.frac(0) * 2.4
+    let arms = 5 + o.roll(1, 3)
+    // Square to an axis or on the diagonal.
+    let (ux, uz): (i32, i32) = match o.h & 3 { 0 => (1, 0), 1 => (0, 1), 2 => (1, 1), _ => (1, -1) }
+    let k = if ux != 0 && uz != 0 { 1.4142 } else { 1.0 }
+    let n = (r / k).ceil().to_i32()
+    for y in -2..3i32 { o.wood(mut c, 0, y, 0, CORALWOOD) }
+    for v in 0..=(r.ceil().to_i32()) { for u in -n..=n {
+        let fu = u.to_f32() * k
+        let fv = v.to_f32() + 0.4
+        let d = (fu * fu + fv * fv).sqrt()
+        let edge = r - 0.8
+        // Past the edge a few blocks stick out, each with one inside the edge behind it.
+        if d > edge {
+            let iu = if fu.abs() > fv { fu - sign(u).to_f32() * k } else { fu }
+            let iv = if fu.abs() > fv { fv } else { fv - 1.0 }
+            if hash3(o.h, u, 1, v) & 1 == 0 || d > r + 0.1 || (iu * iu + iv * iv).sqrt() > edge { continue }
+        }
+        let a = fu.atan2(fv)
+        // Arms spread over a bit less than a half circle; each cell belongs to the nearest.
+        let span: f32 = 1.25
+        let slot = (a / span + 1.0) * 0.5 * (arms - 1).to_f32()
+        if slot < 0.0 || slot > (arms - 1).to_f32() { continue }
+        let off = (slot - slot.round()).abs() * d * 2.0 * span / (arms - 1).to_f32()
+        let dx = u * ux
+        let dz = u * uz
+        let arm = off < 0.62 && d < edge - 1.2
+        if !arm && d <= edge - 1.6 && (d <= 2.6 || near(d + slot.round()) % 3 == 0) { continue }
+        // On the diagonal two cells side by side keep the sheet from touching only at its corners.
+        for w in 0..(if ux != 0 && uz != 0 { 2i32 } else { 1 }) { if arm { o.wood(mut c, dx + w, v + 2, dz, CORALWOOD) } else { o.leaf(mut c, dx + w, v + 2, dz, CORALFROND) } }
+    } }
+}
+
+/// Tiercap: a mushroom tower, caps stacked up a pale stalk, each lit from below by its gills.
+fn Root.tiercap(o: Root, mut c: [u32]) {
+    let caps = 2 + o.roll(0, 3)
+    let gap = 5 + o.roll(1, 2)
+    let tall = 2 + caps * gap
+    o.stout(mut c, tall, CAPSTALK)
+    for k in 0..caps {
+        let y = 1 + (k + 1) * gap
+        let r = if k == caps - 1 { 5.4 + o.frac(3) } else { 3.2 + o.frac(10 + k) * 1.4 }
+        let n = r.ceil().to_i32()
+        for dz in -n..=n { for dx in -n..=n {
+            let d = (dx * dx + dz * dz).to_f32().sqrt()
+            if d > r { continue }
+            // A dome: flat over the middle, a step down near the rim, a lip at the very edge.
+            let sink = if d > r - 1.0 { 2 } else if d > r - 2.2 { 1 } else { 0 }
+            o.leaf(mut c, dx, y - sink, dz, CAP_FLESH)
+            if sink == 1 { o.leaf(mut c, dx, y - 2, dz, CAP_GILL) } else if sink == 0 { o.leaf(mut c, dx, y - 1, dz, CAP_GILL) }
+            if k == caps - 1 && d < r * 0.5 { o.leaf(mut c, dx, y + 1, dz, CAP_FLESH) }
+        } }
+    }
+}
+
+/// Elderhusk: a giant long dead at heart. Walk in at the foot, climb the ledges, come out in the crown.
+fn Root.elderhusk(o: Root, mut c: [u32]) {
+    let tall = 19 + o.roll(0, 6)
+    let door = o.frac(1) * TURN
+    let r: i32 = 4
+    for dz in -(r + 1)..=(r + 1) { for dx in -(r + 1)..=(r + 1) {
+        let d = (dx * dx + dz * dz).to_f32().sqrt()
+        if d > 5.3 { continue }
+        let turn = dz.to_f32().atan2(dx.to_f32())
+        let from_door = (((turn - door) / TURN + 1.5).fract() - 0.5).abs() * TURN
+        for y in -4..tall {
+            // The foot flares and the wall is one block thick all the way up.
+            let wide = if y < 2 { 5.3 } else { 4.4 }
+            let inner = if y < 2 { 4.2 } else { 3.3 }
+            if d > wide { continue }
+            if d <= inner {
+                if y < 0 { o.wood(mut c, dx, y, dz, if y == -1 { LOAM } else { HUSKWOOD }); continue }
+                // One ledge winds up the inside, a step at a time, wide enough to stand on.
+                let step = ((turn - door - 1.2) / TURN + 4.0 - y.to_f32() / 9.0).fract()
+                o.wood(mut c, dx, y, dz, if d > 1.3 && step < 0.16 && y < tall { HUSKWOOD } else { AIR })
+                continue
+            }
+            if y >= 0 && y < 4 && from_door < (if y == 3 { 0.24 } else { 0.42 }) { o.wood(mut c, dx, y, dz, AIR); continue }
+            // Knotholes let light in.
+            if y > 5 && y % 5 == 0 && hash3(o.h, (from_door * 2.0).to_i32(), y, 4) & 3 == 0 { o.wood(mut c, dx, y, dz, AIR); continue }
+            o.wood(mut c, dx, y, dz, HUSKWOOD)
+        }
+    } }
+    // Buttress roots, never in front of the door.
+    for k in 0..6i32 {
+        let a = door + (k.to_f32() + 0.75) * TURN / 6.5
+        let out = 7.0 + o.frac(20 + k) * 2.0
+        o.limb(mut c, v3(a.cos() * 4.0, 4.0 + o.frac(30 + k) * 2.0, a.sin() * 4.0), v3(a.cos() * out, -1.0, a.sin() * out), HUSKWOOD)
+        o.limb(mut c, v3(a.cos() * 4.0, 2.0, a.sin() * 4.0), v3(a.cos() * out, -2.0, a.sin() * out), HUSKWOOD)
+    }
+    let t = tall.to_f32()
+    for k in 0..6i32 {
+        let a = door + k.to_f32() * TURN / 6.0 + o.frac(40 + k) * 0.6
+        let end = v3(a.cos() * 9.4, t - 2.0 + o.frac(50 + k) * 5.0, a.sin() * 9.4)
+        o.limb(mut c, v3(a.cos() * 4.0, t - 5.0, a.sin() * 4.0), end, HUSKWOOD)
+        o.clump(mut c, end.add(v3(0.0, 1.0, 0.0)), 4.4, 2.6, HUSKLEAF)
+        for i in 0..5i32 {
+            let q = hash3(o.h, k, i, 21)
+            let b = unit(q) * TURN
+            o.hang(mut c, near(end.x + b.cos() * 3.0), near(end.y), near(end.z + b.sin() * 3.0), 3 + ((q >> 3) % 6).to_i32(), HUSKLEAF, CANOPY_VINE, if q & 1 == 0 { LANTERN_POD } else { CANOPY_VINE })
+        }
+    }
+    // The crown is a ring, so the climb ends in daylight above the leaves.
+    for k in 0..9i32 {
+        let a = k.to_f32() * TURN / 9.0
+        o.clump(mut c, v3(a.cos() * 5.4, t + 1.0, a.sin() * 5.4), 3.2, 2.4, HUSKLEAF)
+        o.limb(mut c, v3(a.cos() * 4.0, t - 1.0, a.sin() * 4.0), v3(a.cos() * 5.4, t + 0.6, a.sin() * 5.4), HUSKWOOD)
+    }
+    for (dx, dz) in BESIDE { o.wood(mut c, dx * 4, 8 + o.roll(60 + dx + dz * 3, 8), dz * 4, EMBERLAMP) }
+}
+
+/// Cliffclaw: leans far out from its footing on long gripping roots, with flat pads of leaf along its back.
+fn Root.cliffclaw(o: Root, mut c: [u32]) {
+    let a = (o.roll(0, 8)).to_f32() * TURN / 8.0 + 0.2
+    let far = 8.0 + o.frac(1) * 2.5
+    let high = 7.0 + o.frac(2) * 4.0
+    let was = v3(0.0, -2.0, 0.0)
+    for i in 1..=10i32 {
+        let t = i.to_f32() / 10.0
+        let p = v3(a.cos() * far * t * t.sqrt(), (t * 1.5708).sin() * high, a.sin() * far * t * t.sqrt())
+        o.limb(mut c, was, p, DUSKWOOD)
+        if i < 5 { o.limb(mut c, was.add(v3(0.0, -1.0, 0.0)), p.add(v3(0.0, -1.0, 0.0)), DUSKWOOD) }
+        if i == 5 || i == 7 || i == 10 {
+            let side: f32 = if i == 7 { 1.6 } else if i == 5 { -1.4 } else { 0.0 }
+            let pad = p.add(v3(-(a.sin()) * side, 1.6, a.cos() * side))
+            o.limb(mut c, p, pad, DUSKWOOD)
+            o.clump(mut c, pad.add(v3(0.0, 0.7, 0.0)), 2.6 + t, 1.2, CLAWLEAF)
+        }
+        was = p
+    }
+    for k in 0..4i32 {
+        let b = a + 3.14159 + (k.to_f32() - 1.5) * 0.8
+        let out = 2.6 + o.frac(10 + k) * 1.6
+        let knee = v3(b.cos() * out, 1.0, b.sin() * out)
+        o.limb(mut c, v3(0.0, 1.0, 0.0), knee, DUSKWOOD)
+        o.limb(mut c, knee, v3(b.cos() * (out + 0.8), -4.0, b.sin() * (out + 0.8)), DUSKWOOD)
+    }
+}
+
+/// Shardbush: no plant at all, or so people say. Glowing spikes that burst from one root.
+fn Root.shardbush(o: Root, mut c: [u32]) {
+    let n = 6 + o.roll(0, 5)
+    let spin = o.frac(1) * TURN
+    for k in 0..n {
+        let a = spin + k.to_f32() * TURN / n.to_f32()
+        let lean = 0.35 + o.frac(10 + k) * 0.75
+        let long = 2.4 + o.frac(20 + k) * 3.4
+        o.limb(mut c, v3(0.0, -1.0, 0.0), v3(a.cos() * long * lean.sin(), long * lean.cos(), a.sin() * long * lean.sin()), SHARDSTEM)
+    }
+    o.limb(mut c, v3(0.0, -1.0, 0.0), v3(0.0, 3.0 + o.frac(2) * 3.0, 0.0), SHARDSTEM)
+}
+
+/// Pipereed: a stand of hollow canes. Rises from the soil under each one, so banks can slope.
+fn Root.pipereed(o: Root, mut c: [u32]) {
+    for dz in -3..=3i32 { for dx in -3..=3i32 {
+        let q = hash3(o.h, dx, 0, dz)
+        if dx * dx + dz * dz > 10 || q % 5 > 1 { continue }
+        let tall = 3 + ((q >> 4) % 5).to_i32()
+        // Lower cells are usually earth, which a reed doesn't replace.
+        for y in -2..tall { o.leaf(mut c, dx, y, dz, PIPEREED) }
+        o.leaf(mut c, dx, tall, dz, REEDPLUME)
+    } }
+}
+
+/// Lampwillow: a forked dark tree under a low wide crown, hung all through with lantern pods.
+fn Root.lampwillow(o: Root, mut c: [u32]) {
+    let fork = 4 + o.roll(0, 3)
+    let f = fork.to_f32()
+    for y in -2..fork { o.wood(mut c, 0, y, 0, DUSKWOOD) }
+    let arms = 3 + o.roll(1, 2)
+    let spin = o.frac(2) * TURN
+    for k in 0..arms {
+        let a = spin + k.to_f32() * TURN / arms.to_f32() + o.frac(10 + k) * 0.6
+        let out = 3.4 + o.frac(20 + k) * 1.8
+        let end = v3(a.cos() * out, f + 3.4 + o.frac(30 + k) * 2.4, a.sin() * out)
+        o.limb(mut c, v3(0.0, f - 1.0, 0.0), end, DUSKWOOD)
+        o.clump(mut c, end.add(v3(0.0, 0.7, 0.0)), 3.5, 1.9, LAMPLEAF)
+        for i in 0..7i32 {
+            let q = hash3(o.h, k, i, 31)
+            let b = unit(q) * TURN
+            let w = 0.8 + ((q >> 3) & 3).to_f32() * 0.55
+            o.hang(mut c, near(end.x + b.cos() * w), near(end.y), near(end.z + b.sin() * w), 2 + ((q >> 6) % 5).to_i32(), LAMPLEAF, CANOPY_VINE, if q & 1 == 0 { LANTERN_POD } else { CANOPY_VINE })
+        }
+    }
+    o.clump(mut c, v3(0.0, f + 5.2, 0.0), 3.2, 1.6, LAMPLEAF)
+    o.limb(mut c, v3(0.0, f - 1.0, 0.0), v3(0.0, f + 4.6, 0.0), DUSKWOOD)
+}
+
+/// Ringwood: the trunk parts and meets again overhead, a great standing hoop you can see sky through.
+fn Root.ringwood(o: Root, mut c: [u32]) {
+    let r = 4.0 + o.frac(0) * 1.8
+    let foot = 2.0 + o.frac(1) * 2.0
+    let turn = o.frac(2) * TURN
+    let (ux, uz) = (turn.cos(), turn.sin())
+    o.limb(mut c, v3(0.0, -2.0, 0.0), v3(0.0, foot, 0.0), HUSKWOOD)
+    let n = (r * 10.0).to_i32()
+    for i in 0..n {
+        let a = i.to_f32() / n.to_f32() * TURN
+        let p = v3(a.sin() * r * ux, foot + r - a.cos() * r, a.sin() * r * uz)
+        o.wood(mut c, near(p.x), near(p.y), near(p.z), HUSKWOOD)
+        if a.cos() < 0.35 && i % 5 == 0 { o.clump(mut c, p.add(v3(a.sin() * ux * 0.8, 0.6 - a.cos() * 0.6, a.sin() * uz * 0.8)), 2.0, 1.7, RINGLEAF) }
+        if a.cos() < -0.3 && i % 4 == 0 { o.hang(mut c, near(p.x), near(p.y) - 1, near(p.z), 1 + o.roll(70 + i, 3), RINGLEAF, CANOPY_VINE, CANOPY_VINE) }
+    }
+}
+
+/// Cinderspike: a black thorn of a tree, leafless, still burning at every tip.
+fn Root.cinderspike(o: Root, mut c: [u32]) {
+    let tall = 9 + o.roll(0, 7)
+    let t = tall.to_f32()
+    let lean = v3((o.frac(1) - 0.5) * 4.0, t, (o.frac(2) - 0.5) * 4.0)
+    o.limb(mut c, v3(0.0, -2.0, 0.0), lean, CHARWOOD)
+    o.wood(mut c, near(lean.x), tall + 1, near(lean.z), EMBER_TIP)
+    for (dx, dz) in BESIDE { for y in -2..(1 + o.roll(50 + dx * 2 + dz, 4)) { o.wood(mut c, dx, y, dz, CHARWOOD) } }
+    let spin = o.frac(3) * TURN
+    let thorns = 4 + tall / 3
+    for k in 0..thorns {
+        let at = 0.28 + 0.62 * k.to_f32() / thorns.to_f32()
+        let a = spin + k.to_f32() * 2.4
+        let out = 1.0 + (1.0 - at) * 3.6
+        let from = lean.mul(at)
+        let end = from.add(v3(a.cos() * out, 1.0 + out * 0.7, a.sin() * out))
+        o.limb(mut c, from, end, CHARWOOD)
+        o.wood(mut c, near(end.x), near(end.y) + 1, near(end.z), EMBER_TIP)
+    }
+}
+
+/// Rimequill: a frost tree feathered with stiff quills that sweep up instead of drooping.
+fn Root.rimequill(o: Root, mut c: [u32]) {
+    let tall = 12 + o.roll(0, 7)
+    for y in -2..tall { o.wood(mut c, 0, y, 0, FROSTWOOD) }
+    let y = 3
+    let turn = o.frac(1) * TURN
+    while y < tall {
+        let out = 1.6 + 3.6 * (1.0 - y.to_f32() / tall.to_f32())
+        let from = v3(0.0, y.to_f32(), 0.0)
+        for k in 0..7i32 {
+            let a = turn + k.to_f32() * TURN / 7.0
+            let end = from.add(v3(a.cos() * out, out * 0.55, a.sin() * out))
+            o.limb(mut c, from, from.add(end.sub(from).mul(0.5)), FROSTWOOD)
+            o.frond(mut c, from, end, RIMENEEDLE)
+            o.frond(mut c, from.add(v3(0.0, 1.0, 0.0)), end.add(v3(0.0, 2.0, 0.0)), RIMENEEDLE)
+        }
+        turn += 0.45
+        y += if y * 2 < tall { 4 } else { 3 }
+    }
+    for i in 0..3i32 { o.leaf(mut c, 0, tall + i, 0, RIMENEEDLE) }
+}
+
+/// Gourdwood: stores a season of rain in its swollen trunk and spends it on a mop of long fronds.
+fn Root.gourdwood(o: Root, mut c: [u32]) {
+    let belly = 2.2 + o.frac(0) * 1.0
+    let tall = 8 + o.roll(1, 4)
+    for y in -3..tall {
+        let t = y.to_f32() / tall.to_f32()
+        let r = if t < 0.0 { belly * 0.7 } else { 0.7 + (belly - 0.7) * clampf(1.0 - ((t - 0.28) / 0.42) * ((t - 0.28) / 0.42), 0.0, 1.0) }
+        let n = r.ceil().to_i32()
+        for dz in -n..=n { for dx in -n..=n { if (dx * dx + dz * dz).to_f32() <= r * r + 0.3 { o.wood(mut c, dx, y, dz, RUSTWOOD) } } }
+    }
+    let fronds = 7 + o.roll(2, 3)
+    let spin = o.frac(3) * TURN
+    for k in 0..fronds {
+        let a = spin + k.to_f32() * TURN / fronds.to_f32()
+        let out = 4.2 + o.frac(10 + k) * 1.8
+        let was = v3(0.0, tall.to_f32(), 0.0)
+        for i in 1..=5i32 {
+            let t = i.to_f32() / 5.0
+            let p = v3(a.cos() * out * t, tall.to_f32() + t * 3.0 - t * t * 5.4, a.sin() * out * t)
+            o.frond(mut c, was, p, GOURDLEAF)
+            if i < 3 { o.limb(mut c, was, p, RUSTWOOD) }
+            // Broad near the crown, a single leaf wide at the tip.
+            if i < 4 { o.frond(mut c, p, p.add(v3(-(a.sin()), 0.0, a.cos())), GOURDLEAF) }
+            was = p
+        }
+    }
+    o.clump(mut c, v3(0.0, tall.to_f32(), 0.0), 1.8, 1.3, GOURDLEAF)
+}

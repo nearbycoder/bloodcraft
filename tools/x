@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# x check|test|build|shot|bench|live|remote|steady|guide|play|menus|mcp|music|cli|net|keys|all   Builds and checks. Only a few run at once on this machine, so
+# many people (or agents) can share it. Every step has a deadline, long enough for when dozens of games share one graphics chip.
+set -u; cd "$(dirname "$0")/.."; export PATH="$HOME/.blood/bin:$PATH"; mkdir -p .build
+export BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-120000}    # for each test; the usual 30 s run out on a busy machine
+slots=${BLOODCRAFT_SLOTS:-$HOME/.cache/bloodcraft-src/slots}; mkdir -p "$slots"
+slot() { while :; do for i in 1 2 3 4 5 6; do exec 9>"$slots/$i"; flock -n 9 && return; done; sleep 0.$((RANDOM % 5 + 2)); done; }
+quiet() { grep -vE '^\s*\|$|^query-v2|pass cases'; }
+one() { ( slot; nice -n ${BLOODCRAFT_NICE:-10} timeout "$1" "${@:2}" 9>&- 2>&1 | quiet; r=${PIPESTATUS[0]}; [ $r -ne 124 ] || echo "FAIL out of time after $1 s: ${*:2}"; exit $r ); }
+# Blood clears old packages out of its shared cache now and then. If that is why a step failed, fetch the ones pinned in
+# package.lock again and retry, once; any other failure stands.
+bl() {
+  local log r; log=$(mktemp .build/blood.XXXXXX); one "$@" | tee "$log"; r=${PIPESTATUS[0]}
+  if [ "$r" -ne 0 ] && grep -q 'cannot read safe package tree' "$log"; then
+    echo "x: the package cache was cleared; fetching the pinned packages and trying once more"
+    ( flock 7; blood pkg fetch --offline >/dev/null 2>&1 || timeout 120 blood pkg fetch ) 7>.build/fetch.lock && { one "$@"; r=$?; }
+  fi
+  rm -f "$log"; return "$r"
+}
+case ${1:-all} in
+far) one 180 tools/far-check;;    # playing by invite code, with a stand-in for tailcat and no network
+check) # x check [PACKAGE...]
+  shift; [ $# -gt 0 ] || set -- core skin sdk cli game
+  at=(); for p in "$@"; do bl 180 blood check $p & at+=($!); done; r=0; for j in "${at[@]}"; do wait $j || r=1; done; exit $r;;
+test) # x test [PACKAGE...]. In turn, since some core tests measure time.
+  shift; [ $# -gt 0 ] || set -- core skin game cli
+  r=0; for p in "$@"; do case $p in game) fast=--release;; *) fast=;; esac; bl 300 blood test --engine native $fast $p || r=1; done; exit $r;;
+build) # One at a time: blood drops a build when a newer one starts on the same sources.
+  bl 300 blood build game.main --release -o .build/bloodcraft && bl 200 blood build cli.main --release -o .build/bcraft;;
+shot) shift; one 60 .build/bloodcraft --shot "$@";;    # x shot OUT.png [--run "cmd; cmd"] [--look Y,P] [--size W,H]
+bench) shift; h=$(mktemp -d .build/bench.XXXX); BLOODCRAFT_HOME=$h BLOODCRAFT_SOCKET=$h/s one 90 .build/bloodcraft --bench "$@"; r=$?; rm -r "$h"; exit $r;;    # x bench [--radius N] [--size W,H]: speed, on a fixed path
+net) h=$(mktemp -d .build/net.XXXX); BLOODCRAFT_HOME=$h one 180 .build/bloodcraft --nettest; r=$?; rm -r "$h"; exit $r;;    # joining, hosting and leaving over real sockets on 127.0.0.1
+live) # x live [edits|bad|talk|hands]: plugins in a running game. Without a name, all parts side by side.
+  if [ $# -gt 1 ]; then one 300 bash tools/live.sh "$2"; exit; fi
+  at=(); for p in edits bad talk hands; do one 300 bash tools/live.sh $p & at+=($!); done; r=0; for j in "${at[@]}"; do wait $j || r=1; done; exit $r;;
+remote) one 240 bash tools/remote.sh;;    # an admin changing plugins on a server they are not on
+steady) one 120 python3 tools/steady.py;;    # nobody drops while the server is held up, and a push survives a line that does
+guide) one 240 python3 tools/guide.py;;    # every plugin in docs/PLUGINS.md
+keys) python3 tools/keys.py;;    # docs/CONTROLS.md and help against the code
+mcp) one 180 python3 tools/mcp_test.py;;    # a strict MCP client against a game of its own
+play) # x play [FILE.play...]: a scripted player, see docs/PLAYTEST.md. Several run side by side; without a file, every one of them.
+  shift; [ $# -gt 0 ] || set -- tests/play/*.play
+  at=(); for p in "$@"; do one 300 tools/play.py "$p" & at+=($!); done; r=0; for j in "${at[@]}"; do wait $j || r=1; done; exit $r;;
+music) one 240 python3 tools/music_test.py;;    # making music in the game, with a stand-in for the model
+cli) # x cli [ask|templates|plugins|book]: `bcraft` as a person uses it, and the examples in docs/TOOLS.md. Without a name, all parts side by side.
+  if [ $# -gt 1 ]; then one 240 python3 -u tools/cli_test.py -v "$2"; exit; fi
+  at=(); for p in ask templates plugins book; do one 240 python3 -u tools/cli_test.py -v $p & at+=($!); done; r=0; for j in "${at[@]}"; do wait $j || r=1; done; exit $r;;
+menus) shift; tests/play/menus.py "$@"; exit;;    # x menus [PART]: every menu by hand, hosting and joining between two games included
+motion) shift; one 280 python3 tools/motion.py "$@" --game .build/bloodcraft;;    # x motion [moves|hands|skins|watched] [NAMES]: pictures of how people move, in exchange/motion
+all) # Steps that don't need each other run side by side; the slots keep the machine usable.
+  # Everybody queues behind a landing, so it has slots of its own and never waits for work in progress.
+  case $(ps -o args= -p $PPID) in *tools/land*) case $slots in */landing) ;; *) export BLOODCRAFT_SLOTS=$slots/landing BLOODCRAFT_NICE=0;; esac
+    # Files that passed in someone else's landing needn't be checked twice.
+    passed=${slots%/landing}/passed/$(git rev-parse 'HEAD^{tree}'); [ -z "$(git status --porcelain)" ] && [ -e "$passed" ] && { echo "these exact files have passed already"; exit 0; };; esac
+  both() { local at=() r=0 j; for j in "$@"; do "$0" $j & at+=($!); done; for j in "${at[@]}"; do wait $j || r=1; done; return $r; }
+  both check test build keys && both "shot .build/smoke.png --size 640,360" live remote steady guide play mcp music cli net || exit 1
+  "$0" far || exit 1
+  [ -z "${passed:-}" ] || [ -n "$(git status --porcelain)" ] || { mkdir -p "${passed%/*}"; : > "$passed"; };;
+*) echo "x check|test|build|shot|bench|live|remote|steady|guide|play|menus|mcp|music|cli|net|keys|all"; exit 2;;
+esac

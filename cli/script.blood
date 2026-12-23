@@ -1,0 +1,308 @@
+/// `bcraft script FILE`: game commands with variables, arithmetic, loops, choices and routines.
+///
+///     let r = 6
+///     for a = 0 to 359 step 10
+///       set ~{r * cos(a)} ~{a / 40} ~{r * sin(a)} bonebrick
+///     end
+///
+/// Anything that isn't one of this language's own words is a game command, with `{..}` worked out
+/// first. The runner here only decides what comes next; sending, printing and waiting are the
+/// caller's job, so a script can be tested without a game.
+namespace cli
+
+pub enum Turn { Send(u64, str), Print(str), Wait(f64), Done, Fail(u64, str) }
+
+struct Row { line: u64, w: Vec<str>, text: str, end: u64 = 0, other: u64 = 0 }
+struct Loop { row: u64, name: str, to: f64, by: f64, left: f64 }
+struct Call { back: u64, vars: u64, loops: u64 }
+
+pub struct Script { rows: Vec<Row>, at: u64 = 0, vars: Vec<(str, f64)>, loops: Vec<Loop>, calls: Vec<Call>, rng: u64 = 88172645463325252, steps: u64 = 0, pub wrong: str = "", wrong_at: u64 = 0 }
+
+const STEPS_MOST: u64 = 5000000
+const OPENERS: str = " repeat for while if define "
+
+fn spaced(s: str) -> Vec<str> { [w.clone() for w in s.replace("\t", " ").split(" ") if w.len() > 0] }
+fn rest_after(s: str, w: str) -> str { let t = s.trim(); t[w.len()..t.len()].trim().clone() }
+
+pub fn Script.new(source: str, given: Vec<(str, f64)>) -> Script {
+    let s = Script { rows: [], vars: [("pi", 3.141592653589793)], loops: [], calls: [] }
+    for (k, v) in given { s.put(k, v) }
+    let open: Vec<u64> = []
+    let n: u64 = 0
+    for raw in source.lines() {
+        n += 1
+        let t = raw.trim()
+        if t.len() == 0 || t.starts_with("#") { continue }
+        let w = spaced(t)
+        let i = s.rows.len()
+        if OPENERS.contains(" ${w[0]} ") { open.push(i) }
+        if w[0] == "else" && w.len() == 1 {
+            if open.len() == 0 || s.rows[open[open.len() - 1]].w[0] != "if" { s.oops(n, "else without an if"); return s }
+            s.rows[open[open.len() - 1]].other = i
+        }
+        s.rows.push(Row { line: n, w, text: t.clone() })
+        if s.rows[i].w[0] == "end" && s.rows[i].w.len() == 1 {
+            let o: Option<u64> = try open.pop()
+            let .Some(k) = o else { s.oops(n, "end without a beginning"); return s }
+            s.rows[k].end = i
+            s.rows[i].other = k
+            if s.rows[k].other > 0 { let e = s.rows[k].other; s.rows[e].end = i }
+        }
+    }
+    if open.len() > 0 { let k = open[open.len() - 1]; s.oops(s.rows[k].line, "${s.rows[k].w[0]} has no end") }
+    s
+}
+
+fn Script.oops(mut s: Script, line: u64, why: str) { if s.wrong.len() == 0 { s.wrong = why.clone(); s.wrong_at = line } }
+
+fn Script.put(mut s: Script, name: str, v: f64) {
+    let from: u64 = if s.calls.len() > 0 { s.calls[s.calls.len() - 1].vars } else { 0 }
+    let i = s.vars.len()
+    while i > from { i -= 1; if s.vars[i].0 == name { s.vars[i].1 = v; return } }
+    // Inside a routine, a name from outside is changed if it exists, so routines can count.
+    for k in 0..s.vars.len() { if s.vars[k].0 == name { s.vars[k].1 = v; return } }
+    s.vars.push((name.clone(), v))
+}
+
+fn Script.look(s: Script, name: str) -> Option<f64> { let i = s.vars.len(); while i > 0 { i -= 1; if s.vars[i].0 == name { return .Some(s.vars[i].1) } }; .None }
+
+/// Whole numbers print without a point, so they fit where a block's place is wanted.
+pub fn plain(x: f64) -> str {
+    if !x.is_finite() { return "0" }
+    let r = x.round()
+    if (x - r).abs() < 0.0000001 { return "${r.to_i64()}" }
+    let k = (x.abs() * 1000.0).round().to_u64()
+    let f = "${k % 1000 + 1000}"
+    "${if x < 0.0 { "-" } else { "" }}${k / 1000}.${f[1..4]}"
+}
+
+/// Works out every `{..}` in a line.
+fn Script.fill_in(mut s: Script, text: str, line: u64) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let a: Option<u64> = try text.find_from("{", at)
+        let .Some(i) = a else { break }
+        let b: Option<u64> = try text.find_from("}", i)
+        let .Some(j) = b else { s.oops(line, "a { with no }"); return out }
+        out.push(text[at..i])
+        out.push(plain(s.sum(text[i + 1..j].clone(), line)))
+        at = j + 1
+    }
+    out.push(text[at..text.len()])
+    out
+}
+
+struct Sum { b: Vec<u8>, i: u64 = 0, bad: str = "", deep: u32 = 0 }
+
+fn Script.sum(mut s: Script, text: str, line: u64) -> f64 {
+    let q = Sum { b: std.bytes.of_str(text) }
+    let v = s.either(mut q)
+    q.skip()
+    if q.bad.len() == 0 && q.i < q.b.len() { q.bad = "unexpected `${text[text.floor_char_boundary(q.i)..text.len()]}`" }
+    if q.bad.len() == 0 && !v.is_finite() { q.bad = "that is not a number (a division by zero?)" }
+    if q.bad.len() > 0 { s.oops(line, "in `${text.trim()}`: ${q.bad}"); return 0.0 }
+    v
+}
+
+fn Sum.skip(mut q: Sum) { while q.i < q.b.len() && q.b[q.i] == ' ' { q.i += 1 } }
+fn Sum.next(mut q: Sum) -> u8 { q.skip(); if q.i < q.b.len() { q.b[q.i] } else { 0 } }
+fn Sum.eat(mut q: Sum, t: str) -> bool {
+    q.skip()
+    let k: [u8] = t
+    if q.i + k.len() > q.b.len() { return false }
+    for j in 0..k.len() { if q.b[q.i + j] != k[j] { return false } }
+    // Words must end where they seem to.
+    if k[0] >= 'a' && k[0] <= 'z' && q.i + k.len() < q.b.len() && wordy(q.b[q.i + k.len()]) { return false }
+    q.i += k.len()
+    true
+}
+fn wordy(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+fn truth(b: bool) -> f64 { if b { 1.0 } else { 0.0 } }
+
+fn Script.either(mut s: Script, mut q: Sum) -> f64 { let v = s.both(mut q); while q.eat("or") { let w = s.both(mut q); v = truth(v != 0.0 || w != 0.0) }; v }
+fn Script.both(mut s: Script, mut q: Sum) -> f64 { let v = s.compare(mut q); while q.eat("and") { let w = s.compare(mut q); v = truth(v != 0.0 && w != 0.0) }; v }
+fn Script.compare(mut s: Script, mut q: Sum) -> f64 {
+    if q.eat("not") { return truth(s.compare(mut q) == 0.0) }
+    let v = s.terms(mut q)
+    if q.eat("==") { return truth((v - s.terms(mut q)).abs() < 0.0000001) }
+    if q.eat("!=") { return truth((v - s.terms(mut q)).abs() >= 0.0000001) }
+    if q.eat("<=") { return truth(v <= s.terms(mut q)) }
+    if q.eat(">=") { return truth(v >= s.terms(mut q)) }
+    if q.eat("<") { return truth(v < s.terms(mut q)) }
+    if q.eat(">") { return truth(v > s.terms(mut q)) }
+    v
+}
+fn Script.terms(mut s: Script, mut q: Sum) -> f64 { let v = s.factors(mut q); loop { if q.eat("+") { v = v + s.factors(mut q) } else if q.eat("-") { v = v - s.factors(mut q) } else { break } }; v }
+fn Script.factors(mut s: Script, mut q: Sum) -> f64 {
+    let v = s.atom(mut q)
+    loop {
+        if q.eat("*") { v = v * s.atom(mut q) }
+        else if q.eat("/") { v = v / s.atom(mut q) }
+        else if q.eat("%") { let d = s.atom(mut q); v = v - (v / d).floor() * d }
+        else { break }
+    }
+    v
+}
+
+fn Script.atom(mut s: Script, mut q: Sum) -> f64 {
+    if q.bad.len() > 0 { return 0.0 }
+    q.deep += 1
+    let v = if q.deep > 60 { q.bad = "too many brackets"; 0.0 } else { s.atom_in(mut q) }
+    q.deep -= 1
+    v
+}
+
+fn Script.atom_in(mut s: Script, mut q: Sum) -> f64 {
+    let c = q.next()
+    if q.eat("-") { return -s.atom(mut q) }
+    if q.eat("(") { let v = s.either(mut q); if !q.eat(")") { q.bad = "a ( with no )" }; return v }
+    let from = q.i
+    if (c >= '0' && c <= '9') || c == '.' {
+        while q.i < q.b.len() && ((q.b[q.i] >= '0' && q.b[q.i] <= '9') || q.b[q.i] == '.') { q.i += 1 }
+        let got: Option<f64> = try std.num.parse_f64(std.text.from_utf8_lossy(q.b.view_of()[from..q.i]))
+        if got is .None { q.bad = "a number I can't read" }
+        return got ?? 0.0
+    }
+    while q.i < q.b.len() && wordy(q.b[q.i]) { q.i += 1 }
+    let name = std.text.from_utf8_lossy(q.b.view_of()[from..q.i])
+    if name.len() == 0 { q.bad = "something is missing"; return 0.0 }
+    if !q.eat("(") {
+        let v = s.look(name)
+        if v is .None { q.bad = "nothing called $name${core.hint(name, [k.clone() for (k, _v) in s.vars])}" }
+        return v ?? 0.0
+    }
+    let a: Vec<f64> = []
+    if !q.eat(")") { loop { a.push(s.either(mut q)); if q.eat(",") { continue }; if !q.eat(")") { q.bad = "a ( with no )" }; break } }
+    if q.bad.len() > 0 { return 0.0 }
+    s.work(name, a, mut q.bad)
+}
+
+const FUNCTIONS: str = "sin cos tan atan2 sqrt abs floor ceil round min max random"
+
+/// Angles are in degrees.
+fn Script.work(mut s: Script, name: str, a: Vec<f64>, mut bad: str) -> f64 {
+    let n = a.len()
+    let turn = 0.017453292519943295
+    if n == 1 {
+        let x = a[0]
+        if name == "sin" { return std.f64.sin(x * turn) }
+        if name == "cos" { return std.f64.cos(x * turn) }
+        if name == "tan" { return std.f64.sin(x * turn) / std.f64.cos(x * turn) }
+        if name == "sqrt" { return x.sqrt() }
+        if name == "abs" { return x.abs() }
+        if name == "floor" { return x.floor() }
+        if name == "ceil" { return x.ceil() }
+        if name == "round" { return x.round() }
+    }
+    if n == 2 {
+        let (x, y) = (a[0], a[1])
+        if name == "min" { return if x < y { x } else { y } }
+        if name == "max" { return if x > y { x } else { y } }
+        if name == "atan2" { return x.atan2(y) / turn }
+        // A whole number from x to y, both possible. The same script draws the same numbers each time.
+        if name == "random" { return x.floor() + (s.roll() * ((y - x).floor() + 1.0)).floor() }
+    }
+    if n == 0 && name == "random" { return s.roll() }
+    bad = if spaced(FUNCTIONS).contains(name) { "$name takes a different number of values" } else { "no function called $name${core.hint(name, spaced(FUNCTIONS))}" }
+    0.0
+}
+
+fn Script.roll(mut s: Script) -> f64 {
+    let x = s.rng
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    s.rng = x
+    (x >> 12).to_f64() / 4503599627370496.0
+}
+
+fn name_like(s: str) -> bool { let b: [u8] = s; if b.len() == 0 || (b[0] >= '0' && b[0] <= '9') { return false }; for c in b { if !wordy(c) { return false } }; true }
+
+/// Runs up to the next thing that needs the outside world.
+pub fn Script.next(mut s: Script) -> Turn {
+    loop {
+        if s.wrong.len() > 0 { return .Fail(s.wrong_at, s.wrong.clone()) }
+        if s.at >= s.rows.len() { return .Done }
+        s.steps += 1
+        let i = s.at
+        let line = s.rows[i].line
+        if s.steps > STEPS_MOST { return .Fail(line, "this has run $STEPS_MOST steps; is a loop endless?") }
+        let w = s.rows[i].w.clone()
+        let text = s.rows[i].text.clone()
+        let c = w[0].clone()
+        s.at = i + 1
+        if c == "let" {
+            // `let x = 3 + 4`
+            if w.len() < 4 || w[2] != "=" || !name_like(w[1]) { return .Fail(line, "write: let NAME = VALUE") }
+            let k = text.find("=") ?? 0
+            let v = s.sum(text[k + 1..text.len()].clone(), line)
+            s.put(w[1], v)
+        } else if c == "print" {
+            let t = s.fill_in(rest_after(text, "print"), line)
+            if s.wrong.len() == 0 { return .Print(t) }
+        } else if c == "wait" {
+            let v = s.sum(rest_after(text, "wait"), line)
+            if s.wrong.len() == 0 { return .Wait(if v < 0.0 { 0.0 } else if v > 3600.0 { 3600.0 } else { v }) }
+        } else if c == "seed" {
+            s.rng = (s.sum(rest_after(text, "seed"), line).to_i64() * 2654435761).to_u64() | 1
+            let _ = s.roll()
+        } else if c == "repeat" {
+            let v = s.sum(rest_after(text, "repeat"), line)
+            if v < 1.0 { s.at = s.rows[i].end + 1 } else { s.loops.push(Loop { row: i, name: "", to: 0.0, by: 0.0, left: v.floor() }) }
+        } else if c == "for" {
+            // `for x = 0 to 10 step 2`; both ends are included.
+            let e: u64 = text.find("=") ?? 0
+            let t: u64 = text.find(" to ") ?? 0
+            if w.len() < 6 || w[2] != "=" || t < e || !name_like(w[1]) { return .Fail(line, "write: for NAME = FROM to LAST step BY") }
+            let k: u64 = text.find(" step ") ?? text.len()
+            if k < t { return .Fail(line, "write: for NAME = FROM to LAST step BY") }
+            let a = s.sum(text[e + 1..t].clone(), line)
+            let b = s.sum(text[t + 4..k].clone(), line)
+            let by = if k < text.len() { s.sum(text[k + 6..text.len()].clone(), line) } else if b < a { -1.0 } else { 1.0 }
+            if s.wrong.len() > 0 { continue }
+            if by == 0.0 { return .Fail(line, "step 0 never arrives") }
+            s.put(w[1], a)
+            if (by > 0.0 && a > b + 0.0000001) || (by < 0.0 && a < b - 0.0000001) { s.at = s.rows[i].end + 1 } else { s.loops.push(Loop { row: i, name: w[1].clone(), to: b, by, left: 0.0 }) }
+        } else if c == "while" {
+            if s.sum(rest_after(text, "while"), line) == 0.0 { s.at = s.rows[i].end + 1 }
+        } else if c == "if" {
+            if s.sum(rest_after(text, "if"), line) == 0.0 { s.at = (if s.rows[i].other > 0 { s.rows[i].other } else { s.rows[i].end }) + 1 }
+        } else if c == "else" && w.len() == 1 { s.at = s.rows[i].end + 1
+        } else if c == "define" { s.at = s.rows[i].end + 1
+        } else if c == "call" {
+            if w.len() < 2 { return .Fail(line, "write: call NAME VALUE, VALUE") }
+            let at = s.rows.find_index { r => r.w[0] == "define" && r.w.len() > 1 && r.w[1] == w[1] }
+            let .Some(d) = at else { return .Fail(line, "no routine called ${w[1]}${core.hint(w[1], [r.w[1].clone() for r in s.rows if r.w[0] == "define" && r.w.len() > 1])}") }
+            if s.calls.len() >= 200 { return .Fail(line, "routines are calling each other too deep") }
+            let names = [s.rows[d].w[k].clone() for k in 2..s.rows[d].w.len()]
+            let given = rest_after(rest_after(text, "call"), w[1])
+            let parts: Vec<str> = if given.len() == 0 { [] } else { given.split(",") }
+            if parts.len() != names.len() { return .Fail(line, "${w[1]} takes ${names.len()} values, separated by commas") }
+            let vals: Vec<f64> = []
+            for p in parts { vals.push(s.sum(p.clone(), line)) }
+            s.calls.push(Call { back: s.at, vars: s.vars.len(), loops: s.loops.len() })
+            for k in 0..names.len() { s.vars.push((names[k].clone(), vals[k])) }
+            s.at = d + 1
+        } else if c == "end" && w.len() == 1 {
+            let o = s.rows[i].other
+            let kind = s.rows[o].w[0].clone()
+            if kind == "while" { s.at = o }
+            else if kind == "define" {
+                let b: Option<Call> = try s.calls.pop()
+                if b is .Some(k) { s.at = k.back; s.vars.truncate(k.vars); s.loops.truncate(k.loops) }
+            } else if kind == "repeat" || kind == "for" {
+                let l = s.loops.len()
+                if l == 0 { continue }
+                if kind == "repeat" { s.loops[l - 1].left -= 1.0; if s.loops[l - 1].left >= 1.0 { s.at = o + 1 } else { s.loops.truncate(l - 1) }; continue }
+                let name = s.loops[l - 1].name.clone()
+                let by = s.loops[l - 1].by
+                let v = (s.look(name) ?? 0.0) + by
+                if (by > 0.0 && v > s.loops[l - 1].to + 0.0000001) || (by < 0.0 && v < s.loops[l - 1].to - 0.0000001) { s.loops.truncate(l - 1) } else { s.put(name, v); s.at = o + 1 }
+            }
+        } else {
+            let t = s.fill_in(text, line)
+            if s.wrong.len() == 0 { return .Send(line, t) }
+        }
+    }
+}

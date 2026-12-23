@@ -1,0 +1,145 @@
+/// `bloodcraft --film - --reel watched --port P --run VIA --size W,H`: one player runs a course while
+/// another watches, over real sockets, and then what each of them saw is drawn side by side: on the left
+/// the runner's own body, on the right the same body as the watcher had it. The server listens on port
+/// P and both players call port VIA, so a slow line can be put between. Raw RGBA frames go to
+/// standard output, 30 a second, and the measurements to standard error. tools/motion.py drives it.
+namespace game
+
+/// The runner as someone standing by would draw them.
+fn as_other(g: core.Game) -> core.Other {
+    let c = g.cue()
+    core.Other { id: 1, p: c.p, goal: c.p, yaw: c.yaw, pitch: c.pitch, stance: c.stance, held: g.held(), guard: c.guard, draw: c.draw, ground: c.ground, fly: c.fly, deed: c.deed, digging: c.digging }
+}
+
+/// Everything measured about one body on its way round.
+struct Judge { m: core.Poser = core.Poser {}, k: core.Critic = core.Critic {}, path: core.Path = core.Path {} }
+fn Judge.see(mut j: Judge, g: core.Game, o: core.Other, t: f32) {
+    let c = o.cue(g)
+    j.m.step(c, g.w, g.r, g.moves, core.STEP)
+    j.k.see(j.m, j.m.bones(c, core.Figure {}, g.moves))
+    j.path.add(o.p, t)
+}
+fn Judge.say(j: Judge, who: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$who: usual jolt ${j.path.rough()} cm a frame, worst ${j.path.worst * 100.0} cm at ${j.path.when} s, ${j.path.bad} frames over 3 cm; worst foot slide ${j.k.worst * 100.0} cm in ${j.k.steps} steps; most any part turned in a frame ${j.k.snap} degrees (${j.k.snapped}); went ${j.path.moved} m; ${j.k.broken} broken")
+}
+
+fn film_watched(mut gpu: Gpu, root: str, port: u32, via: str, w: i32, h: i32) -> u8 needs { Gl, Art, Pics, Net, Plug, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let hall = quiet_hall(root, "course", .Creative)
+    hall.s.g.time = 0.20
+    if hall.host(port) is .Err(why) { std.sys.Stdio.eprintln(why); return 1 }
+    let to: u32 = (std.num.parse_u64(via) ?? port.to_u64()).to_u32()
+    let all: Vec<core.Client> = []
+    let lines: Vec<Line> = []
+    for (name, key) in [("runner", 1u8), ("watcher", 2)] {
+        let j = Join.start(.At("127.0.0.1", to), someone(name, key), "")
+        let waited: u32 = 0
+        loop {
+            hall.run(core.STEP, false)
+            let q = j.poll(core.STEP)
+            if q is .Ready { break }
+            waited += 1
+            if q is .Refused(_) || waited > 2000 { std.sys.Stdio.eprintln("$name could not join: ${j.why()}"); return 1 }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        let (c, l) = j.take()
+        all.push(move c)
+        lines.push(move l)
+    }
+    let from = core.V3 {}
+    let last = std.perf.now_ns()
+    let lag: f32 = 0.0
+    let k: i32 = -420
+    let own: Vec<core.Other> = []
+    let seen: Vec<core.Other> = []
+    let a = Judge {}
+    let b = Judge {}
+    let end = (core.COURSE * 60.0).to_i32()
+    while k < end {
+        let now = std.perf.now_ns()
+        let dt = core.clampf((now - last).to_f32() / 1000000000.0, 0.0, 0.1)
+        last = now
+        lag += dt
+        hall.run(dt, false)
+        for i in 0..2u64 { lines[i].pull(mut all[i]) }
+        while lag >= core.STEP && k < end {
+            lag -= core.STEP
+            k += 1
+            if k == -300 {
+                let q = hall.s.g.seats[0].p.body.p
+                from = hall.s.lay_course(q.x.floor().to_i32(), 60, q.z.floor().to_i32())
+                let first: u64 = if hall.s.g.seats[0].name == "runner" { 0 } else { 1 }
+                hall.s.g.seats[first].p.body.p = from
+                hall.s.g.seats[1 - first].p.body.p = from.add(core.v3(5.0, 7.0, -8.0))
+                hall.s.g.seats[1 - first].p.flying = true
+            }
+            let t = k.to_f32() * core.STEP
+            let (input, yaw, pitch) = core.on_course(t)
+            if k < 0 { input = core.Input {} }
+            all[0].g.p.yaw = yaw
+            all[0].g.p.pitch = pitch
+            for i in 0..2u64 {
+                all[i].step(if i == 0 { input } else { core.Input {} })
+                let _ = all[i].stream(4, 4)
+                all[i].animate(core.STEP)
+                all[i].g.notes.clear()
+            }
+            if k < 0 || all[1].others.len() == 0 { continue }
+            let o = as_other(all[0].g)
+            let s = all[1].others[0]
+            a.see(all[0].g, o, t)
+            b.see(all[1].g, s, t)
+            if k == 20 { a.k = core.Critic {}; b.k = core.Critic {} }
+            own.push(o)
+            seen.push(s)
+        }
+        for i in 0..2u64 { lines[i].send(mut all[i]) }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    if own.len() == 0 { std.sys.Stdio.eprintln("nobody was seen"); return 1 }
+    a.say("as they were")
+    b.say("as watched  ")
+    for i in 0..2u64 { all[i].leave(); lines[i].send(mut all[i]); Net.close(lines[i].wire) }
+    hall.unhost()
+    hall.run(core.STEP, false)
+    // Drawn afterwards, so that drawing can't spoil the timing.
+    let g = all.remove(1) ?? core.Client.new()
+    let art = Painter.new()
+    let coat = Wardrobe.new(root)
+    coat.put_on(g.g.r, mut art)
+    gpu.land.clear()
+    gpu.settle(mut g.g)
+    std.sys.Stdio.eprintln("drawing ${own.len()} frames")
+    let casts = [Troupe.new(), Troupe.new()]
+    let at = [own[0].p, seen[0].p]
+    let out = std.io.StdoutWriter.new()
+    let began = std.perf.now_ns()
+    // Sixteen pictures of the film at a time.
+    let reel = Strip.new(w, h * 16)
+    let row: i32 = 0
+    for f in 0..own.len() {
+        let two = [own[f], seen[f]]
+        for i in 0..2u64 {
+            at[i] = at[i].add(two[i].p.sub(at[i]).mul(0.12))
+            let _ = std.mem.swap(mut gpu.troupe, mut casts[i])
+            gpu.troupe.follow(g.g, [two[i]], core.STEP)
+            if f % 2 == 0 {
+                let c = Cam { radius: 5, clock: f.to_f32() * core.STEP, sight: 0, hand: false, fov: 0.72 }
+                c.yaw = -0.62
+                c.pitch = -0.30
+                c.eye = at[i].add(core.v3(0.0, 0.85, 0.0)).sub(core.look_dir(c.yaw, c.pitch).mul(5.2))
+                gpu.frame(g.g, [two[i]], c, mut art, w / 2, h)
+                reel.paste(i.to_i32() * (w / 2), row * h)
+            }
+            let _ = std.mem.swap(mut gpu.troupe, mut casts[i])
+        }
+        if f % 2 == 0 { row += 1 }
+        if row == 16 || f + 1 == own.len() {
+            let px = reel.take()
+            try { out.write_bytes(px.view_of()[0..(w * h * 4 * row).to_u64()])? } catch { std.sys.IoError { .. } => return 1 }
+            row = 0
+        }
+    }
+    let _ = (try out.flush()).ok()
+    std.sys.Stdio.eprintln("drawn in ${(std.perf.now_ns() - began) / 1000000000} s")
+    0
+}

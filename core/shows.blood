@@ -1,0 +1,100 @@
+/// Shaped effects: beams, streams of motes, rings, sigils and floating items. Each is one small
+/// message; the viewer works out every frame of it from its age, so a long beam costs no more to
+/// send than a spark.
+namespace core
+
+@derive(Copy, Eq) pub enum Shine { Beam, Flow, Helix, Ring, Orb, Implode, Sigil, Item }
+
+@derive(Copy) pub struct Show {
+    pub shine: Shine = .Beam
+    pub a: V3 = V3 {}
+    /// Where a beam ends, or which way a flat shape faces.
+    pub b: V3 = V3 {}
+    pub color: u32 = 0xffffff
+    /// Thickness of a line, radius of a shape.
+    pub size: f32 = 0.05
+    pub secs: f32 = 0.5
+    pub age: f32 = 0.0
+    /// The item a floating item shows.
+    pub item: u32 = 0
+    /// Nonzero: showing this again replaces the last one instead of adding to it.
+    pub key: u32 = 0
+}
+
+fn shine_code(s: Shine) -> u8 { match s { .Beam => 0, .Flow => 1, .Helix => 2, .Ring => 3, .Orb => 4, .Implode => 5, .Sigil => 6, .Item => 7 } }
+fn shine_of(n: u8) -> Option<Shine> { let all: [Shine; 8] = [.Beam, .Flow, .Helix, .Ring, .Orb, .Implode, .Sigil, .Item]; if n < 8 { .Some(all[n.to_u64()]) } else { .None } }
+
+pub fn Game.show(mut g: Game, s: Show) {
+    if g.replica { return }
+    if g.serving { if g.shows.len() < 500 { g.shows.push(s) } } else { g.stage(s) }
+}
+
+/// Starts a show on this screen.
+pub fn Game.stage(mut g: Game, s: Show) {
+    if s.key != 0 {
+        for i in 0..g.shows.len() {
+            if g.shows[i].key != s.key { continue }
+            // Keeping its age keeps it turning smoothly.
+            let was = g.shows[i].age
+            g.shows[i] = s
+            g.shows[i].age = was
+            g.shows[i].secs = was + s.secs
+            return
+        }
+    }
+    if g.shows.len() < 400 && s.secs > 0.0 { g.shows.push(s) }
+}
+
+fn Game.tick_shows(mut g: Game, dt: f32) {
+    for i in 0..g.shows.len() { g.shows[i].age += dt }
+    g.shows.retain { s => s.age < s.secs }
+}
+
+fn put_shows(mut b: Vec<u8>, all: Vec<Show>, me: V3) {
+    let near = [s for s in all if s.a.sub(me).len() < 96.0 || (s.shine is .Beam | .Flow | .Helix && s.b.sub(me).len() < 96.0)]
+    if near.len() == 0 { return }
+    let at = begin(mut b, SHOWS)
+    b.push_u16_le(near.len().to_u16())
+    for s in near { b.push(shine_code(s.shine)); put_v(mut b, s.a); put_v(mut b, s.b); b.push_u32_le(s.color); put_f(mut b, s.size); put_f(mut b, s.secs); put_item(mut b, s.item); b.push_u32_le(s.key) }
+    end(mut b, at)
+}
+
+fn Client.take_shows(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    for _i in 0..r.u16_le()? {
+        let s = Show { shine: shine_of(r.u8()?)?, a: get_v(mut r)?, b: get_v(mut r)?, color: r.u32_le()? & 0xffffff, size: clampf(get_f(mut r)?, 0.005, 32.0), secs: clampf(get_f(mut r)?, 0.0, 600.0), item: get_item(mut r)?, key: r.u32_le()? }
+        if s.shine is .Item && !c.g.known_item(s.item) { return .None }
+        c.g.stage(s)
+    }
+    .Some(())
+}
+
+fn hash_text(s: str) -> u32 { let h: u32 = 2166136261; let b: [u8] = s; for c in b { h = ((h ^ c.to_u32()).to_u64() * 16777619 % 4294967296).to_u32() }; if h == 0 { 1 } else { h } }
+
+/// fx beam|flow|helix X Y Z X Y Z RRGGBB | fx ring|orb|implode|sigil X Y Z RRGGBB | fx item X Y Z ITEM
+fn Game.exec_fx(mut g: Game, a: Vec<str>) -> str {
+    let usage = "error: fx beam|flow|helix X Y Z X Y Z RRGGBB, fx ring|orb|implode|sigil X Y Z RRGGBB, fx item X Y Z ITEM; then size= secs= key= face=X,Y,Z"
+    if a.len() < 6 { return usage }
+    let k = a[1].clone()
+    let shine: Shine = if k == "beam" { .Beam } else if k == "flow" { .Flow } else if k == "helix" { .Helix } else if k == "ring" { .Ring } else if k == "orb" { .Orb } else if k == "implode" { .Implode } else if k == "sigil" { .Sigil } else if k == "item" { .Item } else { return usage }
+    let line = shine is .Beam | .Flow | .Helix
+    let .Some(p) = g.point(a, 2) else { return usage }
+    let s = Show { shine, a: p, b: v3(0.0, 1.0, 0.0), size: if line { 0.06 } else { 1.5 }, secs: 0.6 }
+    if line {
+        if a.len() < 9 { return usage }
+        s.b = g.point(a, 5) ?? p
+        s.color = hex(a[8]) ?? 0xffffff
+    } else if shine is .Item {
+        let .Some(it) = g.r.find_item(a[5]) else { return "error: no item named ${a[5]}" }
+        s.item = it
+        s.size = 1.0
+        s.secs = 2.0
+    } else {
+        s.color = hex(a[5]) ?? 0xffffff
+        if opt(a, "face") is .Some(f) { let w = f.split(","); if w.len() == 3 { s.b = v3(num(w[0]) ?? 0.0, num(w[1]) ?? 1.0, num(w[2]) ?? 0.0) } }
+    }
+    s.size = clampf(optf(a, "size", s.size), 0.005, 32.0)
+    s.secs = clampf(optf(a, "secs", s.secs), 0.0, 600.0)
+    if opt(a, "key") is .Some(t) { s.key = hash_text(t) }
+    g.show(s)
+    "ok"
+}

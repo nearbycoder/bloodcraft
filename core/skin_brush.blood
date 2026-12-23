@@ -1,0 +1,201 @@
+/// What the orders in a skin's text put on the picture. Every one works on a list of faces, in pixels
+/// of each face, and right limbs are painted as reflections of left ones when both are asked for.
+namespace core
+
+/// One face to paint. `flip` paints it as in a mirror.
+@derive(Copy) struct Spot { part: u64, side: u64, layer: u64, flip: bool = false }
+
+fn Spot.rect(q: Spot) -> Rect { face(q.part, q.layer, q.side) }
+
+/// How far boxes may reach from the middle, and how high, in pixels. A body is 58 tall.
+const REACH_SIDE: i32 = 44
+const REACH_TOP: i32 = 100
+
+/// Everything starts as plain skin, so no part is ever missing.
+fn Skin.prime(mut s: Skin) { for p in 0..16u64 { for side in 0..6u64 { let r = face(p, 0, side); for y in 0..r.h { for x in 0..r.w { s.dot(r, x, y, skin_grain(0xc9967a, p, side, x, y, 0.06), 255) } } } } }
+
+fn tone(c: u32, k: f32) -> u32 { let o: u32 = 0; for i in 0..3u32 { o = (o << 8) | clampf(((c >> (16 - i * 8)) & 255).to_f32() * k + 0.5, 0.0, 255.0).to_u32() }; o }
+fn blend_dye(a: u32, b: u32, t: f32) -> u32 { let o: u32 = 0; for i in 0..3u32 { o = (o << 8) | (mix(((a >> (16 - i * 8)) & 255).to_f32(), ((b >> (16 - i * 8)) & 255).to_f32(), t) + 0.5).to_u32() }; o }
+
+fn chance(a: u64, b: u64, x: i32, y: i32) -> f32 { unit(hash3(a.to_u32().wrapping_mul(977).wrapping_add(b.to_u32() * 131 + 7), x, y, 3)) }
+
+/// A little unevenness, in eight steps so that pictures stay small to send.
+fn skin_grain(c: u32, part: u64, side: u64, x: i32, y: i32, amount: f32) -> u32 { if amount <= 0.0 { c } else { tone(c, 1.0 + ((chance(part, side, x, y) * 8.0).floor() / 7.0 - 0.5) * amount * 2.0) } }
+
+/// Puts one pixel on a face. A glowing color stays glowing; nothing is ever painted through layer 0.
+fn Skin.daub(mut s: Skin, q: Spot, x: i32, y: i32, d: Dye) {
+    if d.alpha == 0 && q.layer == 0 { return }
+    let r = q.rect()
+    s.dot(r, if q.flip { r.w - 1 - x } else { x }, y, d.color, d.alpha)
+}
+
+fn Skin.look_at(s: Skin, q: Spot, x: i32, y: i32) -> Dye {
+    let r = q.rect()
+    let at = ((r.y + y) * 128 + r.x + (if q.flip { r.w - 1 - x } else { x })).to_u64() * 4
+    Dye { color: (s.px[at].to_u32() << 16) | (s.px[at + 1].to_u32() << 8) | s.px[at + 2].to_u32(), alpha: s.px[at + 3] }
+}
+
+/// The rows or columns a range covers on a face this long.
+fn brush_span(span: (i32, i32), long: i32) -> (i32, i32) {
+    let (a, b) = span
+    let from = if a < 0 { std.num.max(long + a, 0) } else { a }
+    (from, std.num.min(b, long - 1) + 1)
+}
+
+/// Where a face lies along the walls, so stripes run on round corners.
+fn round_at(q: Spot, x: i32) -> i32 {
+    let p = PARTS[q.part]
+    if q.side == SIDE_FRONT { p.d + x } else if q.side == SIDE_LEFT { p.d + p.w + x } else if q.side == SIDE_BACK { p.d * 2 + p.w + x } else { x }
+}
+
+fn Easel.paint(mut e: Easel, verb: str, s: Said, words: Vec<str>, spots: Vec<Spot>) {
+    let want: u64 = if verb == "gradient" { 2 } else if verb == "shade" || verb == "clear" { 0 } else { 1 }
+    let more: Vec<str> = match verb {
+        "fill" => ["grain"], "gradient" => ["across", "grain"], "stripes" => ["every", "wide", "across", "slant", "at"], "noise" => ["amount", "size", "seed"], "shade" => ["amount"],
+        "trim" => ["edge", "wide"], "stitch" => ["row", "col"], "patch" => ["at", "size", "border"], "spots" => ["count", "size", "seed"], "dot" => ["at"], _ => [],
+    }
+    more.push("rows")
+    more.push("cols")
+    e.only(s, verb, more)
+    if words.len() != want { e.oops("`$verb` needs a place and then ${if want == 0 { "no color" } else if want == 1 { "one color" } else { "two colors" }}, but here are ${words.len()}. Several places are parted by commas without spaces."); return }
+    if verb == "clear" && spots[0].layer == 0 { e.oops("`clear` only works on the second layer: `clear over ${PART_NAMES[spots[0].part]}`."); return }
+    let dyes = [e.dye(w) for w in words]
+    let rows = e.span(s, "rows")
+    let cols = e.span(s, "cols")
+    let c = if want > 0 { dyes[0] } else { Dye {} }
+    let g = e.num(s, "grain", 0.0, 1.0, if c.alpha == 255 { 0.05 } else { 0.0 })
+    let every = e.num(s, "every", 1.0, 64.0, 4.0).to_i32()
+    let wide = e.num(s, "wide", 1.0, 32.0, 1.0).to_i32()
+    let amount = e.num(s, "amount", 0.0, 1.0, if verb == "shade" { 0.25 } else { 0.3 })
+    let seed = e.num(s, "seed", 0.0, 9999.0, 0.0).to_u32() + e.line
+    let count = e.num(s, "count", 1.0, 60.0, 4.0).to_i32()
+    let border: Option<Dye> = if s.get("border") is .Some(b) { .Some(e.dye(b)) } else { .None }
+    let (sw, sh): (i32, i32) = if verb == "patch" { e.pair(s, "size", 1.0, (4, 3)) } else { (0, 0) }
+    let size = if verb == "patch" { 1i32 } else { e.num(s, "size", 1.0, 8.0, 1.0).to_i32() }
+    let (ax, ay): (i32, i32) = if verb == "stripes" { (e.num(s, "at", 0.0, 64.0, 0.0).to_i32(), 0i32) } else { e.pair(s, "at", 0.0, (0, 0)) }
+    let edge = s.get("edge") ?? "bottom"
+    if verb == "trim" && !among(["top", "bottom", "left", "right", "all", "ends"], edge) { e.oops("edge=$edge should be top, bottom, left, right, ends or all."); return }
+    let row = e.num(s, "row", 0.0, 32.0, -1.0).to_i32()
+    let col = e.num(s, "col", 0.0, 32.0, -1.0).to_i32()
+    if verb == "stitch" && row < 0 && col < 0 { e.oops("`stitch` needs row=N or col=N to run along."); return }
+    if (verb == "dot" || verb == "patch") && s.get("at").is_none() { e.oops("`$verb` needs at=X,Y, counted from 0 at the top left of the face."); return }
+    for q in spots {
+        let r = q.rect()
+        let (y0, y1) = brush_span(rows, r.h)
+        let (x0, x1) = brush_span(cols, r.w)
+        for y in y0..y1 { for x in x0..x1 {
+            let old = e.s.look_at(q, x, y)
+            let put: Option<Dye> = match verb {
+                "fill" => .Some(Dye { color: skin_grain(c.color, q.part, q.side, x, y, g), alpha: c.alpha })
+                "clear" => .Some(Dye { alpha: 0 })
+                "gradient" => {
+                    let (at, long) = if s.yes("across") { (x - x0, x1 - x0) } else { (y - y0, y1 - y0) }
+                    // Uneven steps, so bands don't show.
+                    let t = clampf((at.to_f32() + chance(q.part, 9, x, y) * 0.9) / long.to_f32(), 0.0, 1.0)
+                    .Some(Dye { color: skin_grain(blend_dye(c.color, dyes[1].color, (t * 8.0).round() / 8.0), q.part, q.side, x, y, g), alpha: if t < 0.5 { c.alpha } else { dyes[1].alpha } })
+                }
+                "stripes" => {
+                    let k = if s.yes("slant") { round_at(q, x) + y } else if s.yes("across") { round_at(q, x) } else { y }
+                    if (k + every * 64 - ax) % every < wide { .Some(c) } else { .None }
+                }
+                "noise" => if chance((seed * 40).to_u64() + q.part, q.side, x / size, y / size) < amount { .Some(c) } else { .None }
+                "shade" => {
+                    // Darker low down and near the edges, as if light fell from above.
+                    if old.alpha == 0 { continue }
+                    let ends: f32 = if x == 0 || x == r.w - 1 { 0.6 } else { 0.0 }
+                    let k = 1.0 - amount * clampf((y.to_f32() / r.h.to_f32()) * 0.8 + ends, 0.0, 1.0)
+                    .Some(Dye { color: tone(old.color, (k * 32.0).round() / 32.0), alpha: old.alpha })
+                }
+                "trim" => {
+                    let near = ((edge == "top" || edge == "ends" || edge == "all") && y - y0 < wide) || ((edge == "bottom" || edge == "ends" || edge == "all") && y1 - 1 - y < wide) || ((edge == "left" || edge == "all") && x - x0 < wide) || ((edge == "right" || edge == "all") && x1 - 1 - x < wide)
+                    if near { .Some(c) } else { .None }
+                }
+                "stitch" => if (y == row && x % 3 != 2) || (x == col && y % 3 != 2) { .Some(c) } else { .None }
+                "dot" => if x == ax && y == ay { .Some(c) } else { .None }
+                "patch" => {
+                    let (u, v) = (x - ax, y - ay)
+                    let rim = u == 0 || v == 0 || u == sw - 1 || v == sh - 1
+                    if u < 0 || v < 0 || u >= sw || v >= sh { .None } else if rim && border is .Some(b) { if (u + v) % 2 == 0 { .Some(b) } else { .Some(c) } } else { .Some(Dye { color: skin_grain(c.color, q.part, q.side, x, y, 0.05), alpha: c.alpha }) }
+                }
+                _ => .None
+            }
+            if put is .Some(d) { e.s.daub(q, x, y, d) }
+        } }
+        if verb == "spots" && x1 > x0 && y1 > y0 {
+            for i in 0..count {
+                let cx = x0 + (chance((seed * 40).to_u64() + q.part, q.side, i, 1) * (x1 - x0).to_f32()).to_i32()
+                let cy = y0 + (chance((seed * 40).to_u64() + q.part, q.side, i, 2) * (y1 - y0).to_f32()).to_i32()
+                for v in 0..size { for u in 0..size {
+                    // Round off the corners of large ones.
+                    if size > 2 && (u == 0 || u == size - 1) && (v == 0 || v == size - 1) { continue }
+                    if cx + u < x1 && cy + v < y1 { e.s.daub(q, cx + u, cy + v, c) }
+                } }
+            }
+        }
+    }
+}
+
+/// Copies one limb onto its twin, or the left half of each face of a middle part onto its right half
+/// and its right side onto its left, all as in a mirror.
+fn Skin.mirror(mut s: Skin, spots: Vec<Spot>) {
+    for q in spots {
+        let twin = twin_part(q.part)
+        let side = if q.side == SIDE_LEFT { SIDE_RIGHT } else if q.side == SIDE_RIGHT { SIDE_LEFT } else { q.side }
+        if twin == q.part && q.side == SIDE_LEFT { continue }
+        let r = q.rect()
+        let half = twin == q.part && side == q.side
+        let to = Spot { part: twin, side, layer: q.layer, flip: true }
+        for layer in 0..2u64 { for y in 0..r.h { for x in 0..(if half { r.w / 2 } else { r.w }) { let d = s.look_at(Spot { layer, flip: false, ..q }, x, y); let t = Spot { layer, ..to }; let tr = t.rect(); s.dot(tr, tr.w - 1 - x, y, d.color, d.alpha) } } }
+    }
+}
+
+fn twin_part(part: u64) -> u64 { if part >= PART_ARM_L && part <= PART_HAND_L { part + 3 } else if part >= PART_ARM_R && part <= PART_HAND_R { part - 3 } else if part >= PART_THIGH_L && part <= PART_FOOT_L { part + 3 } else if part >= PART_THIGH_R { part - 3 } else { part } }
+
+/// The same box on the other side of the body.
+fn Extra.reflected(x: Extra) -> Extra {
+    let grow = if x.grow == 2 { 3u8 } else if x.grow == 3 { 2 } else { x.grow }
+    Extra { part: twin_part(x.part.to_u64()).to_u8(), grow, at: v3(-x.at.x, x.at.y, x.at.z), turn: v3(x.turn.x, -x.turn.y, -x.turn.z), ..x }
+}
+
+/// Whether a box stays near the body, so nobody can carry a wall about or hide behind a sign.
+pub fn Skin.reaches(s: Skin, i: u64) -> bool {
+    let e = s.extras[i]
+    let f = s.place(s.build.standing(), 0.0, 0.0)[i]
+    for k in 0..8u32 {
+        let c = v3(if k & 1 == 0 { e.size.x } else { -e.size.x }, if k & 2 == 0 { e.size.y } else { -e.size.y }, if k & 4 == 0 { e.size.z } else { -e.size.z }).mul(PX * 0.5)
+        let q = f.p(c).mul(1.0 / PX)
+        if q.x.abs() > REACH_SIDE.to_f32() || q.z.abs() > REACH_SIDE.to_f32() || q.y > REACH_TOP.to_f32() || q.y < -6.0 { return false }
+    }
+    true
+}
+
+/// The ordinary color of a piece of the picture, for the thin edges of what wears it.
+fn Skin.mean(s: Skin, r: Rect) -> u32 {
+    let sum: [u32; 4] = [0; 4]
+    for y in 0..r.h { for x in 0..r.w { let at = ((r.y + y) * 128 + r.x + x).to_u64() * 4; if s.px[at + 3] >= 128 { for k in 0..3u64 { sum[k] += s.px[at + k].to_u32() }; sum[3] += 1 } } }
+    if sum[3] == 0 { 0xffffff } else { ((sum[0] / sum[3]) << 16) | ((sum[1] / sum[3]) << 8) | (sum[2] / sum[3]) }
+}
+
+/// The same text with every named color turned round the color wheel, for a new character out of an
+/// old one. Greys stay as they are.
+pub fn turn_colors(text: str, degrees: f32) -> str {
+    let out: Vec<str> = []
+    for l in text.lines() {
+        let w = skin_words(l)
+        let c: Option<u32> = if w.len() >= 3 && w[0] == "color" { hex(w[2].replace("#", "")) } else { .None }
+        if c is .Some(v) { out.push(l.replace(w[2], hex6(turn_hue(v, degrees)))) } else { out.push(l.clone()) }
+    }
+    "${std.text.join(out, "\n")}\n"
+}
+
+fn hex6(c: u32) -> str { let o = ""; for i in 0..6u32 { let k = ((c >> (20 - i * 4)) & 15).to_u64(); o.push("0123456789abcdef"[k..k + 1]) }; o }
+
+/// Turns a color about the grey axis, keeping how light it is.
+fn turn_hue(c: u32, degrees: f32) -> u32 {
+    let a = degrees * 0.017453293
+    let (s, k) = (a.sin() * 0.57735, (1.0 - a.cos()) / 3.0)
+    let v = [((c >> 16) & 255).to_f32(), ((c >> 8) & 255).to_f32(), (c & 255).to_f32()]
+    let o: u32 = 0
+    for i in 0..3u64 { o = (o << 8) | clampf(v[i] * (a.cos() + k) + v[(i + 1) % 3] * (k - s) + v[(i + 2) % 3] * (k + s) + 0.5, 0.0, 255.0).to_u32() }
+    o
+}

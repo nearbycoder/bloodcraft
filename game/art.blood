@@ -1,0 +1,283 @@
+/// Block art. Bloodcraft paints its own textures on the graphics card, from the kinds in
+/// art_shader.blood; a texture pack you own can replace them.
+///
+/// The painter remembers what each picture shows, so defining one block repaints one block. Only
+/// pictures something on screen wears are painted at all: see stock.blood.
+namespace game
+
+pub extern service Art {
+    fn open(set: i32, size: i32, layers: i32) -> i32 = "ha_open"
+    fn grow(set: i32, layers: i32) -> i32 = "ha_grow"
+    fn book(d: [u32]) = "ha_book"
+    fn begin(set: i32) = "ha_begin"
+    fn draw(set: i32, prog: u32, fit: u32, layer: i32, seed: i32, stand: i32) = "ha_draw"
+    fn photo(w: i32, h: i32, px: [u8]) = "ha_photo"
+    fn relief(layer: i32, d: [u8]) = "ha_relief"
+    fn mips(set: i32, prog: u32, layers: [u32]) = "ha_mips"
+    fn end() = "ha_end"
+}
+
+/// Where the relief and item picture textures stay bound. Keep in step with native/art.c.
+pub const RELIEF_UNIT: i32 = 18
+pub const ICON_UNIT: i32 = 19
+/// The painter's number for a picture that came from a pack.
+const PHOTO: i32 = 99
+const ICON_PX: i32 = 128
+
+pub fn channel(c: u32, i: u32) -> f32 { ((c >> (16 - i * 8)) & 255).to_f32() }
+
+/// The sizes textures can be painted at.
+pub fn art_size(s: str) -> Option<i32> { if s == "128" { .Some(128) } else if s == "256" { .Some(256) } else if s == "512" { .Some(512) } else { .None } }
+
+/// What a layer shows. Two equal looks need no repainting.
+@derive(Copy, Eq) struct Look { kind: i32 = -1, base: u32 = 0, accent: u32 = 0, stand: bool = false, pack: u32 = 0, form: u32 = 0 }
+
+pub struct Painter {
+    /// Texture size in pixels: 128, 256 or 512.
+    pub size: i32 = 256
+    made: i32 = 0
+    /// The largest size there was room for.
+    most: i32 = 4096
+    /// The next `refresh` should come at once, to paint everything smaller.
+    pub again: bool = false
+    pub shelves: Shelves
+    /// One program per kind, built when a block first needs it: together they would take seconds.
+    progs: Vec<u32>
+    tried: Vec<bool>
+    fit: u32 = 0
+    mip: u32 = 0
+    looks: Vec<Look>
+    /// Pictures that stand up by themselves, as plants do.
+    stand: Vec<bool>
+    /// What each item picture shows, and one program per drawing.
+    items: Vec<Look>
+    item_progs: Vec<u32>
+    /// What worn packs bring for joined blocks. See joined.blood.
+    own: Vec<PackPic> = []
+    /// Those of them that are worn and not made yet.
+    pub hungry: Vec<u32> = []
+    /// How many layers the last visit painted.
+    last: u64 = 0
+    /// Goes up with every pack change, since a pack's pictures aren't compared.
+    pub pack_no: u32 = 0
+}
+
+pub fn Painter.new() -> Painter { Painter { looks: [], stand: [], shelves: Shelves.new(), items: [], item_progs: Vec.filled<u32>(64, 0), progs: Vec.filled<u32>(100, 0), tried: Vec.filled<bool>(100, false) } }
+
+/// 1 drifts freely, 2 drifts sideways only, 3 is turned and mirrored by block, 4 is cut from
+/// a different place on each block, 5 is 1 for a liquid you can see through, 6 is ore, whose
+/// rock may be another block's (see `lay_in` in surface_shader.blood), 0 stays put.
+fn drift(p: core.Paint) -> u32 {
+    match p {
+        .Stone | .Soil | .Moss | .Sand | .Snow | .Mud | .Cobble | .Leaf | .Ore | .Coral | .Fungus | .Bark | .Liquid | .Flesh | .Vein => 1,
+        .MossSide | .Slate | .Bone => 2,
+        .Web => 1,
+        .Rings | .Circuit | .Glow => 3,
+        .Marble | .Crystal | .Hide => 4,
+        .Clear => 5,
+        _ => 0,
+    }
+}
+
+/// Pictures made in memory instead of by the shader.
+fn drawn(t: core.Tex) -> bool { t.paint is .Flora | .Hang | .Flame | .Sign || (t.paint is .Farm && t.form >= 16) }
+
+/// One such picture to make: which layer, how many pixels a side, and of what.
+struct Sitting { layer: u64, n: u64, tex: core.Tex }
+
+/// Drawn stroke by stroke; see farm_art.blood, flora_art.blood and flow_art.blood.
+fn sketch(q: Sitting) -> Vec<u8> {
+    let px: Vec<u8> = Vec.zeroed_u8(q.n * q.n * 4)
+    let seed = q.layer.to_u32() * 7919 + 13
+    if q.tex.paint is .Farm { paint_farm(mut px, 0, q.n, q.tex) } else if q.tex.paint is .Flora { paint_flora(mut px, 0, q.n, q.tex, seed) } else if q.tex.paint is .Sign { paint_sign(mut px, q.n, q.tex, seed) } else { paint_flow(mut px, 0, q.n, q.tex, seed) }
+    px
+}
+
+fn Painter.paint(mut p: Painter, k: Look, pic: u64) needs { Gl, Art } { p.paint_at(k, pic, p.shelves.layer(pic.to_u32()).to_i32()) }
+
+fn Painter.paint_at(mut p: Painter, k: Look, pic: u64, layer: i32) needs { Gl, Art } {
+    let at = k.kind.to_u64()
+    if p.progs[at] == 0 && !p.tried[at] { p.progs[at] = Gl.program(SCREEN_VS, "#version 330 core\n#define KIND $at\n$ART_NOISE\n$ART_EARTH\n$ART_MADE\n$ART_LODE\n$ART_UNDER\n$ART_MAIN"); p.tried[at] = true }
+    if p.progs[at] == 0 { return }
+    Gl.use_program(p.progs[at])
+    Gl.vec("base", channel(k.base, 0) / 255.0, channel(k.base, 1) / 255.0, channel(k.base, 2) / 255.0, 1.0)
+    Gl.vec("accent", channel(k.accent, 0) / 255.0, channel(k.accent, 1) / 255.0, channel(k.accent, 2) / 255.0, 1.0)
+    Art.draw(0, p.progs[at], p.fit, layer, (pic % 9973).to_i32() * 7919 + 13, if k.stand { 1 } else { k.form.to_i32() * 2 })
+}
+
+/// What a block picture should look like, and how it may be moved about on a block.
+fn Painter.look_of(p: Painter, r: core.Registry, i: u64) -> (Look, u32) {
+    let t = r.texs[i]
+    let up = i < p.stand.len() && p.stand[i]
+    // A picture some plugin brought. Its hash stands for it, so only a new one is painted again.
+    if t.picture.len() > 0 && picture_mark(r, t.picture) is .Some((mark, _)) { return (Look { kind: PHOTO, base: t.base, accent: t.accent, stand: up, form: mark }, 0) }
+    (Look { kind: core.paint_index(t.paint).to_i32(), base: t.base, accent: t.accent, stand: up, form: t.form }, if up { 0 } else if t.paint is .Ore && t.form > 0 { if t.form < 20 { 6 } else { 0 } } else { drift(t.paint) })
+}
+
+/// Paints these block pictures where they lie, those that don't look as they should already.
+fn Painter.paint_all(mut p: Painter, r: core.Registry, list: Vec<u32>) -> u64 needs { Gl, Art, std.tasks.Tasks } {
+    let todo: Vec<u32> = []
+    // These take a few milliseconds each, so every core draws some.
+    let sittings: Vec<Sitting> = []
+    for q in list {
+        let i = q.to_u64()
+        let l = p.shelves.layer(q)
+        if l == 0 || i >= r.texs.len() || p.shelves.pinned[i] { continue }
+        let (k, how) = p.look_of(r, i)
+        p.shelves.book[i] = l | (how << 16)
+        if p.looks[i] == k { continue }
+        p.shelves.changed = true
+        p.looks[i] = k
+        todo.push(l)
+        if k.kind == PHOTO {
+            let img = if picture_mark(r, r.texs[i].picture) is .Some((_, at)) { picture_at(r, at) } else { continue }
+            Art.photo(img.w.to_i32(), img.w.to_i32(), img.pixels)
+            p.paint(k, i)
+        } else if drawn(r.texs[i]) { sittings.push(Sitting { layer: i, n: (if p.made > 256 { 256 } else { p.made }).to_u64(), tex: r.texs[i].clone() }) } else { p.paint(k, i) }
+    }
+    let sketches = std.tasks.par_map_dynamic(sittings, 1, sketch)
+    for j in 0..sittings.len() {
+        let i = sittings[j].layer
+        Art.photo(sittings[j].n.to_i32(), sittings[j].n.to_i32(), sketches[j])
+        p.paint(Look { kind: PHOTO, ..p.looks[i] }, i)
+    }
+    if todo.len() > 0 { Gl.use_program(p.mip); Art.mips(0, p.mip, todo) }
+    todo.len()
+}
+
+/// Brings what is on the card up to date with the block table. `worn` are the pictures texture packs
+/// supply, which stay until the next change of packs. Returns how many were painted.
+pub fn Painter.refresh(mut p: Painter, r: core.Registry, worn: Vec<skin.Look>) -> u64 needs { Gl, Art, std.tasks.Tasks } {
+    let n = r.texs.len()
+    if p.fit == 0 {
+        p.fit = Gl.program(SCREEN_VS, ART_FIT)
+        p.mip = Gl.program(SCREEN_VS, ART_MIP)
+    }
+    let none = Stock.new()
+    let px = if p.size > p.most { p.most } else { p.size }
+    p.again = false
+    let lost: Vec<u32> = []
+    if p.made != px {
+        let had = p.shelves.open(mut px)
+        // Smaller than asked for: it stays so.
+        if px < p.size { p.most = px }
+        p.made = px
+        p.looks.clear()
+        for q in had { if q >= core.PIC_OWN.to_u32() { lost.push(q) } else { let _ = p.shelves.place(q, none) } }
+        Art.begin(0)
+        // Layer 0, for when there is no place left.
+        p.paint_at(Look { kind: core.paint_index(.Stone).to_i32(), base: 0x8d8680, accent: 0x6f6864 }, 1, 0)
+        Gl.use_program(p.mip)
+        Art.mips(0, p.mip, [0u32])
+    }
+    while p.looks.len() < n { p.looks.push(Look {}) }
+    p.stand = Vec.filled<bool>(n, false)
+    for b in r.blocks { if b.shape is .Plant { p.stand[b.side.to_u64()] = true } }
+    // A crop has a picture for every stage.
+    for i in 0..n { if r.texs[i].paint is .Farm && r.texs[i].form >= core.CROP_FORM { p.stand[i] = true } }
+    for i in 0..p.shelves.pinned.len() { p.shelves.pinned[i] = false }
+    Art.begin(0)
+    let hung: Vec<u32> = []
+    for f in worn {
+        if f.layer >= n { continue }
+        let l = p.shelves.place(f.layer.to_u32(), none)
+        if l == 0 { continue }
+        p.shelves.pinned[f.layer] = true
+        p.shelves.book[f.layer] = l
+        p.shelves.changed = true
+        p.looks[f.layer] = Look { kind: PHOTO, pack: p.pack_no }
+        p.hang(f.layer, f.px, f.relief)
+        hung.push(l)
+    }
+    if hung.len() > 0 { Gl.use_program(p.mip); Art.mips(0, p.mip, hung) }
+    p.reset_own(lost)
+    let here = [i.to_u32() for i in 0..n if p.shelves.layer(i.to_u32()) != 0]
+    p.last = hung.len() + p.paint_all(r, here)
+    while p.items.len() < r.items.len() { p.items.push(Look {}) }
+    p.paint_items(r, [i.to_u32() for i in 0..r.items.len() if p.shelves.layer(BOOK_ITEMS + i.to_u32()) != 0])
+    Art.end()
+    p.shelves.send(r)
+    p.last
+}
+
+/// Finds room for what was asked for and paints what is new. Call before anything that wears it is
+/// drawn. `wants` are numbers as the book has them.
+pub fn Painter.serve(mut p: Painter, r: core.Registry, stock: Stock, wants: Vec<u32>) needs { Gl, Art, std.tasks.Tasks } {
+    if p.made == 0 { return }
+    p.shelves.frame += 1
+    let blocks: Vec<u32> = []
+    let things: Vec<u32> = []
+    for q in wants {
+        p.shelves.asked[q.to_u64()] = p.shelves.frame
+        if q >= core.PIC_OWN.to_u32() && q < BOOK_ITEMS { p.ask_own(q); continue }
+        if p.shelves.layer(q) != 0 { continue }
+        if q < BOOK_ITEMS && q.to_u64() < p.looks.len() { p.looks[q.to_u64()] = Look {}; if p.shelves.place(q, stock) != 0 { blocks.push(q) } }
+        else if q >= BOOK_ITEMS && (q - BOOK_ITEMS).to_u64() < p.items.len() { p.items[(q - BOOK_ITEMS).to_u64()] = Look {}; if p.shelves.place(q, stock) != 0 { things.push(q - BOOK_ITEMS) } }
+    }
+    if p.shelves.starved.len() > 0 && p.shelves.frame % 120 == 0 {
+        for q in std.mem.replace(mut p.shelves.starved, []) {
+            if q >= BOOK_ITEMS || stock.worn[q.to_u64()] == 0 { continue }
+            if q >= core.PIC_OWN.to_u32() { p.ask_own(q); continue }
+            if p.shelves.layer(q) != 0 { continue }
+            if q.to_u64() < p.looks.len() { p.looks[q.to_u64()] = Look {}; if p.shelves.place(q, stock) != 0 { blocks.push(q) } }
+        }
+    }
+    if blocks.len() > 0 { Art.begin(0); p.last = p.paint_all(r, blocks) }
+    if things.len() > 0 { p.paint_items(r, things) }
+    if blocks.len() + things.len() > 0 { Art.end() }
+    if p.shelves.tight && p.made > 128 { p.most = p.made / 2; p.shelves.tight = false; p.again = true }
+    p.shelves.send(r)
+}
+
+/// Item pictures, in their own array and at half the size blocks get: they are never seen large.
+fn Painter.paint_items(mut p: Painter, r: core.Registry, list: Vec<u32>) needs { Gl, Art } {
+    let todo: Vec<u32> = []
+    Art.begin(1)
+    for q in list {
+        let i = q.to_u64()
+        let k = Look { kind: icon_kind(r.items[i]), base: r.items[i].color }
+        if p.items[i] == k { continue }
+        p.items[i] = k
+        let at = k.kind.to_u64()
+        if p.item_progs[at] == 0 { p.item_progs[at] = Gl.program(SCREEN_VS, "#version 330 core\n#define KIND $at\n$ICON_KIT\n$ICON_SET") }
+        if p.item_progs[at] == 0 { continue }
+        Gl.use_program(p.item_progs[at])
+        Gl.vec("base", channel(k.base, 0) / 255.0, channel(k.base, 1) / 255.0, channel(k.base, 2) / 255.0, 1.0)
+        let l = p.shelves.layer(BOOK_ITEMS + q)
+        Art.draw(1, p.item_progs[at], p.fit, l.to_i32(), 0, 0)
+        todo.push(l)
+    }
+    if todo.len() > 0 { Gl.use_program(p.mip); Art.mips(1, p.mip, todo) }
+}
+
+/// Puts a pack's picture on a layer, with its own relief when it has some. Call between `Art.begin` and
+/// `Art.end`, and make the smaller copies afterwards.
+fn Painter.hang(mut p: Painter, pic: u64, px: Vec<u8>, relief: Vec<u8>) needs { Gl, Art } {
+    let n = side_of(px)
+    Art.photo(n.to_i32(), n.to_i32(), px)
+    let layer = p.shelves.layer(pic.to_u32())
+    p.paint(Look { kind: PHOTO, form: if half_clear(px) { 1 } else { 0 } }, pic)
+    if relief.len() == 0 { return }
+    let size = p.made.to_u64()
+    if n == size { Art.relief(layer.to_i32(), relief); return }
+    let big: Vec<u8> = Vec.zeroed_u8(size * size * 4)
+    for y in 0..size { for x in 0..size { let s = (y * n / size * n + x * n / size) * 4; let d = (y * size + x) * 4; for c in 0..4u64 { big[d + c] = relief[s + c] } } }
+    Art.relief(layer.to_i32(), big)
+}
+
+/// Shows a new frame on layers that move.
+pub fn Painter.replay(mut p: Painter, frames: Vec<(u64, Vec<u8>)>) needs { Gl, Art } {
+    if frames.len() == 0 || p.made == 0 { return }
+    Art.begin(0)
+    let list: Vec<u32> = []
+    for f in frames { let l = p.shelves.layer(f.0.to_u32()); if l == 0 { continue }; p.hang(f.0, f.1, []); list.push(l) }
+    Gl.use_program(p.mip)
+    Art.mips(0, p.mip, list)
+    Art.end()
+}
+
+/// Side of a square picture, from its bytes.
+fn side_of(px: Vec<u8>) -> u64 { let n: u64 = 1; while n * n * 4 < px.len() { n *= 2 }; n }
+
+/// Whether a picture has the half-clear dots that only glass is given. See `PANE_MOST` in skin/dress.blood.
+fn half_clear(px: Vec<u8>) -> bool { for i in 0..px.len() / 4 { let a = px[i * 4 + 3]; if a > 0 && a < 100 { return true } }; false }

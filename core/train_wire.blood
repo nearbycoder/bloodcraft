@@ -1,0 +1,308 @@
+/// Trains on the wire. A train's line, place and speed are all it takes to go on rolling it, so one
+/// that rolls by itself is sent only when something happened to it, and now and then to be sure.
+/// What a report changes about where a train is drawn is made up along the track, a little at a time.
+namespace core
+
+/// More trains than this in one message is no server's news.
+const TRAINS_MOST: u32 = 1000
+
+/// One rail of a path after the first: which neighbour it is, its side, and both ways out.
+fn put_line(mut b: Vec<u8>, path: Vec<Seg>) {
+    b.push(path.len().to_u8())
+    put_i(mut b, path[0].at.x)
+    put_i(mut b, path[0].at.y)
+    put_i(mut b, path[0].at.z)
+    let was = path[0].at
+    for q in path {
+        let d = (q.at.x - was.x + 1) + (q.at.y - was.y + 1) * 3 + (q.at.z - was.z + 1) * 9
+        b.push(clampf(d.to_f32(), 0.0, 26.0).to_u8())
+        b.push_u16_le(q.at.f.to_u16() | (q.from.to_u16() << 3) | (q.to.to_u16() << 6))
+        was = q.at
+    }
+}
+
+fn get_line(mut r: std.bytes.Reader, w: World) -> Option<Vec<Seg>> {
+    let n = r.u8()?
+    if n == 0 { return .None }
+    let at = Rung { x: get_i(mut r)?, y: get_i(mut r)?, z: get_i(mut r)? }
+    if at.x.abs() > 8000000 || at.z.abs() > 8000000 || at.y < 0 || at.y >= CH { return .None }
+    let out: Vec<Seg> = []
+    for _i in 0..n {
+        let d = r.u8()?.to_i32()
+        let q = r.u16_le()?
+        let f = (q & 7).to_u8()
+        let from = ((q >> 3) & 7).to_u8()
+        let to = ((q >> 6) & 7).to_u8()
+        if d > 26 || f > 5 || from > NOWAY || to > NOWAY || from == to || from >> 1 == f >> 1 || to >> 1 == f >> 1 { return .None }
+        at = Rung { x: at.x + d % 3 - 1, y: at.y + d / 3 % 3 - 1, z: at.z + d / 9 - 1, f }
+        out.push(seg_of(w, at, from, to))
+    }
+    .Some(out)
+}
+
+fn put_train(mut b: Vec<u8>, k: Train) {
+    b.push_u32_le(k.id)
+    b.push(k.cars.len().to_u8())
+    for c in k.cars { b.push_u32_le(c.id); b.push(c.craft); b.push(if c.flip { 1 } else { 0 }); put_f(mut b, c.gap) }
+    put_line(mut b, k.path)
+    for x in [k.s, k.v, k.throttle, k.ahead, k.behind] { put_f(mut b, x) }
+    b.push((if k.hot { 1u8 } else { 0 }) | (if k.way < 0.0 { 2 } else { 0 }) | (if k.shut { 4 } else { 0 }) | ((k.lean + 1).to_u8() << 3))
+    b.push_u32_le(k.hand)
+}
+
+fn get_train(mut r: std.bytes.Reader, w: World, crafts: Vec<Craft>) -> Option<Train> {
+    let id = r.u32_le()?
+    let cars: Vec<Car> = []
+    for _i in 0..r.u8()? {
+        let c = r.u32_le()?
+        let craft = r.u8()?
+        let flip = r.u8()? != 0
+        let gap = clampf(get_f(mut r)?, -1.0, 3.0)
+        cars.push(if craft.to_u64() < crafts.len() { Car { flip, gap, ..crafts[craft.to_u64()].car(c, craft.to_u32()) } } else { Car { id: c, flip, gap } })
+    }
+    if id == 0 || cars.len() == 0 || cars.len() > TRAIN_MOST { return .None }
+    let path = get_line(mut r, w)?
+    let k = Train { id, cars, path }
+    k.s = clampf(get_f(mut r)?, 0.0, 600.0)
+    k.v = clampf(get_f(mut r)?, -TRAIN_TOP, TRAIN_TOP)
+    k.throttle = clampf(get_f(mut r)?, -1.0, 1.0)
+    k.ahead = clampf(get_f(mut r)?, 0.0, FREE)
+    k.behind = clampf(get_f(mut r)?, 0.0, FREE)
+    let q = r.u8()?
+    k.hot = q & 1 != 0
+    k.way = if q & 2 != 0 { -1.0 } else { 1.0 }
+    k.shut = q & 4 != 0
+    k.lean = clampf(((q >> 3) & 3).to_f32() - 1.0, -1.0, 1.0).to_i32()
+    k.hand = r.u32_le()?
+    .Some(k)
+}
+
+/// What a peer was last told of a train.
+@derive(Copy) pub struct Told { id: u32, rev: u32, at: u32 }
+
+/// Trains near this player that have news, or that they haven't heard of for a while.
+fn Server.put_trains(mut s: Server, mut b: Vec<u8>, i: u64, near: Vec<u64>) {
+    let ids: Vec<u32> = []
+    for v in near { let t = s.g.fleet.list[v].train; if t != 0 && !ids.contains(t) { ids.push(t) } }
+    let told = [q for q in s.peers[i].trains if ids.contains(q.id)]
+    let now = s.g.fleet.t
+    let news: Vec<u64> = []
+    for id in ids {
+        let .Some(k) = s.g.fleet.train(id) else { continue }
+        let rev = s.g.fleet.trains[k].rev
+        let was = told.find_index { q => q.id == id }
+        if was is .Some(w) {
+            // A driver's hands can't be guessed; the rest rolls on by itself.
+            let old = now - told[w].at
+            if told[w].rev == rev && s.g.fleet.trains[k].hand == 0 && old < (if s.g.fleet.trains[k].v == 0.0 { 240 } else { 40 }) { continue }
+            told[w] = Told { id, rev, at: now }
+        } else { told.push(Told { id, rev, at: now }) }
+        news.push(k)
+    }
+    if news.len() > 0 || told.len() != s.peers[i].trains.len() {
+        let at = begin(mut b, TRAINS)
+        b.push_u16_le(news.len().to_u16())
+        for k in news { put_train(mut b, s.g.fleet.trains[k]) }
+        end(mut b, at)
+    }
+    s.peers[i].trains = move told
+}
+
+// ---- the client's side ----
+
+/// Lays what was dragged out, or takes the last line back when `how` is 255.
+pub fn Client.lay(mut c: Client, a: (i32, i32, i32), b: (i32, i32, i32), how: u8) {
+    let at = begin(mut c.out, RAILS)
+    for q in [a, b] { put_i(mut c.out, q.0); put_i(mut c.out, q.1); put_i(mut c.out, q.2) }
+    c.out.push(how)
+    end(mut c.out, at)
+}
+
+/// How far the front of `b` is ahead of the front of `a`, along whichever's line has both.
+fn between(a: Train, b: Train) -> Option<f32> {
+    if ahead_of(a, b) is .Some(d) { return .Some(d) }
+    if ahead_of(b, a) is .Some(d) { .Some(-d) } else { .None }
+}
+
+fn ahead_of(a: Train, b: Train) -> Option<f32> {
+    let (i, t) = a.find(a.s)
+    let q = a.path[i]
+    let at: f32 = 0.0
+    for p in b.path {
+        if p.at == q.at {
+            if p.from == q.from || p.to == q.to { return .Some(b.s - at - t * p.long) }
+            if p.from == q.to || p.to == q.from { return .Some(b.s - at - (1.0 - t) * p.long) }
+        }
+        at += p.long
+    }
+    .None
+}
+
+/// Marks its carts as this train's.
+fn Client.own_train(mut c: Client, j: u64) {
+    let id = c.g.fleet.trains[j].id
+    for q in 0..c.g.fleet.trains[j].cars.len() { if c.g.fleet.car_at(j, q) is .Some(i) { c.g.fleet.list[i].train = id } }
+}
+
+/// Takes in a train as the server has it. Where it is drawn stays put; the difference goes into `err`,
+/// or into each cart's own `slip` where there is no way there along the line.
+fn Client.meet_train(mut c: Client, news: Train) {
+    let k = news.clone()
+    for q in k.cars { if c.g.fleet.find(q.id) is .Some(i) { if c.g.fleet.list[i].train != k.id { c.leave_train(i); c.g.fleet.list[i].train = k.id } } }
+    if c.g.fleet.train(k.id) is .Some(j) {
+        let old = c.g.fleet.trains[j].clone()
+        // The front may be called the back now.
+        let same = k.cars.len() > 0 && old.cars.len() > 0 && old.cars.find_index({ q => q.id == k.cars[0].id && q.flip != k.cars[0].flip }).is_some()
+        if same { old.about() }
+        let gap = between(old, k)
+        if gap is .Some(d) {
+            k.make_up(d, old)
+            k.settle(c.g.w, 0)
+        }
+        for q in old.cars { if k.cars.find_index({ e => e.id == q.id }).is_none() { if c.g.fleet.find(q.id) is .Some(i) { if c.g.fleet.list[i].train == k.id { c.g.fleet.list[i].train = 0 } } } }
+        c.g.fleet.trains[j] = move k
+        c.show_train(j, 1.0, true)
+    } else {
+        c.g.fleet.trains.push(move k)
+        c.show_train(c.g.fleet.trains.len() - 1, 1.0, true)
+    }
+}
+
+/// Goes on being drawn where `old` was, at the speed it was drawn at, `d` short of where it is.
+fn Train.make_up(mut k: Train, d: f32, old: Train) {
+    k.err = d + old.err
+    k.err_v = k.v - old.v + old.err_v
+    if k.err.abs() > 8.0 { k.err = 0.0; k.err_v = 0.0 }
+}
+
+/// Closes what is left of a correction as a spring would: neither place nor speed ever jumps.
+fn Train.catch_up(mut k: Train, dt: f32) {
+    if k.err == 0.0 && k.err_v == 0.0 { return }
+    let w: f32 = 3.2
+    k.err_v -= (k.err * w * w + k.err_v * 2.0 * w) * dt
+    k.err += k.err_v * dt
+    if k.err.abs() < 0.0005 && k.err_v.abs() < 0.002 { k.err = 0.0; k.err_v = 0.0 }
+}
+
+fn Client.leave_train(mut c: Client, i: u64) {
+    let id = c.g.fleet.list[i].id
+    if c.g.fleet.train(c.g.fleet.list[i].train) is .Some(j) {
+        if c.g.fleet.trains[j].cars.find_index({ q => q.id == id }) is .Some(q) { let _ = c.g.fleet.trains[j].cars.remove(q) ?? Car { id: 0 } }
+        if c.g.fleet.trains[j].cars.len() == 0 { let _ = c.g.fleet.trains.swap_remove(j) ?? Train { id: 0, cars: [], path: [] } }
+    }
+    c.g.fleet.list[i].train = 0
+}
+
+/// Puts a train's carts where they are drawn: `part` of the way through its last step, and behind by
+/// what is still being made up. `slide` keeps each where it was and lets the difference fade.
+fn Client.show_train(mut c: Client, k: u64, part: f32, slide: bool) {
+    let off = -c.g.fleet.trains[k].err - c.g.fleet.trains[k].went * (1.0 - part)
+    for q in 0..c.g.fleet.trains[k].cars.len() {
+        let .Some(i) = c.g.fleet.car_at(k, q) else { continue }
+        let at = c.g.fleet.trains[k].car_pose(q, off)
+        let v = c.g.fleet.trains[k].v * (if c.g.fleet.trains[k].cars[q].flip { -1.0 } else { 1.0 })
+        if slide {
+            let d = c.g.fleet.list[i].show.sub(at.p)
+            c.g.fleet.list[i].slip = if d.len() > 4.0 || c.g.fleet.list[i].fore.len() < 0.5 { V3 {} } else { d }
+        }
+        let was = c.g.fleet.list[i].m.body.p
+        c.g.fleet.list[i].lie(at, v)
+        // A driver's own steps go on from where the train is, not from where it is drawn.
+        if part < 1.0 { c.g.fleet.list[i].m.body.p = was }
+        c.g.fleet.list[i].show = at.p.add(c.g.fleet.list[i].slip)
+        c.g.fleet.list[i].show_yaw = c.g.fleet.list[i].m.yaw
+    }
+}
+
+fn Client.take_trains(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let mine = c.g.fleet.train(if c.driven() is .Some(i) { c.g.fleet.list[i].train } else { 0 })
+    let id = if mine is .Some(k) { c.g.fleet.trains[k].id } else { 0 }
+    let n = r.u16_le()?
+    if n > TRAINS_MOST { return .None }
+    for _i in 0..n {
+        let k = get_train(mut r, c.g.w, c.g.fleet.crafts)?
+        // What this player drives comes with their own correction, in step with their hands.
+        if k.id != id { c.meet_train(k) }
+    }
+    .Some(())
+}
+
+/// Rolls the trains nobody here drives, `dt` further.
+fn Client.glide_trains(mut c: Client, dt: f32) {
+    c.g.know_slabs()
+    if c.g.w.railed.len() > 0 { c.g.heed_rails() }
+    let mine = if c.driven() is .Some(i) { c.g.fleet.list[i].train } else { 0 }
+    let fade = (-dt * 9.0).exp()
+    let k: u64 = 0
+    while k < c.g.fleet.trains.len() {
+        // Its carts went out of sight.
+        let gone = true
+        for q in 0..c.g.fleet.trains[k].cars.len() { if c.g.fleet.car_at(k, q).is_some() { gone = false } }
+        if gone { let _ = c.g.fleet.trains.swap_remove(k) ?? Train { id: 0, cars: [], path: [] }; continue }
+        c.g.fleet.trains[k].catch_up(dt)
+        for q in 0..c.g.fleet.trains[k].cars.len() { if c.g.fleet.car_at(k, q) is .Some(i) { c.g.fleet.list[i].slip = c.g.fleet.list[i].slip.mul(fade); c.g.fleet.list[i].gait += c.g.fleet.trains[k].v * dt * (if c.g.fleet.trains[k].cars[q].flip { -1.0 } else { 1.0 }) } }
+        if c.g.fleet.trains[k].id != mine {
+            let on = c.g.p.perch.on
+            let was: f32 = if c.g.fleet.find(on) is .Some(i) { c.g.fleet.list[i].show_yaw } else { 0.0 }
+            if c.g.fleet.trains[k].v != 0.0 || c.g.fleet.trains[k].throttle != 0.0 || c.g.fleet.trains[k].err != 0.0 {
+                c.g.roll_train(k, Reins {}, dt)
+                c.show_train(k, 1.0, false)
+            } else { c.show_train(k, 1.0, false) }
+            if c.g.fleet.find(on) is .Some(i) { if c.g.fleet.list[i].train == c.g.fleet.trains[k].id { c.g.p.yaw += turn_to(was, c.g.fleet.list[i].show_yaw) } }
+        }
+        k += 1
+    }
+}
+
+// ---- the save file ----
+
+fn Server.save_trains(s: Server) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push(1)
+    b.push_u32_le(s.g.fleet.list.len().to_u32())
+    for v in s.g.fleet.list {
+        b.push_u32_le(v.id)
+        put_f(mut b, v.fire)
+        put_s(mut b, if v.tank.n > 0 { s.g.f.fluid_name(v.tank.fluid) } else { "" })
+        b.push_u32_le(v.tank.n)
+    }
+    b.push_u32_le(s.g.fleet.trains.len().to_u32())
+    for k in s.g.fleet.trains { put_train(mut b, k) }
+    b
+}
+
+/// Comes after the vehicles, in the order those were saved.
+fn Server.load_trains(mut s: Server, mut r: std.bytes.Reader) -> Option<()> {
+    if r.u8()? != 1 { return .Some(()) }
+    let ids: Map<u32, u32> = Map.new()
+    for k in 0..r.u32_le()? {
+        let old = r.u32_le()?
+        let fire = clampf(get_f(mut r)?, 0.0, 100000.0)
+        let fluid = get_s(mut r)?
+        let n = r.u32_le()?
+        let now = if k.to_u64() < s.g.fleet.loaded.len() { s.g.fleet.loaded[k.to_u64()] } else { 0 }
+        let .Some(i) = s.g.fleet.find(now) else { continue }
+        ids.insert(old, now)
+        s.g.fleet.list[i].fire = fire
+        if n > 0 { if s.g.f.fluid_named(fluid) is .Some(q) { s.g.fleet.list[i].tank = Sip { fluid: q, n } } }
+    }
+    for _i in 0..r.u32_le()? {
+        let k = get_train(mut r, s.g.w, s.g.fleet.crafts)?
+        let all = true
+        for q in 0..k.cars.len() {
+            let .Some(id) = ids.lookup(k.cars[q].id) else { all = false; continue }
+            let .Some(i) = s.g.fleet.find(id) else { all = false; continue }
+            k.cars[q] = Car { at: i, flip: k.cars[q].flip, gap: k.cars[q].gap, ..s.g.fleet.craft_of(i).car(id, s.g.fleet.list[i].craft) }
+        }
+        // A kind of cart that is gone leaves the rest as they stand, each by itself.
+        if !all || !k.relay(s.g.w) { continue }
+        for q in k.cars { if s.g.fleet.find(q.id) is .Some(i) { s.g.uncar(i) } }
+        k.id = s.g.fleet.next_train
+        s.g.fleet.next_train += 1
+        k.hand = 0
+        for q in k.cars { if s.g.fleet.find(q.id) is .Some(i) { s.g.fleet.list[i].train = k.id } }
+        s.g.fleet.trains.push(move k)
+        s.g.place_cars(s.g.fleet.trains.len() - 1)
+    }
+    .Some(())
+}

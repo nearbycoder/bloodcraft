@@ -1,0 +1,138 @@
+/// Who and what is around: every player, every creature, and what a line through the world meets.
+namespace sdk
+
+@derive(Copy) pub struct V { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+pub fn v(x: f32, y: f32, z: f32) -> V { V { x, y, z } }
+pub fn V.add(a: V, b: V) -> V { V { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+pub fn V.sub(a: V, b: V) -> V { V { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+pub fn V.mul(a: V, k: f32) -> V { V { x: a.x * k, y: a.y * k, z: a.z * k } }
+pub fn V.dot(a: V, b: V) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn V.len(a: V) -> f32 { a.dot(a).sqrt() }
+/// The same direction with length one; a zero vector stays zero.
+pub fn V.unit(a: V) -> V { a.mul(1.0 / (a.len() + 0.000001)) }
+/// `x y z`, ready to go into a command.
+pub fn V.text(a: V) -> str { "${a.x} ${a.y} ${a.z}" }
+
+/// A player as they were when this event was sent. `at` is their feet.
+pub struct Player {
+    pub name: str = ""
+    pub at: V = V {}
+    pub look: V = V {}
+    pub v: V = V {}
+    pub health: f32 = 0.0
+    pub food: f32 = 0.0
+    pub warmth: f32 = 0.0
+    pub stamina: f32 = 0.0
+    pub slot: i32 = 0
+    pub grounded: bool = false
+    pub creative: bool = false
+    pub sneaking: bool = false
+    /// The bag, belt first: 32 of `item:count` or `item#brand:count`, or `-`.
+    pub bag: Vec<str> = []
+}
+
+pub fn Player.eye(p: Player) -> V { p.at.add(v(0.0, 1.58, 0.0)) }
+
+fn item_part(s: str) -> str { let k = s.find(":") ?? 0; s[0..k].clone() }
+fn count_part(s: str) -> i32 { let w = s.split(":"); if w.len() < 2 { 0 } else { (std.num.parse_f64(w[1]) ?? 0.0).to_i32() } }
+fn worn_part(s: str) -> i32 { let w = s.split(":"); if w.len() < 3 { 0 } else { (std.num.parse_f64(w[2]) ?? 0.0).to_i32() } }
+
+/// The name of what they hold, with its brand as `item#brand`, or an empty string.
+pub fn Player.held(p: Player) -> str { let i = p.slot.to_u64(); if i < p.bag.len() { item_part(p.bag[i]) } else { "" } }
+/// The brand on what they hold, or an empty string. See `defbrand`.
+pub fn Player.brand(p: Player) -> str { let h = p.held(); let k = h.find("#") ?? h.len(); if k < h.len() { h[k + 1..h.len()].clone() } else { "" } }
+/// What they hold, whatever its brand.
+pub fn Player.tool(p: Player) -> str { let h = p.held(); let k = h.find("#") ?? h.len(); h[0..k].clone() }
+/// How many uses what they hold has behind it. `give ITEM 1 used=N` makes one like it.
+pub fn Player.worn(p: Player) -> i32 { let i = p.slot.to_u64(); if i < p.bag.len() { worn_part(p.bag[i]) } else { 0 } }
+/// How many of an item they carry; `item#brand` for branded ones.
+pub fn Player.count(p: Player, item: str) -> i32 { let n: i32 = 0; for s in p.bag { if item_part(s) == item { n += count_part(s) } }; n }
+
+fn numbers(w: Vec<str>, from: u64, n: u64) -> Vec<f32> { [if i < w.len() { (std.num.parse_f64(w[i]) ?? 0.0).to_f32() } else { 0.0 } for i in from..from + n] }
+
+fn parse_player(line: str) -> Player {
+    let w = line.split(" ")
+    let k = numbers(w, 1, 17)
+    let p = Player { name: w[0].clone(), at: v(k[0], k[1], k[2]), look: v(k[3], k[4], k[5]), v: v(k[6], k[7], k[8]), health: k[9], food: k[10], warmth: k[11], stamina: k[12], slot: k[13].to_i32(), grounded: k[14] > 0.5, creative: k[15] > 0.5, sneaking: k[16] > 0.5 }
+    for i in 18..w.len() { p.bag.push(w[i].clone()) }
+    p
+}
+
+/// Everyone in the world.
+pub fn everyone() -> Vec<Player> needs { Game } { [parse_player(l) for l in get("!people").lines()] }
+/// One player by name.
+pub fn player(name: str) -> Option<Player> needs { Game } {
+    for l in get("!people").lines() { if l.starts_with("$name ") { return .Some(parse_player(l)) } }
+    .None
+}
+
+pub struct Creature { pub id: i32, pub kind: str, pub at: V, pub v: V, pub hp: f32, pub size: f32, pub tame: bool, pub hostile: bool }
+/// The middle of its body, which is where to aim.
+pub fn Creature.middle(c: Creature) -> V { c.at.add(v(0.0, c.size * 0.5, 0.0)) }
+
+/// Creatures within `reach` of a point, nearest first.
+pub fn creatures_near(at: V, reach: f32) -> Vec<Creature> needs { Game } {
+    let far: Vec<(f32, Creature)> = []
+    for l in get("!near ${at.text()} $reach").lines() {
+        let w = l.split(" ")
+        let k = numbers(w, 2, 10)
+        let p = v(k[0], k[1], k[2])
+        let d = p.sub(at).len()
+        if d > reach { continue }
+        let i = far.len()
+        for q in 0..far.len() { if far[q].0 > d { i = q; break } }
+        let _ = try far.insert(i, (d, Creature { id: (std.num.parse_f64(w[0]) ?? 0.0).to_i32(), kind: w[1].clone(), at: p, v: v(k[3], k[4], k[5]), hp: k[6], size: k[7], tame: k[8] > 0.5, hostile: k[9] > 0.5 }))
+    }
+    [c.clone() for (_d, c) in far]
+}
+
+/// Whether a block stops bodies.
+pub fn solid(id: i32) -> bool needs { Game } { Game.trait_of(id) & 1 != 0 }
+/// Whether something may be placed over a block: air, liquid or a plant.
+pub fn open(id: i32) -> bool needs { Game } { Game.trait_of(id) & 2 != 0 }
+/// A block's light, 0 to 15.
+pub fn glow_of(id: i32) -> i32 needs { Game } { (Game.trait_of(id) >> 8) & 15 }
+
+/// Where a line stopped: the block, the side it came in by (`nx ny nz`), the point and how far.
+@derive(Copy) pub struct Hit { pub x: i32, pub y: i32, pub z: i32, pub nx: i32, pub ny: i32, pub nz: i32, pub at: V, pub far: f32, pub block: i32 }
+
+/// The first solid block along a line, walked cell by cell so no corner is skipped.
+pub fn ray(from: V, toward: V, reach: f32) -> Option<Hit> needs { Game } {
+    let d = toward.unit()
+    let cell: [i32; 3] = [from.x.floor().to_i32(), from.y.floor().to_i32(), from.z.floor().to_i32()]
+    let o: [f32; 3] = [from.x, from.y, from.z]
+    let g: [f32; 3] = [d.x, d.y, d.z]
+    let step: [i32; 3] = [0; 3]
+    let next: [f32; 3] = [0.0; 3]
+    let each: [f32; 3] = [0.0; 3]
+    for i in 0..3u64 {
+        step[i] = if g[i] > 0.0 { 1 } else { -1 }
+        each[i] = if g[i].abs() < 0.00001 { 1000000.0 } else { 1.0 / g[i].abs() }
+        next[i] = (if step[i] > 0 { cell[i].to_f32() + 1.0 - o[i] } else { o[i] - cell[i].to_f32() }) * each[i]
+    }
+    let n: [i32; 3] = [0; 3]
+    let t: f32 = 0.0
+    let most = if reach > 128.0 { 128.0 } else { reach }
+    while t <= most {
+        let b = Game.block(cell[0], cell[1], cell[2])
+        if solid(b) { return .Some(Hit { x: cell[0], y: cell[1], z: cell[2], nx: n[0], ny: n[1], nz: n[2], at: from.add(d.mul(t)), far: t, block: b }) }
+        let k: u64 = if next[0] < next[1] && next[0] < next[2] { 0 } else if next[1] < next[2] { 1 } else { 2 }
+        n = [0; 3]
+        n[k] = -step[k]
+        cell[k] += step[k]
+        t = next[k]
+        next[k] += each[k]
+    }
+    .None
+}
+
+/// The nearest creature a line passes through before `reach`, for spells and arrows.
+pub fn ray_creature(from: V, toward: V, reach: f32) -> Option<Creature> needs { Game } {
+    let d = toward.unit()
+    for c in creatures_near(from, reach + 2.0) {
+        let to = c.middle().sub(from)
+        let along = to.dot(d)
+        if along > 0.0 && along < reach && to.sub(d.mul(along)).len() < c.size * 0.6 + 0.35 { return .Some(c.clone()) }
+    }
+    .None
+}

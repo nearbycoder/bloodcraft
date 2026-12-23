@@ -1,0 +1,87 @@
+/// Plugins' pictures and sounds on their way from `plugins/NAME/textures` and `sounds` to every screen.
+/// The server reads them here; a client looks in its own cache before it asks for one.
+namespace game
+
+fn art_dirs() -> [(str, str, core.AssetKind); 4] { [("textures", ".png", .Picture), ("sounds", ".wav", .Sound), ("sounds", ".ogg", .Sound), ("music", ".ogg", .Song)] }
+
+/// What is wrong with a file someone wants to add, or nothing. A picture is measured before it is decoded.
+pub fn art_fault(path: str, data: Vec<u8>) -> str {
+    if path.starts_with("sounds/") { let why = core.sound_fault(data); return if why.len() > 0 { "error: $path: $why" } else { "" } }
+    if path.starts_with("music/") { let why = core.song_fault(data); return if why.len() > 0 { "error: $path: $why" } else { "" } }
+    if !path.starts_with("textures/") { return "" }
+    let why = core.picture_fault(data)
+    if why.len() == 0 && (try image.decode(data, image.Caps.default())).ok() is .None { why = "it is damaged, or a kind of PNG this game cannot read" }
+    if why.len() > 0 { "error: $path: $why" } else { "" }
+}
+
+/// Files that are not code but still change a plugin.
+fn Host.art_files(h: Host, name: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    for (dir, end, _k) in art_dirs() {
+        for e in list_or("${h.root}/plugins/$name/$dir") { if e.kind is .File && e.name.ends_with(end) && !e.name.starts_with(".") && out.len() < 200 { out.push(("$dir/${e.name}", "${h.root}/plugins/$name/$dir/${e.name}")) } }
+    }
+    out
+}
+
+/// Puts a plugin's pictures and sounds on the shelf. Says which could not be used.
+fn Host.bring(h: Host, mut s: core.Server, name: str) -> str needs { std.sys.Fs } {
+    let all: Vec<core.Asset> = []
+    let bad = ""
+    for (path, file) in h.art_files(name) {
+        let data: Vec<u8> = (try std.sys.Fs.read(file)).ok() ?? []
+        let why = art_fault(path, data)
+        if why.len() > 0 { if bad.len() == 0 { bad = why }; continue }
+        let cut = (try path.find("/")).ok() ?? 0
+        let leaf = path[cut + 1..path.len() - 4].clone()
+        all.push(core.Asset { name: "$name/$leaf", kind: if path.starts_with("sounds/") { .Sound } else if path.starts_with("music/") { .Song } else { .Picture }, hash: core.asset_hash(data), size: data.len(), data: move data })
+    }
+    let left = s.shelve(name, all)
+    if bad.len() == 0 && left.len() > 0 { "error: $left" } else { bad }
+}
+
+/// What the cache may hold. Past it, what was fetched longest ago goes, down to three quarters.
+const CACHE_MOST: u64 = 400000000
+
+fn trim_cache(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<(i64, u64, str)> = []
+    let sum: u64 = 0
+    for e in list_or(dir) { let st = std.sys.Fs.stat("$dir/${e.name}")?; sum += st.len; all.push((st.modified.ns, st.len, e.name.clone())) }
+    if sum <= CACHE_MOST && all.len() < 20000 { return }
+    all.sort_by({ (a: (i64, u64, str), b: (i64, u64, str)) -> Ordering => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    let n = all.len()
+    for (_t, len, name) in all { if sum <= CACHE_MOST / 4 * 3 && n < 15000 { break }; std.sys.Fs.remove("$dir/$name")?; sum -= len; n -= 1 }
+}
+
+/// A client's cache: files named by their own hash, so a wrong one can only be useless.
+fn unpack_assets(mut c: core.Client, root: str) needs { std.sys.Fs } {
+    let dir = "$root/.build/assets"
+    if c.trunk.fresh.len() > 0 {
+        let _ = try { std.sys.Fs.make_dir_all(dir)?; for h in c.trunk.fresh { let b = c.g.r.prints.lookup(h) ?? []; if b.len() > 0 { put_loose("$dir/$h", b)? } }; trim_cache(dir)?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+        c.trunk.fresh.clear()
+        c.shed_songs()
+    }
+    // A few at a time: reading and checking a hundred pictures would be seen.
+    for _k in 0..4u32 {
+        let .Some(h) = c.trunk.next_lack() else { return }
+        let old: Vec<u8> = if (try std.sys.Fs.stat("$dir/$h")).ok() is .Some(st) && st.len <= core.SONG_MOST { (try std.sys.Fs.read("$dir/$h")).ok() ?? [] } else { [] }
+        if old.len() == 0 || !c.supply(h, old) { c.need(h) }
+        c.shed_songs()
+    }
+}
+
+/// Where a plugin's picture is, if it has arrived, and a number that changes with it.
+fn picture_mark(r: core.Registry, name: str) -> Option<(u32, u64)> {
+    let k = r.pics.find_index({ q => q.name == name })?
+    if !r.prints.contains(r.pics[k].hash) { return .None }
+    let mark: u32 = 0
+    let h: [u8] = r.pics[k].hash
+    for i in 0..(if h.len() < 8 { h.len() } else { 8u64 }) { mark = mark * 16 + (if h[i] >= 'a' { h[i] - 'a' + 10 } else { h[i] - '0' }).to_u32() }
+    .Some((mark & 0xffffff, k))
+}
+
+/// The picture itself. One that turns out damaged is a plain grey square, and not tried again.
+fn picture_at(r: core.Registry, k: u64) -> image.Image {
+    let png = r.prints.lookup(r.pics[k].hash) ?? []
+    let img: Option<image.Image> = if core.picture_fault(png).len() > 0 { Option.None } else { (try image.decode(png, image.Caps.default())).ok() }
+    img ?? image.Image { w: 1, h: 1, pixels: [128, 128, 128, 255] }
+}

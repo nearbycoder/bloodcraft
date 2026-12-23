@@ -1,0 +1,241 @@
+/// Where a client's bytes go, into the server in this process or down a wire, and how one gets there.
+///
+/// Joining is an object of its own, apart from whatever is being played: start it, poll it each
+/// frame, and when it is ready take the client and line out of it. Until then the old session goes on
+/// untouched, so a player can walk through a portal into another server, or have it fail and stay.
+///
+///     let j = Join.start(parse_place("10.0.0.5"), me, "")
+///     match j.poll(dt) {
+///         .Ready => { line.leave(mut c, mut hall); let (c2, l2) = j.take(); c = c2; line = l2 }
+///         .Finding => ...             an invite code; j.progress() puts any of these in words
+///         .Refused(why) => ...        why == .PasswordNeeded: ask for it, then start again with it
+///         _ => {}                      still working; j.cancel() gives up
+///     }
+namespace game
+
+/// `peer` is this client's place in the server in this process, or 0 when it plays elsewhere.
+/// `way` is the tunnel it runs through, if there is one.
+/// `got` counts bytes read. A server speaks thirty times a second. `quiet` is how long nothing at all has come down the
+/// wire, and `still` how long nothing but empty frames: the server is there, and held up. `hush` is the longest it ever
+/// took to hear anything, and `wait` to hear anything new, by the clock on the wall.
+pub struct Line { pub peer: u32 = 0, pub wire: i32 = -1, pub quiet: f32 = 0.0, pub still: f32 = 0.0, pub got: u64 = 0, pub hush: f32 = 0.0, pub wait: f32 = 0.0, heard: u64 = 0, news: u64 = 0, buf: Vec<u8> = [], pub way: Way = Way {} }
+
+/// Who we are to any server: a secret kept on this machine, and the name to go by.
+pub struct Me { pub secret: Vec<u8>, pub name: str }
+
+/// Where a world is.
+@derive(Eq) pub enum Place {
+    /// A machine's name or address, and a port.
+    At(str, u32)
+    /// An invite code, which a helper program turns into an address on this machine.
+    Code(str)
+}
+
+/// As it would be typed.
+pub fn Place.text(p: Place) -> str { match p { .Code(c) => c.clone(), .At(h, n) => if n == core.PORT { h.clone() } else if h.contains(":") { "[$h]:$n" } else { "$h:$n" } } }
+
+/// For screens and logs. An invite code is a secret, so it is never the name of a place.
+pub fn Place.label(p: Place) -> str { match p { .Code(_) => "your friend's world", .At(_, _) => p.text() } }
+
+/// Bytes a line reads in one frame, at most.
+const GULP: u64 = 262144
+
+pub fn Line.give(mut l: Line, mut c: core.Client, mut hall: Hall) needs { Net } {
+    if l.peer != 0 {
+        if hall.s.peer(l.peer) is .Some(i) { hall.s.peers[i].inb.append_copy(c.out) }
+        c.out.clear()
+        return
+    }
+    l.send(mut c)
+}
+
+fn Line.send(mut l: Line, mut c: core.Client) needs { Net } {
+    if l.wire < 0 { return }
+    if c.out.len() == 0 { Net.rest(l.wire); return }
+    let n = Net.write(l.wire, c.out)
+    // The other side is gone. What it said last may still be waiting, so reading finds that out.
+    if n < 0 { c.out.clear(); return }
+    c.out.drop_front(n.to_u64())
+    if c.out.len() == 0 { Net.rest(l.wire) }
+}
+
+pub fn Line.take(mut l: Line, mut c: core.Client, mut hall: Hall) needs { Net } {
+    if l.peer != 0 {
+        if hall.s.peer(l.peer) is .Some(i) { c.inb.append_copy(hall.s.peers[i].out); hall.s.peers[i].out.clear() } else { c.refuse(.Closed, "") }
+        if !c.receive() { c.refuse(.Garbled, "") }
+        return
+    }
+    if l.way.live() { let _ = l.way.poll(0.0) } else { Net.tube_tend() }
+    l.pull(mut c)
+    if l.wire < 0 && l.way.live() { l.way.stop() }
+}
+
+fn Line.pull(mut l: Line, mut c: core.Client) needs { Net } {
+    if l.buf.len() == 0 { l.buf = Vec.zeroed_u8(GULP) }
+    let over = false
+    let (got, words) = (l.got, c.words)
+    for _k in 0..64u32 {
+        if l.wire < 0 { break }
+        let n = Net.read(l.wire, mut l.buf)
+        if n < 0 { Net.close(l.wire); l.wire = -1; over = true }
+        if n <= 0 { break }
+        l.quiet = 0.0
+        l.got += n.to_u64()
+        c.inb.append_copy([l.buf[k] for k in 0..n.to_u64()])
+    }
+    // The last words often hold the reason, so read them before saying the line went dead.
+    let fine = c.receive()
+    let now = std.perf.now_ns()
+    if l.got > got { l.hush = longer(l.hush, l.heard, now); l.heard = now }
+    if c.words > words { l.still = 0.0; l.wait = longer(l.wait, l.news, now); l.news = now }
+    if !fine { c.refuse(.Garbled, "") } else if over { c.refuse(.LostTouch, "") }
+    if c.refusal.is_some() && l.wire >= 0 { Net.close(l.wire); l.wire = -1 }
+}
+
+fn longer(most: f32, from: u64, to: u64) -> f32 { let s = if from == 0 { 0.0 } else { (to - from).to_f32() / 1000000000.0 }; if s > most { s } else { most } }
+
+/// Leaves politely and lets go of the connection. A world hosted here keeps running for its guests.
+pub fn Line.leave(mut l: Line, mut c: core.Client, mut hall: Hall) needs { Net } {
+    if l.peer != 0 { if hall.s.peer(l.peer) is .Some(i) { hall.s.peers[i].gone = true; hall.s.sweep() } }
+    else if l.wire >= 0 { c.leave(); l.send(mut c); Net.close(l.wire) }
+    l.way.stop()
+    l.peer = 0
+    l.wire = -1
+}
+
+@derive(Copy, Eq) pub enum Joining {
+    /// Getting the tunnel for an invite code going. `j.way()` says how far it is.
+    Finding
+    /// Finding the machine.
+    Dialling
+    /// Connected; showing who we are.
+    Knocking
+    /// Inside, and waiting for the ground nearby.
+    Settling
+    /// `take` it.
+    Ready
+    Refused(core.Refusal)
+}
+
+pub struct Join { pub place: Place, pub state: Joining = .Dialling, c: core.Client, l: Line, call: u64 = 0, t: f32 = 0.0 }
+
+/// Starts joining a world on another machine. Returns at once.
+pub fn Join.start(place: Place, me: Me, password: str) -> Join needs { Net } {
+    let c = core.Client.new()
+    c.hello(me.secret, me.name, password)
+    let j = Join { place: place.clone(), c, l: Line {}, state: .Finding }
+    match place { .At(host, port) => j.found(host, port), .Code(code) => j.l.way = Way.start(code) }
+    j
+}
+
+/// What to tell someone who is waiting.
+pub fn Join.progress(j: Join) -> str {
+    match j.state {
+        .Finding => j.l.way.text(), .Refused(_) => j.why(), .Ready => "Here we are", .Settling => "Arriving"
+        .Dialling | .Knocking => if j.c.greeting.most > 0 { "Knocking" } else if j.l.way.live() { j.l.way.text() } else { "Finding the machine" }
+    }
+}
+
+/// The tunnel under this, for how it is connected and what stopped it.
+pub fn Join.way(j: Join) -> Way { j.l.way.clone() }
+
+/// The address to call: the place's own, or the port on this machine where the tunnel begins.
+fn Join.found(mut j: Join, host: str, port: u32) needs { Net } {
+    if !(j.state is .Finding) { return }
+    j.t = 0.0
+    j.state = .Dialling
+    j.call = Net.dial(host, port)
+    if j.call == 0 { let _ = j.refuse(.Unreachable) }
+}
+
+/// What the world said about itself: its title, mode and whether it has a password. Known even when
+/// it then refused us.
+pub fn Join.greeting(j: Join) -> core.Greeting { j.c.greeting.clone() }
+
+/// The reason in words, once refused.
+pub fn Join.why(j: Join) -> str { j.c.ended.clone() }
+
+/// Does a little more of the work. Call it once a frame.
+pub fn Join.poll(mut j: Join, dt: f32) -> Joining needs { Net } {
+    j.t += dt
+    if j.place is .Code(_) && !(j.state is .Refused(_)) {
+        // Asked before the connection is, because a tunnel says why before it hangs up.
+        match j.l.way.poll(dt) {
+            .Failed(why) => { j.c.refuse(.Unreachable, why.text()); return j.refuse(.Unreachable) }
+            .Ready => { let port = j.l.way.port; j.found("127.0.0.1", port) }
+            .Starting => return j.state
+        }
+    }
+    match j.state {
+        .Refused(_) => return j.state
+        .Ready => { j.tend(); return j.state }
+        .Finding => return j.state
+        .Dialling => {
+            let f = Net.dialled(j.call)
+            if f == -2 { return j.state }
+            j.call = 0
+            if f < 0 { return j.refuse(.Unreachable) }
+            j.l.wire = f
+            j.t = 0.0
+            j.state = .Knocking
+        }
+        .Knocking => { j.tend(); if j.c.joined { j.t = 0.0; j.state = .Settling } else if j.t > (if j.l.way.live() && j.c.greeting.most == 0 { 25.0 } else { 10.0 }) { return j.refuse(if j.c.greeting.most == 0 { .WrongVersion } else { .LostTouch }) } }
+        .Settling => {
+            j.c.step(core.Input {})
+            let _ = j.c.stream(3, 4)
+            j.tend()
+            // A slow line may take a while over the ground; the player can watch it arrive.
+            if j.c.settled(2) || j.t > 8.0 { j.state = .Ready }
+        }
+    }
+    if j.c.refusal is .Some(why) { return j.refuse(why) }
+    j.state
+}
+
+fn Join.tend(mut j: Join) needs { Net } { j.l.send(mut j.c); j.l.pull(mut j.c); j.l.send(mut j.c) }
+
+fn Join.refuse(mut j: Join, why: core.Refusal) -> Joining needs { Net } {
+    j.c.refuse(why, "")
+    j.cancel()
+    j.state = .Refused(why)
+    j.state
+}
+
+/// Gives up, letting go of the connection.
+pub fn Join.cancel(mut j: Join) needs { Net } {
+    if j.call != 0 { Net.hang(j.call); j.call = 0 }
+    if j.l.wire >= 0 { if j.c.joined { j.c.leave(); j.l.send(mut j.c) }; Net.close(j.l.wire); j.l.wire = -1 }
+    if j.l.way.live() { j.l.way.stop() }
+    if !(j.state is .Refused(_)) { j.state = .Refused(.Other) }
+}
+
+/// The new session, once `Ready`. The join is spent afterwards.
+pub fn Join.take(mut j: Join) -> (core.Client, Line) {
+    let c = std.mem.replace(mut j.c, core.Client.new())
+    let l = std.mem.replace(mut j.l, Line {})
+    j.state = .Refused(.Other)
+    (move c, move l)
+}
+
+/// Steps into the world this process is running, as its host. Returns the client and its line.
+pub fn enter(mut hall: Hall, me: Me) -> (core.Client, Line) {
+    let c = core.Client.new()
+    c.hello(me.secret, me.name, "")
+    let l = Line { peer: hall.s.open(-1) }
+    if hall.s.peer(l.peer) is .Some(i) { hall.s.peers[i].old_token = core.hex_of(me.secret) }
+    (move c, move l)
+}
+
+/// HOST, HOST:PORT, [IPV6]:PORT, a bare IPv6 address or an invite code, as people paste them.
+pub fn parse_place(raw: str) -> Place {
+    let s = raw.trim().clone()
+    if core.far_looks(s) { return .Code(s) }
+    if s.starts_with("[") {
+        let inner = s[1..s.len()].clone()
+        let p = inner.split("]")
+        let port = if p.len() == 2 && p[1].len() > 1 { (std.num.parse_u64(p[1][1..p[1].len()].clone()) ?? 0).to_u32() } else { core.PORT }
+        return .At(p[0].clone(), port)
+    }
+    let parts = s.split(":")
+    if parts.len() == 2 { .At(parts[0].clone(), (std.num.parse_u64(parts[1]) ?? 0).to_u32()) } else { .At(s.clone(), core.PORT) }
+}

@@ -1,0 +1,475 @@
+/// One step of play: moving, mining, placing, fighting, staying alive.
+namespace core
+
+@derive(Copy) pub struct Input {
+    pub fwd: f32 = 0.0
+    pub side: f32 = 0.0
+    pub jump: bool = false
+    pub sink: bool = false
+    pub sprint: bool = false
+    pub mine: bool = false
+    pub hit: bool = false
+    pub place: bool = false
+    /// Start or stop flying, in creative.
+    pub lift: bool = false
+    /// The right button is down: guard with a blade, draw a bow or a throwing arm.
+    pub hold: bool = false
+    /// Slip aside, in whatever direction you are walking.
+    pub dodge: bool = false
+}
+
+/// Eyes sit this far below the top of the head, standing or crouched.
+pub const BROW: f32 = 0.17
+pub const REACH: f32 = 5.5
+
+pub fn Game.eye(g: Game) -> V3 { v3(g.p.body.p.x, g.p.body.p.y + g.p.body.tall - BROW, g.p.body.p.z) }
+pub fn Game.look(g: Game) -> Option<Hit> { raycast(g.w, g.r, g.eye(), look_dir(g.p.yaw, g.p.pitch), REACH) }
+
+/// One step for a lone player. A server calls the two halves itself.
+pub fn Game.tick(mut g: Game, input: Input, dt: f32) {
+    g.tick_world(dt)
+    g.tick_player(input, dt)
+    g.tick_view(dt)
+}
+
+pub fn Game.tick_player(mut g: Game, input: Input, dt: f32) {
+    g.move_player(input, dt)
+    g.use_hands(input, dt)
+    g.survive(input, dt)
+    g.doze(input, dt)
+}
+
+pub fn Game.tick_world(mut g: Game, dt: f32) {
+    let was = g.time
+    g.time += dt / g.day_len
+    if g.time >= 1.0 { g.time -= 1.0; if g.day % 5 == 4 { g.events.push("red_dawn ${g.day}") }; g.day += 1; g.events.push("dawn ${g.day}") }
+    if was < 0.5 && g.time >= 0.5 { g.events.push("dusk ${g.day}") }
+    g.tick_sleep()
+    let log = std.mem.take(mut g.w.log)
+    g.data.follow(log)
+    g.data.seen = 0
+    g.f.heard = 0
+    for e in log { g.factory_edit(e); g.signal_edit(e) }
+    if g.serving { g.changes.append_copy(log) }
+    g.tick_flow(log)
+    g.tick_factory(dt)
+    g.tick_signals(dt)
+    g.tick_flora()
+    g.tick_fleet(dt)
+    let all = g.people()
+    g.tick_growth(all, dt)
+    g.tick_sky(all, dt)
+    g.tick_herd(all, dt)
+    g.tick_doom(all, was, dt)
+    tick_mobs(mut g, all, dt)
+    g.tick_gifts(dt)
+    g.tick_nests(all, dt)
+    g.tick_shots(all, dt)
+    g.tick_drops(all, dt)
+}
+
+/// Messages and camera shake: what only a viewer needs.
+pub fn Game.tick_view(mut g: Game, dt: f32) {
+    g.tick_shows(dt)
+    g.under_motes(dt)
+    for k in 0..g.msgs.len() { g.msgs[k].age += dt }
+    g.shake = clampf(g.shake - dt * 1.8, 0.0, 1.5)
+}
+
+/// Moves whoever is acting: on foot in stride.blood, aboard something in ride.blood.
+pub fn Game.move_player(mut g: Game, input: Input, dt: f32) {
+    if g.stay_seated(input) { return }
+    // Hold still until the ground under the player exists.
+    if !g.w.has(g.p.body.p.x.floor().to_i32() >> 4, g.p.body.p.z.floor().to_i32() >> 4) { g.p.body.v = V3 {}; return }
+    if g.p.mount != 0 { g.gallop(input, dt); return }
+    if g.ride(input, dt) { return }
+    g.on_foot(input, dt)
+}
+
+pub fn Game.hurt_player(mut g: Game, d: f32, why: str) {
+    if g.replica || g.p.mode is .Creative || d <= 0.0 { return }
+    let who = g.actor()
+    if g.minds("before_hurt") && g.gated("before_hurt", [who.clone(), tell_num(d), why.clone()]) { return }
+    let left = g.soak(d)
+    if left <= 0.0 { return }
+    g.p.struck = 10.0
+    g.p.health -= left
+    // The screen reddens as much as it hurt.
+    let sting = clampf(0.15 + left / 14.0, 0.0, 1.0)
+    if sting > g.p.hurt { g.p.hurt = sting }
+    g.shake = clampf(g.shake + d * 0.02, 0.0, 0.8)
+    if g.p.health > 0.0 { let e = g.eye(); g.sound_at("pain", e, 1.0, 1.0) }
+    g.events.push("hurt $who ${tell_num(left)} $why")
+    g.act_out(if g.p.health > 0.0 { DEED_FLINCH } else { DEED_DIE })
+    if g.p.health <= 0.0 { g.undo_player(why, false) }
+}
+
+/// The end of someone, who wakes at their spawn. What they carried stays behind unless `keep`.
+fn Game.undo_player(mut g: Game, why: str, keep: bool) {
+    let who = g.actor()
+    if g.minds("before_death") && g.gated("before_death", [who.clone(), why.clone(), if keep { "keep" } else { "drop" }]) { return }
+    let e = g.eye()
+    g.sound_at("undone", e, 1.0, 1.0)
+    g.p.deaths += 1
+    g.p.fell = .Some(g.p.body.p)
+    if g.seats.len() > 1 { g.say("$who was undone by $why.") } else { g.tell("You were undone by $why.") }
+    g.events.push("death $who $why")
+    let at = g.p.body.p
+    g.shed()
+    g.p.health = 100.0
+    g.p.food = 80.0
+    g.p.warmth = 100.0
+    g.p.air = 100.0
+    g.climb_off()
+    g.p.sat = false
+    g.p.body.p = g.p.spawn
+    g.p.body.v = V3 {}
+    if !keep { g.lay_to_rest(at) }
+}
+
+/// Lamps, forges and ichor nearby. Warmth is why you build a camp before dark.
+pub fn Game.near_heat(g: Game) -> bool { g.lamplit(g.p.body.p) }
+
+/// Whether a lamp or a fire stands within five blocks of a spot.
+fn Game.lamplit(g: Game, p: V3) -> bool {
+    let x = p.x.floor().to_i32()
+    let y = p.y.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    for dy in -2..=3i32 { for dz in -5..=5i32 { for dx in -5..=5i32 {
+        if g.r.blocks[g.w.get(x + dx, y + dy, z + dz).to_u64()].glow >= 8 { return true }
+    } } }
+    false
+}
+
+pub fn Game.near_block(g: Game, b: u32, reach: i32) -> bool {
+    let x = g.p.body.p.x.floor().to_i32()
+    let y = g.p.body.p.y.floor().to_i32()
+    let z = g.p.body.p.z.floor().to_i32()
+    for dy in -reach..=reach { for dz in -reach..=reach { for dx in -reach..=reach { if g.w.get(x + dx, y + dy, z + dz) == b { return true } } } }
+    false
+}
+
+fn Game.survive(mut g: Game, input: Input, dt: f32) {
+    g.p.hurt = clampf(g.p.hurt - dt * 2.4, 0.0, 1.0)
+    let deep = realm_of(g.p.body.p.x.floor().to_i32()) == 1
+    if g.p.mode is .Creative { g.p.air = 100.0; return }
+    g.breathe(dt)
+    g.scorch(dt)
+    let work: f32 = 0.10 + (if input.sprint { 0.22 } else { 0.0 }) + (if input.mine { 0.08 } else { 0.0 })
+    let bite = g.want() * g.p.thrift()
+    g.p.food = clampf(g.p.food - work * bite * dt, 0.0, 100.0)
+    let x = g.p.body.p.x.floor().to_i32()
+    let z = g.p.body.p.z.floor().to_i32()
+    let cold: f32 = (1.0 - g.daylight()) * 1.5 + (if realm_of(x) == 0 { BIOMES[biome_at(g.w.seed, x, z)].chill } else { 0.0 }) + g.chill_at(g.p.body.p)
+    let gain: f32 = if g.near_heat() || cold >= 0.4 && g.by_muffle(g.p.body.p) { 9.0 } else if cold < 0.4 { 3.0 } else { -cold * bite * g.draft() }
+    // A galloon's crust keeps half the heat off its rider, and all of the gall.
+    let raft = g.on_raft()
+    if deep { gain = g.under_air_gain() * bite * (if raft { 0.5 } else { 1.0 }) }
+    g.p.warmth = clampf(g.p.warmth + gain * dt, 0.0, 100.0)
+    g.keep_set()
+    g.ail_player(dt)
+    // Wounds and flames have to end before anything heals.
+    if g.p.ails.of(BLEEDING) + g.p.ails.of(BURNING) <= 0.0 && g.p.food > 55.0 && g.p.warmth > 35.0 { g.p.health = clampf(g.p.health + dt * 1.7 * g.p.zest(), 0.0, 100.0) }
+    if g.p.food <= 0.0 { g.hurt_quiet(dt * 1.6, "hunger") }
+    if g.p.warmth <= 0.0 { g.hurt_quiet(dt * 2.2, if deep { "the heat" } else { "the cold" }) }
+    if g.in_gall(g.p.body) && !raft { g.hurt_quiet(dt * GALL_BURN, "the gall") }
+    if g.p.body.p.y < -20.0 { g.hurt_player(1000.0, "the deep") }
+}
+
+fn Game.hurt_quiet(mut g: Game, d: f32, why: str) {
+    // On a calm world hunger and cold weaken you but never finish you.
+    if g.p.health < 12.0 && g.rule_is("difficulty", "calm") { return }
+    if g.p.health - d <= 0.0 { g.hurt_player(d + 1.0, why) } else { g.p.health -= d; g.p.hurt = clampf(g.p.hurt + d * 0.1, 0.0, 0.5) }
+}
+
+pub fn Game.held(g: Game) -> Stack { g.p.bag[g.p.held] }
+
+/// Returns what didn't fit.
+pub fn Game.give(mut g: Game, item: u32, n: u32) -> u32 { let s = Stack { item, n }; g.stash(mut s); s.n }
+
+pub fn Game.count(g: Game, item: u32) -> u32 {
+    let n: u32 = 0
+    for s in g.p.bag { if s.n > 0 && s.item == item { n += s.n } }
+    n
+}
+
+pub fn Game.take(mut g: Game, item: u32, n: u32) {
+    let left = n
+    for i in 0..g.p.bag.len() {
+        if left == 0 || g.p.bag[i].n == 0 || g.p.bag[i].item != item { continue }
+        let k = if g.p.bag[i].n < left { g.p.bag[i].n } else { left }
+        g.p.bag[i].n -= k
+        g.p.bag[i].wear = 0
+        left -= k
+    }
+}
+
+pub fn Game.can_craft(g: Game, c: Recipe) -> bool {
+    !c.forge && g.has_parts(c)
+}
+
+pub fn Game.craft(mut g: Game, i: u64) -> bool {
+    if i >= g.r.recipes.len() { return false }
+    let c = g.r.recipes[i]
+    if !g.can_craft(c) { return false }
+    if g.minds("before_make") && g.gated("before_make", [g.r.item_name(c.out.item), "${c.out.n}", g.actor(), "$i"]) { return false }
+    g.craft_as(i, c.out.item, c.out.n)
+}
+
+/// Spends what a recipe takes and gives something for it, which a plugin may have changed.
+fn Game.craft_as(mut g: Game, i: u64, item: u32, n: u32) -> bool {
+    if i >= g.r.recipes.len() || !g.can_craft(g.r.recipes[i]) { return false }
+    let c = g.r.recipes[i]
+    for q in [c.a, c.b, c.c] { if q.n > 0 { g.take(q.item, q.n) } }
+    let left = g.give(item, n)
+    if left > 0 { let at = g.eye(); g.toss(at, Stack { item, n: left }) }
+    let e = g.eye()
+    g.sound_at("craft", e, 1.0, 1.0)
+    let who = g.actor()
+    g.events.push("make ${g.r.item_name(item)} $n $who")
+    true
+}
+
+pub fn Game.toss(mut g: Game, at: V3, s: Stack) {
+    if g.drops.len() > 400 { return }
+    let v = v3(g.rng.range(-2.0, 2.0), g.rng.range(2.0, 4.5), g.rng.range(-2.0, 2.0))
+    g.drops.push(Drop { body: Body { p: at, v, half: 0.12, tall: 0.24 }, s })
+}
+
+pub fn Game.break_block(mut g: Game, x: i32, y: i32, z: i32, tier: u8, drop: bool) {
+    let b = g.w.get(x, y, z)
+    if b == AIR { return }
+    let i = b.to_u64()
+    let color = g.r.texs[g.r.blocks[i].side.to_u64()].base
+    let glow: f32 = if g.r.blocks[i].glow > 0 { 0.8 } else { 0.0 }
+    let item = if g.r.blocks[i].drop != 0 { g.r.blocks[i].drop } else { b }
+    let ok = tier >= g.r.blocks[i].tier
+    let cell = g.w.cell(x, y, z)
+    let was = g.w.cell(x, y, z)
+    if b == TATTER_NEST { g.wild_home_broken(cell, x, y, z) }
+    let _ = g.w.set(x, y, z, AIR)
+    if b == RELIQUARY { g.spill_loot(x, y, z) }
+    let count = g.shape_gone(cell, x, y, z)
+    let who = g.actor()
+    let at = v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5)
+    g.puff(Puff { kind: P_CHIP, at, block: b, n: 26, glow })
+    if g.r.blocks[i].shape is .Cube { g.puff(Puff { kind: P_DUST, at, color, n: 3 }) }
+    g.hear_block("break", b, at, 1.0)
+    g.events.push("break ${g.r.blocks[i].name} $x $y $z $who")
+    if drop && ok && b != CAIRN && !g.reap(b, x, y, z) && !g.reap_crop(was, x, y, z) { g.toss(at, Stack { item, n: count }) }
+    let above = g.w.get(x, y + 1, z)
+    if g.r.blocks[above.to_u64()].shape is .Plant && !hangs(above) { g.break_block(x, y + 1, z, 0, drop) }
+    g.flora_broken(b, x, y, z, drop)
+    g.crop_broken(was, x, y, z, drop)
+}
+
+/// How fast the thing in hand digs, and the hardest tier it can take.
+fn Game.hand_power(g: Game) -> (f32, u8) {
+    let h = g.held()
+    if h.n == 0 { return (1.0, 0) }
+    let .Some(it) = g.r.item(h.item) else { return (1.0, 0) }
+    let brand = g.r.brand_power(h)
+    if it.kind is .Tool { (it.power * brand, it.tier) } else { (brand, 0) }
+}
+
+/// Digs at a block for one step. True when it gives way. Clients run this too, to guess.
+fn Game.dig(mut g: Game, t: Hit, dt: f32) -> bool {
+    let (power, tier) = g.hand_power()
+    let at = v3(t.x.to_f32(), t.y.to_f32(), t.z.to_f32())
+    if at.sub(g.p.mine).len() > 0.1 { g.p.mine = at; g.p.mine_t = 0.0 }
+    let b = g.r.blocks[g.w.get(t.x, t.y, t.z).to_u64()]
+    let slow: f32 = if tier >= b.tier { 1.0 } else { 0.28 }
+    g.p.mine_t += dt * power * slow / (b.hard * 0.75)
+    if !(g.p.mode is .Creative) && g.p.mine_t < 1.0 { return false }
+    g.p.mine_t = 0.0
+    true
+}
+
+/// Where the block in hand would go, and as what cell, if it may. Clients run this too, to guess.
+fn Game.would_place(g: Game, t: Hit, input: Input) -> Option<(i32, i32, i32, u32)> {
+    let h = g.held()
+    if h.n == 0 || h.item >= ITEM_BASE { return .None }
+    let on = g.w.get(t.x, t.y, t.z).to_u64()
+    if (g.r.blocks[on].role is .Machine || on == SLEEP_MAT.to_u64()) && !input.sink { return .None }
+    if g.r.blocks[on].role is .Signal && !input.sink && clickable(g.r.blocks[on].signs.kind) { return .None }
+    if g.r.blocks[h.item.to_u64()].shape is .Model { return g.shape_spot(t, h.item) }
+    // Crops and their poles aren't pushed aside like grass.
+    if g.r.blocks[on].crop != 0 || on == POLE.to_u64() { return .None }
+    // Building replaces grass, but not a line; only another kind of rail does that.
+    let over = g.r.blocks[on].shape is .Plant && (!is_rail(on.to_u32()) || is_rail(h.item))
+    let x = if over { t.x } else { t.x + t.nx }
+    let y = if over { t.y } else { t.y + t.ny }
+    let z = if over { t.z } else { t.z + t.nz }
+    let b = h.item
+    let cell = g.turned(b) | g.facing_for(b, t)
+    if g.fits(x, y, z, b) && g.takes_root(x, y, z, b) && g.w.cell(x, y, z) != cell { .Some((x, y, z, cell)) } else { .None }
+}
+
+fn Game.use_hands(mut g: Game, input: Input, dt: f32) {
+    g.p.swing = clampf(g.p.swing - dt * SWING_PACE, 0.0, 1.0)
+    if g.wave_wand(input) { return }
+    let h = g.held()
+    let (power, tier) = g.hand_power()
+    if input.place && g.use_creature(input) { return }
+    if g.fight(input, dt) { return }
+    let creative = g.p.mode is .Creative
+    g.p.scold = clampf(g.p.scold - dt, 0.0, 9.0)
+    if g.barred(input) is .Some((x, z)) {
+        g.p.mine_t = 0.0
+        // Eating is nobody's business.
+        if input.place && !input.mine && !g.held_places() { g.use_held() }
+        if (input.hit || input.place) && g.p.scold <= 0.0 { let why = g.w.fence.why(x, z); g.tell(why); g.p.scold = 3.0 }
+        return
+    }
+    if g.hands_on_fleet(input, dt, tier, power) { return }
+    if input.place && (g.use_pail() || g.use_ore()) { return }
+    if g.look() is .Some(t) {
+        if input.mine && (!creative || input.hit) {
+            if g.p.swing <= 0.0 { g.act_out(DEED_DIG); g.hear_block("tap", g.w.get(t.x, t.y, t.z), v3(t.x.to_f32() + 0.5, t.y.to_f32() + 0.5, t.z.to_f32() + 0.5), 1.0) }
+            let b = g.r.blocks[g.w.get(t.x, t.y, t.z).to_u64()]
+            if g.dig(t, dt) { g.mine_out(t.x, t.y, t.z, true) }
+        } else if !input.mine { g.p.mine_t = 0.0 }
+        if input.place && !input.sink && g.w.get(t.x, t.y, t.z) == SLEEP_MAT { g.lie_down(t.x, t.y + 1, t.z); return }
+        if input.place && g.touch_block(t) { return }
+        if input.place && g.use_wild_home(t) { return }
+        if input.place && (g.use_farm(t) || g.use_crop(t) || g.use_flora(t) || !input.sink && g.use_works(t)) { return }
+        if input.place && g.w.get(t.x, t.y, t.z) == HUSHSTONE && g.use_relic() { return }
+        if input.place && !input.sink && g.r.blocks[g.w.get(t.x, t.y, t.z).to_u64()].role is .Machine {
+            g.unseal(t.x, t.y, t.z)
+            if g.reach_for(t.x, t.y, t.z) { return }
+            g.p.open = .Some((t.x, t.y, t.z))
+            let who = g.actor()
+            g.events.push("open ${g.r.blocks[g.w.get(t.x, t.y, t.z).to_u64()].name} ${t.x} ${t.y} ${t.z} $who")
+            return
+        }
+        if input.place && !input.sink && g.r.blocks[g.w.get(t.x, t.y, t.z).to_u64()].role is .Signal && g.signal_click(t.x, t.y, t.z) { return }
+        if input.place && !input.sink && g.use_shape(t) { return }
+        if input.place && h.n > 0 && g.place_shape(t, h.item) { return }
+        if input.place && h.n > 0 && h.item < ITEM_BASE {
+            if g.would_place(t, input) is .Some((x, y, z, b)) { g.put_down(x, y, z, b & ID, b & ~ID) }
+            return
+        }
+    } else { g.p.mine_t = 0.0 }
+    if input.place { g.use_held() }
+}
+
+/// Uses what is in hand by itself: eats it, wears it, or tells the plugins.
+fn Game.use_held(mut g: Game) {
+    let h = g.held()
+    if h.n > 0 && g.r.item(h.item) is .Some(it) {
+        if g.minds("before_use") && g.gated("before_use", [g.r.stack_name(h), g.actor()]) { return }
+        if g.use_relic() { return }
+        if it.kind is .Armor { g.wear_from_hand() }
+        else if g.eat() {} else { let who = g.actor(); g.events.push("use ${it.name} $who") }
+    }
+}
+
+fn Game.fits(g: Game, x: i32, y: i32, z: i32, b: u32) -> bool {
+    if y < 1 || y >= CH { return false }
+    if !(g.r.blocks[g.w.get(x, y, z).to_u64()].shape is .Air | .Liquid | .Plant) { return false }
+    if !stops(g.r.blocks[b.to_u64()]) { return true }
+    for q in g.people() { if body_in(q.p, x, y, z) { return false } }
+    true
+}
+
+/// The name of the player whose turn it is.
+pub fn Game.actor_id(g: Game) -> u32 { if g.turn >= 0 { g.seats[g.turn.to_u64()].id } else { 0 } }
+pub fn Game.actor(g: Game) -> str { if g.turn >= 0 { g.seats[g.turn.to_u64()].name.clone() } else { "player" } }
+
+fn body_in(p: V3, x: i32, y: i32, z: i32) -> bool {
+    x.to_f32() < p.x + 0.3 && x.to_f32() + 1.0 > p.x - 0.3 && z.to_f32() < p.z + 0.3 && z.to_f32() + 1.0 > p.z - 0.3 && y.to_f32() < p.y + 1.75 && y.to_f32() + 1.0 > p.y
+}
+
+fn Game.tick_drops(mut g: Game, all: Vec<Person>, dt: f32) {
+    let i: u64 = 0
+    while i < g.drops.len() {
+        let d = g.drops[i]
+        d.age += dt
+        let .Some(who) = nearest(all, d.body.p) else { return }
+        let to = who.p.add(v3(0.0, 0.8, 0.0)).sub(d.body.p)
+        let far = to.len()
+        if d.age > 0.6 && far < 2.6 { d.body.v = d.body.v.add(to.mul(dt * 42.0 / (far + 0.3))) }
+        step_body(g.w, g.r, mut d.body, dt, 18.0, false)
+        if d.body.grounded { d.body.v.x *= 0.8; d.body.v.z *= 0.8 }
+        let gone = d.age > 240.0
+        if d.age > 0.6 && far < 1.1 && g.minds("before_pick") { g.offer(d, who.seat); g.drops[i] = d; i += 1; continue }
+        if d.age > 0.6 && far < 1.1 {
+            let was = g.turn
+            g.sit(who.seat)
+            g.stash(mut d.s)
+            if d.s.n == 0 { gone = true; g.sound_at("pickup", d.body.p, 1.0, 1.0) }
+            g.sit(was)
+        }
+        g.drops[i] = d
+        if gone { let _ = g.drops.swap_remove(i) ?? d } else { i += 1 }
+    }
+}
+
+pub fn Game.explode(mut g: Game, at: V3, radius: f32) {
+    if g.minds("before_explode") && g.gated("before_explode", [tell_num(at.x), tell_num(at.y), tell_num(at.z), tell_num(radius)]) { return }
+    let r = clampf(radius, 0.5, 14.0)
+    let n = r.ceil().to_i32()
+    let cx = at.x.floor().to_i32()
+    let cy = at.y.floor().to_i32()
+    let cz = at.z.floor().to_i32()
+    for dy in -n..=n { for dz in -n..=n { for dx in -n..=n {
+        let d = (dx * dx + dy * dy + dz * dz).to_f32().sqrt()
+        let b = g.w.get(cx + dx, cy + dy, cz + dz)
+        if b != AIR && b != ROOTBED && b != CAIRN && d < r - g.rng.f() * 1.2 && !g.warded(cx + dx, cz + dz) { let _ = g.w.set(cx + dx, cy + dy, cz + dz, AIR); if b == RELIQUARY { g.spill_loot(cx + dx, cy + dy, cz + dz) } }
+    } } }
+    g.doubt_around(cx, cy, cz, n + LEAF_REACH)
+    g.puff(Puff { kind: P_EMBER, at, color: 0xffa040, n: 120, speed: r * 2.6, spread: r * 0.3 })
+    g.puff(Puff { kind: P_SMOKE, at, color: 0x3a2a30, n: 26, speed: r * 1.1, spread: r * 0.5, size: r * 0.28 })
+    g.puff(Puff { kind: P_RING, at, color: 0xffd090, n: 1, size: r * 2.6 })
+    g.sound_at("blast", at, clampf(r / 4.0, 0.3, 1.6), clampf(1.5 - r * 0.06, 0.6, 1.4))
+    let was = g.turn
+    for q in g.people() {
+        let far = q.p.sub(at).len()
+        g.sit(q.seat)
+        g.shake = clampf(g.shake + r * 1.4 / (far + 2.0), 0.0, 1.5)
+        if far < r * 2.0 { g.hurt_player((1.0 - far / (r * 2.0)) * 70.0, "a blast") }
+    }
+    g.sit(was)
+    for i in 0..g.mobs.len() {
+        let away = g.mobs[i].body.p.sub(at)
+        let q = away.len()
+        if q < r * 2.0 { g.mobs[i].hp -= (1.0 - q / (r * 2.0)) * 60.0; g.mobs[i].hurt = 1.0; g.mobs[i].body.v = away.mul(9.0 / (q + 0.5)).add(v3(0.0, 5.0, 0.0)) }
+    }
+}
+
+/// Satchel handling. The cursor's stack lives with the player, so a server decides every move.
+pub fn Game.bag_click(mut g: Game, i: u64, half: bool) {
+    if i >= g.p.bag.len() { return }
+    let c = g.p.carried
+    let s = g.p.bag[i]
+    g.r.click(mut s, mut c, half)
+    g.p.bag[i] = s
+    g.p.carried = c
+}
+
+pub fn Game.pick(mut g: Game, item: u32) {
+    if g.p.mode is .Creative && g.known_item(item) { g.p.carried = Stack { item, n: g.r.most(item) } }
+}
+
+pub fn Game.known_item(g: Game, item: u32) -> bool {
+    if item < ITEM_BASE { item > 0 && item.to_u64() < g.r.blocks.len() } else { (item - ITEM_BASE).to_u64() < g.r.items.len() }
+}
+
+/// Puts the cursor's stack away, or at the player's feet if the satchel is full.
+pub fn Game.stow(mut g: Game) {
+    let c = g.p.carried
+    if c.n == 0 { return }
+    g.p.carried = Stack {}
+    g.stash(mut c)
+    if c.n > 0 { let e = g.eye(); g.toss(e, c) }
+}
+
+pub fn Game.toss_held(mut g: Game) {
+    let s = g.held()
+    if s.n == 0 { return }
+    if g.minds("before_toss") && g.gated("before_toss", [g.actor(), g.r.stack_name(s)]) { return }
+    let at = g.eye().add(look_dir(g.p.yaw, g.p.pitch).mul(1.6))
+    g.sound_at("toss", at, 1.0, 1.0)
+    g.toss(at, split(mut s, 1))
+    g.p.bag[g.p.held] = s
+}

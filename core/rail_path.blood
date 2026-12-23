@@ -1,0 +1,269 @@
+/// The shape of railways. A rail has no direction of its own: it joins the rails around it, level, a
+/// step up or down, and with gripping rails round the corner onto a wall or a ceiling. The point and the
+/// heading at the edge two rails share are worked out from both of them, the same way from either
+/// side, and each rail is a curve from one edge to another. So there is no kink at any join.
+namespace core
+
+/// Sides in mesh order: up, down, +x, -x, +z, -z. The opposite of `d` is `d ^ 1`.
+pub const AXES: [(i32, i32, i32); 6] = [(0, 1, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)]
+/// No side: the end of a line.
+pub const NOWAY: u8 = 6
+/// How far a rail's surface lies above what it is fixed to.
+const RAIL_LIFT: f32 = 0.12
+
+/// A place on the railway: a cell, and the side of it the rail is fixed to. 1 is the floor.
+@derive(Copy, Eq) pub struct Rung { pub x: i32 = 0, pub y: i32 = 0, pub z: i32 = 0, pub f: u8 = 1 }
+/// The rail across an edge, and which of its sides looks back.
+@derive(Copy) pub struct Joint { pub at: Rung, pub back: u8, corner: u8 }
+
+fn axis(d: u8) -> V3 { let (x, y, z) = AXES[d.to_u64()]; v3(x.to_f32(), y.to_f32(), z.to_f32()) }
+fn dot(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+fn cross(a: V3, b: V3) -> V3 { v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+fn aim_of(a: V3) -> V3 { let l = a.len(); if l < 0.00001 { a } else { a.mul(1.0 / l) } }
+
+/// The side to the right of someone heading `d` with their feet on `f`.
+fn right_side(d: u8, f: u8) -> u8 {
+    let r = cross(axis(d), axis(f ^ 1))
+    if r.y > 0.5 { 0 } else if r.y < -0.5 { 1 } else if r.x > 0.5 { 2 } else if r.x < -0.5 { 3 } else if r.z > 0.5 { 4 } else { 5 }
+}
+
+/// A cell of the line. Where nobody is near and the ground isn't loaded, what people built is still
+/// known, which is all a railway is.
+pub fn World.rail_cell(w: World, x: i32, y: i32, z: i32) -> u32 {
+    if y < 0 || y >= CH { return AIR }
+    let s = w.find(x >> 4, z >> 4)
+    if s != TABLE { return w.cells[w.base(s) + cell_at(x & 15, y, z & 15)] }
+    if w.edits.get_view(chunk_key(x >> 4, z >> 4)) is .Some(m) { return m.lookup(cell_at(x & 15, y, z & 15).to_u32()) ?? AIR }
+    AIR
+}
+
+pub fn is_rail(b: u32) -> bool { (b >= SPINERAIL && b <= DROPRAIL) || (b >= SENSERAIL && b <= GRIPRAIL) }
+/// The state bit of a rail a signal or power is working.
+pub const LIVE: u32 = 1 << STATE
+/// Whether a change of cell is news to the railway. A light going on isn't, except where it moves
+/// the way things roll.
+fn rail_news(was: u32, now: u32) -> bool {
+    if is_rail(was & ID) || is_rail(now & ID) { return (was ^ now) & (0xffffffff ^ LIVE) != 0 || now & ID == FORKRAIL || now & ID == WAYRAIL }
+    let a = was & ID >= STATION && was & ID <= THRUMSTONE
+    let b = now & ID >= STATION && now & ID <= THRUMSTONE
+    (a || b) && was & ID != now & ID
+}
+/// A gripping rail keeps the side it is fixed to in the three bits above that. Zero is the floor.
+pub fn grip_state(f: u8) -> u32 { if f == 1 { 0 } else { (f.to_u32() + 1) << (STATE + 1) } }
+pub fn face_of_rail(cell: u32) -> u8 {
+    if cell & ID != GRIPRAIL { return 1 }
+    let k = ((cell >> (STATE + 1)) & 7).to_u8()
+    if k == 0 || k > 6 { 1 } else { k - 1 }
+}
+/// The rail in a cell, if there is one.
+pub fn rung_at(w: World, x: i32, y: i32, z: i32) -> Option<Rung> { let c = w.rail_cell(x, y, z); if is_rail(c & ID) { .Some(Rung { x, y, z, f: face_of_rail(c) }) } else { .None } }
+fn rail_with(w: World, x: i32, y: i32, z: i32, f: u8) -> bool { let c = w.rail_cell(x, y, z); is_rail(c & ID) && face_of_rail(c) == f }
+
+/// The nearest rail out through side `d`, whether or not the two join.
+fn rail_step(w: World, a: Rung, d: u8) -> Option<Joint> {
+    if d >= NOWAY || d >> 1 == a.f >> 1 { return .None }
+    let (dx, dy, dz) = AXES[d.to_u64()]
+    let (nx, ny, nz) = AXES[(a.f ^ 1).to_u64()]
+    let x = a.x + dx
+    let y = a.y + dy
+    let z = a.z + dz
+    for k in [0i32, 1, -1] {
+        if rail_with(w, x + nx * k, y + ny * k, z + nz * k, a.f) { return .Some(Joint { at: Rung { x: x + nx * k, y: y + ny * k, z: z + nz * k, f: a.f }, back: d ^ 1, corner: 0 }) }
+    }
+    // Up the wall ahead, with the corner in this cell or in the next; then over an edge and down.
+    if rail_with(w, a.x + nx, a.y + ny, a.z + nz, d) { return .Some(Joint { at: Rung { x: a.x + nx, y: a.y + ny, z: a.z + nz, f: d }, back: a.f, corner: 1 }) }
+    if rail_with(w, x, y, z, d) { return .Some(Joint { at: Rung { x, y, z, f: d }, back: a.f, corner: 1 }) }
+    if rail_with(w, x - nx, y - ny, z - nz, d ^ 1) { return .Some(Joint { at: Rung { x: x - nx, y: y - ny, z: z - nz, f: d ^ 1 }, back: a.f ^ 1, corner: 2 }) }
+    .None
+}
+
+fn joins_all(b: u32) -> bool { b == FORKRAIL || b == CROSSRAIL }
+
+/// Plain and pulse rails can be told which two sides they join, and then join no others: three bits
+/// above LIVE hold the pair. Zero leaves it to what is around. The laying tool sets it where another
+/// line runs close by.
+const PAIRS: [(u8, u8); 6] = [(2, 3), (4, 5), (2, 4), (2, 5), (3, 4), (3, 5)]
+pub fn set_sides(a: u8, b: u8) -> u32 { for i in 0..6u64 { let (p, q) = PAIRS[i]; if p == a && q == b || p == b && q == a { return (i + 1).to_u32() << (STATE + 1) } }; 0 }
+fn sides_set(cell: u32) -> Option<(u8, u8)> {
+    if cell & ID != SPINERAIL && cell & ID != PULSERAIL { return .None }
+    let k = (cell >> (STATE + 1)) & 7
+    if k == 0 || k > 6 { .None } else { .Some(PAIRS[k.to_u64() - 1]) }
+}
+
+/// How much a rail wants the one on side `d`: 2 it does, 1 it would put up with it, 0 never.
+fn wants(w: World, a: Rung, d: u8) -> u8 {
+    let cell = w.rail_cell(a.x, a.y, a.z)
+    if joins_all(cell & ID) { return 2 }
+    if sides_set(cell) is .Some((p, q)) { return if d == p || d == q { 2 } else { 0 } }
+    if rail_step(w, a, d ^ 1).is_some() { return 2 }
+    let n: u32 = 0
+    let through = false
+    for q in 0..6u8 { if q >> 1 != a.f >> 1 && q != d && rail_step(w, a, q).is_some() { n += 1; if q & 1 == 0 && rail_step(w, a, q ^ 1).is_some() { through = true } } }
+    // Part of a line already, it still lets a branch run into it.
+    if n < 2 || !through { 2 } else { 1 }
+}
+
+/// The rail this one joins on side `d`. Two lines side by side stay two: neither wants the other.
+pub fn rail_join(w: World, a: Rung, d: u8) -> Option<Joint> {
+    let j = rail_step(w, a, d)?
+    let p = wants(w, a, d)
+    let q = wants(w, j.at, j.back)
+    if p > 0 && q > 0 && p + q > 2 { .Some(j) } else { .None }
+}
+
+/// The one other side joined, for a rail that is simply part of a line.
+fn other_side(w: World, a: Rung, d: u8) -> Option<u8> {
+    if w.rail_cell(a.x, a.y, a.z) & ID == CROSSRAIL { return .None }
+    let found: Option<u8> = .None
+    for q in 0..6u8 {
+        if q == d || q >> 1 == a.f >> 1 || rail_join(w, a, q).is_none() { continue }
+        if found.is_some() { return .None }
+        found = .Some(q)
+    }
+    found
+}
+
+/// The middle of a rail. One laid on half a block sits that much lower.
+fn rail_mid(w: World, a: Rung) -> V3 {
+    let p = v3(a.x.to_f32() + 0.5, a.y.to_f32() + 0.5, a.z.to_f32() + 0.5).add(axis(a.f).mul(0.5 - RAIL_LIFT))
+    if a.f == 1 { p.y -= sunk(w, a) }
+    p
+}
+
+fn edge_point(w: World, a: Rung, d: u8, j: Joint) -> V3 {
+    if j.corner == 2 {
+        // Round the outside of a corner, the same small way off both faces.
+        let n = axis(a.f ^ 1)
+        return v3(a.x.to_f32() + 0.5, a.y.to_f32() + 0.5, a.z.to_f32() + 0.5).add(axis(d).mul(0.5 + RAIL_LIFT)).add(n.mul(RAIL_LIFT - 0.5))
+    }
+    rail_mid(w, a).add(rail_mid(w, j.at)).mul(0.5)
+}
+
+/// Where the line enters a rail from beyond side `d`: its other edge, or as if it ran straight on.
+fn far_edge(w: World, a: Rung, d: u8) -> V3 {
+    if other_side(w, a, d) is .Some(q) { if rail_step(w, a, q) is .Some(j) { return edge_point(w, a, q, j) } }
+    rail_mid(w, a).sub(axis(d).mul(0.5))
+}
+
+@derive(Copy) struct Lip { p: V3, t: V3, n: V3 }
+
+/// The edge on side `d`: the point, the heading out through it, and which way is up there.
+fn lip(w: World, a: Rung, d: u8) -> Lip {
+    let n = axis(a.f ^ 1)
+    if d >= NOWAY { return Lip { p: rail_mid(w, a), t: axis(2), n } }
+    let .Some(j) = rail_join(w, a, d) else { return Lip { p: rail_mid(w, a).add(axis(d).mul(0.5)), t: axis(d), n } }
+    let t = aim_of(far_edge(w, j.at, j.back).sub(far_edge(w, a, d)))
+    Lip { p: edge_point(w, a, d, j), t, n: aim_of(n.add(axis(j.at.f ^ 1))) }
+}
+
+/// One rail as something to roll along, from side `from` to side `to`.
+@derive(Copy) pub struct Seg {
+    pub at: Rung = Rung {}
+    pub from: u8 = NOWAY
+    pub to: u8 = NOWAY
+    a: V3 = V3 {}
+    b: V3 = V3 {}
+    /// Headings at both ends, already as long as the curve wants them.
+    ta: V3 = V3 {}
+    tb: V3 = V3 {}
+    na: V3 = V3 {}
+    nb: V3 = V3 {}
+    pub long: f32 = 1.0
+}
+
+pub fn seg_of(w: World, at: Rung, from: u8, to: u8) -> Seg {
+    let i = lip(w, at, if from >= NOWAY { to ^ 1 } else { from })
+    let o = lip(w, at, if to >= NOWAY { from ^ 1 } else { to })
+    bend(at, from, to, i, o)
+}
+
+fn bend(at: Rung, from: u8, to: u8, i: Lip, o: Lip) -> Seg {
+    let chord = o.p.sub(i.p).len()
+    let ta = i.t.mul(-1.0)
+    // Long enough headings that a quarter turn comes out round.
+    let m = chord * (1.0 + 0.17 * (1.0 - dot(ta, o.t)))
+    let s = Seg { at, from, to, a: i.p, b: o.p, ta: ta.mul(m), tb: o.t.mul(m), na: i.n, nb: o.n }
+    let long: f32 = 0.0
+    let was = s.a
+    for k in 1..=8u32 { let p = s.point(k.to_f32() / 8.0); long += p.sub(was).len(); was = p }
+    s.long = if long < 0.2 { 0.2 } else { long }
+    s
+}
+
+pub fn Seg.point(s: Seg, t: f32) -> V3 {
+    let t2 = t * t
+    let t3 = t2 * t
+    s.a.mul(2.0 * t3 - 3.0 * t2 + 1.0).add(s.ta.mul(t3 - 2.0 * t2 + t)).add(s.b.mul(3.0 * t2 - 2.0 * t3)).add(s.tb.mul(t3 - t2))
+}
+
+/// The heading at `t`, one long.
+pub fn Seg.head(s: Seg, t: f32) -> V3 {
+    let t2 = t * t
+    aim_of(s.a.mul(6.0 * t2 - 6.0 * t).add(s.ta.mul(3.0 * t2 - 4.0 * t + 1.0)).add(s.b.mul(6.0 * t - 6.0 * t2)).add(s.tb.mul(3.0 * t2 - 2.0 * t)))
+}
+
+/// Which way is up for something standing on the rail at `t`.
+pub fn Seg.up(s: Seg, t: f32) -> V3 {
+    let h = s.head(t)
+    let mid = axis(s.at.f ^ 1)
+    let n = if t < 0.5 { s.na.mul(1.0 - t * 2.0).add(mid.mul(t * 2.0)) } else { mid.mul(2.0 - t * 2.0).add(s.nb.mul(t * 2.0 - 1.0)) }
+    aim_of(n.sub(h.mul(dot(n, h))))
+}
+
+/// The same rail, rolled along the other way.
+fn Seg.turned(s: Seg) -> Seg { Seg { at: s.at, from: s.to, to: s.from, a: s.b, b: s.a, ta: s.tb.mul(-1.0), tb: s.ta.mul(-1.0), na: s.nb, nb: s.na, long: s.long } }
+
+/// The way out of a rail for something that came in through side `from`. `lean` is a driver leaning
+/// left (-1) or right (1), which works on any junction; otherwise a fork's own switch decides.
+pub fn way_out(w: World, a: Rung, from: u8, lean: i32) -> u8 {
+    let straight = from ^ 1
+    let s = rail_join(w, a, straight).is_some()
+    let cell = w.rail_cell(a.x, a.y, a.z)
+    if cell & ID == CROSSRAIL { return if s { straight } else { NOWAY } }
+    let right = right_side(straight, a.f)
+    let left = right ^ 1
+    let r = rail_join(w, a, right).is_some()
+    let l = rail_join(w, a, left).is_some()
+    if lean > 0 && r { return right }
+    if lean < 0 && l { return left }
+    if cell & ID == FORKRAIL && cell & LIVE != 0 { if r && (l || s) && !(l && s) { return right }; if l { return left } }
+    if s { straight } else if r { right } else if l { left } else { NOWAY }
+}
+
+/// Whether something that came in through `from` may enter: a one-way rail lets nothing in against
+/// its arrow. A pulse turns the arrow round.
+pub fn lets_in(w: World, a: Rung, from: u8) -> bool {
+    let cell = w.rail_cell(a.x, a.y, a.z)
+    cell & ID != WAYRAIL || arrow_of(cell) != from
+}
+
+/// The side a one-way rail points to.
+pub fn arrow_of(cell: u32) -> u8 { let d = ((cell >> (STATE + 1)) & 3).to_u8() + 2; if cell & LIVE != 0 { d ^ 1 } else { d } }
+
+/// Every rail and rope in a loaded chunk, by its slot.
+pub fn rails_in(w: World, i: u64) -> Vec<(i32, i32, i32)> {
+    let out: Vec<(i32, i32, i32)> = []
+    let s = w.slots[i]
+    let at = w.base(i)
+    for y in 0..=s.top { for z in 0..16i32 { for x in 0..16i32 {
+        let b = w.cells[at + cell_at(x, y, z)] & ID
+        if is_rail(b) || b == SINEW_ROPE || b == SIGNAL_POST || b == STATION { out.push((s.cx * 16 + x, y, s.cz * 16 + z)) }
+    } } }
+    out
+}
+
+/// Says that a block without any state reaches only half as high as a whole one.
+pub fn World.mark_low(mut w: World, id: u32) {
+    if w.low.len() == 0 { w.low = Vec.filled<u64>(1024, 0) }
+    w.low[(id >> 6).to_u64()] |= 1u64 << (id & 63).to_u64()
+}
+/// Every slab in its lower half is low. Looks again when there are more kinds of block than before.
+fn Game.know_slabs(mut g: Game) {
+    if g.w.low_of == g.r.blocks.len() { return }
+    g.w.low_of = g.r.blocks.len()
+    for i in 1..g.r.blocks.len() { if g.r.blocks[i].shape is .Model && g.r.blocks[i].made.kit is .Slab { g.w.mark_low(i.to_u32()) } }
+}
+@inline fn World.is_low(w: World, cell: u32) -> bool { w.low.len() > 0 && cell <= ID && w.low[(cell >> 6).to_u64()] & (1u64 << (cell & 63).to_u64()) != 0 }
+
+/// How much lower the block under a rail leaves it, for one on the lower half of a block.
+pub fn sunk(w: World, a: Rung) -> f32 { if w.low.len() == 0 || a.f != 1 || !w.is_low(w.rail_cell(a.x, a.y - 1, a.z)) { 0.0 } else { 0.5 } }

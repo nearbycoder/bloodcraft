@@ -1,0 +1,273 @@
+/// Store networks: drives that hold thousands of things, joined by links to a heart that keeps them
+/// awake, desks to look through them, posts that fetch and send, and scribes that make what is asked
+/// for out of what is there. Everything moves through `store_put` and `store_take`, so nothing is
+/// made or lost on the way.
+namespace core
+
+/// One thing a scribe has to do: `left` runs of a hand recipe, or of a process in a machine beside it.
+@derive(Copy) pub struct Task { pub machine: bool, pub index: u32, pub left: u32 }
+
+/// The store network a machine is on.
+pub fn Game.store_of(g: Game, i: u64) -> Option<u64> {
+    let k = spot(g.f.units[i].x, g.f.units[i].y, g.f.units[i].z)
+    for d in 0..6u64 { if g.f.cells.lookup(beside(k, d)) is .Some(c) { if c.role is .Link && c.net != NO_NET { return .Some(c.net.to_u64()) } } }
+    .None
+}
+
+/// A store only answers while its heart beats.
+pub fn Game.store_live(g: Game, n: u64) -> bool {
+    for t in g.f.nets[n].taps { let u = t.u.to_u64(); if g.f.machines[g.f.units[u].m.to_u64()].post is .Heart && g.f.units[u].busy { return true } }
+    false
+}
+
+/// How much a store holds and how much it could.
+pub fn Game.store_size(g: Game, n: u64) -> (u32, u32) {
+    let have: u32 = 0
+    let most: u32 = 0
+    for t in g.f.nets[n].taps { let u = t.u.to_u64(); most += g.f.machines[g.f.units[u].m.to_u64()].drive; have += cargo_of(g.f.units[u].cargo) }
+    (have, most)
+}
+fn cargo_of(c: Vec<Stack>) -> u32 { let n: u32 = 0; for s in c { n += s.n }; n }
+
+/// Everything in a store, one entry for each kind of thing.
+pub fn Game.store_list(g: Game, n: u64) -> Vec<Stack> {
+    let out: Vec<Stack> = []
+    let at: Map<u64, u32> = Map.new()
+    for t in g.f.nets[n].taps {
+        for s in g.f.units[t.u.to_u64()].cargo {
+            let k = short_item(s.item) | (s.brand.to_u64() << 16) | (s.wear.to_u64() << 48)
+            if at.lookup(k) is .Some(j) { out[j.to_u64()].n += s.n } else { at.insert(k, out.len().to_u32()); out.push(s) }
+        }
+    }
+    out
+}
+
+pub fn Game.store_count(g: Game, n: u64, item: u32) -> u32 {
+    let c: u32 = 0
+    for t in g.f.nets[n].taps { for s in g.f.units[t.u.to_u64()].cargo { if s.item == item && s.wear == 0 && s.brand == 0 { c += s.n } } }
+    c
+}
+
+/// Puts a stack in the drives; what didn't fit stays in `s`. Drives that know the item come first.
+pub fn Game.store_put(mut g: Game, n: u64, mut s: Stack) {
+    for fresh in [false, true] {
+        for t in 0..g.f.nets[n].taps.len() {
+            if s.n == 0 { return }
+            let u = g.f.nets[n].taps[t].u.to_u64()
+            let cap = g.f.machines[g.f.units[u].m.to_u64()].drive
+            let have = cargo_of(g.f.units[u].cargo)
+            if have >= cap { continue }
+            let at = g.f.units[u].cargo.find_index { q => q.item == s.item && q.wear == s.wear && q.brand == s.brand }
+            if at.is_none() != fresh { continue }
+            let k = if cap - have < s.n { cap - have } else { s.n }
+            if at is .Some(j) { g.f.units[u].cargo[j].n += k } else { g.f.units[u].cargo.push(Stack { item: s.item, n: k, wear: s.wear, brand: s.brand }) }
+            // Only the top of a worn stack is worn, so those are kept one by one.
+            s.n -= k
+        }
+    }
+    if s.n == 0 { s = Stack {} }
+}
+
+/// Takes up to `like.n` of exactly this thing.
+pub fn Game.store_take(mut g: Game, n: u64, like: Stack) -> Stack {
+    let out = Stack { item: like.item, wear: like.wear, brand: like.brand }
+    for t in 0..g.f.nets[n].taps.len() {
+        let u = g.f.nets[n].taps[t].u.to_u64()
+        let j: u64 = 0
+        while j < g.f.units[u].cargo.len() && out.n < like.n {
+            let q = g.f.units[u].cargo[j]
+            if q.item != like.item || q.wear != like.wear || q.brand != like.brand { j += 1; continue }
+            let k = if q.n < like.n - out.n { q.n } else { like.n - out.n }
+            out.n += k
+            if k == q.n { let _ = g.f.units[u].cargo.swap_remove(j) ?? q } else { g.f.units[u].cargo[j].n = q.n - k; j += 1 }
+        }
+    }
+    if out.n == 0 { Stack {} } else { out }
+}
+
+/// Every part of a store network, a moment at a time.
+fn Game.run_post(mut g: Game, i: u64, m: u64, h: f32, beat: u32) -> bool {
+    if g.f.machines[m].post is .Heart { return g.use_power(i, m, h) }
+    let .Some(n) = g.store_of(i) else { return false }
+    if !g.store_live(n) { return false }
+    match g.f.machines[m].post {
+        .Send => g.run_send(i, m, n, h)
+        .Fetch => g.run_fetch(i, m, n, h, beat)
+        .Scribe => g.run_scribe(i, m, n, h)
+        _ => true
+    }
+}
+
+/// Takes in what it is given, and what the machines and boxes beside it have to give.
+fn Game.run_send(mut g: Game, i: u64, m: u64, n: u64, h: f32) -> bool {
+    let did = false
+    for s in 0..g.f.units[i].slots.len() {
+        let st = g.f.units[i].slots[s]
+        if st.n == 0 { continue }
+        let was = st.n
+        g.store_put(n, mut st)
+        if st.n != was { did = true }
+        g.f.units[i].slots[s] = st
+    }
+    let (have, most) = g.store_size(n)
+    let room = most - (if have < most { have } else { most })
+    let grip = (g.f.machines[m].grip.to_f32() * g.f.units[i].speed + 0.5).to_u32()
+    if room < grip || !g.use_power(i, m, h) { return did }
+    let only = g.f.units[i].sieve.clone()
+    for u in g.neighbours(i, 2) {
+        if g.lift_from(u, only, grip) is .Some(s) { g.f.units[i].tally += s.n.to_f32(); g.store_put(n, mut s); if s.n > 0 { g.spill_at(i, s) }; return true }
+    }
+    did
+}
+
+/// Machines beside this one that aren't part of a store, by side; `way` is 1 for those that take from
+/// here and 2 for those that give.
+fn Game.neighbours(g: Game, i: u64, way: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let k = spot(g.f.units[i].x, g.f.units[i].y, g.f.units[i].z)
+    for d in 0..6u64 {
+        let mine = g.f.units[i].side(d)
+        if mine == 3 { continue }
+        if g.f.at.lookup(beside(k, d)) is .Some(ui) {
+            let u = ui.to_u64()
+            let m = g.f.units[u].m.to_u64()
+            let s = g.f.units[u].side(d ^ 1)
+            if (s == 0 || s == way) && g.f.machines[m].post is .None && g.f.machines[m].drive == 0 && g.f.machines[m].arm <= 0.0 { out.push(u) }
+        }
+    }
+    out
+}
+
+/// Hands out what it is told to, asking a scribe for what isn't there.
+fn Game.run_fetch(mut g: Game, i: u64, m: u64, n: u64, h: f32, beat: u32) -> bool {
+    if g.f.units[i].sieve.len() == 0 { return false }
+    let grip = (g.f.machines[m].grip.to_f32() * g.f.units[i].speed + 0.5).to_u32()
+    let sieve = g.f.units[i].sieve.clone()
+    let to = g.neighbours(i, 1)
+    for item in sieve {
+        for u in to {
+            if !g.accepts(u, item) { continue }
+            let room = g.room_for(u, item)
+            let due = g.due_at(u, item)
+            if room <= due { continue }
+            let k = if room - due < grip { room - due } else { grip }
+            if g.store_count(n, item) == 0 { if beat % 60 < 6 { let _ = g.order(n, item, k, true) }; continue }
+            if !g.use_power(i, m, h) { return false }
+            let s = g.store_take(n, Stack { item, n: k })
+            g.f.units[i].tally += s.n.to_f32()
+            g.unit_stash(u, mut s, if g.f.machines[g.f.units[u].m.to_u64()].box { 99 } else { 16 })
+            if s.n > 0 { g.store_put(n, mut s) }
+            if s.n > 0 { g.spill_at(i, s) }
+            return true
+        }
+    }
+    false
+}
+
+fn Game.spill_at(mut g: Game, i: u64, s: Stack) { let at = middle(spot(g.f.units[i].x, g.f.units[i].y, g.f.units[i].z)).add(v3(0.0, 0.7, 0.0)); g.spill(at, s) }
+
+// ---- scribes ----
+
+/// Asks a store to make something. The answer says what is short when it can't. `idle` only bothers
+/// a scribe with nothing to do.
+pub fn Game.order(mut g: Game, n: u64, item: u32, count: u32, idle: bool) -> str {
+    if !g.store_live(n) { return "error: the store has no beating heart" }
+    let short: u32 = 0
+    let known = false
+    for t in 0..g.f.nets[n].taps.len() {
+        let u = g.f.nets[n].taps[t].u.to_u64()
+        if !(g.f.machines[g.f.units[u].m.to_u64()].post is .Scribe) || !g.f.units[u].knows.contains(item) { continue }
+        known = true
+        if g.f.units[u].todo.len() > 0 { if idle { return "ok already at it" }; if g.f.units[u].todo.len() > 200 { continue } }
+        let stock: Map<u32, u32> = Map.new()
+        for s in g.store_list(n) { if s.wear == 0 && s.brand == 0 { stock.insert(s.item, s.n) } }
+        let tasks: Vec<Task> = []
+        if g.plan(u, item, count, mut stock, mut tasks, mut short, 0) { for t in tasks { g.f.units[u].todo.push(t) }; return "ok ${tasks.len()} steps" }
+    }
+    if !known { return "error: no scribe here knows ${g.r.item_name(item)}" }
+    "error: not enough ${g.r.item_name(short)}"
+}
+
+/// Works out the steps to make `count` of an item from what is in stock. False when something is
+/// `short`; then `stock` and `tasks` are as good as rubbish.
+fn Game.plan(g: Game, u: u64, item: u32, count: u32, mut stock: Map<u32, u32>, mut tasks: Vec<Task>, mut short: u32, depth: u32) -> bool {
+    if depth > 10 || tasks.len() > 100 || !g.f.units[u].knows.contains(item) { short = item; return false }
+    let ways: Vec<Task> = []
+    for q in 0..g.r.recipes.len() { if g.r.recipes[q].out.item == item && g.r.recipes[q].out.n > 0 && (!g.r.recipes[q].forge || g.forge_by(u)) { ways.push(Task { machine: false, index: q.to_u32(), left: 0 }) } }
+    for v in g.neighbours(u, 1) { for q in g.f.machines[g.f.units[v].m.to_u64()].does { if g.f.processes[q.to_u64()].out.item == item && !ways.any({ w => w.machine && w.index == q }) { ways.push(Task { machine: true, index: q, left: 0 }) } } }
+    short = item
+    for w in ways {
+        let (out, a, b, c) = if w.machine { let p = g.f.processes[w.index.to_u64()]; (p.out, p.a, p.b, p.c) } else { let p = g.r.recipes[w.index.to_u64()]; (p.out, p.a, p.b, p.c) }
+        let times = (count + out.n - 1) / out.n
+        let left = stock.clone()
+        let list: Vec<Task> = []
+        let good = true
+        for part in [a, b, c] {
+            if part.n == 0 || !good { continue }
+            let need = part.n * times
+            let have = left.lookup(part.item) ?? 0
+            if have < need { good = g.plan(u, part.item, need - have, mut left, mut list, mut short, depth + 1); have = left.lookup(part.item) ?? 0 }
+            if good && have < need { good = false; short = part.item }
+            if good { left.insert(part.item, have - need) }
+        }
+        if !good { continue }
+        list.push(Task { machine: w.machine, index: w.index, left: times })
+        left.insert(item, (left.lookup(item) ?? 0) + out.n * times)
+        stock = move left
+        for t in list { tasks.push(t) }
+        return true
+    }
+    false
+}
+
+fn Game.forge_by(g: Game, u: u64) -> bool {
+    for d in 0..6u64 { let (dx, dy, dz) = SIDES[d]; if g.w.get(g.f.units[u].x + dx, g.f.units[u].y + dy, g.f.units[u].z + dz) == FORGE { return true } }
+    false
+}
+
+fn Game.run_scribe(mut g: Game, i: u64, m: u64, n: u64, h: f32) -> bool {
+    let (have, most) = g.store_size(n)
+    let none: Vec<u32> = []
+    // What the machines beside it have finished goes back in the store.
+    for u in g.neighbours(i, 2) {
+        if g.f.machines[g.f.units[u].m.to_u64()].does.len() == 0 || most < have + 99 { continue }
+        if g.lift_from(u, none, 99) is .Some(s) { g.store_put(n, mut s); if s.n > 0 { g.spill_at(i, s) } }
+    }
+    if g.f.units[i].todo.len() == 0 { g.f.units[i].stage = 0; g.f.units[i].done = 0.0; return false }
+    let t = g.f.units[i].todo[0]
+    let q = t.index.to_u64()
+    if t.left == 0 || (t.machine && q >= g.f.processes.len()) || (!t.machine && q >= g.r.recipes.len()) { let _ = g.f.units[i].todo.remove(0) ?? t; return true }
+    let (out, a, b, c) = if t.machine { let p = g.f.processes[q]; (p.out, p.a, p.b, p.c) } else { let p = g.r.recipes[q]; (p.out, p.a, p.b, p.c) }
+    let by: Option<u64> = .None
+    let able = most >= have + out.n
+    if t.machine {
+        able = false
+        for u in g.neighbours(i, 1) {
+            if !g.f.machines[g.f.units[u].m.to_u64()].does.contains(t.index) { continue }
+            let fits = true
+            for part in [a, b, c] { if part.n > 0 && g.room_for(u, part.item) < part.n { fits = false } }
+            if fits { by = .Some(u); able = true; break }
+        }
+    }
+    for part in [a, b, c] { if part.n > 0 && g.store_count(n, part.item) < part.n { able = false } }
+    if !able {
+        // Someone may have taken what was meant for this. After a minute it gives up.
+        g.f.units[i].stage += 1
+        if g.f.units[i].stage > 600 { g.f.units[i].todo.clear(); g.f.units[i].stage = 0; g.f.units[i].note = "Gave up on ${g.r.item_name(out.item)}" }
+        return false
+    }
+    if !g.use_power(i, m, h) { return false }
+    g.f.units[i].stage = 0
+    g.f.units[i].done += h * 3.0 * g.f.units[i].speed
+    if g.f.units[i].done < 1.0 { return true }
+    g.f.units[i].done = 0.0
+    for part in [a, b, c] {
+        if part.n == 0 { continue }
+        let s = g.store_take(n, Stack { item: part.item, n: part.n })
+        if by is .Some(u) { g.unit_stash(u, mut s, 99); if s.n > 0 { g.store_put(n, mut s) }; if s.n > 0 { g.spill_at(i, s) } }
+    }
+    if !t.machine { let s = Stack { item: out.item, n: out.n }; g.store_put(n, mut s); if s.n > 0 { g.spill_at(i, s) } }
+    g.f.units[i].tally += out.n.to_f32()
+    g.f.units[i].todo[0].left = t.left - 1
+    true
+}

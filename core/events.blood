@@ -1,0 +1,435 @@
+/// World events. Each has a warning, a peak and an end. An event is data, so a plugin adds one with a
+/// single `defevent` line and hears about every stage as `event NAME warning|peak|end`.
+namespace core
+
+/// What an event does beyond coloring the sky and sending creatures.
+@derive(Copy, Eq) pub enum OmenDeed { Plain, Red, Starfall, Herd, Fog, Eclipse }
+
+pub const OMEN_WARN: u8 = 0
+pub const OMEN_PEAK: u8 = 1
+pub const OMEN_FADE: u8 = 2
+
+pub struct Omen {
+    pub name: str
+    pub deed: OmenDeed = .Plain
+    /// Seconds each stage lasts.
+    pub warn: f32 = 15.0
+    pub peak: f32 = 60.0
+    pub fade: f32 = 10.0
+    /// The color the sky turns and how far.
+    pub sky: u32 = 0x808080
+    pub tint: f32 = 0.0
+    /// How much daylight it takes, 0 to 1.
+    pub dim: f32 = 0.0
+    /// How much of the view it hides, 0 to 1.
+    pub fog: f32 = 0.0
+    /// Creatures that come at the peak: one every `pace` seconds for each player, up to `most`.
+    pub mobs: Vec<str> = []
+    pub pace: f32 = 6.0
+    pub most: u32 = 8
+    pub scale: f32 = 1.0
+    pub say: str = ""
+    pub peak_say: str = ""
+    pub end_say: str = ""
+    /// It may begin by itself when the clock passes `at`, with this chance each day.
+    pub at: f32 = 0.0
+    pub chance: f32 = 0.0
+}
+
+@derive(Copy) pub struct Happening {
+    pub kind: u32
+    pub stage: u8 = 0
+    /// Seconds into this stage.
+    pub t: f32 = 0.0
+    /// Follows the world clock instead of its own lengths.
+    pub clock: bool = false
+    pub wave: u32 = 0
+    /// 0 to 1: how strongly it is felt. This is what clients draw.
+    pub level: f32 = 0.0
+    next: f32 = 0.0
+}
+
+pub fn standard_omens() -> Vec<Omen> {
+    [
+        Omen { name: "red_hour", deed: .Red, warn: 14.0, peak: 240.0, fade: 8.0, say: "The light is turning red.", peak_say: "The Red Hour begins. Stay near the light.", end_say: "The Red Hour is over." },
+        Omen { name: "starfall", deed: .Starfall, warn: 12.0, peak: 45.0, fade: 8.0, sky: 0x24406a, tint: 0.35, say: "The sky is coming loose. Look up.", at: 0.60, chance: 0.18 },
+        Omen { name: "migration", deed: .Herd, warn: 12.0, peak: 75.0, fade: 5.0, say: "The ground is shaking. Something large is on the move.", at: 0.12, chance: 0.18 },
+        Omen { name: "murk", deed: .Fog, warn: 18.0, peak: 130.0, fade: 22.0, sky: 0xaeb8ba, tint: 0.92, dim: 0.25, fog: 0.84, mobs: ["pallid", "fogling", "fogling"], pace: 7.0, most: 7, say: "A pale murk is rolling in.", end_say: "The murk thins.", at: 0.02, chance: 0.16 },
+        Omen { name: "eclipse", deed: .Eclipse, warn: 16.0, peak: 90.0, fade: 12.0, dim: 0.97, mobs: ["gloam"], pace: 5.0, most: 8, say: "Something is crossing the sun.", end_say: "The sun comes back.", at: 0.20, chance: 0.12 },
+    ]
+}
+
+/// Creatures that only events and bosses bring. Appended to every world's kinds.
+pub fn doom_kinds() -> Vec<Kind> {
+    [
+        Kind { name: "pallid", build: .Stilt, hp: 34.0, speed: 3.3, size: 1.5, color: 0xe8eef0, accent: 0x9fb4bc, hostile: true, damage: 12.0, glow: 0.12, drop: PALE_THREAD },
+        Kind { name: "fogling", build: .Blob, hp: 9.0, speed: 2.4, size: 0.5, color: 0xc8f4ea, accent: 0x2a4a48, glow: 0.8, drop: PALE_THREAD },
+        Kind { name: "gloam", build: .Kite, habit: .Drain, hp: 20.0, speed: 4.6, size: 1.1, color: 0x0c0a14, accent: 0xfff0c8, hostile: true, damage: 9.0, glow: 1.0, drop: SUNSHARD },
+        Kind { name: "hillback", build: .Giant, hp: 260.0, speed: 3.0, size: 6.5, color: 0x6f7a5c, accent: 0xe8d9c4, drop: RAW_HAUNCH, titan: HILLBACK },
+        Kind { name: "tithewalker", hp: 620.0, size: 3.0, color: 0xe6d8c6, accent: 0xff3020, titan: TITHEWALKER },
+        Kind { name: "quern", hp: 950.0, size: 3.4, color: 0x5c6274, accent: 0xff9a2a, titan: QUERN },
+        Kind { name: "unborn_sun", hp: 1500.0, size: 4.0, color: 0x1c1420, accent: 0xffd070, titan: UNBORN_SUN },
+    ]
+}
+
+pub fn Game.omen_named(g: Game, name: str) -> Option<u32> {
+    for i in 0..g.doom.omens.len() { if g.doom.omens[i].name == name { return .Some(i.to_u32()) } }
+    .None
+}
+
+/// How strongly an event of this sort is felt right now, 0 to 1.
+pub fn Game.omen_level(g: Game, d: OmenDeed) -> f32 {
+    let best: f32 = 0.0
+    for h in g.doom.live { if g.doom.omens[h.kind.to_u64()].deed == d && h.level > best { best = h.level } }
+    best
+}
+
+fn Game.omen_at_peak(g: Game, d: OmenDeed) -> bool {
+    for h in g.doom.live { if h.stage == OMEN_PEAK && g.doom.omens[h.kind.to_u64()].deed == d { return true } }
+    false
+}
+
+/// The share of daylight events take away.
+pub fn Game.omen_dim(g: Game) -> f32 {
+    let k: f32 = 0.0
+    for h in g.doom.live { let q = g.doom.omens[h.kind.to_u64()].dim * h.level; if q > k { k = q } }
+    clampf(k, 0.0, 1.0)
+}
+
+/// The share of the view events hide.
+pub fn Game.omen_fog(g: Game) -> f32 {
+    let k: f32 = 0.0
+    for h in g.doom.live { let q = g.doom.omens[h.kind.to_u64()].fog * h.level; if q > k { k = q } }
+    clampf(k, 0.0, 0.95)
+}
+
+/// The color events turn the sky, and how far.
+pub fn Game.omen_sky(g: Game) -> (u32, f32) {
+    let c: u32 = 0
+    let k: f32 = 0.0
+    for h in g.doom.live { let i = h.kind.to_u64(); let q = g.doom.omens[i].tint * h.level; if q > k { k = q; c = g.doom.omens[i].sky } }
+    (c, clampf(k, 0.0, 1.0))
+}
+
+fn omen_red_night(day: u32, time: f32) -> bool { day % 5 == 4 && time > 0.52 && time < 0.98 }
+
+/// Every fifth night is a Red Hour: more hunters, less mercy. `event red_hour` brings one early.
+pub fn Game.red_hour(g: Game) -> bool {
+    if g.omen_at_peak(.Red) { return true }
+    !g.replica && omen_red_night(g.day, g.time) && g.doom.hush != g.day + 1
+}
+
+/// Whether the clock went past `at` since `was`. What a slept-through night would have brought is let go.
+fn omen_passed(was: f32, now: f32, at: f32) -> bool {
+    if now >= was { return was < at && at <= now }
+    at <= now || (at > was && was > 0.95)
+}
+
+pub fn Game.begin_event(mut g: Game, kind: u32, clock: bool, stage: u8) {
+    let i = kind.to_u64()
+    g.doom.live.retain { h => h.kind != kind }
+    if g.doom.live.len() >= 8 { return }
+    g.doom.live.push(Happening { kind, clock, stage: OMEN_WARN })
+    let name = g.doom.omens[i].name.clone()
+    if stage == OMEN_PEAK { let h = g.doom.live[g.doom.live.len() - 1]; g.enter_peak(mut h); g.doom.live[g.doom.live.len() - 1] = h; return }
+    let line = g.doom.omens[i].say.clone()
+    if line.len() > 0 { g.say(line) }
+    g.events.push("event $name warning")
+    for q in g.people() { g.note_at(6, 0.5, q.p) }
+}
+
+fn Game.enter_peak(mut g: Game, mut h: Happening) {
+    let i = h.kind.to_u64()
+    h.stage = OMEN_PEAK
+    h.t = 0.0
+    h.next = 1.0
+    let line = g.doom.omens[i].peak_say.clone()
+    if line.len() > 0 { g.say(line) }
+    let name = g.doom.omens[i].name.clone()
+    g.events.push("event $name peak")
+    if g.doom.omens[i].deed is .Red { g.doom.vigil.clear(); for q in g.people() { g.note_at(6, 1.0, q.p) } }
+    if g.doom.omens[i].deed is .Herd { g.send_herd() }
+}
+
+/// Starts the fade. `whole` means the event ran its full course.
+fn Game.enter_fade(mut g: Game, mut h: Happening, whole: bool) {
+    let i = h.kind.to_u64()
+    h.stage = OMEN_FADE
+    h.t = 0.0
+    let line = g.doom.omens[i].end_say.clone()
+    if line.len() > 0 { g.say(line) }
+    let name = g.doom.omens[i].name.clone()
+    g.events.push("event $name end")
+    if g.doom.omens[i].deed is .Red { if whole { g.reward_vigil() }; g.doom.vigil.clear() }
+}
+
+fn Game.tick_omens(mut g: Game, all: Vec<Person>, was: f32, dt: f32) {
+    let night = g.day % 5 == 4 && g.time > 0.455 && g.time < 0.98 && g.doom.hush != g.day + 1
+    if night && !(g.doom.live.any { h => h.clock }) {
+        // A forced Red Hour already under way counts as tonight's.
+        if g.omen_named("red_hour") is .Some(k) { if !(g.doom.live.any { h => h.kind == k && h.stage != OMEN_FADE }) { g.begin_event(k, true, if g.time > 0.52 { OMEN_PEAK } else { OMEN_WARN }) } }
+    }
+    if g.day > 0 && g.doom.live.len() == 0 && all.len() > 0 && g.rule_on("events") {
+        for i in 0..g.doom.omens.len() {
+            if g.doom.omens[i].chance <= 0.0 || !omen_passed(was, g.time, g.doom.omens[i].at) { continue }
+            if g.rng.f() < g.doom.omens[i].chance { g.begin_event(i.to_u32(), false, OMEN_WARN); break }
+        }
+    }
+    let i: u64 = 0
+    while i < g.doom.live.len() {
+        let h = g.doom.live[i]
+        let k = h.kind.to_u64()
+        h.t += dt
+        let warn = g.doom.omens[k].warn
+        let peak = if h.clock { 0.46 * g.day_len } else { g.doom.omens[k].peak }
+        let fade = g.doom.omens[k].fade
+        let over = false
+        if h.stage == OMEN_WARN {
+            h.level = 0.3 * clampf(h.t / warn, 0.0, 1.0)
+            if h.clock { if !night { over = true } else if g.time > 0.52 { g.enter_peak(mut h) } } else if h.t >= warn { g.enter_peak(mut h) }
+        } else if h.stage == OMEN_PEAK {
+            h.level = clampf(0.3 + h.t * 0.18, 0.0, 1.0)
+            g.deed_step(mut h, all, clampf(h.t / peak, 0.0, 1.0), dt)
+            // Sleeping through a Red Hour, or jumping the clock past it, is no vigil.
+            if h.clock { if !omen_red_night(g.day, g.time) || g.doom.hush == g.day + 1 { g.enter_fade(mut h, h.t > peak * 0.6) } } else if h.t >= peak { g.enter_fade(mut h, true) }
+        } else {
+            h.level = clampf(1.0 - h.t / fade, 0.0, 1.0)
+            over = h.t >= fade
+        }
+        g.doom.live[i] = h
+        if over { let _ = g.doom.live.remove(i) ?? h } else { i += 1 }
+    }
+}
+
+/// What a peak does each step. `part` runs from 0 to 1.
+fn Game.deed_step(mut g: Game, mut h: Happening, all: Vec<Person>, part: f32, dt: f32) {
+    let k = h.kind.to_u64()
+    let up = [q for q in all if realm_of(q.p.x.floor().to_i32()) == 0]
+    h.next -= dt
+    match g.doom.omens[k].deed {
+        .Red => g.red_step(mut h, up, part),
+        .Starfall => if h.next <= 0.0 && up.len() > 0 {
+            h.next = g.rng.range(2.6, 5.5)
+            let by = up[g.rng.next().to_u64() % up.len()].p
+            g.drop_star(by, 26.0, 70.0, g.rng.range(2.4, if part > 0.7 { 5.4 } else { 4.0 }))
+        },
+        _ => {}
+    }
+    if g.doom.omens[k].mobs.len() == 0 { return }
+    // The usual creatures stay away while an event brings its own.
+    if g.spawn_t < 1.0 { g.spawn_t = 1.0 }
+    if h.next > 0.0 { return }
+    h.next = g.doom.omens[k].pace
+    let list = g.doom.omens[k].mobs.clone()
+    let n: u32 = 0
+    for m in g.mobs { if list.contains(g.kinds[m.kind.to_u64()].name) { n += 1 } }
+    for q in up {
+        if n >= g.doom.omens[k].most * up.len().to_u32() { return }
+        let name = list[g.rng.next().to_u64() % list.len()].clone()
+        if g.send_omen_mob(name, q.p, 13.0, 30.0, g.doom.omens[k].scale) { n += 1 }
+    }
+}
+
+/// Puts a creature on the ground somewhere around a point.
+fn Game.send_omen_mob(mut g: Game, name: str, by: V3, near: f32, far: f32, scale: f32) -> bool {
+    let .Some(k) = g.find_kind(name) else { return false }
+    if g.mobs.len() > 150 { return false }
+    let a = g.rng.range(0.0, 6.283)
+    let d = g.rng.range(near, far)
+    let x = (by.x + a.cos() * d).floor()
+    let z = (by.z + a.sin() * d).floor()
+    if !g.w.has(x.to_i32() >> 4, z.to_i32() >> 4) { return false }
+    let y = g.w.ground(g.r, x.to_i32(), z.to_i32())
+    if y < 2 || g.w.get(x.to_i32(), y + 1, z.to_i32()) == ICHOR { return false }
+    let id = g.spawn(k, v3(x + 0.5, y.to_f32() + (if g.kinds[k.to_u64()].build is .Kite | .Bird | .Bell { 6.0 } else { 1.05 }), z + 0.5), scale)
+    if id != 0 { let i = g.mobs.len() - 1; if g.kinds[k.to_u64()].hostile { g.mobs[i].angry = true } }
+    id != 0
+}
+
+/// Four waves, each larger, and something worse for those who have seen a Red Hour before.
+fn Game.red_step(mut g: Game, mut h: Happening, up: Vec<Person>, part: f32) {
+    for q in up { let (id, deaths) = g.vigil_record(q.seat); if part < 0.5 && !(g.doom.vigil.any { w => w.id == id }) { g.doom.vigil.push(Watcher { id, deaths }) } }
+    let marks = [0.05f32, 0.28, 0.52, 0.76]
+    if h.wave >= 4 || part < marks[h.wave.to_u64()] { return }
+    let wave = h.wave
+    h.wave += 1
+    let prey = [q for q in up if q.prey]
+    for q in prey {
+        g.note_at(6, 0.8, q.p)
+        for i in 0..(3 + wave * 2) { let _ = g.send_omen_mob(if wave > 0 && i % 3 == 2 { "siphon" } else { "clot" }, q.p, 18.0, 34.0, 1.0) }
+        if wave == 3 { let _ = g.send_omen_mob("clot", q.p, 20.0, 30.0, 2.3) }
+    }
+    if wave == 2 && g.day >= 9 && g.doom.won & 1 == 0 && prey.len() > 0 && g.doom.bosses.len() == 0 { let _ = g.wake_boss_near(TITHEWALKER, prey[0].p) }
+}
+
+fn Game.vigil_record(g: Game, seat: i32) -> (u32, u32) {
+    if seat < 0 || seat == g.turn { return (if seat < 0 { NO_FOE } else { g.seats[seat.to_u64()].id }, g.p.deaths) }
+    (g.seats[seat.to_u64()].id, g.seats[seat.to_u64()].p.deaths)
+}
+
+/// Whoever lived from dusk to dawn is paid for it.
+fn Game.reward_vigil(mut g: Game) {
+    let was = g.turn
+    for q in g.people() {
+        let (id, deaths) = g.vigil_record(q.seat)
+        if !q.prey || !(g.doom.vigil.any { w => w.id == id && w.deaths == deaths }) { continue }
+        g.sit(q.seat)
+        let left = g.give(SUNSHARD, 2) + g.give(BLOOD_LURE, 1)
+        if left > 0 { let e = g.eye(); g.toss(e, Stack { item: BLOOD_LURE, n: 1 }) }
+        g.tell("You kept the vigil. Dawn leaves you a blood lure and two sunshards.")
+        g.note(5, 1.0)
+        let who = g.actor()
+        g.events.push("vigil $who")
+    }
+    g.sit(was)
+}
+
+/// Aims a star at unbuilt land.
+fn Game.drop_star(mut g: Game, by: V3, near: f32, far: f32, r: f32) {
+    for _i in 0..12u32 {
+        let a = g.rng.range(0.0, 6.283)
+        let d = g.rng.range(near, far)
+        let x = by.x + a.cos() * d
+        let z = by.z + a.sin() * d
+        let cx = x.floor().to_i32() >> 4
+        let cz = z.floor().to_i32() >> 4
+        if !g.w.has(cx, cz) || g.w.edits.contains(chunk_key(cx, cz)) { continue }
+        let y = g.w.ground(g.r, x.floor().to_i32(), z.floor().to_i32()).to_f32()
+        // Trees are in the way, not the target.
+        while y > 20.0 && !(g.r.texs[g.r.blocks[g.w.get(x.floor().to_i32(), y.to_i32(), z.floor().to_i32()).to_u64()].side.to_u64()].paint is .Moss | .MossSide | .Stone | .Soil) { y -= 1.0 }
+        g.throw_star(v3(x, y, z), r)
+        return
+    }
+}
+
+pub fn Game.throw_star(mut g: Game, at: V3, r: f32) {
+    let secs: f32 = 3.6
+    let a = g.rng.range(0.0, 6.283)
+    let v = v3(a.cos() * 16.0, -26.0, a.sin() * 16.0)
+    g.menace(Hazard { kind: HZ_ROCK, p: at.sub(v.mul(secs)), v, r, span: secs, color: 0xffc070 })
+    g.menace(Hazard { kind: HZ_RING, p: at.add(v3(0.0, 1.0, 0.0)), r: r * 1.5, span: secs, color: 0x9fe8ff })
+}
+
+/// Giants on their own road: they cross the land in one direction and stop for nothing.
+fn Game.send_herd(mut g: Game) {
+    let up = [q for q in g.people() if realm_of(q.p.x.floor().to_i32()) == 0]
+    if up.len() == 0 { return }
+    let by = up[g.rng.next().to_u64() % up.len()].p
+    let .Some(k) = g.find_kind("hillback") else { return }
+    let a = g.rng.range(-3.14, 3.14)
+    let go = v3(a.sin(), 0.0, -(a.cos()))
+    let side = v3(-go.z, 0.0, go.x)
+    for i in 0..6u32 {
+        // Passing beside the player, never aimed straight at them.
+        let at = by.sub(go.mul(46.0 + (i % 3).to_f32() * 13.0)).add(side.mul(9.0 + (i % 2).to_f32() * 13.0 + g.rng.range(-2.0, 2.0)))
+        at.y = g.doom_floor(v3(at.x, 100.0, at.z))
+        if g.spawn(k, at, g.rng.range(0.7, 1.15)) != 0 { let n = g.mobs.len() - 1; g.mobs[n].yaw = a; g.mobs[n].cool = g.rng.range(0.0, 1.0) }
+    }
+}
+
+fn Game.tick_giants(mut g: Game, all: Vec<Person>, dt: f32) {
+    let i: u64 = 0
+    while i < g.mobs.len() {
+        let m = g.mobs[i]
+        if g.kinds[m.kind.to_u64()].titan != HILLBACK { i += 1; continue }
+        let .Some(who) = nearest(all, m.body.p) else { return }
+        let far = who.p.sub(m.body.p).len()
+        if far > 112.0 { let _ = g.mobs.swap_remove(i) ?? m; continue }
+        if m.hp <= 0.0 { let _ = g.mobs.swap_remove(i) ?? m; g.toss(m.body.p.add(v3(0.0, 2.0, 0.0)), Stack { item: RAW_HAUNCH, n: 9 }); die(mut g, m); continue }
+        if g.w.has(m.body.p.x.floor().to_i32() >> 4, m.body.p.z.floor().to_i32() >> 4) {
+            let speed = g.kinds[m.kind.to_u64()].speed * (if m.angry { 1.7 } else { 1.0 })
+            m.hurt = clampf(m.hurt - dt * 3.0, 0.0, 1.0)
+            m.body.v = v3(m.yaw.sin() * speed, 0.0, -(m.yaw.cos()) * speed)
+            // It waits at the edge of land that isn't there yet.
+            let q = m.body.p.add(m.body.v.mul(dt))
+            if g.w.has(q.x.floor().to_i32() >> 4, q.z.floor().to_i32() >> 4) { m.body.p = q } else { m.body.v = V3 {}; speed = 0.0 }
+            m.body.p.y += (g.giant_ground(m.body.p, 1.8) - m.body.p.y) * clampf(dt * 3.0, 0.0, 1.0)
+            m.gait += speed * dt
+            m.cool -= dt
+            if m.cool <= 0.0 { m.cool = 1.15; g.giant_step(m, all) }
+        }
+        g.mobs[i] = m
+        i += 1
+    }
+}
+
+/// The lowest floor of five points, so something tall wades through trees instead of climbing them.
+fn Game.giant_ground(g: Game, p: V3, reach: f32) -> f32 {
+    let low: f32 = 1000.0
+    for o in [v3(0.0, 0.0, 0.0), v3(reach, 0.0, 0.0), v3(-reach, 0.0, 0.0), v3(0.0, 0.0, reach), v3(0.0, 0.0, -reach)] {
+        let q = p.add(o).add(v3(0.0, 1.2, 0.0))
+        if !g.w.has(q.x.floor().to_i32() >> 4, q.z.floor().to_i32() >> 4) { continue }
+        let y = g.doom_floor(q)
+        if y < low { low = y }
+    }
+    if low > 900.0 { p.y } else { low }
+}
+
+fn Game.giant_step(mut g: Game, m: Mob, all: Vec<Person>) {
+    let at = m.body.p
+    g.note_at(8, 0.22, at)
+    g.burst(at.add(v3(0.0, 0.3, 0.0)), 0x7a6a5a, 10, 3.0, 0.0)
+    for q in all { if q.prey && doom_flat(q.p, at) < m.size * 0.42 && (q.p.y - at.y).abs() < 2.0 { g.scathe(q.seat, 14.0, v3((q.p.x - at.x) * 3.0, 6.0, (q.p.z - at.z) * 3.0), m.kind) } }
+    // Heavy feet turn up what the soil hides.
+    if g.rng.f() < 0.10 { let r = g.rng.f(); g.toss(at.add(v3(0.0, 0.6, 0.0)), Stack { item: if r < 0.45 { COAL } else if r < 0.85 { HEMITE } else { SUNSHARD }, n: 2 }) }
+    // They walk through trees, but not through anything built.
+    let n = (m.size * 0.45).to_i32()
+    let x = at.x.floor().to_i32()
+    let y = at.y.floor().to_i32()
+    let z = at.z.floor().to_i32()
+    for dy in 0..=(m.size * 1.3).to_i32() { for dz in -n..=n { for dx in -n..=n {
+        let b = g.w.get(x + dx, y + dy, z + dz)
+        if b == AIR || g.w.was_edited(x + dx, y + dy, z + dz) { continue }
+        if g.r.texs[g.r.blocks[b.to_u64()].side.to_u64()].paint is .Leaf | .Bark | .Plant { let _ = g.w.set(x + dx, y + dy, z + dz, AIR) }
+    } } }
+}
+
+fn Game.exec_event(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 {
+        let out = "ok"
+        for i in 0..g.doom.omens.len() {
+            let now = ""
+            for h in g.doom.live { if h.kind.to_u64() == i { now = if h.stage == OMEN_WARN { "  warning" } else if h.stage == OMEN_PEAK { "  peak" } else { "  ending" } } }
+            out.push("\n${g.doom.omens[i].name}$now")
+        }
+        return out
+    }
+    let stop = a[1] == "stop"
+    if stop && a.len() < 3 { g.stop_events(); return "ok" }
+    let name = if stop { a[2].clone() } else { a[1].clone() }
+    let .Some(k) = g.omen_named(name) else { return "error: no event named $name; `event` lists them" }
+    if stop {
+        if g.doom.omens[k.to_u64()].deed is .Red { g.doom.hush = g.day + 1 }
+        for i in 0..g.doom.live.len() { let h = g.doom.live[i]; if h.kind == k && h.stage != OMEN_FADE { g.enter_fade(mut h, false); g.doom.live[i] = h } }
+        return "ok"
+    }
+    if g.doom.omens[k.to_u64()].deed is .Red { g.doom.hush = 0 }
+    g.begin_event(k, false, if a.len() > 2 && a[2] == "now" { OMEN_PEAK } else { OMEN_WARN })
+    "ok"
+}
+
+/// Ends everything at once, with no fades.
+pub fn Game.stop_events(mut g: Game) {
+    if omen_red_night(g.day, g.time) || g.time > 0.45 { g.doom.hush = g.day + 1 }
+    for h in g.doom.live { if h.stage != OMEN_FADE { let n = g.doom.omens[h.kind.to_u64()].name.clone(); g.events.push("event $n end") } }
+    g.doom.live.clear()
+    g.doom.vigil.clear()
+}
+
+fn Game.exec_defevent(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 || !valid_name(a[1]) || a[1] == "stop" { return "error: defevent NAME warn= peak= fade= sky=RRGGBB tint= dim= fog= mobs=a,b pace= most= scale= chance= at= say=Words_like_this peak_say= end_say=" }
+    let q = Omen {
+        name: a[1].clone(), warn: clampf(optf(a, "warn", 15.0), 0.0, 600.0), peak: clampf(optf(a, "peak", 60.0), 1.0, 3600.0), fade: clampf(optf(a, "fade", 10.0), 0.1, 600.0),
+        sky: optc(a, "sky", 0x808080), tint: clampf(optf(a, "tint", if opt(a, "sky").is_some() { 0.6 } else { 0.0 }), 0.0, 1.0), dim: clampf(optf(a, "dim", 0.0), 0.0, 1.0), fog: clampf(optf(a, "fog", 0.0), 0.0, 0.95),
+        mobs: [], pace: clampf(optf(a, "pace", 6.0), 0.5, 600.0), most: clampf(optf(a, "most", 8.0), 0.0, 40.0).to_u32(), scale: clampf(optf(a, "scale", 1.0), 0.2, 4.0),
+        say: omen_text(a, "say"), peak_say: omen_text(a, "peak_say"), end_say: omen_text(a, "end_say"), chance: clampf(optf(a, "chance", 0.0), 0.0, 1.0), at: clampf(optf(a, "at", 0.3), 0.0, 0.999),
+    }
+    if opt(a, "mobs") is .Some(s) { for n in s.split(",") { if n.len() > 0 && q.mobs.len() < 16 { q.mobs.push(n.clone()) } } }
+    if g.omen_named(a[1]) is .Some(i) { q.deed = g.doom.omens[i.to_u64()].deed; g.doom.omens[i.to_u64()] = move q; return "ok updated" }
+    if g.doom.omens.len() >= 100 { return "error: the event table is full" }
+    g.doom.omens.push(move q)
+    "ok added"
+}
+
+/// Words joined by underscores, since a command splits at spaces.
+fn omen_text(a: Vec<str>, key: str) -> str { if opt(a, key) is .Some(s) { label_of(s) } else { "" } }

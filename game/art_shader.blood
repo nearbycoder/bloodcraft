@@ -1,0 +1,212 @@
+/// The painter: one fragment shader that draws every kind of block surface into the texture arrays.
+///
+/// Each kind is a function from a point on the tile to a `Surf`. Every pixel is worked out four times,
+/// a quarter pixel apart: the average gives soft edges and the differences in height give the normal,
+/// so a kind only ever describes shape and color. Everything wraps at the tile's edge.
+///
+/// Out: color with alpha (0 hole, half solid, full glowing) and relief (normal x, normal y, roughness, metal).
+namespace game
+
+/// Hashes, noise and cells that repeat across a tile.
+const ART_NOISE: str = """
+    const float PI = 3.14159265;
+    // what: seed, whether it stands up like a plant, size.
+    uniform ivec3 what; uniform vec4 base; uniform vec4 accent;
+    // Always 1. Loops bounded by it aren't unrolled, which makes these shaders build many times faster.
+    uniform int one;
+    struct Surf { vec3 c; float a; float g; float h; float r; float m; };
+    uvec3 pcg(uvec3 v) { v = v * 1664525u + 1013904223u; v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y; v ^= v >> 16u; v.x += v.y * v.z; v.y += v.z * v.x; v.z += v.x * v.y; return v; }
+    vec3 rnd(ivec2 c, int n) { return vec3(pcg(uvec3(uint(c.x + 4096), uint(c.y + 4096), uint(n * 131 + what.x))) >> 8u) / 16777216.0; }
+    ivec2 wrap(ivec2 c, ivec2 n) { return ((c % n) + n) % n; }
+    float slope(ivec2 c, ivec2 n, int s, vec2 d) { float a = rnd(wrap(c, n), s).x * 2.0 * PI; return dot(vec2(cos(a), sin(a)), d); }
+    float noise(vec2 uv, ivec2 n, int s) {
+        vec2 p = uv * vec2(n), i = floor(p), f = p - i, u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0); ivec2 c = ivec2(i);
+        return 1.5 * mix(mix(slope(c, n, s, f), slope(c + ivec2(1, 0), n, s, f - vec2(1, 0)), u.x), mix(slope(c + ivec2(0, 1), n, s, f - vec2(0, 1)), slope(c + ivec2(1, 1), n, s, f - vec2(1, 1)), u.x), u.y);
+    }
+    float fbm(vec2 uv, ivec2 n, int s) { float a = 0.0, k = 0.55; for (int i = 0; i < 4 * one; i++) { a += noise(uv, n, s + i * 7) * k; n *= 2; k *= 0.5; } return a; }
+    vec2 bend(vec2 uv, int n, float k, int s) { return uv + k * vec2(fbm(uv, ivec2(n), s), fbm(uv, ivec2(n), s + 50)); }
+    // d: to the cell's point. e: to the nearest border. to: vector to the point. id: random per cell.
+    struct Cell { float d; float e; vec2 to; vec3 id; };
+    Cell cell(vec2 uv, ivec2 n, float j, int s) {
+        vec2 p = uv * vec2(n); ivec2 i = ivec2(floor(p)); vec2 f = p - vec2(i); Cell o; o.d = 9.0; o.e = 9.0; ivec2 best = ivec2(0);
+        for (int y = -one; y <= one; y++) for (int x = -one; x <= one; x++) {
+            ivec2 g = ivec2(x, y); vec2 r = vec2(g) + 0.5 + (rnd(wrap(i + g, n), s).xy - 0.5) * j - f; float d = length(r);
+            if (d < o.d) { o.d = d; o.to = r; best = g; }
+        }
+        for (int y = -2 * one; y <= 2 * one; y++) for (int x = -2 * one; x <= 2 * one; x++) {
+            ivec2 g = best + ivec2(x, y); if (x == 0 && y == 0) continue;
+            vec2 r = vec2(g) + 0.5 + (rnd(wrap(i + g, n), s).xy - 0.5) * j - f; vec2 k = r - o.to;
+            if (dot(k, k) > 1e-5) o.e = min(o.e, dot(0.5 * (o.to + r), normalize(k)));
+        }
+        o.id = rnd(wrap(i + best, n), s + 91); return o;
+    }
+    float luma(vec3 c) { return dot(c, vec3(0.3, 0.59, 0.11)); }
+    vec3 dark(vec3 c, float k) { return c * mix(vec3(1.0), vec3(0.42, 0.36, 0.44), k); }
+    vec3 lite(vec3 c, float k) { return mix(c, vec3(1.0, 0.98, 0.94), k); }
+    float ss(float a, float b, float x) { return smoothstep(a, b, x); }
+    float line(vec2 p, vec2 a, vec2 b) { vec2 d = b - a; return length(p - a - d * clamp(dot(p - a, d) / max(dot(d, d), 1e-6), 0.0, 1.0)); }
+    vec2 spin(vec2 p, float a) { float c = cos(a), s = sin(a); return vec2(c * p.x + s * p.y, c * p.y - s * p.x); }
+    float border(vec2 p) { vec2 e = min(p, 1.0 - p); return min(e.x, e.y); }
+    float grit(vec2 p, int n, int s) { return rnd(ivec2(floor(p * float(n))), s).x; }
+    """
+
+/// Ground and growing things.
+const ART_EARTH: str = """
+    #if KIND == 0 || KIND == 7 || KIND == 23
+    void stone(vec2 p, vec3 B, vec3 A, inout Surf s) {
+        vec2 w = bend(p, 4, 0.045, 1); Cell c = cell(w, ivec2(3), 0.95, 3), f = cell(w, ivec2(7), 1.0, 4), pit = cell(p, ivec2(19), 1.0, 5);
+        float cut = ss(0.0, 0.10, c.e + 0.02 * noise(p, ivec2(16), 6)), hair = f.id.x > 0.45 ? 1.0 - ss(0.0, 0.05, f.e) : 0.0;
+        float n = fbm(p, ivec2(5), 8), fine = fbm(p, ivec2(22), 9), hole = pit.id.x > 0.72 ? 1.0 - ss(0.08, 0.26, pit.d) : 0.0;
+        float bed = noise(vec2(p.x + 0.05 * n, p.y), ivec2(2, 13), 10);
+        s.h = 0.040 * cut + 0.030 * dot(c.to, c.id.xy - 0.5) - 0.010 * hair + 0.012 * n + 0.007 * fine - 0.012 * hole + 0.004 * bed;
+        vec3 k = mix(B, A, clamp(0.22 + 0.34 * n + 0.16 * bed + 0.16 * (c.id.z - 0.5), 0.0, 1.0));
+        k = lite(k, 0.20 * ss(0.05, 0.30, c.e) * c.id.y) * (0.96 + 0.13 * fine);
+        s.c = mix(k, dark(A, 0.75), max((1.0 - cut) * 0.85, max(hair * 0.45, hole * 0.55))); s.r = 0.86 - 0.12 * c.id.y;
+    }
+    #endif
+    #if KIND == 3 || KIND == 2 || KIND == 7
+    void soil(vec2 p, vec3 B, vec3 A, inout Surf s) {
+        vec2 w = bend(p, 5, 0.03, 1); Cell a = cell(w, ivec2(8), 1.0, 3), b = cell(w, ivec2(17), 1.0, 4), g = cell(p, ivec2(6), 0.9, 5);
+        float n = fbm(p, ivec2(4), 6), root = ss(0.045, 0.0, abs(noise(bend(p, 3, 0.05, 7), ivec2(3), 8))) * ss(0.0, 0.3, noise(p, ivec2(3), 9));
+        s.h = 0.030 * (1.0 - a.d) + 0.014 * (1.0 - b.d) + 0.018 * n;
+        s.c = mix(mix(A, B, 0.25), lite(B, 0.10), clamp(0.30 + 0.6 * ss(0.0, 0.35, a.e) + 0.3 * n, 0.0, 1.0)) * (0.90 + 0.28 * b.id.x) * mix(0.80, 1.0, ss(0.0, 0.16, b.e));
+        s.r = 0.96;
+        float rad = 0.15 + 0.14 * g.id.y, peb = g.id.x > 0.80 ? ss(rad, rad - 0.07, g.d) : 0.0;
+        s.c = mix(s.c, mix(lite(B, 0.20), vec3(0.50, 0.44, 0.43), g.id.z) * (0.75 + 0.35 * ss(rad, 0.0, g.d)), peb); s.h += peb * 0.030 * sqrt(max(1.0 - g.d / rad, 0.0)); s.r -= 0.3 * peb;
+        s.c = mix(s.c, lite(B, 0.30), root * 0.75); s.h += 0.010 * root;
+    }
+    #endif
+    // Small star-shaped tufts packed together, crossed by a raised, wet net of veins.
+    #if KIND == 1 || KIND == 2
+    void moss(vec2 p, vec3 B, vec3 A, float veins, inout Surf s) {
+        float n = fbm(p, ivec2(3), 1); s.h = 0.0; vec3 k = dark(B, 0.75);
+        for (int i = 0; i < 3 * one; i++) {
+            int m = i == 0 ? 7 : i == 1 ? 11 : 16; Cell c = cell(p + float(i) * 0.37, ivec2(m), 0.95, 10 + i);
+            float a = atan(c.to.y, c.to.x), star = 0.5 + 0.5 * cos(a * (5.0 + floor(c.id.x * 3.0)) + c.id.y * 6.28);
+            float r = 0.62 * (0.55 + 0.45 * star), t = ss(r, r * 0.25, c.d), h = (0.012 + 0.020 * c.id.z) * t + 0.010 * float(i) * t;
+            if (h > s.h) { s.h = h; k = mix(dark(B, 0.45), mix(B, A, 0.10 + 0.40 * c.id.z), t * (0.60 + 0.40 * star)); k = lite(k, 0.16 * ss(0.22, 0.0, c.d)); }
+        }
+        s.c = k * (1.0 + 0.30 * n); s.h += 0.020 * n; s.r = 0.80;
+        float v = abs(noise(bend(p, 3, 0.07, 20), ivec2(3), 21)) * 1.0, v2 = abs(noise(bend(p, 5, 0.04, 22), ivec2(7), 23));
+        float net = max(ss(0.075, 0.02, v), 0.7 * ss(0.05, 0.01, v2) * ss(0.35, 0.05, v)) * veins;
+        s.c = mix(s.c, mix(A, B, 0.20) * (0.85 + 0.3 * ss(0.05, 0.0, v)), net * 0.85); s.h += 0.022 * net; s.r = mix(s.r, 0.22, net);
+    }
+    #endif
+    #if KIND == 2
+    void moss_side(vec2 p, vec3 B, vec3 A, inout Surf s) {
+        soil(p, B, dark(B, 0.6), s);
+        float d = noise(vec2(p.x, 0.5), ivec2(17, 1), 31), lip = 0.215 + 0.07 * noise(vec2(p.x, 0.5), ivec2(5, 1), 30) + 0.17 * max(d, 0.0), under = p.y - lip;
+        if (under < 0.0) { Surf m = s; moss(p, A, lite(A, 0.40), 0.0, m); float e = ss(0.0, 0.05, -under); m.c *= 0.55 + 0.45 * e; m.h = m.h + 0.05 * sqrt(e) + 0.03; s = m; }
+        else s.c *= 1.0 - 0.55 * exp(-under * 15.0);
+    }
+    #endif
+    #if KIND == 15
+    void sand(vec2 p, vec3 B, vec3 A, inout Surf s) {
+        float n = fbm(p, ivec2(3), 1), t = fract(p.y * 7.0 + 1.15 * fbm(vec2(p.x, p.y), ivec2(2, 3), 2) + 0.4 * n), wave = ss(0.0, 0.72, t) * ss(1.0, 0.80, t), g = grit(p, 170, 3);
+        s.h = 0.026 * wave * (0.65 + 0.5 * n) + 0.0016 * g; s.c = mix(mix(B, A, 0.62), lite(B, 0.16), wave * 0.8 + 0.15 * n) * (0.90 + 0.16 * g);
+        if (g > 0.985) s.c = lite(s.c, 0.6); if (g < 0.02) s.c = dark(A, 0.4); s.r = g > 0.98 ? 0.25 : 0.92;
+    }
+    #endif
+    #if KIND == 25
+    void snow(vec2 p, vec3 B, vec3 A, inout Surf s) {
+        float n = fbm(p, ivec2(2), 1), f = fbm(p, ivec2(9), 2), g = grit(p, 120, 3); Cell c = cell(bend(p, 3, 0.06, 5), ivec2(4), 1.0, 4);
+        s.h = 0.050 * n + 0.012 * f + 0.022 * (1.0 - c.d * c.d); s.c = mix(B * vec3(0.90, 0.96, 1.02), A, clamp(0.55 + 0.7 * n + 0.25 * f + 0.3 * (0.5 - c.d), 0.0, 1.0));
+        s.r = g > 0.975 ? 0.10 : 0.72; if (g > 0.975) s.c = vec3(1.0);
+    }
+    #endif
+    // Mud that dried and curled: raised rims around wide dark gaps.
+    #if KIND == 22
+    void mud(vec2 p, vec3 B, vec3 A, inout Surf s) {
+        vec2 w = bend(p, 4, 0.05, 1); Cell c = cell(w, ivec2(3), 0.9, 2), f = cell(w, ivec2(8), 0.9, 3); float n = fbm(p, ivec2(8), 4);
+        float gap = ss(0.045, 0.095, c.e), hair = f.id.x > 0.5 ? ss(0.05, 0.0, f.e) * gap : 0.0;
+        s.h = gap * (0.055 + 0.026 * exp(-c.e * 9.0)) + 0.012 * dot(c.to, c.id.xy - 0.5) + 0.006 * n - 0.012 * hair;
+        s.c = mix(B, lite(B, 0.26), ss(0.35, 0.05, c.e)) * (0.88 + 0.2 * c.id.z + 0.14 * n); s.c = mix(dark(A, 0.8), s.c, gap) * (1.0 - 0.35 * hair); s.r = mix(0.55, 0.88, gap);
+    }
+    #endif
+    #if KIND == 30
+    void cobble(vec2 p, vec3 B, vec3 A, inout Surf s) {
+        Cell c = cell(bend(p, 4, 0.03, 1), ivec2(4), 0.75, 2); float n = fbm(p, ivec2(14), 3), t = ss(0.03, 0.34, c.e), q = sqrt(t);
+        s.h = 0.095 * q + 0.008 * n; s.c = mix(dark(A, 0.7), mix(B, A, 0.55 * c.id.x) * (0.86 + 0.24 * c.id.y), ss(0.0, 0.12, c.e)) * (0.72 + 0.34 * q + 0.16 * n); s.r = 0.62 + 0.3 * (1.0 - t);
+    }
+    #endif
+    #if KIND == 29
+    void slate(vec2 p, vec3 B, vec3 A, inout Surf s) {
+        float n = fbm(p, ivec2(3), 1), y = p.y * 9.0 + 0.9 * fbm(p, ivec2(2, 3), 2), k = floor(y), t = y - k; vec3 r = rnd(ivec2(0, wrap(ivec2(0, int(k)), ivec2(1, 9)).y), 3);
+        float chip = noise(p, ivec2(9, 18), 4), step_ = ss(0.0, 0.10 + 0.1 * r.y, t) ;
+        s.h = 0.045 * step_ * (0.5 + r.x) + 0.014 * chip * r.z + 0.006 * n; s.c = mix(lite(B, 0.16), A, clamp(r.x * 0.9 + 0.3 * n, 0.0, 1.0)) * (0.94 + 0.16 * chip); s.c = mix(dark(A, 0.9), s.c, step_); s.r = 0.50 + 0.3 * r.y;
+    }
+    #endif
+    #if KIND == 6
+    void leaf_layer(vec2 p, int n, int s, float zb, vec3 lo, vec3 hi, float full, inout float z, inout Surf o) {
+        vec2 g = p * float(n); ivec2 i = ivec2(floor(g));
+        for (int y = -one; y <= one; y++) for (int x = -one; x <= one; x++) {
+            ivec2 c = wrap(i + ivec2(x, y), ivec2(n)); vec3 r = rnd(c, s), q = rnd(c, s + 1);
+            vec2 d = spin(g - vec2(i + ivec2(x, y)) - 0.5 - (r.xy - 0.5) * 0.7, 1.5708 + (r.z - 0.5) * 3.0); float len = 0.50 + 0.46 * q.x, t = (d.x / len + 1.0) * 0.5;
+            if (t <= 0.0 || t >= 1.0 || fract(r.x * 7.0 + q.y) > full) continue;
+            d.y += 0.10 * sin(t * 3.0) * (q.y - 0.5); float w = (0.50 + 0.14 * q.y) * len * pow(sin(PI * pow(t, 0.72)), 0.85), e = w - abs(d.y), zz = zb + q.z;
+            if (e <= 0.0 || zz < z) continue;
+            z = zz; o.a = 1.0; float rib = abs(d.y), mid = ss(0.040, 0.008, rib), side = ss(0.16, 0.02, abs(fract(t * 6.0 - rib * 3.2) - 0.5)) * (1.0 - mid);
+            vec3 k = mix(lo, hi, clamp(0.12 + 0.55 * q.z + 0.30 * t - 0.25 * rib / w, 0.0, 1.0)); k = mix(k, lite(hi, 0.25), mid * 0.55 + side * 0.18);
+            o.c = k * mix(0.72, 1.0, ss(0.0, 0.09, e)); o.h = 0.022 * zz + 0.030 * sqrt(max(1.0 - rib * rib / (w * w), 0.0)) - 0.008 * mid - 0.004 * side; o.r = 0.42 + 0.2 * q.x;
+        }
+    }
+    #endif
+    #if KIND == 6
+    void leaf(vec2 p, vec3 B, vec3 A, inout Surf s) {
+        float z = -9.0, n = fbm(p, ivec2(2), 1); s.a = 0.0; s.c = dark(B, 0.6); s.r = 0.6;
+        leaf_layer(p, 6, 10, 0.0, dark(B, 0.80), dark(B, 0.45), 0.96, z, s); leaf_layer(p, 5, 20, 1.2, dark(B, 0.45), mix(B, A, 0.15), 0.75, z, s); leaf_layer(p, 5, 30, 2.4, B * 0.90, A, 0.52, z, s);
+        s.c *= mix(0.58, 1.14, ss(-0.40, 0.30, n)) * (0.94 + 0.12 * noise(p, ivec2(5), 2)); s.h += 0.05 * n;
+    }
+    #endif
+    // Blades of grass in a clump. Some end in a lit bead.
+    #if KIND == 10
+    void plant(vec2 p, vec3 B, vec3 A, inout Surf s) {
+        float up = 1.0 - p.y; s.a = 0.0; s.c = B * 0.8; s.r = 0.55;
+        for (int k = 0; k < 26 * one; k++) {
+            vec3 r = rnd(ivec2(k, 0), 1), q = rnd(ivec2(k, 1), 1); float h = 0.30 + 0.62 * r.y * (1.0 - 0.6 * abs(r.x - 0.5)), t = up / h, cx = 0.5 + (r.x - 0.5) * 0.62 + (r.x - 0.5 + (r.z - 0.5) * 0.7) * 0.42 * t * t;
+            float w = 0.021 * (1.0 - t * t) + 0.002, d = p.x - cx;
+            if (t <= 1.0 && abs(d) < w) { s.a = 1.0; s.g = 0.0; s.c = mix(dark(B, 0.65), mix(B, A, 0.55 * q.x), ss(0.0, 0.85, t)) * (d > 0.0 ? 0.84 : 1.06); s.h = 0.02 * (1.0 - abs(d) / w); }
+            if (q.y > 0.68 && h > 0.45) { vec2 e = vec2(d, (up - h) * 0.80); if (length(e) < 0.027) { s.a = 1.0; s.c = lite(A, 0.45 * ss(0.03, 0.0, length(e + vec2(0.007, -0.007)))); s.h = 0.03 * sqrt(1.0 - length(e) / 0.028); s.r = 0.2; s.g = 0.32; } }
+        }
+    }
+    #endif
+    #if KIND == 20
+    void fungus(vec2 p, vec3 B, vec3 A, bool stand, inout Surf s) {
+        if (stand) {
+            float up = 1.0 - p.y; s.a = 0.0; s.c = B * 0.7; s.r = 0.35;
+            for (int k = 0; k < 6 * one; k++) {
+                vec3 r = rnd(ivec2(k, 2), 1), q = rnd(ivec2(k, 3), 1); float h = (0.80 - 0.115 * float(k)) * (0.85 + 0.15 * r.y), x0 = 0.5 + (k == 0 ? 0.0 : (float(k % 2) - 0.5) * (0.30 + 0.45 * r.x)), t = clamp(up / h, 0.0, 1.0), x = x0 * 0.7 + 0.15 + (x0 - 0.5) * 0.3 * t;
+                float R = 0.075 + 0.085 * h, d = p.x - x, sw = 0.016 + 0.016 * (1.0 - t); vec2 e = vec2(d / R, (up - h) / (R * 0.72));
+                if (up < h && abs(d) < sw) { s.a = 1.0; s.g = 0.0; s.c = mix(dark(lite(B, 0.35), 0.35), lite(B, 0.65), t) * (0.80 + 0.25 * (d < 0.0 ? 1.0 : 0.3)); s.h = 0.02 * (1.0 - abs(d) / sw); }
+                if (e.y > -0.42 && e.y < 0.0 && abs(e.x) < 0.93 + e.y * 0.5) { s.a = 1.0; s.c = mix(A, B, 0.35 + 0.35 * step(0.5, fract(e.x * 5.0))); s.g = 0.45; s.h = 0.01; }
+                if (e.y >= 0.0 && dot(e, e) < 1.0) { s.a = 1.0; float n = sqrt(1.0 - dot(e, e)); s.c = mix(dark(B, 0.45), lite(B, 0.15), n) ; s.h = 0.06 * n; s.g = 0.10;
+                    vec2 f = fract(e * vec2(2.2, 2.2) + r.xy) - 0.5; if (length(f) < 0.20 + 0.1 * q.x) { s.c = lite(A, 0.1); s.g = 0.22; s.h += 0.004; } }
+            }
+            return;
+        }
+        float n = fbm(p, ivec2(10), 1); s.c = mix(dark(B, 0.55), B, 0.5 + 0.5 * n) ; s.h = 0.008 * n; s.r = 0.9;
+        for (int i = 0; i < 2 * one; i++) {
+            Cell c = cell(p + 0.31 * float(i), ivec2(i == 0 ? 5 : 3), 0.8, 5 + i); float R = 0.30 + 0.16 * c.id.x, q = c.d / R; if (c.id.y < 0.25 || q > 1.0) { if (q < 1.35 && c.id.y >= 0.25) s.c *= mix(0.55, 1.0, (q - 1.0) / 0.35); continue; }
+            float dome = sqrt(1.0 - q * q); s.h = 0.02 * float(i) + 0.075 * R * 2.2 * dome; s.c = mix(dark(B, 0.35), mix(B, A, 0.35), dome); s.r = 0.32; s.g = 0.0;
+            Cell k = cell(fract(c.to / R * 0.22 + c.id.xy), ivec2(8), 0.6, 9); if (k.id.x > 0.60 && k.d < 0.30) { s.c = lite(A, 0.3); s.h += 0.006; s.g = 0.35; }
+        }
+    }
+    #endif
+    #if KIND == 21
+    void coral(vec2 p, vec3 B, vec3 A, bool stand, inout Surf s) {
+        if (stand) {
+            s.a = 0.0; s.c = B * 0.8; s.r = 0.5; float up = 1.0 - p.y;
+            for (int k = 0; k < 9 * one; k++) {
+                vec3 r = rnd(ivec2(k, 4), 1); float side = (float(k) - 4.0) / 4.0, h = 0.55 + 0.38 * r.x - 0.18 * abs(side); vec2 a = vec2(0.5 + side * 0.05, 1.0), b = vec2(0.5 + side * 0.24 + 0.05 * (r.y - 0.5), 1.0 - h * 0.55), c = vec2(0.5 + side * 0.36 + 0.08 * (r.z - 0.5), 1.0 - h), e = mix(b, c, 0.4) + vec2(0.12 * (r.z > 0.5 ? 1.0 : -1.0), -0.13);
+                float d = min(min(line(p, a, b), line(p, b, c)), line(p, mix(b, c, 0.15), e)), w = 0.030 - 0.010 * up + 0.006 * sin(up * 70.0 + r.x * 9.0); float tip = min(length(p - c), length(p - e));
+                if (tip < 0.030) d = min(d, tip * 0.8);
+                if (d < w) { s.a = 1.0; s.h = 0.04 * sqrt(1.0 - d / w) + 0.002 * float(k); s.c = mix(mix(dark(B, 0.5), B, ss(0.0, 0.5, up)), lite(A, 0.15), ss(0.10, 0.0, tip)) * (0.7 + 0.4 * sqrt(1.0 - d / w)); s.g = 0.35 * ss(0.05, 0.0, tip); }
+            }
+            return;
+        }
+        float n = noise(bend(p, 3, 0.035, 1), ivec2(4), 2) + 0.22 * noise(p, ivec2(8), 3), t = 0.5 + 0.5 * sin(n * 9.0 + 1.0), f = fbm(p, ivec2(24), 4), q = ss(0.12, 0.72, t);
+        s.h = 0.070 * q + 0.006 * f; s.c = mix(dark(A, 0.35), mix(B, lite(B, 0.35), ss(0.75, 1.0, t)), q) * (0.94 + 0.12 * f); s.r = 0.45 + 0.35 * (1.0 - q);
+        if (cell(p, ivec2(26), 0.8, 6).d < 0.20 && q > 0.8) s.c = lite(s.c, 0.35);
+    }
+    #endif
+    """

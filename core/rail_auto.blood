@@ -1,0 +1,205 @@
+/// Trains that run themselves. An engine told to run goes from station to station: down its list if
+/// it has one, or else to every station on its line and back again. It waits at each as it was told.
+///
+/// Trains run where nobody is, too. A line is what people built, and that is known without loading
+/// the ground it lies on, so a train far from everyone costs what one beside you does: a few
+/// microseconds a step, and nothing at all while it waits.
+namespace core
+
+/// A station: its block, its name, and the rail beside it where trains stop.
+pub struct Stop { pub x: i32, pub y: i32, pub z: i32, pub name: str, at: Option<Rung> = .None, pub busy: u32 = 0 }
+
+@derive(Copy, Eq) pub enum Halt { Time, Full, Empty, Pulse }
+const WAIT_WORDS: [str; 4] = ["", "full", "empty", "pulse"]
+
+/// One line of a timetable: where to, what to wait for there, and for how long at most (0: no limit).
+pub struct Trip { pub stop: str, pub wait: Halt = .Time, pub secs: f32 = 8.0 }
+
+const STOP_REST: f32 = 8.0
+const LEVER: f32 = 0.85
+
+const TOWN_A: [str; 16] = ["Marrow", "Rib", "Velvet", "Thistle", "Amber", "Hollow", "Tallow", "Cinder", "Moss", "Lantern", "Quill", "Briar", "Saffron", "Knuckle", "Ember", "Willow"]
+const TOWN_B: [str; 12] = ["gate", "ford", "stead", "wick", "march", "rest", "hollow", "bridge", "bank", "cross", "field", "end"]
+
+/// A name no other station has.
+fn Game.town_name(mut g: Game) -> str {
+    for _k in 0..60u32 {
+        let name = "${TOWN_A[(g.rng.next() % 16).to_u64()]}${TOWN_B[(g.rng.next() % 12).to_u64()]}"
+        if g.fleet.stops.find_index({ s => s.name == name }).is_none() { return name }
+    }
+    "Station ${g.fleet.stops.len() + 1}"
+}
+
+/// Looks for the rail a block beside the line is about: level with it, a step down or up, or above
+/// or below it.
+pub fn rail_beside(w: World, x: i32, y: i32, z: i32) -> Option<Rung> {
+    for (dx, dy, dz) in [(1i32, 0i32, 0i32), (-1, 0, 0), (0, 0, 1), (0, 0, -1), (1, -1, 0), (-1, -1, 0), (0, -1, 1), (0, -1, -1), (1, 1, 0), (-1, 1, 0), (0, 1, 1), (0, 1, -1), (0, -1, 0), (0, 1, 0), (0, -2, 0), (1, -2, 0), (-1, -2, 0), (0, -2, 1), (0, -2, -1)] {
+        if rung_at(w, x + dx, y + dy, z + dz) is .Some(r) { return .Some(r) }
+    }
+    .None
+}
+
+/// Keeps the list of stations and posts in step with the blocks.
+fn Game.new_post(mut g: Game, x: i32, y: i32, z: i32) {
+    let b = g.w.rail_cell(x, y, z) & ID
+    let at = spot(x, y, z)
+    if b == THRUMSTONE { g.fleet.stones.insert(at, 1); g.set_signal(x, y, z, 15) } else if g.fleet.stones.contains(at) { let _ = g.fleet.stones.remove(at); g.set_signal(x, y, z, 0) }
+    let s = g.fleet.stops.find_index { q => q.x == x && q.y == y && q.z == z }
+    if b == STATION && s.is_none() {
+        let name = g.town_name()
+        g.fleet.stops.push(Stop { x, y, z, name })
+        g.fleet.stops_rev += 1
+    } else if b != STATION { if s is .Some(i) { let _ = (try g.fleet.stops.swap_remove(i)).ok(); g.fleet.stops_rev += 1; g.set_signal(x, y, z, 0) } }
+    let p = g.fleet.posts.find_index { q => q.x == x && q.y == y && q.z == z }
+    if b == SIGNAL_POST && p.is_none() { g.fleet.posts.push(Arm { x, y, z }) }
+    else if b != SIGNAL_POST { if p is .Some(i) { let _ = (try g.fleet.posts.swap_remove(i)).ok(); g.set_signal(x, y, z, 0) } }
+}
+
+/// Finds every station's and post's rail again after the line changed.
+fn Game.find_rails(mut g: Game) {
+    for i in 0..g.fleet.stops.len() { let r = rail_beside(g.w, g.fleet.stops[i].x, g.fleet.stops[i].y, g.fleet.stops[i].z); g.fleet.stops[i].at = r }
+    for i in 0..g.fleet.posts.len() { let r = rail_beside(g.w, g.fleet.posts[i].x, g.fleet.posts[i].y, g.fleet.posts[i].z); g.fleet.posts[i].at = r }
+}
+
+/// Tells an engine's train to run by itself, or to stop doing so.
+pub fn Game.run_train(mut g: Game, k: u64, on: bool) {
+    g.fleet.trains[k].duty.auto = on
+    g.fleet.trains[k].duty.goal = 0
+    g.fleet.trains[k].duty.rest = -1.0
+    g.fleet.trains[k].duty.again = 0.0
+    g.fleet.trains[k].throttle = 0.0
+    g.fleet.trains[k].calm = 0
+    g.fleet.trains[k].rev += 1
+}
+
+/// Everything trains that run themselves decide, once a step.
+fn Game.run_trains(mut g: Game, dt: f32) {
+    let sought = false
+    for k in 0..g.fleet.trains.len() {
+        if !g.fleet.trains[k].duty.auto || g.fleet.trains[k].hand != 0 { continue }
+        if g.fleet.trains[k].duty.rest >= 0.0 { g.wait_there(k, dt); continue }
+        if g.fleet.trains[k].duty.goal == 0 {
+            g.fleet.trains[k].duty.again -= dt
+            // One search a step, whoever has waited.
+            if g.fleet.trains[k].duty.again > 0.0 || sought || g.fleet.trains[k].duty.held != 0 { continue }
+            sought = true
+            if !g.set_off(k) { g.fleet.trains[k].duty.again = 3.0; g.fleet.trains[k].throttle = 0.0 }
+            continue
+        }
+        if g.fleet.trains[k].duty.held == 0 && !g.fleet.trains[k].duty.busy { g.fleet.trains[k].throttle = LEVER }
+        if g.fleet.trains[k].v.abs() > 0.02 { g.fleet.trains[k].duty.stuck = 0.0; continue }
+        // Standing. There yet?
+        let (q, t) = g.fleet.trains[k].spot(0)
+        let r = g.fleet.trains[k].path[q].at
+        if spot(r.x, r.y, r.z) == g.fleet.trains[k].duty.goal && (t - 0.5).abs() < 0.3 { g.train_in(k); continue }
+        g.fleet.trains[k].duty.stuck += dt
+        if g.fleet.trains[k].duty.stuck > 4.0 { g.fleet.trains[k].duty.stuck = 0.0; if !sought { sought = true; let _ = g.set_off(k) } }
+    }
+}
+
+/// Picks where to go next and the way there, turning the train round if that is the shorter way.
+fn Game.set_off(mut g: Game, k: u64) -> bool {
+    let d = g.fleet.trains[k].duty.next
+    let n = g.fleet.trains[k].duty.plan.len()
+    let name = if n > 0 { g.fleet.trains[k].duty.plan[d % n].stop.clone() } else { "" }
+    let on = g.find_way(g.fleet.trains[k], name)
+    let turned = g.fleet.trains[k].clone()
+    turned.about()
+    turned.settle(g.w, 0)
+    let back: Option<Way> = if on.is_some() && n == 0 { .None } else { g.find_way(turned, name) }
+    let turn = if on is .Some(a) { if back is .Some(b) { b.cost + 24 < a.cost } else { false } } else { back.is_some() }
+    let .Some(way) = (if turn { back } else { on }) else { return false }
+    if turn { g.fleet.trains[k].about(); g.fleet.trains[k].duty.booked = [] }
+    g.fleet.trains[k].duty.goal = way.goal
+    g.fleet.trains[k].duty.stuck = 0.0
+    g.fleet.trains[k].duty.turns = way.turns
+    // The line ahead was laid without knowing.
+    let start = 0.6
+    g.fleet.trains[k].trim(start, 1.0)
+    g.fleet.trains[k].settle(g.w, 0)
+    g.fleet.trains[k].throttle = LEVER
+    g.fleet.trains[k].rev += 1
+    g.fleet.trains[k].calm = 0
+    true
+}
+
+fn Game.stop_at(g: Game, at: u64) -> Option<u64> { for i in 0..g.fleet.stops.len() { if g.fleet.stops[i].at is .Some(r) { if spot(r.x, r.y, r.z) == at { return .Some(i) } } }; .None }
+
+fn Game.train_in(mut g: Game, k: u64) {
+    let goal = g.fleet.trains[k].duty.goal
+    g.fleet.trains[k].duty.goal = 0
+    g.fleet.trains[k].duty.stand = goal
+    g.fleet.trains[k].duty.rest = 0.0
+    g.fleet.trains[k].duty.turns = []
+    g.fleet.trains[k].throttle = 0.0
+    g.fleet.trains[k].rev += 1
+    let .Some(i) = g.stop_at(goal) else { return }
+    g.fleet.stops[i].busy = g.fleet.trains[k].id
+    g.set_signal(g.fleet.stops[i].x, g.fleet.stops[i].y, g.fleet.stops[i].z, 15)
+    g.fleet.trains[k].duty.seen += 1
+    g.events.push("rail arrive ${g.fleet.trains[k].id} ${g.fleet.stops[i].name.replace(" ", "_")} ${g.fleet.stops[i].x} ${g.fleet.stops[i].y} ${g.fleet.stops[i].z}")
+    g.note_at(NOTE_BELL, 1.0, g.fleet.trains[k].point(g.fleet.trains[k].s))
+}
+
+/// Stands at a station until what it waits for has come.
+fn Game.wait_there(mut g: Game, k: u64, dt: f32) {
+    g.fleet.trains[k].duty.rest += dt
+    let t = g.fleet.trains[k].duty.rest
+    let n = g.fleet.trains[k].duty.plan.len()
+    let (wait, secs) = if n > 0 { let q = g.fleet.trains[k].duty.next % n; (g.fleet.trains[k].duty.plan[q].wait, g.fleet.trains[k].duty.plan[q].secs) } else { (Halt.Time, STOP_REST) }
+    let at = g.stop_at(g.fleet.trains[k].duty.stand)
+    let ready = match wait {
+        .Time => false
+        .Pulse => if at is .Some(i) { g.rail_hears(g.fleet.stops[i].x, g.fleet.stops[i].y, g.fleet.stops[i].z) > 0 } else { true }
+        .Full => g.laden(k, true)
+        .Empty => g.laden(k, false)
+    }
+    if !(ready || (secs > 0.0 || wait is .Time) && t >= secs) { return }
+    if n > 0 { g.fleet.trains[k].duty.next = (g.fleet.trains[k].duty.next + 1) % n }
+    g.fleet.trains[k].duty.rest = -1.0
+    g.fleet.trains[k].duty.again = 0.0
+    if at is .Some(i) {
+        g.fleet.stops[i].busy = 0
+        g.set_signal(g.fleet.stops[i].x, g.fleet.stops[i].y, g.fleet.stops[i].z, 0)
+        g.events.push("rail depart ${g.fleet.trains[k].id} ${g.fleet.stops[i].name.replace(" ", "_")} ${g.fleet.stops[i].x} ${g.fleet.stops[i].y} ${g.fleet.stops[i].z}")
+    }
+    g.whistle(k)
+}
+
+/// Every cart that carries things is full, or empty.
+fn Game.laden(mut g: Game, k: u64, full: bool) -> bool {
+    for c in 0..g.fleet.trains[k].cars.len() {
+        let .Some(i) = g.fleet.car_at(k, c) else { continue }
+        if !g.has_business(i, LOADRAIL) { continue }
+        if full { if !g.is_full(i) { return false } } else if g.cart_level(i) > 0 { return false }
+    }
+    true
+}
+
+pub fn Game.whistle(mut g: Game, k: u64) {
+    let e = g.fleet.trains[k].engine() ?? 0
+    let p = g.fleet.trains[k].car_pose(e, 0.0).p
+    g.note_at(NOTE_WHISTLE, 1.0, p.add(v3(0.0, 1.4, 0.0)))
+    g.events.push("rail whistle ${g.fleet.trains[k].id} ${fi(p.x)} ${fi(p.y)} ${fi(p.z)}")
+}
+
+/// "Marrowgate 10, Ribford full 60": the list as people write it.
+pub fn read_calls(s: str) -> Result<Vec<Trip>, str> {
+    let out: Vec<Trip> = []
+    for part in s.split(",") {
+        let w = words(part.trim())
+        if w.len() == 0 { continue }
+        let c = Trip { stop: "" }
+        let n = w.len()
+        if n > 1 { if num(w[n - 1]) is .Some(t) { c.secs = clampf(t, 0.0, 3600.0); n -= 1 } }
+        if n > 1 { for q in 1..4u64 { if w[n - 1] == WAIT_WORDS[q] { c.wait = [Halt.Time, Halt.Full, Halt.Empty, Halt.Pulse][q]; if n == w.len() { c.secs = 0.0 }; n -= 1; break } } }
+        c.stop = std.text.join([w[i].clone() for i in 0..n], " ")
+        out.push(c)
+    }
+    if out.len() > 32 { .Err("a list has at most 32 stations") } else { .Ok(move out) }
+}
+
+pub fn write_calls(list: Vec<Trip>) -> str {
+    std.text.join([write_call(c) for c in list], ", ")
+}
+fn write_call(c: Trip) -> str { let k = match c.wait { .Time => 0u64, .Full => 1, .Empty => 2, .Pulse => 3 }; "${c.stop}${if k > 0 { " " } else { "" }}${WAIT_WORDS[k]}${if c.secs > 0.0 || k == 0 { " ${c.secs.round().to_i32()}" } else { "" }}" }

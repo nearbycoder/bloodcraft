@@ -1,0 +1,624 @@
+/// What sets the animals of the cold, the deep and the far realms apart: one habit each, wild and kept. See ways.blood
+/// for when each of these is called.
+///
+/// None of them hunts people. A sneap or a hark warns first, by arching or by opening its fan, and lets
+/// you walk away; everyone else runs, or stands its ground beside its young.
+namespace core
+
+fn deep_mind(mut g: Game, mut m: Mob, who: Person, far: f32, aware: bool) -> bool {
+    match g.kinds[m.kind.to_u64()].body - DEEP_BODIES {
+        0 => muffle_mind(mut g, mut m, who, far, aware),
+        1 => sneap_mind(mut g, mut m, who, far, aware),
+        2 => hark_mind(mut g, mut m, who, far, aware),
+        3 => glean_mind(mut g, mut m, who, far, aware),
+        4 => dowse_mind(mut g, mut m, who, far),
+        5 => pendle_mind(mut g, mut m, who, far),
+        6 => grist_mind(mut g, mut m, aware),
+        8 => trine_mind(mut g, mut m, who, far, aware),
+        9 => wend_mind(mut g, mut m, who, far, aware),
+        _ => false,
+    }
+}
+
+fn deep_kept(mut g: Game, mut m: Mob, k: u64, boss: Option<V3>, _dt: f32) -> bool {
+    if g.herd.pets[k].mind is .Stay { return false }
+    match g.kinds[m.kind.to_u64()].body - DEEP_BODIES {
+        3 => glean_fetch(mut g, mut m, k, boss),
+        4 => dowse_warn(mut g, mut m, k, boss),
+        6 => grist_point(mut g, mut m, k, boss),
+        9 => wend_lead(mut g, mut m, k, boss),
+        _ => false,
+    }
+}
+
+fn deep_use(mut g: Game, i: u64, k: u64) -> bool { if g.kinds[g.mobs[i].kind.to_u64()].body == GRIST { grist_feed(mut g, i, k) } else { false } }
+
+fn deep_hurt(mut _g: Game, mut _m: Mob, _from: V3) {}
+
+/// True about four times a second for each creature, never for all at once: for looking further than its nose.
+fn Game.looks(g: Game, m: Mob, every: u32) -> bool { (g.beat + m.id * 7) % every == 0 }
+/// Where in a round of `secs` seconds this one is. Its days go by this instead of by timers.
+fn Game.round(g: Game, m: Mob, secs: u32) -> u32 { (g.beat / 60 + m.id * 11) % secs }
+fn Mob.runs_from(mut m: Mob, at: V3, secs: f32) { m.mind = m.mind.max(secs); m.last = at }
+
+// ---- muffle ----
+
+/// Alone it runs. In a herd it stands: the grown ones shoulder to shoulder facing out, the young in the
+/// middle. They pass cold nights the same way.
+fn muffle_mind(mut g: Game, mut m: Mob, who: Person, far: f32, aware: bool) -> bool {
+    let night = g.light_out(m.body.p) < 0.18
+    let fear = m.mind > 0.0
+    if m.kin == 0 || !fear && !night { m.hop = 0.0; return false }
+    let full = g.kinds[m.kind.to_u64()].size
+    let grown = m.size > full * 0.8
+    let n = m.kin.to_f32()
+    let mid = m.flock.mul(n).add(m.body.p).mul(1.0 / (n + 1.0))
+    let a = m.id.to_f32() * 2.399963
+    let spot = mid.add(heading(a).mul(if grown { full * (0.45 + 0.16 * (n + 1.0)) } else { full * 0.25 }))
+    let gap = flat_len(spot.sub(m.body.p))
+    // Once in its place it stays there until the ring has moved.
+    if gap > (if m.hop > 0.0 { 1.8f32 } else { 0.5 }) {
+        m.hop = 0.0
+        m.hold(if fear { .Flee } else { .Calm })
+        m.face(spot)
+        m.pace = if fear { 1.35 } else { 0.6 }
+        return true
+    }
+    m.hop = 1.0
+    m.pace = 0.0
+    if !fear {
+        if m.pose is .Alert && m.pose_t < 1.6 { m.aim = a; return true }
+        if !(m.pose is .Alert | .Sleep) { m.hold(.Alert); m.aim = a; return true }
+        m.hold(.Sleep)
+        return true
+    }
+    m.hold(.Alert)
+    m.face(m.last)
+    if !grown { return true }
+    // The plough is for whoever comes too close to the ring.
+    if m.angry && aware { m.keen = far < m.arm() + 1.0; if m.keen { m.face(who.p) }; return true }
+    if g.looks(m, 15) && m.cool <= 0.0 {
+        for q in g.mobs { if g.kinds[q.kind.to_u64()].hunts && !q.tame && q.body.p.sub(m.body.p).len() < m.arm() + q.body.half { m.mark = q.id; swing_at(mut m, q.body.p, 1.6); break } }
+    }
+    true
+}
+
+/// Whether someone sits close enough to a muffle to be warmed by it. Young ones and enemies warm nobody.
+fn Game.by_muffle(g: Game, p: V3) -> bool {
+    for m in g.mobs { if g.kinds[m.kind.to_u64()].body == MUFFLE && !m.angry && m.size > 1.0 && m.body.p.sub(p).len() < m.body.half + 1.5 { return true } }
+    false
+}
+
+// ---- sneap ----
+
+/// Lies in the snow with its ears out, creeps, leaps. It takes small prey and strays' young, never the last of
+/// a herd, and then sleeps it off for minutes.
+fn sneap_mind(mut g: Game, mut m: Mob, who: Person, far: f32, aware: bool) -> bool {
+    if m.angry && aware {
+        // One bite and away.
+        if m.bite > 0.0 { m.angry = false; m.mind = 4.0; return false }
+        m.hold(.Chase)
+        m.face(who.p)
+        m.pace = 1.5
+        m.keen = true
+        return true
+    }
+    if m.mind > 0.0 { m.hop = 0.0; return false }
+    let near = who.prey && far < 3.6
+    if m.busy > 20.0 && m.pose is .Feed | .Alert {
+        // At its kill. Come close and it arches and hisses; stay, and it means it.
+        if near {
+            if !(m.pose is .Alert) { m.hold(.Alert); g.voice(m, ALERT, 0.8) }
+            m.pace = 0.0
+            m.face(who.p)
+            m.hop += STEP
+            if m.hop > 2.4 && far < 2.6 { m.hop = 0.0; m.angry = true; m.mind = 3.0; m.last = who.p }
+            return true
+        }
+        m.hop = 0.0
+        m.hold(.Feed)
+        m.pace = 0.0
+        return true
+    }
+    if near && !(m.pose is .Buried && far > 2.1) {
+        // Trodden on, it goes up like a spring.
+        if m.pose is .Buried { m.body.v.y = 6.5; m.body.grounded = false; g.burst(m.body.p.add(v3(0.0, 0.3, 0.0)), 0xffffff, 22, 2.6, 0.0) }
+        m.runs_from(who.p, 2.6)
+        return false
+    }
+    if m.mark != 0 {
+        if find_mob(g, m.mark) is .Some(j) {
+            let q = g.mobs[j]
+            // Too big, or the last of its kind here: let it go by.
+            if g.kinds[q.kind.to_u64()].hp > 23.0 && q.size > g.kinds[q.kind.to_u64()].size * 0.8 || q.kin == 0 { m.mark = 0; return false }
+            let d = q.body.p.sub(m.body.p)
+            let gap = flat_len(d)
+            if gap > 24.0 { m.mark = 0; return false }
+            m.face(q.body.p)
+            if !m.body.grounded && !m.body.wet { m.pace = 2.4; m.hold(.Chase); return true }
+            if gap < m.arm() + q.body.half && d.y.abs() < 2.0 { if m.cool <= 0.0 { swing_at(mut m, q.body.p, 1.4) }; return true }
+            if gap > 7.0 && !(q.pose is .Flee | .Fly) { m.hold(.Sniff); m.pace = 0.42; return true }
+            if gap < 5.6 && m.cool <= 0.0 && m.body.grounded { m.cool = 1.7; m.hold(.Chase); m.pace = 2.4; m.body.v = v3(d.x / gap * 7.5, 6.2, d.z / gap * 7.5); m.body.grounded = false; g.sound_at("break_snow", m.body.p, 0.7, 1.2); return true }
+            m.hold(.Chase)
+            m.pace = 1.25
+            return true
+        }
+        m.mark = 0
+    }
+    // Most of its day it is a pair of ears in the snow.
+    if g.round(m, 44) < 30 && m.body.grounded && soft_ground(g, m) { m.hold(.Buried); m.pace = 0.0; return true }
+    if m.pose is .Buried { m.hold(.Calm); m.think = 0.0 }
+    false
+}
+
+// ---- hark ----
+
+/// Where it walks everything else makes room, hunters too. It opens its fan and roars at whoever comes near,
+/// and charges only the one who won't go.
+fn hark_mind(mut g: Game, mut m: Mob, who: Person, far: f32, aware: bool) -> bool {
+    let asleep = m.pose is .Sleep
+    if !asleep && g.looks(m, 40) { g.clear_out(m, 19.0) }
+    if m.busy > 20.0 && m.busy < 30.0 && m.pose is .Feed { m.busy = 240.0; m.think = 9.0 }
+    if m.angry && aware {
+        if far > 20.0 { m.angry = false; m.mind = 0.0; m.hop = 0.0; return false }
+        chase(mut g, mut m, who, far, 1.75)
+        return true
+    }
+    if asleep { m.hop = 0.0; return false }
+    if m.mind > 0.0 { m.mind = 0.0 }
+    if m.hop < 0.0 {
+        // It has said its piece to someone in the light, and goes.
+        m.hop = (m.hop + STEP).min(0.0)
+        let d = m.body.p.sub(m.goal)
+        m.hold(.Calm)
+        m.aim = d.x.atan2(-d.z)
+        m.pace = 0.9
+        return true
+    }
+    let close = who.prey && far < 12.0 && (m.hop > 0.0 || g.looks(m, 10) && sees(g.w, g.r, m.body.p.add(v3(0.0, m.body.tall, 0.0)), who.p.add(v3(0.0, 1.4, 0.0))))
+    if close {
+        m.hop += STEP
+        m.pace = 0.0
+        m.face(who.p)
+        if m.hop < 1.0 { m.hold(.Show); m.goal = who.p; return true }
+        if m.hop < 3.2 { if !(m.pose is .Call) { m.hold(.Call); g.call_out(m, "hark_call", 1.0) }; return true }
+        // Two breaths to go. Backing off is enough; standing there isn't.
+        let gone = m.goal.sub(m.body.p).len() < far - 1.0
+        let sure = far < 4.5 || m.hop > 5.4 && !gone && far < 9.0
+        // Nor does it go for anyone by a lamp or a fire: whoever keeps a light has a place to stand.
+        if sure && g.lamplit(who.p) { m.goal = who.p; m.hop = -14.0; return true }
+        if sure { m.angry = true; m.mind = 9.0; m.last = who.p; m.hop = 1.0; return true }
+        m.hold(.Show)
+        return true
+    }
+    if m.hop > 0.0 { m.hop = if far > 15.0 { 0.0 } else { (m.hop - STEP).max(0.0) }; if m.pose is .Show | .Call { m.hold(.Calm); m.think = 0.5 } }
+    if m.mark != 0 { if find_mob(g, m.mark) is .Some(j) { if g.mobs[j].kin == 0 { m.mark = 0 } } }
+    false
+}
+
+/// Everyone in reach who isn't a hark goes elsewhere. Kept ones stay with their people.
+fn Game.clear_out(mut g: Game, m: Mob, reach: f32) {
+    let at = m.body.p
+    for j in 0..g.mobs.len() {
+        let d = g.mobs[j].body.p.sub(at)
+        if g.mobs[j].id == m.id || g.mobs[j].id == m.mark || g.mobs[j].tame || g.mobs[j].held || d.len() > reach { continue }
+        let k = g.mobs[j].kind.to_u64()
+        // Its own kind, the giants and the ones that hang from roofs don't care.
+        if g.mobs[j].kind == m.kind || g.kinds[k].size > 3.0 || g.kinds[k].body == PENDLE || g.kinds[k].body == TRINE || g.kinds[k].body == GLEAN && d.len() > 8.0 { continue }
+        if g.mobs[j].pose is .Sleep && d.len() > 9.0 { continue }
+        if g.kinds[k].hostile { let far = flat_len(d).max(0.1); g.mobs[j].goal = at.add(v3(d.x / far * (reach + 8.0), 0.0, d.z / far * (reach + 8.0))); g.mobs[j].led = 1.6; g.mobs[j].mind = 0.0 }
+        else { g.mobs[j].mind = g.mobs[j].mind.max(1.4); g.mobs[j].last = at }
+    }
+}
+
+// ---- glean ----
+
+const GLEAN_AGE: f32 = 25.0
+
+/// Watches fights from just out of reach, and cleans up. It also keeps an eye on anyone who is doing badly.
+fn glean_mind(mut g: Game, mut m: Mob, who: Person, far: f32, aware: bool) -> bool {
+    if aware && m.angry { return false }
+    if who.prey && far < 4.5 && m.mind <= 0.0 { m.runs_from(who.p, 1.8); return false }
+    if m.mind > 0.0 { return false }
+    if m.pose is .Feed && m.pose_t < 6.0 { m.pace = 0.0; return true }
+    if g.looks(m, 20) {
+        // Meat nobody has come back for, then trouble, then someone who looks like trouble soon.
+        let best: f32 = 26.0
+        let found: u32 = 0
+        for q in g.drops { let d = q.body.p.sub(m.body.p).len(); if q.s.item == RAW_HAUNCH && q.age > GLEAN_AGE && d < best { best = d; m.goal = q.body.p; found = 1 } }
+        if found == 0 {
+            best = 32.0
+            for q in g.mobs { let d = q.body.p.sub(m.body.p).len(); if q.id != m.id && q.kind != m.kind && !q.tame && (q.hurt > 0.1 || q.pose is .Chase | .Strike && q.mark != 0) && d < best { best = d; m.goal = q.body.p; found = 2 } }
+            if who.weak && who.prey && far < best { m.goal = who.p; found = 2 }
+        }
+        if found > 0 { m.hop = if found == 1 { 2.0 } else { 9.0 }; m.mark = found }
+    }
+    if m.hop <= 0.0 { m.mark = 0; return false }
+    m.hop -= STEP
+    let d = m.goal.sub(m.body.p)
+    let gap = flat_len(d)
+    m.face(m.goal)
+    if m.mark == 1 {
+        if gap > 1.0 { m.hold(.Calm); m.pace = 0.8; return true }
+        m.pace = 0.0
+        let ate = false
+        for i in 0..g.drops.len() { if g.drops[i].s.item == RAW_HAUNCH && g.drops[i].age > GLEAN_AGE && g.drops[i].body.p.sub(m.body.p).len() < 2.0 { g.drops[i].s.n -= 1; if g.drops[i].s.n == 0 { let _ = g.drops.swap_remove(i) ?? Drop { body: Body {}, s: Stack {} } }; ate = true; break } }
+        if ate { m.hold(.Feed); m.hop = 0.0; m.hp = (m.hp + 4.0).min(g.kinds[m.kind.to_u64()].hp) } else { m.hop = 0.0 }
+        return true
+    }
+    // A ring it won't step inside until all is quiet.
+    if gap > 11.0 { m.hold(.Calm); m.pace = 0.95 }
+    else if gap < 7.0 { m.hold(.Calm); m.aim += 3.1415927; m.pace = 0.7 }
+    else { m.pace = 0.0; if !(m.pose is .Alert | .Sit) { m.hold(.Alert) } else if m.pose is .Alert && m.pose_t > 1.5 { m.hold(.Sit) } }
+    true
+}
+
+const GLEAN_BAG: u64 = 6
+
+/// A kept one brings its owner what lies about: it goes to a drop, takes it in its bill, and walks it back.
+fn glean_fetch(mut g: Game, mut m: Mob, k: u64, boss: Option<V3>) -> bool {
+    let .Some(at) = boss else { return false }
+    if g.herd.pets[k].age < GROWN { return false }
+    let full = g.herd.pets[k].bag.len() > 0
+    let to_boss = at.sub(m.body.p)
+    if full && (g.herd.pets[k].bag.len() >= GLEAN_BAG || m.hop <= 0.0) {
+        if flat_len(to_boss) > 2.2 { m.hold(.Calm); m.face(at); m.pace = 1.4; return true }
+        g.empty_bill(k, m.body.p)
+        m.hold(.Show)
+        m.pace = 0.0
+        m.busy = 1.2
+        return true
+    }
+    if m.busy > 0.0 { m.busy -= STEP; m.pace = 0.0; return true }
+    if g.looks(m, 20) {
+        m.hop = 0.0
+        let best: f32 = 13.0
+        // Fresh ones too close to their people are about to be picked up anyway, or were just thrown away.
+        for q in g.drops { let d = q.body.p.sub(m.body.p).len(); if q.age > 2.5 && d < best && q.body.p.sub(at).len() > 3.0 && q.body.p.sub(at).len() < 20.0 { best = d; m.goal = q.body.p; m.hop = 1.0 } }
+    }
+    if m.hop <= 0.0 { return false }
+    m.face(m.goal)
+    if flat_len(m.goal.sub(m.body.p)) > 1.1 { m.hold(.Calm); m.pace = 1.5; return true }
+    m.pace = 0.0
+    let i: u64 = 0
+    while i < g.drops.len() && g.herd.pets[k].bag.len() < GLEAN_BAG {
+        if g.drops[i].age > 2.5 && g.drops[i].body.p.sub(m.body.p).len() < 1.9 { let q = g.drops.swap_remove(i) ?? Drop { body: Body {}, s: Stack {} }; if q.s.n > 0 { g.herd.pets[k].bag.push(q.s) } } else { i += 1 }
+    }
+    m.hop = 0.0
+    m.hold(.Feed)
+    m.busy = 0.5
+    true
+}
+
+/// Everything in its bag goes to its owner, and what won't fit on the ground at their feet.
+fn Game.empty_bill(mut g: Game, k: u64, at: V3) {
+    let owner = g.herd.pets[k].owner.clone()
+    let was = g.turn
+    let here = g.seats.len() == 0
+    for i in 0..g.seats.len() { if g.seats[i].name == owner { g.sit(i.to_i32()); here = true; break } }
+    for q in std.mem.take(mut g.herd.pets[k].bag) {
+        let s = q
+        if here { g.stash(mut s) }
+        if s.n > 0 { g.toss(at.add(v3(0.0, 0.5, 0.0)), s) }
+    }
+    if g.seats.len() > 0 { g.sit(was) }
+    g.sound_at("pickup", at, 0.7, 0.8)
+}
+
+// ---- dowse ----
+
+/// It has no eyes. Someone who creeps or stands still isn't there at all; someone who strides is felt a
+/// long way off.
+fn dowse_mind(mut g: Game, mut m: Mob, who: Person, far: f32) -> bool {
+    let pace = flat_len(who.v)
+    let felt = who.prey && pace > 2.4 && far < clampf(pace * 1.9, 4.0, 15.0) && (who.p.y - m.body.p.y).abs() < 5.0
+    if m.angry { return false }
+    if felt {
+        // First it stops and listens with its feet. If the steps keep coming, it goes.
+        if m.mind <= 0.0 { m.hop += STEP; m.mind = 0.0; m.pace = 0.0; m.hold(.Sniff); m.face(who.p); if m.hop > 1.1 || far < 3.0 { m.hop = 0.0; m.runs_from(who.p, 3.0) }; return true }
+        m.runs_from(who.p, 2.0)
+        return false
+    }
+    m.hop = (m.hop - STEP * 0.5).max(0.0)
+    // Whatever its eyes might have told another animal, it hasn't noticed.
+    if m.pose is .Alert { m.hold(.Calm); m.think = 0.0 }
+    if m.mind > 0.0 && flat_len(m.last.sub(who.p)) < 3.0 && who.prey { m.mind = 0.0 }
+    if m.mind > 0.0 { return false }
+    let t = g.round(m, 17)
+    if t < 3 { m.hold(.Sniff); m.pace = 0.0; return true }
+    if m.pose is .Sniff { m.hold(.Calm); m.think = 0.0 }
+    false
+}
+
+/// What it feels coming, it points at: through rock, in the dark, long before anyone could see.
+fn dowse_warn(mut g: Game, mut m: Mob, k: u64, boss: Option<V3>) -> bool {
+    if g.looks(m, 30) {
+        let best: f32 = 24.0
+        let found: u32 = 0
+        for q in g.mobs {
+            if q.tame || !g.kinds[q.kind.to_u64()].hostile || q.held || flat_len(q.body.v) < 0.4 || !q.body.grounded { continue }
+            let d = q.body.p.sub(m.body.p).len()
+            if d < best { best = d; found = q.id; m.goal = q.body.p }
+        }
+        if found != 0 && m.mark != found && m.hop <= 0.0 {
+            m.hop = 12.0
+            g.call_out(m, "dowse_tap", 1.0)
+            g.burst(m.body.p.add(v3(0.0, m.body.tall, 0.0)), 0xff9a8a, 8, 0.8, 0.8)
+            let who = if g.herd.pets[k].name.len() > 0 { cap(g.herd.pets[k].name) } else { "Your dowse" }
+            if boss is .Some(b) { if b.sub(m.body.p).len() < 14.0 { g.whisper(g.herd.pets[k].owner.clone(), "$who feels steps to the ${way_name(m.goal.sub(m.body.p))}.") } }
+        }
+        m.mark = found
+    }
+    m.hop = (m.hop - STEP).max(0.0)
+    if m.mark == 0 { return false }
+    if boss is .Some(b) { if b.sub(m.body.p).len() > 7.0 && g.herd.pets[k].mind is .Follow { return false } }
+    m.hold(if m.hop > 9.0 { .Sniff } else { .Alert })
+    m.pace = 0.0
+    m.face(m.goal)
+    m.yaw += clampf(wrap(m.aim - m.yaw), -STEP * 4.0, STEP * 4.0)
+    true
+}
+
+fn way_name(d: V3) -> str {
+    let names = ["north", "northeast", "east", "southeast", "south", "southwest", "west", "northwest"]
+    let a = d.x.atan2(-d.z) / 0.7853982 + 8.5
+    names[(a.floor().to_u32() % 8).to_u64()].clone()
+}
+
+// ---- pendle ----
+
+/// Keeps to the roof, comes down for nobody, and puts its light out when something is near.
+fn pendle_mind(mut g: Game, mut m: Mob, who: Person, far: f32) -> bool {
+    if g.looks(m, 25) { for q in g.mobs { if g.kinds[q.kind.to_u64()].hostile && !(q.pose is .Sleep) && q.body.p.sub(m.body.p).len() < 9.0 { m.runs_from(q.body.p, 2.0); break } } }
+    if who.prey && far < 3.6 { m.runs_from(who.p, 1.2) }
+    if m.mind > 0.0 {
+        m.hold(.Alert)
+        m.face(m.last)
+        m.aim += 3.1415927
+        m.pace = if m.angry || flat_len(m.last.sub(m.body.p)) < 5.0 { 1.0 } else { 0.0 }
+        return true
+    }
+    if m.think > 0.0 { if m.pose is .Alert { m.hold(.Calm) }; return true }
+    let roll = g.rng.f()
+    m.think = g.rng.range(2.0, 6.0)
+    m.pace = 0.0
+    m.hold(if roll < 0.35 { .Feed } else { .Calm })
+    if roll > 0.5 { m.aim = m.yaw + g.rng.range(-1.6, 1.6); m.pace = 0.5 }
+    true
+}
+
+/// Moves that aren't walking. True if it has done the moving; ways.blood asks before anyone walks.
+fn deep_carry(mut g: Game, mut m: Mob, speed: f32, dt: f32) -> bool {
+    if g.kinds[m.kind.to_u64()].body != PENDLE || m.pose is .Dying { return false }
+    let (x, z) = (m.body.p.x.floor().to_i32(), m.body.p.z.floor().to_i32())
+    let .Some(roof) = roof_of(g.w, g.r, x, (m.body.p.y + m.body.tall * 0.5).floor().to_i32(), z, 14) else { return false }
+    let hang = roof - m.body.tall
+    let up = hang - m.body.p.y
+    m.body.grounded = false
+    m.body.bumped = false
+    // Up its thread first, if it has one to climb.
+    m.body.v.y = clampf(up * 6.0, -2.0, 2.6)
+    face_to(mut m, m.aim, 3.5, dt)
+    let want = if up.abs() < 0.4 && m.pace > 0.0 { heading(m.yaw).mul(speed * m.pace) } else { V3 {} }
+    let grip = clampf(dt * 5.0, 0.0, 1.0)
+    m.body.v.x += (want.x - m.body.v.x) * grip
+    m.body.v.z += (want.z - m.body.v.z) * grip
+    let p = m.body.p
+    p.y += m.body.v.y * dt
+    if !collides(g.w, g.r, p, m.body.half, m.body.tall - 0.02) { m.body.p = p } else { m.body.v.y = 0.0 }
+    if m.body.v.x != 0.0 || m.body.v.z != 0.0 {
+        // On only where there is rock to hold on to, no more than a step higher or lower.
+        let q = m.body.p.add(v3(m.body.v.x * dt, 0.0, m.body.v.z * dt))
+        let ahead = q.add(heading(m.yaw).mul(if m.pace > 0.0 { m.body.half } else { 0.0 }))
+        let next = roof_of(g.w, g.r, ahead.x.floor().to_i32(), (m.body.p.y + m.body.tall * 0.5).floor().to_i32(), ahead.z.floor().to_i32(), 4)
+        let ok = if next is .Some(r) { (r - roof).abs() < 1.1 } else { false }
+        if ok && r_low(next, roof) { q.y = m.body.p.y.min((next ?? roof) - m.body.tall) }
+        if ok && !collides(g.w, g.r, q, m.body.half, m.body.tall - 0.02) { m.body.p = q; m.gait += dt * flat_len(m.body.v) }
+        else { m.body.v.x = 0.0; m.body.v.z = 0.0; m.body.bumped = true; m.aim = m.yaw + 2.1 * m.bias; if g.rng.f() < 0.2 { m.bias = -m.bias } }
+    }
+    true
+}
+
+fn r_low(next: Option<f32>, roof: f32) -> bool { (next ?? roof) < roof - 0.01 }
+
+/// The underside of the first solid block above a cell, if there is one within `reach`.
+fn roof_of(w: World, r: Registry, x: i32, y: i32, z: i32, reach: i32) -> Option<f32> {
+    for i in 0..reach { if solid_at(w, r, x, y + i, z) { return if i == 0 { .None } else { .Some((y + i).to_f32()) } } }
+    .None
+}
+
+// ---- grist ----
+
+/// It licks at whatever ore shows in the rock near it, and its back takes that color. So a wild one tells
+/// you what is in the walls. It never takes the ore away.
+fn grist_mind(mut g: Game, mut m: Mob, aware: bool) -> bool {
+    if m.mind > 0.0 || aware { m.hop = 0.0; return false }
+    if m.hop > 0.0 {
+        m.hop -= STEP
+        let gap = flat_len(m.goal.sub(m.body.p))
+        m.face(m.goal)
+        if gap > m.body.half + 0.95 && m.hop > 6.0 { m.hold(.Calm); m.pace = 0.8; return true }
+        m.pace = 0.0
+        m.hold(if m.hop > 4.0 { .Dig } else { .Feed })
+        if m.hop <= 0.0 { m.hold(.Calm); m.think = 1.0; if m.sign & 255 != 0 { m.sign = (m.sign & 255) | (filled(m.sign >> 8, 60) << 8) } }
+        return true
+    }
+    if g.looks(m, 420) { if g.ore_by(m.body.p, 6, 0) is .Some((at, i)) { m.goal = at; m.sign = (m.sign & 0xff00) | (i + 1); m.hop = 14.0 } }
+    false
+}
+
+/// The nearest ore within `reach` of a place, and which of `GRIST_ORES` it is. `only` is one of them plus one,
+/// or 0 for any.
+fn Game.ore_by(g: Game, p: V3, reach: i32, only: u32) -> Option<(V3, u32)> {
+    let (x, y, z) = (p.x.floor().to_i32(), p.y.floor().to_i32(), p.z.floor().to_i32())
+    let best: f32 = 1000.0
+    let out: Option<(V3, u32)> = .None
+    let half = if reach > 7 { 7 } else { reach }
+    for dy in -half..=half { for dz in -reach..=reach { for dx in -reach..=reach {
+        let b = g.w.get(x + dx, y + dy, z + dz)
+        if b < ORE_BLOCKS || b > DEEP_SUNSHARD_ORE { continue }
+        let d = (dx * dx + dy * dy + dz * dz).to_f32()
+        if d >= best { continue }
+        if ore_index(b) is .Some(i) { if only == 0 || only == i + 1 { best = d; out = .Some((v3((x + dx).to_f32() + 0.5, (y + dy).to_f32() + 0.5, (z + dz).to_f32() + 0.5), i)) } }
+    } } }
+    out
+}
+
+/// Which of `GRIST_ORES` a block is; ore in dark stone counts as the same.
+fn ore_index(b: u32) -> Option<u32> {
+    let plain = if b >= DEEP_COPPER_ORE && b <= DEEP_SULFUR_ORE { b - DEEP_COPPER_ORE + COPPER_ORE } else { b }
+    for i in 0..GRIST_ORES.len() { if GRIST_ORES[i].0 == plain { return .Some(i.to_u32()) } }
+    .None
+}
+
+fn filled(a: u32, more: u32) -> u32 { if a + more > 255 { 255 } else { a + more } }
+
+/// Given an ore, a kept one eats it, turns its color, and from then on looks for more of the same. Full, its
+/// crystals can be knocked off with a pick: glass out, ore in, and always fewer than it ate.
+fn grist_feed(mut g: Game, i: u64, k: u64) -> bool {
+    let h = g.held()
+    if h.n == 0 || g.p.swing > 0.6 { return false }
+    let top = g.mobs[i].body.p.add(v3(0.0, g.mobs[i].body.tall, 0.0))
+    let sign = g.mobs[i].sign
+    for q in 0..GRIST_ORES.len() {
+        let ore = GRIST_ORES[q].0
+        if h.item != ore && h.item != g.r.blocks[ore.to_u64()].drop { continue }
+        g.act_out(DEED_USE)
+        if g.herd.pets[k].age < GROWN { g.tell("${g.title_of(i)} is too young for stone."); return true }
+        if (sign >> 8) >= 250 && (sign & 255) == q.to_u32() + 1 { g.tell("${g.title_of(i)} is full. A pick will take the crystals off."); return true }
+        let was = if (sign & 255) == q.to_u32() + 1 { sign >> 8 } else { (sign >> 8) / 2 }
+        g.mobs[i].sign = q.to_u32() + 1 | (filled(was, 51) << 8)
+        g.mobs[i].hop = 0.0
+        g.spend_one()
+        g.sound_at("break_stone", top, 0.6, 1.2)
+        g.burst(top, GRIST_ORES[q].1, 12, 1.4, 0.8)
+        return true
+    }
+    if g.r.item(h.item) is .Some(it) { if it.kind is .Tool && it.name.ends_with("_pick") && (sign >> 8) >= 250 {
+        g.act_out(DEED_USE)
+        g.mobs[i].sign = sign & 255
+        g.wear_held(1)
+        g.sound_at("break_glass", top, 1.0, 1.0)
+        g.burst(top, ore_tint(sign), 22, 2.2, 0.9)
+        let s = Stack { item: GRISTGLASS, n: 2 }
+        g.stash(mut s)
+        if s.n > 0 { g.toss(top, s) }
+        return true
+    } }
+    false
+}
+
+/// Walks to the nearest of what it was last fed and rakes at the rock there, as near as it can get.
+fn grist_point(mut g: Game, mut m: Mob, k: u64, boss: Option<V3>) -> bool {
+    if (m.sign & 255) == 0 || g.herd.pets[k].age < GROWN { return false }
+    if boss is .Some(b) { if b.sub(m.body.p).len() > 16.0 && g.herd.pets[k].mind is .Follow { m.hop = 0.0; return false } }
+    if g.looks(m, 300) { if g.ore_by(m.body.p, 11, m.sign & 255) is .Some((at, _)) { m.goal = at; m.hop = 6.0 } else { m.hop = 0.0 } }
+    if m.hop <= 0.0 { return false }
+    m.hop -= STEP
+    let gap = flat_len(m.goal.sub(m.body.p))
+    m.face(m.goal)
+    if gap > m.body.half + 1.0 && !m.body.bumped { m.hold(.Calm); m.pace = 1.5; return true }
+    if !(m.pose is .Dig) && g.r.blocks.len() > 0 { g.burst(m.body.p.add(v3(0.0, m.body.tall, 0.0)), ore_tint(m.sign), 6, 0.8, 0.9) }
+    m.hold(.Dig)
+    m.pace = 0.0
+    m.yaw += clampf(wrap(m.aim - m.yaw), -STEP * 3.0, STEP * 3.0)
+    true
+}
+
+// ---- trine ----
+
+/// Someone who comes up quietly and stands still beside it is mended, a little at a time.
+fn trine_mind(mut g: Game, mut m: Mob, who: Person, far: f32, aware: bool) -> bool {
+    if m.angry && aware { return false }
+    if far > 6.5 { return false }
+    m.hold(.Show)
+    m.pace = 0.0
+    if who.prey && far < 5.0 && who.v.len() < 0.8 && g.looks(m, 30) {
+        let was = g.turn
+        g.sit(who.seat)
+        if g.p.health > 0.0 && g.p.health < 100.0 { g.p.health = clampf(g.p.health + 1.6, 0.0, 100.0); g.burst(who.p.add(v3(0.0, 1.0, 0.0)), 0xe0c0ff, 4, 0.5, 0.9) }
+        g.sit(was)
+    }
+    true
+}
+
+// ---- wend ----
+
+/// Where someone wakes up when they die: the place they call home.
+fn Game.home_of(mut g: Game, seat: i32) -> V3 { let was = g.turn; g.sit(seat); let p = g.p.spawn; g.sit(was); p }
+
+/// It plays round whoever it meets, and then goes ahead of them, toward home, and waits.
+fn wend_mind(mut g: Game, mut m: Mob, who: Person, far: f32, aware: bool) -> bool {
+    if m.angry && aware || far > 17.0 { return false }
+    m.mind = 0.0
+    let t = g.round(m, 38)
+    if t < 8 { return false }
+    if t < 18 {
+        let d = m.body.p.sub(who.p)
+        let a = d.x.atan2(-d.z) + 0.7 * m.bias
+        m.hold(.Play)
+        m.face(who.p.add(heading(a).mul(3.4)))
+        m.pace = 1.0
+        return true
+    }
+    let home = g.home_of(who.seat)
+    g.go_ahead(mut m, who.p, home)
+    true
+}
+
+/// Keeps a few steps in front of someone on their way to a place, and looks back when they fall behind.
+fn Game.go_ahead(mut _g: Game, mut m: Mob, from: V3, to: V3) {
+    let d = v3(to.x - from.x, 0.0, to.z - from.z)
+    let far = flat_len(d)
+    if far < 7.0 { m.hold(.Show); m.pace = 0.0; return }
+    let spot = from.add(d.mul(4.5 / far))
+    let gap = flat_len(spot.sub(m.body.p))
+    if gap < 1.0 { m.pace = 0.0; m.hold(.Show); m.face(to); return }
+    m.hold(.Calm)
+    m.face(spot)
+    m.pace = clampf(gap * 0.6, 0.5, 2.2)
+}
+
+/// A kept one does this all the time, so it is always between you and your bed.
+fn wend_lead(mut g: Game, mut m: Mob, k: u64, boss: Option<V3>) -> bool {
+    let .Some(b) = boss else { return false }
+    if !(g.herd.pets[k].mind is .Follow) || b.sub(m.body.p).len() > 20.0 { return false }
+    if g.looks(m, 30) || m.goal.len() == 0.0 {
+        let owner = g.herd.pets[k].owner.clone()
+        let seat: i32 = -1
+        for i in 0..g.seats.len() { if g.seats[i].name == owner { seat = i.to_i32() } }
+        m.goal = if g.seats.len() == 0 { g.p.spawn } else if seat >= 0 { g.home_of(seat) } else { b }
+    }
+    let to = m.goal
+    g.go_ahead(mut m, b, to)
+    true
+}
+
+/// One of the animals at home in the underworld, at a spot the realm's own spawning found. Galloons keep
+/// to the gall and its shores; what strayed in from the far realms likes the clear and the quiet organs.
+fn Game.under_guest(mut g: Game, x: i32, y: i32, z: i32, sea: bool) {
+    let organ = organ_at(g.w.seed, x, z)
+    let fit: Vec<Casting> = []
+    let sum: f32 = 0.0
+    for q in cast_of(g.kinds, IN_UNDER, false) {
+        if q.share != g.kinds[q.kind.to_u64()].home.share(IN_UNDER) { continue }
+        let body = g.kinds[q.kind.to_u64()].body
+        if body == GALLOON { if !sea && !g.liquid_near(x, y, z, 5) { continue } }
+        else if sea || body == TRINE && !(organ is .Vitreous | .Ribvault) || body == WEND && !(organ is .Nervewood | .Alveola) { continue }
+        let n: u32 = 0
+        for m in g.mobs { if m.kind == q.kind { n += 1 } }
+        if n > 2 { continue }
+        sum += q.share
+        fit.push(q)
+    }
+    let roll = g.rng.f() * sum.max(6.0)
+    for q in fit {
+        roll -= q.share
+        if roll > 0.0 { continue }
+        let k: view Kind = g.kinds[q.kind.to_u64()]
+        let at = v3(x.to_f32() + 0.5, (if sea { UNDER_SEA } else { y }).to_f32() + 1.1, z.to_f32() + 0.5)
+        if collides(g.w, g.r, at, k.wide * k.size, k.high * k.size) { return }
+        let _ = g.spawn(q.kind, at, 1.0)
+        return
+    }
+}

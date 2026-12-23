@@ -1,0 +1,295 @@
+/// Where things come from. Every way to get an item is one `Source`: the recipe browser shows them to
+/// players, and `audit` follows them from empty hands to find items nobody can reach, and recipes
+/// that would make something out of nothing.
+namespace core
+
+/// One way to an item: hold the parts, have the block standing, own a good enough tool.
+pub struct Source {
+    pub out: Part
+    pub need: Vec<Part> = []
+    /// A block that must stand in the world: the one to break, or the station to work at.
+    pub from: u32 = 0
+    pub tier: u8 = 0
+    /// How a player would say it. Empty for recipes, which the browser draws as pictures.
+    pub how: str = ""
+    /// Takes from the world or from growing, so it may give more than it uses.
+    pub wild: bool = false
+    /// A matter of luck, so any surer way comes first.
+    pub rare: bool = false
+}
+
+/// What an audit found.
+pub struct Audit {
+    /// Names of items with no way to them.
+    pub lost: Vec<str> = []
+    /// Recipes and machines that gain when repeated.
+    pub gains: Vec<str> = []
+    /// For each item: how many steps from empty hands (0 for never), and the source used.
+    pub steps: Vec<u32> = []
+    pub via: Vec<i32> = []
+    pub sources: Vec<Source> = []
+    pub count: u32 = 0
+}
+
+fn tool_for(tier: u8) -> str { if tier == 0 { "by hand" } else if tier == 1 { "with a rib pick or better" } else if tier == 2 { "with a bone or copper pick, or better" } else if tier == 3 { "with an iron or hemite pick, or better" } else { "with a steel or shard pick" } }
+
+/// Blocks that stand for something else: nothing, a grave, the heart of a ship.
+fn never_held(b: u32) -> bool { b == AIR || b == CAIRN || b == KEELBLOCK }
+
+/// Blocks no player can break and carry off.
+fn Registry.fixed(r: Registry, i: u64) -> bool { never_held(i.to_u32()) || r.blocks[i].hard > 9000.0 || r.blocks[i].tier > 100 || r.blocks[i].shape is .Air | .Liquid }
+
+/// The index of an item in one list of blocks and then items.
+fn Registry.nth(r: Registry, item: u32) -> u64 { if item < ITEM_BASE { item.to_u64() } else { r.blocks.len() + (item - ITEM_BASE).to_u64() } }
+fn Registry.id_of(r: Registry, n: u64) -> u32 { if n < r.blocks.len() { n.to_u32() } else { ITEM_BASE + (n - r.blocks.len()).to_u32() } }
+
+fn single(item: u32) -> Part { Part { item, n: 1 } }
+
+/// Things handed out by code of their own, which the rest of this file can't see. Add a line when you
+/// write some, or a test will say your item can't be got.
+fn told() -> Vec<(u32, str)> {
+    let all: Vec<(u32, str)> = [
+        (BLACKGLASS, "left where lightning strikes ashsand"),
+    ]
+    for q in land_told() { all.push(q.clone()) }
+    for q in wing_told() { all.push(q.clone()) }
+    for q in deep_told() { all.push(q.clone()) }
+    all
+}
+
+pub fn Game.sources(g: Game) -> Vec<Source> {
+    let out: Vec<Source> = []
+    for i in 1..g.r.blocks.len() {
+        if g.r.fixed(i) { continue }
+        let b = i.to_u32()
+        let name = label_of(g.r.blocks[i].name)
+        if sapling_of(b) != AIR { out.push(Source { out: single(sapling_of(b)), from: b, how: "sometimes falls from $name", wild: true }) }
+        if b == THREADGRASS { out.push(Source { out: single(SEEDS + SINEWHEAT), from: b, how: "sometimes hides in $name", wild: true }) }
+        if crop_of(b) is .Some(_) || g.r.blocks[i].crop != 0 { continue }
+        if b >= WILD_CROPS && b < WILD_CROPS + CROP_COUNT { out.push(Source { out: single(YIELDS + (b - WILD_CROPS)), from: b, how: "pick $name", wild: true }) }
+        let d = g.r.blocks[i].drop
+        out.push(Source { out: single(if d == 0 { i.to_u32() } else { d }), from: b, tier: g.r.blocks[i].tier, how: "break $name ${tool_for(g.r.blocks[i].tier)}", wild: b >= WILD_CROPS && b < WILD_CROPS + CROP_COUNT })
+    }
+    for c in 0..CROP_COUNT {
+        out.push(Source { out: Part { item: YIELDS + c, n: CROP_TABLE[c.to_u64()].most }, need: [single(SEEDS + c), single(RIB_TILLER)], how: "grow ${label_of(CROP_NAMES[c.to_u64()])} on tilled ground", wild: true })
+    }
+    g.crop_sources(mut out)
+    for k in g.kinds { if k.drop != 0 { out.push(Source { out: single(k.drop), how: "dropped by a ${label_of(k.name)}", wild: true, rare: true }) } }
+    for q in g.herd.keeps {
+        if q.gives == 0 { continue }
+        let need: Vec<Part> = [single(q.likes)]
+        if q.with != 0 { need.push(single(q.with)) }
+        out.push(Source { out: single(q.gives), need, how: "from a kept ${label_of(q.kind)}, which likes ${label_of(g.r.item_name(q.likes))}${if q.with != 0 { "; use a ${label_of(g.r.item_name(q.with))}" } else { "" }}", wild: true, rare: true })
+    }
+    for l in g.r.loot {
+        let .Some(item) = g.r.find_item(l.item) else { continue }
+        let place = if l.table == "any" { "any ruin" } else { "the ${label_of(l.table)}" }
+        out.push(Source { out: Part { item, n: l.low }, from: RELIQUARY, how: "in reliquaries of $place", wild: true, rare: true })
+    }
+    for i in 0..g.r.items.len() {
+        let h = g.r.items[i].holds
+        if h != AIR { out.push(Source { out: single(ITEM_BASE + i.to_u32()), need: [single(PAIL)], from: h, how: "fill a pail with ${label_of(g.r.blocks[h.to_u64()].name)}", wild: true }) }
+    }
+    for m in g.r.meets {
+        if m.out == AIR { continue }
+        out.push(Source { out: single(m.out), from: m.a, tier: g.r.blocks[m.out.to_u64()].tier, how: "forms where ${label_of(g.r.blocks[m.a.to_u64()].name)} meets ${label_of(g.r.blocks[m.b.to_u64()].name)}", wild: true, rare: true })
+    }
+    for m in g.r.meets { if m.still != AIR { out.push(Source { out: single(m.still), from: m.a, tier: g.r.blocks[m.still.to_u64()].tier, how: "forms where a pool of ${label_of(g.r.blocks[m.a.to_u64()].name)} meets ${label_of(g.r.blocks[m.b.to_u64()].name)}", wild: true }) } }
+    for q in g.r.grows.rules { if !q.alive && q.to != AIR && !g.r.fixed(q.to.to_u64()) { out.push(Source { out: single(q.to), need: [single(q.block)], how: "what ${label_of(g.r.blocks[q.block.to_u64()].name)} turns into with time" }) } }
+    for (item, how) in told() { out.push(Source { out: single(item), how: how.clone(), wild: true, rare: true }) }
+    for (item, how) in boss_told() { out.push(Source { out: single(item), how: how.clone(), wild: true, rare: true }) }
+    for q in g.found { out.push(Source { out: q.out, how: q.how.clone(), wild: true }) }
+    for c in g.r.recipes { out.push(Source { out: c.out, need: [q for q in [c.a, c.b, c.c] if q.n > 0], from: if c.forge { FORGE } else { AIR } }) }
+    for p in g.f.processes {
+        let need: Vec<Part> = [q for q in [p.a, p.b, p.c] if q.n > 0]
+        let text = std.text.join(["${q.n} ${label_of(g.r.item_name(q.item))}" for q in need], " and ")
+        if p.extra.n > 0 { out.push(Source { out: p.extra, need: need.clone(), from: p.block, how: "sometimes from $text in a ${label_of(g.r.blocks[p.block.to_u64()].name)}", wild: true, rare: true }) }
+        if p.out.n == 0 { continue }
+        out.push(Source { out: p.out, need, from: p.block, how: "${p.out.n}${if need.len() > 0 { " from $text" } else { "" }} in a ${label_of(g.r.blocks[p.block.to_u64()].name)}" })
+    }
+    out
+}
+
+/// How to come by an item other than by a recipe, as short lines. Breaking a thing you had to make
+/// first is no way to find it, so that is left out.
+pub fn Game.found_in(g: Game, item: u32) -> Vec<str> {
+    let made = g.r.recipes.any({ c => c.out.item == item })
+    let out: Vec<str> = []
+    for s in g.sources() {
+        if s.out.item != item || s.how.len() == 0 || (made && s.from == item) { continue }
+        if !out.contains(s.how) { out.push(s.how.clone()) }
+    }
+    out
+}
+
+/// Which blocks the world is made with, from every biome, a spread of chunks below and one of each
+/// building: 0 for none, 1 for the land itself, 2 for those only a ruin has.
+pub fn Game.survey_blocks(g: Game) -> Vec<u8> {
+    let seen: Vec<u8> = Vec.filled<u8>(g.r.blocks.len(), 0)
+    for z in -7..7i32 { for x in -7..7i32 { note_blocks(mut seen, g.w.seed, realm_x(1) / 16 + x * 9, z * 9, g.r, 1) } }
+    g.visit_biomes(mut seen, 0)
+    for k in 0..PLANS.len() {
+        let .Some(s) = find_ruin(g.w.seed, .Some(k.to_u32()), 0, 0) else { continue }
+        for z in -1..2i32 { for x in -1..2i32 { note_blocks(mut seen, g.w.seed, (s.x >> 4) + x, (s.z >> 4) + z, g.r, 2) } }
+    }
+    seen
+}
+
+/// Looks at 25 chunks of every biome, wherever it lies: they are large, and some are far off. Another `turn` looks at others.
+fn Game.visit_biomes(g: Game, mut seen: Vec<u8>, turn: i32) {
+    for b in 0..BIOME_COUNT {
+        let .Some(at) = find_biome(g.w.seed, b, 0, 0, 40) else { continue }
+        for z in -2..=2i32 { for x in -2..=2i32 { note_blocks(mut seen, g.w.seed, (at.x.to_i32() >> 4) + x * 2 + (turn & 1), (at.z.to_i32() >> 4) + z * 2 + (turn >> 1), g.r, 1) } }
+    }
+}
+
+/// The audit of this world. Rare plants are easily missed, so nothing is called lost before looking further.
+pub fn Game.audit_world(g: Game) -> Audit {
+    let seen = g.survey_blocks()
+    let a = g.audit(seen)
+    for turn in 1..4i32 {
+        if a.lost.len() == 0 { break }
+        g.visit_biomes(mut seen, turn)
+        a = g.audit(seen)
+    }
+    a
+}
+
+fn note_blocks(mut seen: Vec<u8>, seed: u32, cx: i32, cz: i32, r: Registry, how: u8) {
+    // The land as people find it, plants and all, but without the ruins.
+    if how == 1 {
+        let land = generate(seed, cx, cz)
+        drifts(mut land, seed, cx, cz)
+        r.wild_crops(mut land, seed, cx, cz)
+        r.scatter_into(mut land, seed, cx, cz)
+        for c in land { seen[(c & ID).to_u64()] = 1 }
+        for v in r.veins { seen[v.block.to_u64()] = 1 }
+        return
+    }
+    for c in generate_with(seed, cx, cz, r) { let k = (c & ID).to_u64(); if seen[k] == 0 { seen[k] = 2 } }
+}
+
+/// Follows every source from empty hands until nothing new turns up.
+pub fn Game.audit(g: Game, stands: Vec<u8>) -> Audit {
+    let a = Audit { sources: g.sources() }
+    let total = g.r.blocks.len() + g.r.items.len()
+    a.steps = Vec.filled<u32>(total, 0)
+    a.via = Vec.filled<i32>(total, -1)
+    let tier: u8 = 0
+    let round: u32 = 0
+    let more = true
+    // Luck comes last: ruins and creatures only count as the way when there is no surer one.
+    let luck = false
+    while (more || !luck) && round < 200 {
+        if !more { luck = true }
+        more = false
+        round += 1
+        for i in 0..a.sources.len() {
+            let s = a.sources[i]
+            let n = g.r.nth(s.out.item)
+            if n >= total || a.steps[n] != 0 || s.tier > tier || (s.rare && !luck) { continue }
+            if s.from != AIR && (stands[s.from.to_u64()] == 0 || (stands[s.from.to_u64()] == 2 && !luck)) {
+                // Not in the world, but one that can be made can be put there.
+                let at = a.steps[s.from.to_u64()]
+                if at == 0 || at >= round { continue }
+            }
+            // Only what was in hand before this round counts, so the steps come out right.
+            if s.need.any({ q => a.steps[g.r.nth(q.item)] == 0 || a.steps[g.r.nth(q.item)] >= round }) { continue }
+            a.steps[n] = round
+            a.via[n] = i.to_i32()
+            more = true
+        }
+        for i in 0..g.r.items.len() {
+            if g.r.items[i].kind is .Tool && a.steps[g.r.blocks.len() + i] == round && g.r.items[i].tier > tier { tier = g.r.items[i].tier; more = true }
+        }
+    }
+    for n in 1..total {
+        if n < g.r.blocks.len() {
+            // Some blocks are never held: they drop something else, or can't be broken at all.
+            if g.r.fixed(n) || g.r.blocks[n].drop != 0 || crop_of(n.to_u32()).is_some() { continue }
+        }
+        a.count += 1
+        if a.steps[n] == 0 { a.lost.push(g.r.item_name(g.r.id_of(n))) }
+    }
+    a.gains = g.gains(a.sources)
+    a
+}
+
+/// Recipes that could be repeated for ever to make something from nothing. Gives every item the
+/// lowest price its sources allow; where there is a gain the prices never settle but sink to zero.
+fn Game.gains(g: Game, all: Vec<Source>) -> Vec<str> {
+    let price: Vec<f64> = Vec.filled<f64>(g.r.blocks.len() + g.r.items.len(), 1.0)
+    let out: Vec<str> = []
+    for round in 0..600u32 {
+        for s in all {
+            if s.wild || s.out.n == 0 { continue }
+            let sum: f64 = 0.0
+            for q in s.need { sum += price[g.r.nth(q.item)] * q.n.to_f64() }
+            // A block put down and broken again.
+            if s.need.len() == 0 { if s.from == s.out.item { continue }; sum = price[s.from.to_u64()] }
+            let each = sum / s.out.n.to_f64()
+            let n = g.r.nth(s.out.item)
+            if each < price[n] * 0.999999 {
+                if round > 560 && out.len() < 20 {
+                    let line = "${s.out.n} ${g.r.item_name(s.out.item)} from ${std.text.join(["${q.n} ${g.r.item_name(q.item)}" for q in s.need], " + ")}"
+                    if !out.contains(line) { out.push(line) }
+                }
+                price[n] = each
+            }
+        }
+    }
+    out
+}
+
+/// The steps from empty hands to an item, first things first.
+pub fn Game.path_to(g: Game, a: Audit, item: u32) -> Vec<str> {
+    let order: Vec<u64> = []
+    g.walk_back(a, g.r.nth(item), mut order)
+    let out: Vec<str> = []
+    for n in order {
+        let s = a.sources[a.via[n].to_u64()]
+        let name = g.r.item_name(g.r.id_of(n))
+        out.push("$name: ${if s.how.len() > 0 { s.how.clone() } else { "${s.out.n} from ${std.text.join(["${q.n} ${g.r.item_name(q.item)}" for q in s.need], " + ")}${if s.from == FORGE { " in a forge" } else { "" }}" }}")
+    }
+    out
+}
+
+fn Game.walk_back(g: Game, a: Audit, n: u64, mut order: Vec<u64>) {
+    if order.contains(n) || a.via[n] < 0 { return }
+    let s = a.sources[a.via[n].to_u64()]
+    if s.tier > 0 {
+        // The first tool made that is good enough.
+        let best: u64 = 0
+        for i in 0..g.r.items.len() {
+            let k = g.r.blocks.len() + i
+            if g.r.items[i].kind is .Tool && g.r.items[i].tier >= s.tier && a.steps[k] > 0 && a.steps[k] < a.steps[n] && (best == 0 || a.steps[k] < a.steps[best]) { best = k }
+        }
+        if best != 0 { g.walk_back(a, best, mut order) }
+    }
+    if s.from != AIR && a.steps[s.from.to_u64()] > 0 && a.steps[s.from.to_u64()] < a.steps[n] { g.walk_back(a, s.from.to_u64(), mut order) }
+    for q in s.need { g.walk_back(a, g.r.nth(q.item), mut order) }
+    order.push(n)
+}
+
+/// audit [ITEM]
+fn Game.exec_audit(g: Game, a: Vec<str>) -> str {
+    let q = g.audit_world()
+    if a.len() > 1 {
+        let .Some(item) = g.r.find_item(a[1]) else { return "error: no item named ${a[1]}" }
+        if q.steps[g.r.nth(item)] == 0 { return "ok ${a[1]} can't be reached" }
+        return "ok ${a[1]} is ${q.steps[g.r.nth(item)]} steps from empty hands\n${std.text.join(g.path_to(q, item), "\n")}"
+    }
+    let m = "ok ${q.count} items, ${q.lost.len()} unreachable, ${q.gains.len()} gains"
+    if q.lost.len() > 0 { m.push("\nunreachable: ${std.text.join(q.lost, " ")}") }
+    for s in q.gains { m.push("\ngain: $s") }
+    m
+}
+
+/// defsource ITEM How to get it, for plugins that hand things out in ways of their own
+fn Game.exec_defsource(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 3 { return "error: defsource ITEM How to get it" }
+    let .Some(item) = g.r.find_item(a[1]) else { return "error: no item named ${a[1]}" }
+    let q = Source { out: Part { item, n: 1 }, how: std.text.join([a[k].clone() for k in 2..a.len()], " "), wild: true }
+    if g.found.find_index({ o => o.out.item == item }) is .Some(i) { g.found[i] = move q } else { g.found.push(move q) }
+    "ok"
+}

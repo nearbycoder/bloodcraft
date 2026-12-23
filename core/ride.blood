@@ -1,0 +1,217 @@
+/// Hands on vehicles: setting them down, getting in and out, loading, shoving and breaking them.
+/// Only a server runs this; a client asks.
+namespace core
+
+/// The vehicle under someone's gaze, other than a ship or the one they ride: (index, distance).
+pub fn Game.look_ride(g: Game) -> Option<(u64, f32)> {
+    let eye = g.eye()
+    let d = look_dir(g.p.yaw, g.p.pitch)
+    let best: Option<(u64, f32)> = .None
+    let near: f32 = if g.look() is .Some(h) { h.d + 0.3 } else { REACH }
+    for i in 0..g.fleet.list.len() {
+        if g.fleet.list[i].hull.len() > 0 || g.fleet.list[i].id == g.p.perch.on { continue }
+        let b = g.fleet.list[i].m.body
+        // A walking machine is all legs below its box, and they count.
+        let low: f32 = if g.fleet.craft_of(i).drive is .Walker { 2.0 } else { 0.0 }
+        let lo = b.p.sub(v3(b.half + 0.15, low, b.half + 0.15))
+        let hi = b.p.add(v3(b.half + 0.15, b.tall + 0.1, b.half + 0.15))
+        if ray_box(eye, d, lo, hi) is .Some(t) { if t < near { near = t; best = .Some((i, t)) } }
+    }
+    best
+}
+
+/// Where a ray enters a box, 0 from inside it.
+pub fn ray_box(o: V3, d: V3, lo: V3, hi: V3) -> Option<f32> {
+    let a: f32 = 0.0
+    let b: f32 = 1000.0
+    for (p, q, l, h) in [(o.x, d.x, lo.x, hi.x), (o.y, d.y, lo.y, hi.y), (o.z, d.z, lo.z, hi.z)] {
+        if q.abs() < 0.00001 { if p < l || p > h { return .None }; continue }
+        let s = (l - p) / q
+        let t = (h - p) / q
+        let (n, f) = if s < t { (s, t) } else { (t, s) }
+        if n > a { a = n }
+        if f < b { b = f }
+        if a > b { return .None }
+    }
+    .Some(a)
+}
+
+/// True when the player's hands were busy with a vehicle, so the world should be left alone.
+fn Game.hands_on_fleet(mut g: Game, input: Input, dt: f32, tier: u8, power: f32) -> bool {
+    if input.place && !(input.sink && (g.p.perch.seat < 0 || g.look_ride().is_some())) {
+        let h = g.held()
+        // Someone pointing at a vehicle wants in, whatever they hold.
+        if h.n > 0 && h.item >= ITEM_BASE && g.look_ride().is_none() && g.look_ship(REACH).is_none() {
+            if g.fleet.crafts.find_index({ c => c.item == h.item }) is .Some(c) { return g.set_down(c) }
+        }
+        if g.look() is .Some(t) {
+            if g.look_ride().is_none() && !(h.n > 0 && h.item < ITEM_BASE && is_rail(h.item)) && g.rail_click(t.x, t.y, t.z) { return true }
+        }
+    }
+    if g.fleet.list.len() == 0 { return false }
+    if g.hands_on_ship(input, dt, tier, power) { return true }
+    if !input.place && !input.hit { return false }
+    let .Some((i, _d)) = g.look_ride() else { return false }
+    let id = g.fleet.list[i].id
+    if input.hit {
+        g.act_out(DEED_USE)
+        g.fleet.list[i].hp -= 7.0
+        let d = ahead(g.p.yaw)
+        let at = g.fleet.list[i].m.body.p.add(v3(0.0, 0.5, 0.0))
+        g.burst(at, g.fleet.craft_of(i).color, 5, 1.4, 0.0)
+        g.sound_at("hit", at, 0.8, 0.8)
+        if g.fleet.list[i].hp <= 0.0 { g.wreck(i, true); return true }
+        // A shove. Nobody's driving is disturbed by one.
+        if !g.rider(id, 0) {
+            g.fleet.list[i].calm = 0
+            if g.fleet.on_rail(i) is .Some((k, n)) {
+                let run = g.fleet.trains[k].car_pose(n, 0.0).fore.mul(if g.fleet.trains[k].cars[n].flip { -1.0 } else { 1.0 })
+                let push = 5.0 / g.fleet.trains[k].mass()
+                if g.fleet.trains[k].hand == 0 { g.fleet.trains[k].v = if dot(run, look_dir(g.p.yaw, g.p.pitch)) >= 0.0 { push } else { -push }; g.fleet.trains[k].calm = 0; g.fleet.trains[k].rev += 1 }
+            } else { g.fleet.list[i].m.body.v = g.fleet.list[i].m.body.v.add(d.mul(3.5)) }
+        }
+        return true
+    }
+    if input.sink { return g.hook(i) }
+    if g.fleet.list[i].hold.len() > 0 && (g.fleet.craft_of(i).seats == 0 || g.fleet.craft_of(i).haul > 0.0) { g.p.open_ride = id; g.sound_at("chest_open", g.fleet.list[i].m.body.p, 1.0, 1.0); return true }
+    for s in 0..g.fleet.craft_of(i).seats.to_i32() { if g.mount(id, s) { g.tell("F gets you out again."); return true } }
+    g.tell("Every seat is taken.")
+    true
+}
+
+/// Uses a vehicle's item: on rail for a cart, on liquid or ground for the rest.
+fn Game.set_down(mut g: Game, c: u64) -> bool {
+    let eye = g.eye()
+    let d = look_dir(g.p.yaw, g.p.pitch)
+    let at: Option<V3> = .None
+    for k in 1..60u32 {
+        let q = eye.add(d.mul(k.to_f32() * 0.1))
+        let b = g.w.get(q.x.floor().to_i32(), q.y.floor().to_i32(), q.z.floor().to_i32())
+        let s = g.r.blocks[b.to_u64()].shape
+        if is_rail(b) { at = .Some(v3(q.x.floor() + 0.5, q.y.floor() + 0.12, q.z.floor() + 0.5)); break }
+        if s is .Cube { at = .Some(eye.add(d.mul(k.to_f32() * 0.1 - 0.1))); break }
+        if s is .Liquid { at = .Some(v3(q.x, q.y.floor() + 0.8, q.z)); break }
+    }
+    let .Some(p) = at else { return false }
+    let drive = g.fleet.crafts[c].drive
+    let rail = is_rail(g.w.get(p.x.floor().to_i32(), p.y.floor().to_i32(), p.z.floor().to_i32()))
+    if drive is .Cart && !rail { g.tell("That goes on a rail."); return true }
+    if drive is .Walker { p.y = p.y.floor() + LEGS * g.fleet.crafts[c].size }
+    if drive is .Ship {
+        // Set down in the air ahead, clear of the ground.
+        p = v3(p.x.floor() + 0.5, p.y.floor() + 1.0, p.z.floor() + 0.5).add(ahead(g.p.yaw).mul(3.0))
+        let hull = new_hull(g.r)
+        let ok = false
+        for _k in 0..8u32 { if hull_hits(g.w, g.r, hull, p) { p.y += 1.0 } else { ok = true; break } }
+        if !ok { g.tell("A skyraft needs more open air than that."); return true }
+    } else if !(drive is .Cart) {
+        let b = g.fleet.crafts[c].body(p)
+        for _k in 0..12u32 { if collides(g.w, g.r, b.p, b.half, b.tall) { b.p.y += 0.25 } else { break } }
+        if collides(g.w, g.r, b.p, b.half, b.tall) { g.tell("There isn't room for that here."); return true }
+        p = b.p
+    }
+    let yaw = g.p.yaw
+    if g.park(c.to_u32(), p, yaw) == 0 { g.tell("There are too many vehicles in this world."); return true }
+    g.act_out(DEED_USE)
+    g.sound_at("place_wood", p, 1.0, 0.7)
+    if !(g.p.mode is .Creative) { g.p.bag[g.p.held].n -= 1 }
+    true
+}
+
+/// Couples a cart to the one next to it, or takes it off the one before it.
+fn Game.hook(mut g: Game, i: u64) -> bool {
+    let .Some((k, c)) = g.fleet.on_rail(i) else { g.tell("Only carts on rails couple."); return true }
+    g.act_out(DEED_USE)
+    let at = g.fleet.list[i].m.body.p
+    let near: Option<u64> = .None
+    let most: f32 = 2.4
+    for q in 0..g.fleet.trains.len() {
+        if q == k { continue }
+        for e in [0u64, g.fleet.trains[q].cars.len() - 1] { let d = g.fleet.trains[q].car_pose(e, 0.0).p.sub(at).len(); if d < most { most = d; near = .Some(q) } }
+    }
+    if near is .Some(q) { if g.couple(k, q) { g.tell("Coupled."); return true } }
+    if g.fleet.trains[k].cars.len() < 2 { g.tell("There is no cart close enough to couple to."); return true }
+    let _ = g.part_train(k, if c == 0 { 1 } else { c })
+    g.note(NOTE_COUPLE, 0.9)
+    g.tell("Uncoupled.")
+    true
+}
+
+/// A click on a slot of the cargo cart whose lid is up.
+pub fn Game.cargo_click(mut g: Game, slot: u64, half: bool) {
+    if g.p.open_ride & BAGS_OPEN != 0 { g.bags_click(slot, half); return }
+    let .Some(i) = g.fleet.find(g.p.open_ride) else { return }
+    if slot >= g.fleet.list[i].hold.len() { return }
+    let s = g.fleet.list[i].hold[slot]
+    let c = g.p.carried
+    g.r.click(mut s, mut c, half)
+    g.fleet.list[i].hold[slot] = s
+    g.p.carried = c
+}
+
+/// park NAME X Y Z | vehicles | board ID [SEAT] | alight | wreck ID | defvehicle NAME ...
+fn Game.exec_fleet(mut g: Game, c: str, a: Vec<str>) -> str {
+    if c == "vehicles" {
+        let out = "ok"
+        for i in 0..g.fleet.list.len() {
+            let p = g.fleet.list[i].m.body.p
+            out.push("\n${g.fleet.list[i].id} ${g.fleet.craft_of(i).name} ${fi(p.x)} ${fi(p.y)} ${fi(p.z)}")
+            for s in g.fleet.list[i].hold { if s.n > 0 { out.push(" ${g.r.item_name(s.item)}:${s.n}") } }
+        }
+        return out
+    }
+    if c == "alight" { g.dismount(); return "ok" }
+    if c == "park" {
+        if a.len() < 5 { return "error: park NAME X Y Z; try ${std.text.join([q.name.clone() for q in g.fleet.crafts], " ")}" }
+        let .Some(k) = g.fleet.crafts.find_index({ q => q.name == a[1] }) else { return "error: no vehicle named ${a[1]}" }
+        let .Some(p) = g.point(a, 2) else { return "error: park NAME X Y Z" }
+        let yaw = g.p.yaw
+        let id = g.park(k.to_u32(), v3(p.x.floor() + 0.5, p.y + 0.05, p.z.floor() + 0.5), yaw)
+        return if id == 0 { "error: too many vehicles" } else { "ok $id" }
+    }
+    if c == "defvehicle" { return g.exec_defvehicle(a) }
+    let id = if a.len() > 1 { (num(a[1]) ?? 0.0).to_u32() } else { 0 }
+    let .Some(i) = g.fleet.find(id) else { return "error: $c ID; `vehicles` lists them" }
+    if c == "wreck" { g.wreck(i, true); return "ok" }
+    let seat = if a.len() > 2 { (num(a[2]) ?? 0.0).to_i32() } else { 0 }
+    if g.mount(id, seat) { "ok" } else { "error: that seat is taken" }
+}
+
+/// A new kind of vehicle, and the item that sets it down.
+fn Game.exec_defvehicle(mut g: Game, a: Vec<str>) -> str {
+    let usage = "error: defvehicle NAME drive=skiff|cart|walker|ship seats=1 speed=8 pull=1 turn=1.6 size=1 hold=0 haul=0 tank=0 wagon=tub|engine|coach|vat|flat color=RRGGBB accent=RRGGBB"
+    if a.len() < 2 || !valid_name(a[1]) { return usage }
+    let k = opt(a, "drive") ?? "skiff"
+    let .Some(d) = DRIVES.find_index({ q => q == k }) else { return usage }
+    if g.r.find_block(a[1]).is_some() { return "error: ${a[1]} is a block" }
+    let drive = [Drive.Skiff, Drive.Cart, Drive.Walker, Drive.Ship][d]
+    let color = optc(a, "color", 0xb08f6c)
+    let haul = if drive is .Cart { clampf(optf(a, "haul", 0.0), 0.0, 100.0) } else { 0.0 }
+    let shape = opt(a, "wagon") ?? (if haul > 0.0 { "engine" } else { "tub" })
+    let .Some(wg) = WAGONS.find_index({ q => q == shape }) else { return usage }
+    let item: u32 = 0
+    if g.r.find_item(a[1]) is .Some(q) { item = q } else {
+        if g.r.items.len() >= 8000 { return "error: the item table is full" }
+        g.r.items.push(Item { name: a[1].clone(), color })
+        item = ITEM_BASE + g.r.items.len().to_u32() - 1
+    }
+    let c = Craft {
+        name: a[1].clone(), drive, seats: clampf(optf(a, "seats", 1.0), 0.0, 4.0).to_u32(), speed: clampf(optf(a, "speed", 8.0), 0.5, 24.0), pull: clampf(optf(a, "pull", 1.0), 0.05, 10.0),
+        turn: clampf(optf(a, "turn", 1.6), 0.1, 6.0), size: if drive is .Cart | .Ship { 1.0 } else { clampf(optf(a, "size", 1.0), 0.6, 2.2) }, hold: clampf(optf(a, "hold", 0.0), 0.0, 36.0).to_u32(), haul, tank: clampf(optf(a, "tank", 0.0), 0.0, 64000.0).to_u32(), wagon: [Wagon.Tub, Wagon.Engine, Wagon.Coach, Wagon.Vat, Wagon.Flat][wg], color, accent: optc(a, "accent", 0xffb04a), item,
+    }
+    if g.fleet.crafts.find_index({ q => q.name == a[1] }) is .Some(i) {
+        if (g.fleet.crafts[i].drive is .Ship) != (drive is .Ship) { return "error: a ship can't become something else, or the other way round" }
+        // Those already out keep what they carry, and their shape follows the new one.
+        for v in 0..g.fleet.list.len() {
+            if g.fleet.list[v].craft.to_u64() != i { continue }
+            while g.fleet.list[v].hold.len() < c.hold.to_u64() { g.fleet.list[v].hold.push(Stack {}) }
+        }
+        g.fleet.crafts[i] = move c
+        for k in 0..g.fleet.trains.len() { for q in 0..g.fleet.trains[k].cars.len() { let c = g.fleet.trains[k].cars[q]; if c.craft.to_u64() == i { g.fleet.trains[k].cars[q] = Car { at: c.at, flip: c.flip, gap: c.gap, ..g.fleet.crafts[i].car(c.id, i.to_u32()) } } } }
+        for v in 0..g.fleet.list.len() { if g.fleet.list[v].craft.to_u64() == i { let q = g.fleet.crafts[i].body(g.fleet.list[v].m.body.p); g.fleet.list[v].m.body.half = q.half; g.fleet.list[v].m.body.tall = q.tall } }
+        return "ok updated"
+    }
+    if g.fleet.crafts.len() >= 100 { return "error: too many kinds of vehicle" }
+    g.fleet.crafts.push(move c)
+    "ok added"
+}

@@ -1,0 +1,683 @@
+/// Living with creatures: taming with a favorite food, names, orders, young, produce and defence.
+/// `Mob.tame` says a creature is kept; everything else about it is its `Pet` here. Tame ones have
+/// this brain instead of the wild one in mobs.blood, never vanish, and are saved with the world.
+namespace core
+
+@derive(Copy, Eq) pub enum Mind { Roam, Follow, Stay }
+
+pub struct Pet {
+    /// The `Mob` this is about.
+    pub id: u32
+    pub owner: str = ""
+    pub name: str = ""
+    pub mind: Mind = .Roam
+    /// Seconds since birth; grown at `GROWN`.
+    pub age: f32 = GROWN
+    /// Seconds until it has something to give.
+    pub ready: f32 = 0.0
+    /// Seconds it stays ready to pair, and seconds of rest afterwards.
+    pub fond: f32 = 0.0
+    pub rest: f32 = 0.0
+    /// The seat riding it, or 0.
+    pub rider: u32 = 0
+    /// Where it was told to live. Roaming ones drift back toward it.
+    pub home: V3 = V3 {}
+    /// What it carries, spilled if it dies.
+    pub bag: Vec<Stack> = []
+    foe: u32 = 0
+    look: f32 = 0.0
+}
+
+/// What people can do with a kind. `defkeep` adds one.
+pub struct Keep {
+    pub kind: str
+    pub likes: u32 = 0
+    pub gives: u32 = 0
+    pub every: f32 = 300.0
+    /// Held to collect it. 0 means it is left on the ground.
+    pub with: u32 = 0
+    pub ride: bool = false
+    pub guard: bool = false
+}
+
+pub struct Herd {
+    pub keeps: Vec<Keep>
+    pub pets: Vec<Pet>
+    /// Tame creatures too far from anyone to be in the world.
+    pub away: Vec<Mob>
+    beat: f32 = 0.0
+}
+
+pub const GROWN: f32 = 600.0
+const REST: f32 = 300.0
+const FOND: f32 = 30.0
+/// Most of one kind near each other before they stop having young, and most kept in one world.
+pub const CROWD: u32 = 14
+pub const MOST_PETS: u64 = 160
+
+const PET_NAMES: [str; 28] = ["bramble", "tansy", "moth", "pebble", "sorrel", "ash", "thimble", "wick", "fennel", "rook", "saffron", "burr", "clove", "dusk", "marl", "juniper", "tallow", "sedge", "ember", "nettle", "quill", "rue", "hob", "lark", "mica", "oat", "yarrow", "flint"]
+
+fn standard_keeps() -> Vec<Keep> {
+    let all = first_keeps()
+    for q in land_keeps() { all.push(q.clone()) }
+    for q in wing_keeps() { all.push(q.clone()) }
+    for q in deep_keeps() { all.push(q.clone()) }
+    all
+}
+
+fn first_keeps() -> Vec<Keep> {
+    [
+        Keep { kind: "loper", likes: YIELDS + BULBROOT, gives: LOPER_MILK, every: 240.0, with: BONE_CUP, ride: true },
+        Keep { kind: "lampling", likes: YIELDS + ICHORCANE, gives: AMBER_EGG, every: 280.0 },
+        Keep { kind: "creel", likes: YIELDS + SINEWHEAT, gives: CREEL_SILK, every: 260.0, with: SILK_COMB },
+        Keep { kind: "whirr", likes: SEEDS + SINEWHEAT, gives: AMBER_EGG, every: 320.0 },
+        Keep { kind: "trundle", likes: YIELDS + HUSHMELON, gives: MARROWMEAL, every: 300.0, guard: true },
+        Keep { kind: "clot", likes: RAW_HAUNCH, gives: CLOTJELLY, every: 500.0, guard: true },
+        Keep { kind: "rend", likes: RAW_HAUNCH, guard: true },
+    ]
+}
+
+pub fn Herd.new() -> Herd { Herd { keeps: standard_keeps(), pets: [], away: [] } }
+
+pub fn Game.keep_of(g: Game, kind: u32) -> Option<u64> { g.herd.keeps.find_index { q => q.kind == g.kinds[kind.to_u64()].name } }
+pub fn Game.pet_of(g: Game, id: u32) -> Option<u64> { for i in 0..g.herd.pets.len() { if g.herd.pets[i].id == id { return .Some(i) } }; .None }
+pub fn Game.mob_at(g: Game, id: u32) -> Option<u64> { for i in 0..g.mobs.len() { if g.mobs[i].id == id { return .Some(i) } }; .None }
+/// Wild creatures in the world; kept ones don't count against natural spawning.
+pub fn Game.wild_count(g: Game) -> u64 { let n: u64 = 0; for m in g.mobs { if !m.tame { n += 1 } }; n }
+/// Named and ridden creatures are safe from a careless blow.
+pub fn Game.spared(g: Game, id: u32) -> bool { if g.pet_of(id) is .Some(k) { g.herd.pets[k].name.len() > 0 || g.herd.pets[k].rider != 0 } else { false } }
+
+/// Makes a creature someone's, or no one's in particular when `owner` is empty.
+pub fn Game.adopt(mut g: Game, i: u64, owner: str) -> u64 {
+    g.mobs[i].tame = true
+    g.mobs[i].angry = false
+    let id = g.mobs[i].id
+    if g.pet_of(id) is .Some(k) { return k }
+    let every = if g.keep_of(g.mobs[i].kind) is .Some(q) { g.herd.keeps[q].every } else { 0.0 }
+    // One found half grown still has growing to do.
+    let grown = g.mobs[i].size / g.kinds[g.mobs[i].kind.to_u64()].size
+    let age = if grown < 0.85 { GROWN * clampf(grown * 2.0 - 1.0, 0.0, 1.0) } else { GROWN }
+    g.herd.pets.push(Pet { id, owner: owner.clone(), home: g.mobs[i].body.p, ready: every * 0.5, age })
+    g.herd.pets.len() - 1
+}
+
+fn Game.title_of(g: Game, i: u64) -> str {
+    let kind = g.kinds[g.mobs[i].kind.to_u64()].name.replace("_", " ")
+    if g.pet_of(g.mobs[i].id) is .Some(k) { if g.herd.pets[k].name.len() > 0 { return cap(g.herd.pets[k].name) } }
+    "The $kind"
+}
+
+pub fn cap(s: str) -> str {
+    let b: [u8] = s
+    if b.len() == 0 || b[0] < 'a' || b[0] > 'z' { return s.clone() }
+    let v: Vec<u8> = [b[0] - 32]
+    for i in 1..b.len() { v.push(b[i]) }
+    std.text.from_utf8_lossy(v)
+}
+
+/// The nearest creature along the player's gaze and in front of any wall.
+pub fn Game.mob_in_view(g: Game, reach: f32) -> Option<u64> {
+    let eye = g.eye()
+    let d = look_dir(g.p.yaw, g.p.pitch)
+    let near = if g.look() is .Some(h) { if h.d < reach { h.d + 0.4 } else { reach } } else { reach }
+    let best: Option<u64> = .None
+    for i in 0..g.mobs.len() {
+        let m = g.mobs[i]
+        if m.id == g.p.mount && m.id != 0 { continue }
+        let c = m.body.p.add(v3(0.0, m.body.tall * 0.5, 0.0)).sub(eye)
+        let t = c.x * d.x + c.y * d.y + c.z * d.z
+        if t < 0.0 || t > near + m.body.half { continue }
+        let off = c.sub(d.mul(t))
+        if (off.x * off.x + off.z * off.z).sqrt() < m.body.half + 0.25 && off.y.abs() < m.body.tall * 0.5 + 0.2 { best = .Some(i); near = t }
+    }
+    best
+}
+
+/// Whether an item is a favorite food of a kind that can be kept.
+pub fn Game.eats(g: Game, kind: u32, item: u32) -> bool {
+    let .Some(q) = g.keep_of(kind) else { return false }
+    item != 0 && (g.herd.keeps[q].likes == item || g.r.fond(g.kinds[kind.to_u64()].name, item))
+}
+
+/// All a kind likes to eat, in words: "frostbean or clubmillet". "" if it can't be kept.
+pub fn Game.tastes(g: Game, kind: u32) -> str {
+    let .Some(q) = g.keep_of(kind) else { return "" }
+    let all: Vec<str> = []
+    if g.r.item(g.herd.keeps[q].likes) is .Some(it) { all.push(label_of(it.name)) }
+    for f in g.r.feeds { if f.kind == g.kinds[kind.to_u64()].name { if g.r.item(f.item) is .Some(it) { all.push(label_of(it.name)) } } }
+    if all.len() < 3 { return std.text.join(all, " or ") }
+    let last = all[all.len() - 1].clone()
+    "${std.text.join([all[i].clone() for i in 0..all.len() - 1], ", ")} or $last"
+}
+
+/// A use of the held item on a creature. True if it was about the creature at all.
+fn Game.use_creature(mut g: Game, input: Input) -> bool {
+    if g.p.mount != 0 { return false }
+    let .Some(i) = g.mob_in_view(4.2) else { return false }
+    let m = g.mobs[i]
+    let h = g.held()
+    let has = h.n > 0
+    let me = g.actor()
+    let top = m.body.p.add(v3(0.0, m.body.tall, 0.0))
+    let keep = g.keep_of(m.kind)
+    let treat = has && g.eats(m.kind, h.item)
+    if g.p.swing > 0.6 { return m.tame || treat }
+    if !m.tame {
+        if !treat { return false }
+        g.act_out(DEED_USE)
+        if g.herd.pets.len() + g.herd.away.len() >= MOST_PETS { g.tell("This world has all the kept creatures it can hold."); return true }
+        g.spend_one()
+        g.sound_at("eat", top, 0.9, 1.25)
+        g.mobs[i].angry = false
+        if g.herd_roll() > 0.45 { g.burst(top, 0xb09a90, 6, 0.8, 0.0); return true }
+        let k = g.adopt(i, me)
+        g.herd.pets[k].mind = .Follow
+        g.mobs[i].hp = g.kinds[m.kind.to_u64()].hp
+        g.burst(top, 0xff7a9c, 16, 1.2, 0.8)
+        g.tell("${g.title_of(i)} trusts you now. Use an empty hand to give it orders.")
+        g.events.push("tame ${g.kinds[m.kind.to_u64()].name} $me")
+        return true
+    }
+    let k = g.adopt(i, "")
+    if g.kinds[m.kind.to_u64()].body > 0 && own_use(mut g, i, k) { return true }
+    if treat { g.act_out(DEED_USE); g.treat(i, k); return true }
+    if has && h.item == NAME_KNOT {
+        g.act_out(DEED_USE)
+        let fresh = PET_NAMES[(g.herd_dice() % 28).to_u64()]
+        g.name_pet(i, k, fresh)
+        g.spend_one()
+        g.tell("You name it ${cap(fresh)}. Look at it and say /name to choose another.")
+        return true
+    }
+    if keep is .Some(q) {
+        let with = g.herd.keeps[q].with
+        if has && with != 0 && h.item == with {
+            g.act_out(DEED_USE)
+            if g.herd.pets[k].age < GROWN { g.tell("${g.title_of(i)} is too young."); return true }
+            if g.herd.pets[k].ready > 0.0 { g.tell("${g.title_of(i)} has nothing to give yet."); return true }
+            g.herd.pets[k].ready = g.herd.keeps[q].every
+            let gives = g.herd.keeps[q].gives
+            g.sound_at("pickup", top, 1.0, 1.1)
+            g.burst(top, 0xfff2dc, 10, 1.0, 0.1)
+            // A tool wears; a cup is filled and handed back full.
+            let n: u32 = if g.r.life(with) > 0 { g.wear_held(1); 1 + g.herd_dice() % 3 } else { g.spend_one(); 1 }
+            let s = Stack { item: gives, n }
+            g.stash(mut s)
+            if s.n > 0 { g.toss(top, s) }
+            return true
+        }
+    }
+    let mine = g.herd.pets[k].owner == me || g.herd.pets[k].owner.len() == 0
+    if !mine { if g.p.swing <= 0.0 { g.act_out(DEED_USE); g.tell("${g.title_of(i)} belongs to ${g.herd.pets[k].owner}.") }; return true }
+    g.act_out(DEED_USE)
+    let ride = if keep is .Some(q) { g.herd.keeps[q].ride } else { false }
+    if ride && !input.sink && g.herd.pets[k].age >= GROWN && g.herd.pets[k].rider == 0 { g.climb_on(i, k); return true }
+    let next: Mind = match g.herd.pets[k].mind { .Follow => .Stay, .Stay => .Roam, .Roam => .Follow }
+    g.herd.pets[k].mind = next
+    g.herd.pets[k].home = m.body.p
+    if g.herd.pets[k].owner.len() == 0 { g.herd.pets[k].owner = me.clone() }
+    g.tell("${g.title_of(i)} ${match next { .Follow => "follows you", .Stay => "sits and waits", .Roam => "is free to graze here" }}.")
+    g.voice(m, IDLE, 1.0)
+    true
+}
+
+fn Game.herd_roll(mut g: Game) -> f32 { g.rounds.rng.f() }
+fn Game.herd_dice(mut g: Game) -> u32 { g.rounds.rng.next() }
+fn Game.spend_one(mut g: Game) { if !(g.p.mode is .Creative) && g.p.bag[g.p.held].n > 0 { g.p.bag[g.p.held].n -= 1 } }
+
+fn Game.name_pet(mut g: Game, i: u64, k: u64, name: str) {
+    g.herd.pets[k].name = name.clone()
+    let at = g.mobs[i].body.p.add(v3(0.0, g.mobs[i].body.tall, 0.0))
+    g.burst(at, 0xffe2a0, 12, 1.0, 0.7)
+    let who = g.actor()
+    g.events.push("name ${g.kinds[g.mobs[i].kind.to_u64()].name} $name $who")
+}
+
+/// A favorite food: it heals the hurt, hurries the young along, and makes grown ones ready to pair.
+fn Game.treat(mut g: Game, i: u64, k: u64) {
+    let m = g.mobs[i]
+    let full = g.kinds[m.kind.to_u64()].hp
+    let top = m.body.p.add(v3(0.0, m.body.tall, 0.0))
+    if g.herd.pets[k].age < GROWN { g.herd.pets[k].age += GROWN * 0.1 }
+    else if m.hp < full - 0.5 { g.mobs[i].hp = clampf(m.hp + full * 0.4, 0.0, full) }
+    else if g.herd.pets[k].rest > 0.0 { g.tell("${g.title_of(i)} is not hungry."); return }
+    else if g.herd.pets[k].fond > 0.0 { g.tell("${g.title_of(i)} has eaten well and is looking for a mate."); return }
+    else if g.crowded(m) { g.tell("There are too many here for more young. They need room."); return }
+    else { g.herd.pets[k].fond = FOND }
+    g.spend_one()
+    g.sound_at("eat", top, 0.9, 1.25)
+    g.burst(top, 0xff7a9c, 9, 1.0, 0.7)
+}
+
+/// Whether there is no room for another of this kind: too many close by, or too many altogether.
+pub fn Game.crowded(g: Game, m: Mob) -> bool {
+    if g.herd.pets.len() >= MOST_PETS || g.mobs.len() >= 240 { return true }
+    let n: u32 = 0
+    for q in g.mobs { if q.tame && q.kind == m.kind && q.body.p.sub(m.body.p).len() < 24.0 { n += 1 } }
+    n >= CROWD
+}
+
+/// Two fond creatures side by side have one young, then rest.
+fn Game.pair(mut g: Game, i: u64, j: u64) {
+    let m = g.mobs[i]
+    for q in [m.id, g.mobs[j].id] { if g.pet_of(q) is .Some(k) { g.herd.pets[k].fond = 0.0; g.herd.pets[k].rest = REST } }
+    if g.crowded(m) { return }
+    let at = m.body.p.add(g.mobs[j].body.p).mul(0.5).add(v3(0.0, 0.1, 0.0))
+    let owner = if g.pet_of(m.id) is .Some(k) { g.herd.pets[k].owner.clone() } else { "" }
+    let id = g.spawn(m.kind, at, 0.5)
+    if id == 0 { return }
+    let .Some(b) = g.mob_at(id) else { return }
+    let k = g.adopt(b, owner)
+    g.herd.pets[k].age = 0.0
+    g.burst(at.add(v3(0.0, 0.6, 0.0)), 0xff7a9c, 24, 1.6, 0.8)
+    g.voice(g.mobs[b], IDLE, 1.0)
+    g.events.push("breed ${g.kinds[m.kind.to_u64()].name} ${at.x.to_i32()} ${at.y.to_i32()} ${at.z.to_i32()}")
+}
+
+/// Once a second: brings back tame creatures someone has walked up to, and forgets the dead.
+fn Game.tick_herd(mut g: Game, all: [Person], dt: f32) {
+    g.herd.beat += dt
+    if g.herd.beat < 1.0 { return }
+    g.herd.beat = 0.0
+    let i: u64 = 0
+    while i < g.herd.away.len() {
+        let m = g.herd.away[i]
+        // A follower left behind catches up, through a portal if it must.
+        if g.pet_of(m.id) is .Some(k) { if g.herd.pets[k].mind is .Follow && g.owner_place(g.herd.pets[k].owner) is .Some(b) { if g.beside(b, m.body) is .Some(q) { g.herd.away[i].body.p = q; m.body.p = q } } }
+        let near = if nearest(all, m.body.p) is .Some(q) { q.p.sub(m.body.p).len() < 95.0 } else { false }
+        if near && g.mobs.len() < 250 && g.w.has(m.body.p.x.floor().to_i32() >> 4, m.body.p.z.floor().to_i32() >> 4) {
+            g.mobs.push(g.herd.away.swap_remove(i) ?? m)
+        } else { i += 1 }
+    }
+    if g.p.mount != 0 && g.mob_at(g.p.mount).is_none() { g.climb_off() }
+    let was = g.turn
+    for s in 0..g.seats.len() { if g.turn != s.to_i32() && g.seats[s].p.mount != 0 && g.mob_at(g.seats[s].p.mount).is_none() { g.sit(s.to_i32()); g.climb_off(); g.sit(was) } }
+    let k: u64 = 0
+    while k < g.herd.pets.len() {
+        let id = g.herd.pets[k].id
+        if g.mob_at(id).is_some() || g.herd.away.any({ m => m.id == id }) { k += 1; continue }
+        let gone = g.herd.pets.swap_remove(k) ?? Pet { id: 0 }
+        if gone.name.len() > 0 { g.whisper(gone.owner, "${cap(gone.name)} is dead.") }
+    }
+}
+
+/// Tells one player by name, whoever's turn it is.
+fn Game.whisper(mut g: Game, name: str, text: str) {
+    let was = g.turn
+    for i in 0..g.seats.len() { if g.seats[i].name == name { g.sit(i.to_i32()); g.tell(text); g.sit(was); return } }
+    if g.seats.len() == 0 { g.tell(text) }
+}
+
+fn Game.owner_place(g: Game, name: str) -> Option<V3> {
+    if g.seats.len() == 0 { return .Some(g.p.body.p) }
+    for i in 0..g.seats.len() { if g.seats[i].name == name { return .Some(if g.turn == i.to_i32() { g.p.body.p } else { g.seats[i].p.body.p }) } }
+    .None
+}
+
+/// One step of a kept creature's life. The caller removes it if this kills it.
+fn Game.tend(mut g: Game, i: u64, dt: f32) {
+    let k = g.adopt(i, "")
+    let m = g.mobs[i]
+    let kind = m.kind.to_u64()
+    let keep = g.keep_of(m.kind)
+    let full = g.kinds[kind].hp
+    m.hurt = clampf(m.hurt - dt * 3.0, 0.0, 1.0)
+    m.cool -= dt
+    m.think -= dt
+    m.slow -= dt
+    if m.hp > 0.0 && m.hp < full { m.hp += dt * 0.25 }
+    if g.spared(m.id) { m.ails = Ails {} } else { ail_mob(mut m, dt) }
+    for t in 0..3u32 {
+        let v = if t == 0 { g.herd.pets[k].ready } else if t == 1 { g.herd.pets[k].fond } else { g.herd.pets[k].rest }
+        let w = if v > dt { v - dt } else { 0.0 }
+        if t == 0 { g.herd.pets[k].ready = w } else if t == 1 { g.herd.pets[k].fond = w } else { g.herd.pets[k].rest = w }
+    }
+    if g.herd.pets[k].age < GROWN { g.herd.pets[k].age += dt }
+    let scale = 0.5 + 0.5 * clampf(g.herd.pets[k].age / GROWN, 0.0, 1.0)
+    let size = g.kinds[kind].size * scale
+    if m.size < size - 0.01 && m.size < g.kinds[kind].size {
+        // Growing waits while there is no headroom.
+        let (wide, high) = g.kinds[kind].girth()
+        if !collides(g.w, g.r, m.body.p, size * wide, size * high) { m.size = size; m.body.half = size * wide; m.body.tall = size * high }
+    }
+    if keep is .Some(q) {
+        if g.herd.keeps[q].with == 0 && g.herd.keeps[q].gives != 0 && g.herd.pets[k].ready <= 0.0 && g.herd.pets[k].age >= GROWN {
+            g.herd.pets[k].ready = g.herd.keeps[q].every * (0.8 + g.herd_roll() * 0.4)
+            g.toss(m.body.p.add(v3(0.0, 0.4, 0.0)), Stack { item: g.herd.keeps[q].gives, n: 1 })
+            g.sound_at("toss", m.body.p, 1.0, 1.2)
+        }
+    }
+    if g.herd.pets[k].rider != 0 && g.bear_rider(mut m, k, dt) { m.aim = m.yaw; g.mobs[i] = m; return }
+    // From here `m.yaw` is where it means to go; its body turns after it at the end.
+    let facing = m.yaw
+    m.yaw = m.aim
+
+    // What it wants: a foe, a mate, its owner, or nothing much.
+    let mind = g.herd.pets[k].mind
+    let guard = if keep is .Some(q) { g.herd.keeps[q].guard } else { false }
+    let boss = g.owner_place(g.herd.pets[k].owner)
+    let goal: Option<V3> = .None
+    let close: f32 = 0.0
+    let speed = g.kinds[kind].speed
+    let climb = false
+    g.herd.pets[k].look -= dt
+    if g.herd.pets[k].look <= 0.0 {
+        g.herd.pets[k].look = 0.5
+        g.herd.pets[k].foe = if guard && g.herd.pets[k].age >= GROWN { g.threat_near(if boss is .Some(b) { if mind is .Follow { b } else { m.body.p } } else { m.body.p }) } else { 0 }
+        if g.herd.pets[k].fond > 0.0 {
+            for j in 0..g.mobs.len() {
+                if j == i || !g.mobs[j].tame || g.mobs[j].kind != m.kind || g.mobs[j].body.p.sub(m.body.p).len() > m.size * 1.5 + 1.0 { continue }
+                let id = g.mobs[j].id
+                if g.pet_of(id) is .Some(o) { if g.herd.pets[o].fond > 0.0 { g.pair(i, j); break } }
+            }
+        }
+    }
+    let foe: Option<u64> = if g.herd.pets[k].foe != 0 { g.mob_at(g.herd.pets[k].foe) } else { .None }
+    if foe is .Some(j) {
+        let at = g.mobs[j].body.p
+        goal = .Some(at)
+        speed = if speed < 4.5 { 4.5 } else { speed }
+        climb = true
+        if at.sub(m.body.p).len() < m.size * 0.6 + g.mobs[j].size * 0.6 + 0.5 && m.cool <= 0.0 {
+            m.cool = 0.9
+            g.mobs[j].hp -= g.kinds[kind].damage
+            g.mobs[j].hurt = 1.0
+            let away = at.sub(m.body.p)
+            g.mobs[j].body.v = v3(away.x * 4.0, 3.5, away.z * 4.0)
+            g.sound_at("hit", at, 0.8, 1.1)
+            g.burst(at.add(v3(0.0, 0.5, 0.0)), g.kinds[g.mobs[j].kind.to_u64()].color, 8, 2.0, 0.2)
+        }
+    } else if g.herd.pets[k].fond > 0.0 && !(mind is .Stay) && g.mate_for(i) is .Some(at) { goal = .Some(at) }
+    else if mind is .Follow {
+        if boss is .Some(b) {
+            let far = b.sub(m.body.p).len()
+            close = 3.0
+            goal = .Some(b)
+            climb = true
+            if far > 7.0 && speed < 6.2 { speed = 6.2 }
+            if far > 26.0 && far < 3000000.0 { if g.beside(b, m.body) is .Some(q) { m.body.p = q; m.body.v = V3 {}; g.burst(q, 0xffe2c0, 10, 1.0, 0.4) } }
+        }
+    } else if mind is .Roam && g.lure_for(m, if keep is .Some(q) { g.herd.keeps[q].likes } else { 0 }, keep.is_some()) is .Some(at) {
+        goal = .Some(at)
+        close = 2.0
+    } else if mind is .Roam {
+        let h = g.herd.pets[k].home
+        if v3(h.x - m.body.p.x, 0.0, h.z - m.body.p.z).len() > 13.0 { goal = .Some(h) }
+    }
+
+    if g.kinds[kind].body > 0 && foe.is_none() && (goal.is_none() || close > 0.0 && g.herd.pets[k].fond <= 0.0) {
+        m.yaw = facing
+        if own_kept(mut g, mut m, k, boss, dt) {
+            let (pose, was, t) = (m.pose, m.was, m.pose_t)
+            g.turn_and_walk(mut m, m.aim, g.kinds[kind].speed * m.pace, m.pace, climb, m.body.p.y, dt)
+            m.pose = pose
+            m.was = was
+            m.pose_t = t + dt
+            g.mobs[i] = m
+            return
+        }
+        m.yaw = m.aim
+    }
+
+    let go: f32 = 0.0
+    if goal is .Some(at) {
+        let to = at.sub(m.body.p)
+        if v3(to.x, 0.0, to.z).len() > close { m.yaw = to.x.atan2(-to.z); go = 1.0 }
+    } else if !(mind is .Stay) {
+        if m.think > 0.0 { go = 0.4 } else if g.rng.f() < dt * 0.4 { m.think = g.rng.range(1.5, 5.0); m.yaw += g.rng.range(-1.6, 1.6) }
+        // Along the inside of a pen, not into it.
+        if m.body.bumped && go > 0.0 { m.yaw += 1.9; m.think = 0.6 }
+    }
+    if go > 0.0 && !climb && g.drop_ahead(m) { m.yaw += 2.4; go = 0.0; m.think = 0.8 }
+    // It lies down where it was told to stay, and puts its head down to graze between walks.
+    let rest: Pose = if mind is .Stay && foe.is_none() { .Sleep } else if go == 0.0 && (m.id + (g.time * 240.0).to_u32()) % 3 == 0 { .Feed } else { .Calm }
+    if go == 0.0 && m.pose != rest { m.was = m.pose; m.pose = rest; m.pose_t = 0.0 }
+    m.pose_t += dt
+    let aim = m.yaw
+    m.yaw = facing
+    g.turn_and_walk(mut m, aim, speed * go, go, climb, if goal is .Some(at) { at.y } else { m.body.p.y }, dt)
+    g.mobs[i] = m
+}
+
+/// Turns no faster than its body can, slows for a sharp turn, and walks.
+fn Game.turn_and_walk(mut g: Game, mut m: Mob, aim: f32, speed: f32, go: f32, climb: bool, level: f32, dt: f32) {
+    m.aim = aim
+    if g.kinds[m.kind.to_u64()].body > 0 { m.pace = if go > 0.0 { m.pace.max(0.6) } else { 0.0 }; if own_carry(mut g, mut m, g.kinds[m.kind.to_u64()].speed, dt) { return } }
+    if go > 0.0 { face_to(mut m, aim, 7.0 / clampf(m.size, 0.6, 3.0) / (1.0 + g.kinds[m.kind.to_u64()].heft), dt) }
+    let sharp = clampf(wrap(aim - m.yaw).cos(), 0.15, 1.0)
+    g.walk_mob(mut m, speed * sharp, go, climb, level, dt)
+}
+
+/// Carries a kept creature along by its own body plan. Without `climb` a wall one block high holds it.
+fn Game.walk_mob(mut g: Game, mut m: Mob, speed: f32, go: f32, climb: bool, level: f32, dt: f32) {
+    let wx = m.yaw.sin() * speed
+    let wz = -(m.yaw.cos()) * speed
+    match g.kinds[m.kind.to_u64()].build {
+        .Blob => {
+            if m.body.grounded {
+                m.body.v.x *= 0.7
+                m.body.v.z *= 0.7
+                if go > 0.0 && m.cool <= 0.0 { m.body.v = v3(wx * 1.7, if climb { 7.7 } else { 5.6 }, wz * 1.7); m.cool = 0.4 + g.rng.f() * 0.5 }
+            }
+            step_body(g.w, g.r, mut m.body, dt, 25.0, false)
+        }
+        .Swimmer => { m.aim = m.yaw; m.pace = go; swim_body(mut g, mut m, speed, dt) }
+        .Kite | .Bell => {
+            let k = clampf(dt * 2.6, 0.0, 1.0)
+            let want = level + 1.7
+            m.body.v.x += (wx - m.body.v.x) * k
+            m.body.v.z += (wz - m.body.v.z) * k
+            m.body.v.y += (clampf(want - m.body.p.y, -1.0, 1.0) * 3.0 - m.body.v.y) * k
+            step_body(g.w, g.r, mut m.body, dt, 0.0, false)
+        }
+        _ => {
+            let k = clampf(dt * 6.0 / (1.0 + g.kinds[m.kind.to_u64()].heft), 0.0, 1.0)
+            m.body.v.x += (wx - m.body.v.x) * k
+            m.body.v.z += (wz - m.body.v.z) * k
+            step_body(g.w, g.r, mut m.body, dt, 25.0, climb)
+        }
+    }
+    if m.body.wet && !(g.kinds[m.kind.to_u64()].build is .Swimmer) { m.body.v.y += 22.0 * dt }
+    let pose: Pose = if g.kinds[m.kind.to_u64()].build is .Bird && !m.body.grounded { .Fly } else if speed > 0.0 || climb { .Calm } else { m.pose }
+    if pose != m.pose { m.was = m.pose; m.pose = pose; m.pose_t = 0.0 }
+    m.gait += dt * (m.body.v.x * m.body.v.x + m.body.v.z * m.body.v.z).sqrt()
+}
+
+/// A hunter close to `at` that isn't kept: what a guard goes for.
+fn Game.threat_near(g: Game, at: V3) -> u32 {
+    let best: u32 = 0
+    let near: f32 = 12.0
+    for m in g.mobs {
+        if m.tame || !g.kinds[m.kind.to_u64()].hostile { continue }
+        let d = m.body.p.sub(at).len()
+        if d < near { near = d; best = m.id }
+    }
+    best
+}
+
+fn Game.mate_for(g: Game, i: u64) -> Option<V3> {
+    let me = g.mobs[i]
+    for j in 0..g.mobs.len() {
+        if j == i || !g.mobs[j].tame || g.mobs[j].kind != me.kind || g.mobs[j].body.p.sub(me.body.p).len() > 12.0 { continue }
+        if g.pet_of(g.mobs[j].id) is .Some(o) { if g.herd.pets[o].fond > 0.0 { return .Some(g.mobs[j].body.p) } }
+    }
+    .None
+}
+
+/// Someone close by holding out its favorite food.
+fn Game.lure_for(g: Game, m: Mob, likes: u32, kept: bool) -> Option<V3> {
+    if likes == 0 && !kept { return .None }
+    let kind: view str = g.kinds[m.kind.to_u64()].name
+    if g.p.bag.len() > 0 && g.held().n > 0 && (g.held().item == likes || g.r.fond(kind, g.held().item)) && g.p.body.p.sub(m.body.p).len() < 9.0 { return .Some(g.p.body.p) }
+    for q in g.seats {
+        if q.p.bag.len() == 0 { continue }
+        let h = q.p.bag[q.p.held]
+        if h.n > 0 && (h.item == likes || g.r.fond(kind, h.item)) && q.p.body.p.sub(m.body.p).len() < 9.0 { return .Some(q.p.body.p) }
+    }
+    .None
+}
+
+/// Where someone stands who holds out what a wild creature likes. That takes away its fear of people, unless one
+/// has hurt it. A vigil and a hackle make up their own minds: see ways_land.blood.
+fn Game.offered(g: Game, m: Mob) -> Option<V3> {
+    if m.tame || m.angry || g.kinds[m.kind.to_u64()].body is VIGIL | HACKLE { return .None }
+    let q = g.keep_of(m.kind)?
+    g.lure_for(m, g.herd.keeps[q].likes, true)
+}
+
+/// Comes to whoever offers it food and waits at arm's length.
+fn tempted(mut g: Game, mut m: Mob) -> bool {
+    if m.mind > 0.0 || bedtime(g.kinds[m.kind.to_u64()], g.body_clock(m.body.p.x)) { return false }
+    let .Some(at) = g.offered(m) else { return false }
+    m.face(at)
+    if flat_len(at.sub(m.body.p)) > m.body.half + 1.7 { m.hold(.Calm); m.pace = 0.5 } else { m.hold(.Sniff); m.pace = 0.0 }
+    true
+}
+
+/// Whether the next step leads off a ledge or into a liquid.
+fn Game.drop_ahead(g: Game, m: Mob) -> bool {
+    let x = (m.body.p.x + m.yaw.sin() * (m.body.half + 0.5)).floor().to_i32()
+    let z = (m.body.p.z - m.yaw.cos() * (m.body.half + 0.5)).floor().to_i32()
+    let y = m.body.p.y.floor().to_i32()
+    if !g.w.has(x >> 4, z >> 4) { return true }
+    for k in 0..=3i32 {
+        let s = g.r.blocks[g.w.get(x, y - k, z).to_u64()].shape
+        if s is .Liquid { return !m.body.wet }
+        if !(s is .Air | .Plant) { return false }
+    }
+    true
+}
+
+/// A free place to stand within a couple of blocks of someone.
+fn Game.beside(g: Game, at: V3, b: Body) -> Option<V3> {
+    for k in 0..12i32 {
+        let a = k.to_f32() * 2.4
+        let q = v3(at.x + a.cos() * 2.0, at.y + 0.05 + (k % 3).to_f32(), at.z + a.sin() * 2.0)
+        if g.w.has(q.x.floor().to_i32() >> 4, q.z.floor().to_i32() >> 4) && !collides(g.w, g.r, q, b.half, b.tall) && solid_at(g.w, g.r, q.x.floor().to_i32(), (q.y - 1.0).floor().to_i32(), q.z.floor().to_i32()) { return .Some(q) }
+    }
+    .None
+}
+
+/// `name WORD`: names the kept creature in view. It takes a name knot unless it already has a name.
+fn Game.exec_name(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 { return "error: name WORD, while looking at a creature you keep" }
+    let word = std.text.join([std.text.lower(a[k]) for k in 1..a.len()], "_")
+    if !valid_name(word) || word.len() > 16 { return "error: a name is up to 16 letters and digits" }
+    let .Some(i) = g.mob_in_view(6.0) else { return "error: look at the creature you want to name" }
+    if !g.mobs[i].tame { return "error: it is wild" }
+    let k = g.adopt(i, "")
+    let me = g.actor()
+    if g.herd.pets[k].owner.len() > 0 && g.herd.pets[k].owner != me { return "error: it belongs to ${g.herd.pets[k].owner}" }
+    if g.herd.pets[k].name.len() == 0 && !(g.p.mode is .Creative) {
+        if g.count(NAME_KNOT) == 0 { return "error: you need a name knot" }
+        g.take(NAME_KNOT, 1)
+    }
+    g.name_pet(i, k, word)
+    "ok"
+}
+
+fn Game.exec_pets(g: Game) -> str {
+    let out = "ok"
+    for k in 0..g.herd.pets.len() {
+        let id = g.herd.pets[k].id
+        let at: Option<Mob> = if g.mob_at(id) is .Some(i) { .Some(g.mobs[i]) } else { g.herd.away.find({ m => m.id == id }) }
+        if at is .Some(m) {
+            let q = match g.herd.pets[k].mind { .Roam => "roams", .Follow => "follows", .Stay => "sits" }
+            out.push("\n${g.kinds[m.kind.to_u64()].name} name=${g.herd.pets[k].name} owner=${g.herd.pets[k].owner} $q age=${g.herd.pets[k].age.to_i32()} at ${fi(m.body.p.x)} ${fi(m.body.p.y)} ${fi(m.body.p.z)}")
+        }
+    }
+    out
+}
+
+fn Game.exec_defkeep(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 || !valid_name(a[1]) { return "error: defkeep KIND likes=ITEM gives=ITEM every=SECS with=TOOL ride=yes guard=yes" }
+    let q = Keep { kind: a[1].clone(), every: clampf(optf(a, "every", 300.0), 5.0, 100000.0), ride: optb(a, "ride"), guard: optb(a, "guard") }
+    for key in ["likes", "gives", "with"] {
+        let .Some(n) = opt(a, key) else { continue }
+        let .Some(id) = g.r.find_item(n) else { return "error: no item named $n" }
+        if key == "likes" { q.likes = id } else if key == "gives" { q.gives = id } else { q.with = id }
+    }
+    if g.herd.keeps.find_index({ o => o.kind == a[1] }) is .Some(i) { g.herd.keeps[i] = move q } else if g.herd.keeps.len() >= 200 { return "error: too many" } else { g.herd.keeps.push(move q) }
+    "ok"
+}
+
+/// The named part of the save file: every kept creature, near or far.
+fn Game.put_herd(g: Game, mut b: Vec<u8>) {
+    let all: Vec<Mob> = [m for m in g.mobs if m.tame]
+    all.append_copy(g.herd.away)
+    b.push_u32_le(all.len().to_u32())
+    for m in all {
+        let none = Pet { id: m.id, home: m.body.p }
+        let p: view Pet = if g.pet_of(m.id) is .Some(k) { g.herd.pets[k] } else { none }
+        put_s(mut b, g.kinds[m.kind.to_u64()].name)
+        put_v(mut b, m.body.p)
+        put_v(mut b, p.home)
+        for x in [m.yaw, m.hp, p.age, p.ready, p.rest] { put_f(mut b, x) }
+        b.push(match p.mind { .Roam => 0u8, .Follow => 1, .Stay => 2 })
+        put_s(mut b, p.owner)
+        put_s(mut b, p.name)
+    }
+}
+
+/// What kept creatures have about them besides, in the same order: a part of its own, so that saves
+/// from before it still load. Read after the herd.
+fn Game.put_herd_more(g: Game, mut b: Vec<u8>) {
+    let all: Vec<Mob> = [m for m in g.mobs if m.tame]
+    all.append_copy(g.herd.away)
+    b.push_u32_le([m for m in all if g.kinds[m.kind.to_u64()].body > 0].len().to_u32())
+    for i in 0..all.len() {
+        let m = all[i]
+        if g.kinds[m.kind.to_u64()].body == 0 { continue }
+        put_v(mut b, m.body.p)
+        b.push_u32_le(m.sign)
+        let bag: Vec<Stack> = if g.pet_of(m.id) is .Some(k) { g.herd.pets[k].bag.clone() } else { [] }
+        let n = if bag.len() > 64 { 64u64 } else { bag.len() }
+        b.push(n.to_u8())
+        for j in 0..n { put_stack(mut b, bag[j]) }
+    }
+}
+
+fn Game.get_herd_more(mut g: Game, mut r: std.bytes.Reader) -> Option<()> {
+    let from: u64 = 0
+    for _i in 0..r.u32_le()? {
+        let at = get_v(mut r)?
+        let sign = r.u32_le()?
+        let bag: Vec<Stack> = []
+        for _j in 0..r.u8()? { bag.push(get_stack(mut r, g.r)?) }
+        // One whose plugin is gone was left out of the herd, so the rest are found by where they stood.
+        for j in from..g.herd.away.len() {
+            if g.herd.away[j].body.p.sub(at).len() > 0.001 { continue }
+            from = j + 1
+            g.herd.away[j].sign = (sign & 65535)
+            if g.pet_of(g.herd.away[j].id) is .Some(k) { g.herd.pets[k].bag = move bag }
+            break
+        }
+    }
+    .Some(())
+}
+
+fn Game.get_herd(mut g: Game, mut r: std.bytes.Reader) -> Option<()> {
+    for _i in 0..r.u32_le()? {
+        let kind = get_s(mut r)?
+        let at = get_v(mut r)?
+        let home = get_v(mut r)?
+        let yaw = get_f(mut r)?
+        let hp = get_f(mut r)?
+        let age = get_f(mut r)?
+        let ready = get_f(mut r)?
+        let rest = get_f(mut r)?
+        let mind = r.u8()?
+        let owner = get_s(mut r)?
+        let name = get_s(mut r)?
+        // A creature whose plugin is gone is left behind with it.
+        let .Some(k) = g.find_kind(kind) else { continue }
+        if g.herd.away.len() >= 1000 { return .None }
+        let id = g.next_id
+        g.next_id += 1
+        let size = g.kinds[k.to_u64()].size * (0.5 + 0.5 * clampf(age / GROWN, 0.0, 1.0))
+        let (wide, high) = g.kinds[k.to_u64()].girth()
+        g.herd.away.push(Mob { id, kind: k, body: Body { p: at, half: size * wide, tall: size * high }, yaw, aim: yaw, hp, size, tame: true })
+        g.herd.pets.push(Pet { id, owner, name, mind: if mind == 1 { .Follow } else if mind == 2 { .Stay } else { .Roam }, age, ready, rest, home })
+    }
+    .Some(())
+}

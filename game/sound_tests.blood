@@ -1,0 +1,164 @@
+namespace game
+
+fn quiet(n: u64) -> Vec<f32> { Vec.filled<f32>(n, 0.0) }
+fn top(x: [f32]) -> f32 { let m: f32 = 0.0; for v in x { if v.abs() > m { m = v.abs() } }; m }
+fn power(x: [f32], from: u64, to: u64, side: u64) -> f32 { let s: f32 = 0.0; for i in from..to { let v = x[i * 2 + side]; s += v * v }; s }
+
+test "every sound is clean, unclipped and as loud as it should be" {
+    let g = core.Game.new(1)
+    let r = ""
+    let bad = check_sounds(g, mut r)
+    assert bad == 0
+}
+
+test "every sound of the game can be read" {
+    let t = core.Sounds.standard()
+    let n: u32 = 0
+    for q in t.list { if q.name != "silence" && core.read_layers(q.spec).is_err() { n += 1 } }
+    assert n == 0
+    assert t.list.len() > 120
+}
+
+test "strings are in tune across the keys" {
+    // Counts a string's rounds over half a second after the pluck has settled.
+    let q = core.Sound { name: "t", spec: "pluck f=220 d=3 lp=600" }
+    for semis in [-12i32, -5, 0, 4, 9, 14] {
+        let x = make_clip(q, 0, (2.0f32).pow(semis.to_f32() / 12.0))
+        let hz = 220.0 * (2.0f32).pow(semis.to_f32() / 12.0)
+        let best: f32 = 0.0
+        let at: f32 = 0.0
+        // The delay at which it looks most like itself, to a twentieth of a sample.
+        for k in 0..81u32 {
+            let lag = SND_RATE / hz * 8.0 * (1.0 + (k.to_f32() - 40.0) * 0.0005)
+            let j = lag.to_u64()
+            let f = lag - j.to_f32()
+            let sum: f32 = 0.0
+            for i in 8000..14000u64 { sum += x[i] * (x[i + j] * (1.0 - f) + x[i + j + 1] * f) }
+            if sum > best { best = sum; at = (k.to_f32() - 40.0) * 0.0005 }
+        }
+        // A twentieth of a semitone is 0.29 percent.
+        assert at.abs() < 0.0029
+    }
+}
+
+fn beep() -> Mixer { let m = Mixer.new(); let x: Vec<f32> = [((i.to_f32() * 0.06).sin() * 0.5) for i in 0..44100u64]; m.clips.push(move x); m.levels = MixLevels { all: 1.0, effects: 1.0, music: 1.0, ambience: 1.0 }; m }
+
+test "sounds to the right are louder and sooner in the right ear" {
+    let m = beep()
+    // Facing yaw 0 looks along -z, so +x is to the right.
+    m.start(0, 1.0, 0.0, MixVoice { clip: 0, pos: 0.0, at: core.v3(6.0, 0.0, 0.0), placed: true })
+    let out: Vec<f32> = []
+    m.pull(Hearer {}, 8192, mut out)
+    assert power(out, 0, 8192, 1) > power(out, 0, 8192, 0) * 2.0
+    let behind = beep()
+    behind.start(0, 1.0, 0.0, MixVoice { clip: 0, pos: 0.0, at: core.v3(6.0, 0.0, 0.0), placed: true })
+    let turned: Vec<f32> = []
+    behind.pull(Hearer { yaw: 3.14159265 }, 8192, mut turned)
+    assert power(turned, 0, 8192, 0) > power(turned, 0, 8192, 1) * 2.0
+}
+
+test "distance and walls make a sound quieter" {
+    let level: Vec<f32> = []
+    for (d, w) in [(3.0f32, 0.0f32), (14.0, 0.0), (14.0, 3.0), (40.0, 0.0)] {
+        let m = beep()
+        m.start(0, 1.0, 0.0, MixVoice { clip: 0, pos: 0.0, at: core.v3(0.0, 0.0, -d), placed: true, muffle: w })
+        let out: Vec<f32> = []
+        m.pull(Hearer {}, 8192, mut out)
+        level.push(power(out, 0, 8192, 0))
+    }
+    assert level[0] > level[1] * 3.0
+    assert level[1] > level[2] * 3.0
+    assert level[3] == 0.0
+}
+
+test "a cave rings on and a moor does not, and neither rings for ever" {
+    for (closed, walls, lo, hi) in [(1.0f32, 16.0f32, 0.0002f32, 100.0f32), (0.0, 30.0, 0.0, 0.0002)] {
+        let m = beep()
+        m.start(0, 3.0, 0.0, MixVoice { clip: 0, pos: 0.0, at: core.v3(0.0, 0.0, -2.0), placed: true })
+        let e = Hearer { closed, walls, soft: 0.15 }
+        let out: Vec<f32> = []
+        m.pull(e, 44100 * 14, mut out)
+        // The beep is a third of a second long. Half a second later:
+        let after = power(out, 33000, 44000, 0)
+        assert after >= lo && after < hi
+        assert power(out, 44100 * 13, 44100 * 14, 0) < 0.000001
+        assert top(out) < 1.0
+    }
+}
+
+test "forty loud sounds at once never reach the point of distortion" {
+    let m = beep()
+    for i in 0..40u32 { m.start(0, 0.8 + i.to_f32() * 0.01, 0.0, MixVoice { clip: 0, pos: 0.0, vol: 1.6 }) }
+    let out: Vec<f32> = []
+    m.pull(Hearer { closed: 1.0, walls: 30.0, soft: 0.1 }, 44100, mut out)
+    assert top(out) <= 0.93
+    for v in out { if !v.is_finite() { assert false } }
+}
+
+test "under liquid the high notes are gone" {
+    let bright: Vec<f32> = [((i.to_f32() * 0.7).sin() * 0.5) for i in 0..44100u64]
+    let level: Vec<f32> = []
+    for under in [0.0f32, 1.0] {
+        let m = Mixer.new()
+        m.clips.push(bright.clone())
+        m.start(0, 1.0, 0.0, MixVoice { clip: 0, pos: 0.0 })
+        let out: Vec<f32> = []
+        m.pull(Hearer { under }, 44100, mut out)
+        level.push(power(out, 30000, 40000, 0))
+    }
+    assert level[1] < level[0] * 0.02
+}
+
+test "a loop meets itself and a dropped one fades away" {
+    let t = core.Sounds.standard()
+    let id = t.find("wind") ?? 0
+    let m = Mixer.new()
+    for _i in 0..60u32 { m.keep(t.list[id.to_u64()], id, 5, 1.0, 1.0, .None); m.render_some(1000000) }
+    assert m.voices.len() == 1
+    m.drop_loops()
+    let out: Vec<f32> = []
+    m.pull(Hearer {}, 88200, mut out)
+    assert m.voices.len() == 0
+}
+
+test "a tune sits on its chords, in every mood and many worlds" (seed: u64) {
+    let th = theme_of(seed.to_u32())
+    assert th.n >= 3
+    for mood in [MUSE_DAY, MUSE_DUSK, MUSE_NIGHT, MUSE_CAVE, MUSE_UNDER, MUSE_RED, MUSE_BUILD] {
+        let r = core.Rng { s: seed.to_u32() | 1 }
+        let p = compose(mood, th, mut r, 0)
+        assert p.secs > 30.0 && p.secs < 130.0
+        let t = timbre_of(mood)
+        let two = t.beat * t.bar.to_f32() * 2.0
+        let sour: u32 = 0
+        let many: u32 = 0
+        let roots: Vec<i32> = Vec.filled<i32>(40, 0)
+        for q in p.cues { if q.who == MUSE_BASS { roots[((q.t + 0.03) / two).to_u64()] = q.key } }
+        for q in p.cues {
+            assert q.key >= 20 && q.key < 100
+            let into = (q.t + 0.03) % two
+            let root = roots[((q.t + 0.03) / two).to_u64()]
+            // What lands with the chord belongs to it.
+            if (q.who == t.leads[0] || q.who == t.leads[1]) && into < 0.08 && root > 0 {
+                many += 1
+                let i = (q.key - root + 120) % 12
+                if i == 1 || i == 2 || i == 5 || i == 10 || i == 11 { sour += 1 }
+            }
+        }
+        assert sour == 0
+    }
+}
+
+test "two worlds that give one id to different sounds don't play each other's" {
+    let a = core.Sounds.standard()
+    let b = core.Sounds.standard()
+    assert a.define("mods_ding | glass f=880 d=0.2") is .None
+    assert b.define("mods_ding | wood f=110 d=0.1") is .None
+    let id = a.find("mods_ding") ?? 0
+    assert id > 0 && b.find("mods_ding") == .Some(id)
+    let m = Mixer.new()
+    let x = m.clip(a.list[id.to_u64()], id, 0, 0) ?? 0
+    let y = m.clip(b.list[id.to_u64()], id, 0, 0) ?? 0
+    assert x != y
+    assert m.clip(a.list[id.to_u64()], id, 0, 0) == .Some(x)
+}

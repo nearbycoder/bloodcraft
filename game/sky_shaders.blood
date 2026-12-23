@@ -1,0 +1,149 @@
+/// The sky: air that scatters light, two moons, stars and clouds. `atmosphere.blood` does the same
+/// scattering for a few directions on the CPU, to color the light; keep the constants equal.
+namespace game
+
+const SCREEN_VS: str = """
+    #version 330 core
+    out vec2 q; void main() { q = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(q * 2.0 - 1.0, 1.0, 1.0); }
+    """
+
+/// Clouds and puddles are cut from this one tile: r and b are soft noise, g is cells, a is static.
+const NOISE_FS: str = """
+    in vec2 q; out vec4 o;
+    vec2 h2(vec2 p, float n) { p = mod(p, n); p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)) + n); return fract(sin(p) * 43758.5453); }
+    float grad(vec2 p, float n) {
+        vec2 i = floor(p), f = p - i, u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0); float v[4];
+        for (int k = 0; k < 4; k++) { vec2 c = vec2(k & 1, k >> 1); float a = h2(i + c, n).x * 6.2831853; v[k] = dot(vec2(cos(a), sin(a)), f - c); }
+        return mix(mix(v[0], v[1], u.x), mix(v[2], v[3], u.x), u.y);
+    }
+    float fbm(float n) { float s = 0.0, a = 0.5; for (int k = 0; k < 5; k++) { s += a * grad(q * n + float(k) * 7.0, n); n *= 2.0; a *= 0.5; } return clamp(s * 1.15 + 0.5, 0.0, 1.0); }
+    float cell(float n) { vec2 p = q * n, i = floor(p); float d = 9.0; for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) { vec2 c = i + vec2(x, y); d = min(d, length(c + h2(c, n) - p)); } return 1.0 - clamp(d, 0.0, 1.0); }
+    void main() { o = vec4(fbm(5.0), cell(9.0) * 0.6 + cell(18.0) * 0.4, fbm(16.0), h2(floor(q * 512.0), 512.0).x); }
+    """
+
+const AIR_FN: str = """
+    const vec3 BR = vec3(0.0058, 0.0170, 0.0330), BA = vec3(0.0006, 0.0034, 0.0002); const float BM = 0.0021;
+    float column(float X, float h, float c) {
+        float s = sqrt(X + h); if (c >= 0.0) return s / (s * c + 1.0) * exp(-h);
+        float x0 = sqrt(1.0 - c * c) * (X + h); return 2.0 * sqrt(x0) * exp(min(X - x0, 40.0)) - s / (1.0 - s * c) * exp(-h);
+    }
+    vec3 through(float h, float c) { return exp(-(BR + BA) * 8.0 * max(column(795.0, h / 8.0, c), 0.0) - vec3(BM * 1.1 * 1.2 * max(column(5300.0, h / 1.2, c), 0.0))); }
+    """
+
+/// The table `sky()` reads: across is the angle from the sun, up is height above the horizon.
+const SKYLUT_FS: str = """
+    in vec2 q; out vec4 o;
+    vec3 glow(vec3 d, vec3 s, vec3 e) {
+        float far = -6360.05 * d.y + sqrt(6360.05 * 6360.05 * d.y * d.y + 6420.0 * 6420.0 - 6360.05 * 6360.05), c = dot(d, s);
+        float pr = 0.0597 * (1.0 + c * c), pm = 0.0597 * 2.0 * (1.0 - 0.58) * (1.0 + c * c) / ((2.0 + 0.58) * pow(1.58 - 1.523 * c, 1.5));
+        vec3 sum = vec3(0.0), od = vec3(0.0); float t0 = 0.0;
+        for (int i = 1; i <= 20; i++) {
+            float t1 = far * pow(float(i) / 20.0, 2.0), t = (t0 + t1) * 0.5, dt = t1 - t0; t0 = t1;
+            vec3 p = vec3(0.0, 6360.05, 0.0) + d * t; float r = length(p), h = max(r - 6360.0, 0.0), rr = exp(-h / 8.0), rm = exp(-h / 1.2);
+            vec3 k = (BR + BA) * rr + BM * 1.1 * rm; vec3 view = exp(-(od + k * dt * 0.5)); od += k * dt;
+            float mu = dot(p, s) / r; vec3 lit = through(h, mu);
+            sum += view * dt * (lit * (BR * rr * pr + BM * rm * pm) + pow(lit, vec3(0.45)) * (BR * rr + BM * rm) * 0.042 * smoothstep(-0.16, 0.22, mu));
+        }
+        return sum * e;
+    }
+    void main() {
+        float a = q.x * 3.14159265, y = q.y * q.y, r = sqrt(max(1.0 - y * y, 0.0)); vec2 b = normalize(star.xz + 1e-5);
+        vec2 h = b * cos(a) + vec2(-b.y, b.x) * sin(a); vec3 d = normalize(vec3(h.x * r, y + 0.002, h.y * r));
+        vec3 c = glow(d, star.xyz, star_c.rgb * 2.6) + glow(d, -star.xyz, moon_c.rgb * 2.6);
+        // The upper air glows faintly by itself, and bleeds in a red hour.
+        c += mix(vec3(0.0016, 0.0030, 0.0062), vec3(0.030, 0.0016, 0.0030), mood.x) * (0.55 + 1.5 * pow(1.0 - y, 5.0)) * mood.z;
+        // Under a full deck of cloud everything is one gray.
+        o = vec4(mix(c, vec3(lum(c)) * vec3(0.86, 0.95, 1.05) * 0.52, smoothstep(0.62, 1.0, air.x) * 0.9), 1.0);
+        o.rgb = mix(o.rgb, omen.rgb * (lum(o.rgb) * 1.8 + 0.003), omen.w);
+    }
+    """
+
+const SKY_FS: str = """
+    in vec2 q; out vec4 o; uniform sampler2D clouds;
+    float h(vec3 p) { p = fract(p * 0.3183 + 0.1); p *= 17.0; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
+    void main() {
+        vec3 d = normalize(ray(q)), c = beyond(d); if (den.w > 0.5) {
+            if (fog.y > 0.5) c = murk.rgb * (own_glow() + lum(up_l.rgb) * fog.w * 0.5);
+        #ifdef HAS_SKY
+            c = heaven(c, d);
+        #endif
+            o = vec4(c, 0.0); return;
+        }
+        float seen = smoothstep(-0.03, 0.02, d.y), night = mood.z; vec3 fade = through(0.0, max(d.y, 0.0));
+        // Stars: each cell of a cube around us holds at most one, of its own size, tint and flicker.
+        if (night > 0.0 && d.y > 0.0) {
+            vec3 g = d * 170.0, i = floor(g), f = g - i - 0.5; float k = h(i);
+            if (k > 0.985) { vec3 j = vec3(h(i + 3.0), h(i + 5.0), h(i + 9.0)) - 0.5; float r = length(f - j * 0.5), m = pow(h(i + 11.0), 5.0);
+                c += mix(vec3(1.0, 0.72, 0.55), vec3(0.65, 0.85, 1.0), j.x + 0.5) * smoothstep(0.22, 0.0, r) * (0.10 + 1.3 * m) * night * (0.8 + 0.2 * sin(clock.x * 3.0 + k * 9000.0)) * smoothstep(0.0, 0.2, d.y); }
+            // A pale river of far suns.
+            vec3 pole = vec3(0.4966, 0.3476, -0.7946); float band = dot(d, pole); vec3 along = normalize(cross(pole, vec3(0.0, 1.0, 0.0))); vec2 p = vec2(dot(d, along), dot(d, cross(pole, along))); p = p * 0.5 + normalize(p + 1e-5) * band * 1.3;
+            c += vec3(0.055, 0.050, 0.075) * exp(-band * band * 14.0) * smoothstep(0.3, 0.8, texture(noise, p).r) * night * smoothstep(0.0, 0.35, d.y);
+        }
+        float g = dot(d, star.xyz), ang = acos(clamp(g, -1.0, 1.0));
+        if (star.y > -0.12) { float e = clamp(ang / 0.026, 0.0, 1.0); c += star_c.rgb * fade * ((orbs.x > 0.5 ? orb(d, star.xyz, 0.24, orbs.x) : vec3(step(e, 0.999) * (0.35 + 0.65 * sqrt(1.0 - e * e)))) * 14.0 + exp(-ang * 26.0) * 0.16) * seen; }
+        // The great moon is split. Its broken half drifts beside it, the wound still glows, and dust rings both.
+        vec3 m = -star.xyz, mx = normalize(cross(m, vec3(0.25, 1.0, 0.15))), my = cross(mx, m); float md = dot(d, m);
+        if (orbs.y > 0.5) c += orb(d, m, 0.2, orbs.y) * 1.6 * (0.12 + 0.88 * night) * seen * fade;
+        else if (md > 0.9 && m.y > -0.2) {
+            vec2 p = vec2(dot(d, mx), dot(d, my)) / 0.092; float cut = p.x * 0.80 + p.y * 0.60 - 0.30, rag = (texture(noise, p.yx * 0.35).b - 0.5) * 0.55 + (texture(noise, p * 0.11 + 0.4).g - 0.5) * 0.25;
+            float part = cut + rag > 0.0 ? 1.0 : 0.0; vec2 b = part > 0.5 ? p - vec2(0.13, 0.10) : p; float rr = dot(b, b), gap = abs(cut + rag - 0.055);
+            float far_side = part > 0.5 ? smoothstep(-0.055, 0.0, cut + rag - 0.17) : 1.0, on = smoothstep(1.0, 0.965, rr) * far_side;
+            vec3 z = vec3(b, sqrt(max(1.0 - rr, 0.0))); float turn = star.w * 6.2831853; vec3 from = normalize(vec3(sin(turn) * 0.85, 0.25, 0.55 + 0.45 * cos(turn)));
+            float shade = max(dot(z, from), 0.0), spots = texture(noise, b * 0.22 + 0.5).r * 0.65 + texture(noise, b * 0.6).g * 0.35;
+            vec3 mc = normalize(moon_c.rgb + 1e-4) * 1.15 * mix(0.38, 1.05, smoothstep(0.35, 0.75, spots)) * shade;
+            vec3 wound = mix(vec3(1.5, 0.22, 0.10), vec3(0.25, 1.1, 1.0), mood.x * 0.0) * exp(-gap * 26.0) * smoothstep(1.02, 0.6, dot(p, p)) * 1.6;
+            float amt = (0.12 + 0.88 * night) * seen;
+            c = mix(c, c * 0.25 + (mc + wound) * fade, on * amt);
+            c += wound * fade * (1.0 - on) * amt * 0.7;
+            vec2 rg = vec2(dot(p, vec2(0.94, 0.34)), dot(p, vec2(-0.34, 0.94)) * 4.6); float ro = length(rg);
+            float grain = 0.55 + 0.45 * texture(noise, vec2(ro * 0.9, 0.3)).b; bool front = rg.y < 0.0;
+            c += normalize(moon_c.rgb + 1e-4) * smoothstep(1.35, 1.45, ro) * smoothstep(2.35, 1.95, ro) * grain * 0.30 * amt * (front ? 1.0 : 1.0 - on) * fade;
+        }
+        // A small quick one, teal, that laps the other.
+        float a = clock.x * 0.004 + clock.z; vec3 m2 = normalize(vec3(sin(a) * 0.7 - star.x, abs(star.y) * 0.7 + 0.3, cos(a) * 0.8)); float r2 = acos(clamp(dot(d, m2), -1.0, 1.0)) / 0.026;
+        if (r2 < 1.0) c = mix(c, c * 0.4 + vec3(0.34, 0.75, 0.74) * (0.55 + 0.45 * sqrt(1.0 - r2 * r2)) * fade, smoothstep(1.0, 0.9, r2) * (0.10 + 0.9 * night) * seen);
+        // Thin ice cloud, high up.
+        if (d.y > 0.02) { vec2 p = (eye.xz * 0.2 + d.xz / (d.y + 0.05) * 900.0 + vec2(air.w * 2.0, 0.0)) / 5200.0; float n = texture(noise, p * vec2(1.0, 2.6)).r * 0.6 + texture(noise, p * vec2(3.1, 9.0)).b * 0.4;
+            float t = smoothstep(0.50, 0.82, n) * 0.42 * smoothstep(0.02, 0.25, d.y); c = mix(c, (up_l.rgb * 1.1 + glow_l.rgb * 0.8 + key.rgb * (0.16 + 0.5 * pow(max(dot(d, sun.xyz), 0.0), 8.0))), t); }
+        // An eclipse: a black disc slides over the sun and leaves a torn ring of fire.
+        if (key.w > 0.001 && star.y > -0.12) {
+            vec3 eo = normalize(star.xyz + vec3(0.16, 0.07, 0.0) * (1.0 - smoothstep(0.0, 0.75, key.w))), ex = normalize(cross(eo, vec3(0.0, 1.0, 0.1))); float ea = acos(clamp(dot(d, eo), -1.0, 1.0)), an = atan(dot(d, ex), dot(d, cross(eo, ex))) / 6.2831853;
+            float fl = 0.35 + texture(noise, vec2(an * 2.0, clock.x * 0.004)).r * 0.9 + texture(noise, vec2(an * 5.0, 0.5 - clock.x * 0.006)).b * 0.6, full = smoothstep(0.6, 1.0, key.w);
+            c += (vec3(1.0, 0.55, 0.28) * exp(-max(ea - 0.06, 0.0) * 22.0 / fl) * 1.1 + vec3(1.0, 0.90, 0.75) * exp(-abs(ea - 0.061) * 420.0) * 5.0) * full * seen;
+            c = mix(c, vec3(0.0015, 0.001, 0.003), smoothstep(0.061, 0.058, ea) * seen);
+        }
+        vec4 cl = texture(clouds, q); c = c * cl.a + cl.rgb;
+        // Under a roof, whatever lies past the last block below is dark, not daylight.
+        c *= mix(1.0, fog.w, smoothstep(0.02, -0.06, d.y));
+        if (fog.y > 0.5) c = murk.rgb * (own_glow() + lum(up_l.rgb) * fog.w * 0.5);
+    #ifdef HAS_SKY
+        c = heaven(c, d);
+    #endif
+        o = vec4(c, 0.0);
+    }
+    """
+
+/// The low clouds, marched at reduced size.
+const CLOUD_FS: str = """
+    in vec2 q; out vec4 o;
+    float thick(vec3 p, bool fine) {
+        float h = (p.y - CLOUD_Y) / CLOUD_H; if (h < 0.0 || h > 1.0) return 0.0;
+        float c = cover_at(p.xz); if (c <= 0.0) return 0.0;
+        float d = c - 0.12 - smoothstep(0.25, 1.0, h) * 0.75 - smoothstep(0.10, 0.0, h) * 0.5;
+        if (fine) d -= (1.0 - textureLod(noise, (p.xz + p.y * 0.7 + air.w) / 210.0, 0.0).g) * 0.42 + textureLod(noise, (p.zx - p.y * 1.3) / 61.0, 0.0).b * 0.14 - 0.16;
+        return clamp(d * 2.2, 0.0, 1.0);
+    }
+    void main() {
+        vec3 d = normalize(ray(q)); o = vec4(0.0, 0.0, 0.0, 1.0); if (abs(d.y) < 0.012 || fog.y > 0.5 || den.w > 0.5) return;
+        float a = (CLOUD_Y - eye.y) / d.y, b = (CLOUD_Y + CLOUD_H - eye.y) / d.y, t0 = max(min(a, b), 0.0), t1 = max(a, b); if (t1 <= 0.0 || t0 > 7000.0) return;
+        t1 = min(t1, t0 + 320.0); float dt = (t1 - t0) / float(CLOUD_STEPS), t = t0 + dt * (clock.y > 0.0 ? ign(gl_FragCoord.xy) : 0.35 + 0.3 * ign(gl_FragCoord.xy)), T = 1.0; vec3 L = vec3(0.0);
+        float c = dot(d, sun.xyz), ph = 0.55 + 1.7 * pow(max(c, 0.0), 6.0) + 0.25 * c * c; vec3 low = mix(side_l.rgb, down_l.rgb, 0.4) * 0.9 + up_l.rgb * 0.45 * smoothstep(0.62, 1.0, air.x), high = up_l.rgb * 1.5 + glow_l.rgb * 0.5;
+        for (int i = 0; i < CLOUD_STEPS; i++, t += dt) {
+            vec3 p = eye.xyz + d * t; float k = thick(p, true); if (k <= 0.0) continue;
+            float od = thick(p + sun.xyz * 9.0, false) * 9.0 + thick(p + sun.xyz * 26.0, false) * 22.0;
+            float s = exp(-k * 0.075 * dt); vec3 e = key.rgb * (exp(-od * 0.085) * 0.75 + exp(-od * 0.02) * 0.25) * ph + mix(low, high, clamp((p.y - CLOUD_Y) / CLOUD_H, 0.0, 1.0));
+            L += T * (1.0 - s) * e; T *= s; if (T < 0.02) { T = 0.0; break; }
+        }
+        float f = exp(-t0 / 3600.0) * smoothstep(0.012, 0.06, abs(d.y)); o = vec4(mix(sky(d) * (1.0 - T), L, f), T); o = mix(vec4(0.0, 0.0, 0.0, 1.0), o, smoothstep(7000.0, 4500.0, t0));
+    }
+    """

@@ -1,0 +1,64 @@
+/// How `bcraft` finds the game's folder and talks to a running game.
+namespace cli
+
+/// The folder with plugins, packs and worlds: `BLOODCRAFT_HOME`, else this one if it looks right, else
+/// the checkout this program was built in, so tools started from anywhere work.
+fn home() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let set: Option<str> = (try std.os.env("BLOODCRAFT_HOME")).ok()
+    if set is .Some(h) { return h.clone() }
+    if there("plugins") && there("worlds") { return "." }
+    let me = (try std.sys.Process.self_path()).ok() ?? ""
+    let up = me.clone()
+    for _i in 0..2u32 { let cut: Option<str> = (try std.path.parent(up)).ok(); up = cut ?? "" }
+    if up.len() > 0 && there("$up/plugins") && there("$up/sdk") { up } else { "." }
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
+
+fn socket() -> str needs { std.sys.Env } {
+    let run = (try std.os.env("XDG_RUNTIME_DIR")).ok() ?? "/tmp"
+    (try std.os.env("BLOODCRAFT_SOCKET")).ok() ?? "$run/bloodcraft.sock"
+}
+
+/// The game reads one request of up to a mebibyte per connection.
+const PIECE: u64 = 900000
+const LONGEST: u64 = 8000
+
+/// Sends lines to the game and returns everything it answers.
+fn send(lines: str) -> Option<str> needs { std.sys.Env, std.os.Libc } {
+    if lines.len() <= LONGEST { return send_piece(lines) }
+    let all = ""
+    let part = ""
+    for l in lines.lines() {
+        let long = l.len() > LONGEST
+        if part.len() > 0 && (long || part.len() + l.len() + 1 > PIECE) { all.push(send_piece(part)?); part = "" }
+        if long { all.push("error: that line is too long\n"); continue }
+        part.push(l)
+        part.push("\n")
+    }
+    if part.len() > 0 { all.push(send_piece(part)?) }
+    .Some(all)
+}
+
+fn send_piece(lines: str) -> Option<str> needs { std.sys.Env, std.os.Libc } {
+    let r: Vec<u8> = try {
+        let fd = std.os.unix_connect(socket())?
+        let got = try talk(fd, lines)
+        std.os.close_quiet(move fd)
+        got.ok() ?? []
+    } catch { std.os.Errno { .. } => return .None }
+    .Some(std.text.from_utf8_lossy(r))
+}
+
+fn talk(fd: std.os.Fd, lines: str) -> Vec<u8> needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.write_all(fd, lines)?
+    std.os.shutdown_write(fd)?
+    let all: Vec<u8> = []
+    let b: Vec<u8> = Vec.zeroed_u8(65536)
+    loop {
+        let n = fd.read(mut b)?
+        if n == 0 { break }
+        all.append_copy([b[k] for k in 0..n])
+    }
+    all
+}

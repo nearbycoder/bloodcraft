@@ -1,0 +1,90 @@
+/// What a fighting body is doing, exactly enough to draw it. The rules set it, the wire carries it,
+/// and nothing here changes how a fight goes. `Player.poise()` gives a player's own; `Other.poise`
+/// is the same for everyone else.
+namespace core
+
+/// Light and Heavy are blows, Throw is a spear or hook leaving the hand, Loose a bowstring let go.
+@derive(Copy, Eq) pub enum Strike { None, Light, Heavy, Throw, Loose }
+const STRIKES: [Strike; 5] = [.None, .Light, .Heavy, .Throw, .Loose]
+
+/// How long each lasts, start to finish, in seconds.
+pub fn Strike.secs(s: Strike) -> f32 { match s { .None => 1.0, .Light => 0.30, .Heavy => 0.50, .Throw => 0.35, .Loose => 0.25 } }
+
+/// Seconds a dodge takes, from leaving the ground to standing again. Nothing can hit you in the
+/// first 0.32 of them.
+pub const DODGE_SECS: f32 = 0.45
+
+@derive(Copy) pub struct Poise {
+    /// The blow under way, or None. Digging, eating and placing only move `swing`.
+    pub strike: Strike = .None
+    /// 0, 1 or 2: which of a run of quick blows this is. Starts over after half a second's pause,
+    /// or a heavy one. For looks only; all three hit alike.
+    pub step: u8 = 0
+    /// How far through `strike`, 0 to 1. The blow lands at 0, on the click, so the arm must already
+    /// be moving there: what comes before a heavy one is `charge`, before a throw or a shot `draw`.
+    pub through: f32 = 0.0
+    /// A held blow, 0 to 1. From 0.5 on, letting go strikes heavy; 1 is as heavy as it gets.
+    pub charge: f32 = 0.0
+    /// A bow or a throwing arm, 0 to 1. Below 0.2 letting go does nothing.
+    pub draw: f32 = 0.0
+    /// Seconds the guard has been up, 0 when down, counted to 2.5. A blow in the first 0.24 is
+    /// turned back.
+    pub guard: f32 = 0.0
+    /// 1 as something meets the guard, fading to 0 in a quarter of a second.
+    pub jolt: f32 = 0.0
+    /// How far through a dodge, 0 to 1; 0 when not dodging.
+    pub dodge: f32 = 0.0
+    /// Where the dodge goes, in radians, as `yaw` is measured in the world: `dash - yaw` is 0 for
+    /// forward and a quarter turn, 1.57, for right. Keeps its last value.
+    pub dash: f32 = 0.0
+    /// Knocked off balance: up to 1 as a blow lands, more for a harder one and 1 for a broken guard,
+    /// fading at 2.5 a second.
+    pub stagger: f32 = 0.0
+}
+
+fn Fight.begin(mut f: Fight, s: Strike) {
+    f.step = if s is .Light && f.strike is .Light && f.strike_t < f.gap { (f.step + 1) % 3 } else { 0 }
+    f.strike = s
+    f.strike_t = 0.0
+}
+
+/// Passes time for what only shows. The server does it with the hands; a client with its own steps.
+fn Fight.settle(mut f: Fight, dt: f32) {
+    f.strike_t = clampf(f.strike_t + dt, 0.0, 10.0)
+    f.reel = clampf(f.reel - dt * 2.5, 0.0, 1.0)
+    f.jolt = clampf(f.jolt - dt * 4.0, 0.0, 1.0)
+}
+
+pub fn Player.poise(p: Player) -> Poise {
+    let f = p.fight
+    let q = Poise { charge: clampf(f.charge / (HEAVY * 2.0), 0.0, 1.0), draw: f.draw, guard: clampf(f.guard, 0.0, 2.5), jolt: f.jolt, dash: f.dash, stagger: f.reel }
+    if !(f.strike is .None) && f.strike_t < f.strike.secs() { q.strike = f.strike; q.step = f.step; q.through = f.strike_t / f.strike.secs() }
+    let gone = DODGE_REST - f.dodge
+    if f.dodge > 0.0 && gone < DODGE_SECS { q.dodge = clampf(gone / DODGE_SECS, 0.001, 1.0) }
+    q
+}
+
+/// Carries someone else's movement on between updates.
+fn Poise.pass(mut q: Poise, dt: f32) {
+    if !(q.strike is .None) { q.through += dt / q.strike.secs(); if q.through >= 1.0 { q.strike = .None; q.through = 0.0 } }
+    if q.dodge > 0.0 { q.dodge += dt / DODGE_SECS; if q.dodge >= 1.0 { q.dodge = 0.0 } }
+    if q.guard > 0.0 { q.guard = clampf(q.guard + dt, 0.0, 2.5) }
+    q.jolt = clampf(q.jolt - dt * 4.0, 0.0, 1.0)
+    q.stagger = clampf(q.stagger - dt * 2.5, 0.0, 1.0)
+}
+
+fn strike_code(s: Strike) -> u8 { for i in 0..5u64 { if STRIKES[i] == s { return i.to_u8() } }; 0 }
+
+fn put_poise(mut b: Vec<u8>, q: Poise) {
+    b.push(strike_code(q.strike) * 4 + q.step)
+    for v in [q.through, q.charge, q.draw, q.guard / 2.5, q.jolt, q.dodge, q.stagger] { b.push(unit_byte(v)) }
+    put_f(mut b, q.dash)
+}
+
+fn get_poise(mut r: std.bytes.Reader) -> Option<Poise> {
+    let k = r.u8()?
+    if k / 4 >= 5 || k % 4 >= 3 { return .None }
+    let v: [f32; 7] = [0.0; 7]
+    for i in 0..7u64 { v[i] = r.u8()?.to_f32() / 255.0 }
+    .Some(Poise { strike: STRIKES[(k / 4).to_u64()], step: k % 4, through: v[0], charge: v[1], draw: v[2], guard: v[3] * 2.5, jolt: v[4], dodge: v[5], stagger: v[6], dash: get_f(mut r)? })
+}

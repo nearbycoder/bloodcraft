@@ -1,0 +1,164 @@
+/// How creatures look: one drawing per body plan, posed from what the creature is doing.
+/// Shapes come from flesh.blood. Lengths are in units of the creature's size, then scaled by `s`.
+namespace game
+
+/// Everything a drawing needs to know about the moment.
+@derive(Copy) struct Act {
+    f: Frame
+    s: f32
+    clock: f32
+    /// Differs between creatures so a herd doesn't breathe in step.
+    off: f32
+    /// 0 standing, 1 moving at its own pace.
+    go: f32
+    gait: f32
+    feed: f32
+    sleep: f32
+    alert: f32
+    strike: f32
+    curl: f32
+    under: f32
+    fly: f32
+    dying: f32
+    /// How open the eyes are.
+    lids: f32
+    /// Babies have larger heads and shorter legs.
+    young: f32
+    bend: f32
+    hurt: f32
+    /// Whether feet look for the ground beneath them.
+    near: bool
+}
+
+/// How much of a pose shows, easing in and out of it.
+fn weight(m: core.Mob, p: core.Pose, secs: f32) -> f32 {
+    let t = smooth(m.pose_t / secs)
+    if m.pose == p { t } else if m.was == p { 1.0 - t } else { 0.0 }
+}
+
+fn dip(k: f32, x: f32) -> f32 { core.clampf(1.0 - ((k - x) / 0.022).abs(), 0.0, 1.0) }
+
+/// Opens and shuts now and then, twice in a row sometimes.
+fn blink(clock: f32, id: u32) -> f32 {
+    let t = clock * 0.31 + (id % 97).to_f32() * 0.371
+    let k = t - t.floor()
+    let twice: f32 = if ((t.floor().to_i32() + (id % 1000).to_i32()) % 3) == 0 { 1.0 } else { 0.0 }
+    1.0 - core.clampf(dip(k, 0.5) + dip(k, 0.56) * twice, 0.0, 1.0)
+}
+
+fn hide_of(k: core.Kind) -> Hide {
+    match k.build {
+        .Strider | .Beast => .Stripes, .Roller | .Crawler | .Serpent => .Rings, .Giant | .Burrower => .Mosaic, .Wader | .Swimmer | .Bird => .Saddle,
+        .Stilt | .Biped => .Spots, .Blob | .Kite | .Bell | .Cage => .Plain, .Ray => .Spots,
+    }
+}
+
+/// Draws one creature. Far ones get fewer facets and don't feel for the ground.
+fn draw_mob(mut g: Clay, w: core.Game, k: core.Kind, m: core.Mob, clock: f32, far: f32) {
+    if k.titan > 0 && k.titan <= core.BOSS_COUNT { return }
+    let s = m.size
+    let speed = core.v3(m.body.v.x, 0.0, m.body.v.z).len()
+    let dying = if m.pose is .Dying { core.clampf(m.pose_t / 0.55, 0.0, 1.0) } else { 0.0 }
+    let sleep = weight(m, .Sleep, 0.9)
+    let flash = m.hurt * 0.65 + dying * 0.12
+    let white = core.v3(1.0, 0.93, 0.86)
+    let (mood, moody) = mood_of(m, clock)
+    let base = tint(tint(rgb(k.color), white, flash), mood, moody)
+    let accent = tint(tint(rgb(k.accent), white, flash), mood, moody)
+    // Under a roof the sky's light doesn't reach, so the hide is dimmed to match.
+    let bright: f32 = if far < 60.0 && roofed(w, m.body.p) { 0.62 } else { 1.0 }
+    let ink = Ink {
+        base: base.mul(bright), accent: accent.mul(bright), belly: tint(base, white, 0.38).mul(bright), dark: tint(base, core.v3(0.13, 0.06, 0.09), 0.62).mul(bright),
+        glow: k.glow * (1.0 - dying * 0.8), hide: hide_of(k), seed: m.id * 7 + 13, fine: far < 38.0,
+    }
+    // A blow rocks it back and squashes it for a moment; death tips it over, then the ground takes it.
+    let sink = if m.pose is .Dying { core.clampf(m.pose_t - 0.85, 0.0, 1.0) * s * 1.6 } else { 0.0 }
+    let flat = yaw_frame(m.body.p.add(core.v3(0.0, -sink, 0.0)), m.yaw)
+    let squash = 1.0 - m.hurt * 0.14
+    let f = Frame { o: flat.o, x: flat.x.mul(s * (1.0 + m.hurt * 0.07)), y: flat.y.mul(s * squash), z: flat.z.mul(s * (1.0 + m.hurt * 0.07)) }
+    if m.hurt > 0.0 { f = f.tip(f.o, -m.hurt * 0.22) }
+    // It rears back before it strikes.
+    if m.wind > 0.0 { f = f.tip(f.o, -smooth(m.wind) * 0.38) }
+    let a = Act {
+        f, s, clock, off: (m.id % 211).to_f32() * 1.7, go: core.clampf(speed / 0.7, 0.0, 1.0) * (1.0 - dying), gait: m.gait / s + (m.id % 13).to_f32(), feed: weight(m, .Feed, 0.6), sleep,
+        alert: core.clampf(weight(m, .Alert, 0.25) + weight(m, .Chase, 0.25) + weight(m, .Flee, 0.2), 0.0, 1.0), strike: if m.pose is .Strike { (core.clampf(m.pose_t / 0.5, 0.0, 1.0) * 3.1415927).sin() } else { 0.0 },
+        curl: weight(m, .Curl, 0.25), under: weight(m, .Buried, 0.4), fly: weight(m, .Fly, 0.3), dying, lids: core.clampf(blink(clock, m.id) - sleep - dying * 1.4 - m.hurt * 0.7, 0.0, 1.0),
+        young: core.clampf((k.size * 0.9 - s) / (k.size * 0.35), 0.0, 1.0), bend: core.clampf(m.bend, -4.0, 4.0), hurt: m.hurt, near: far < 38.0 && dying == 0.0,
+    }
+    match k.build {
+        .Strider => strider(mut g, w, a, ink),
+        .Blob => blob(mut g, a, ink, k.hostile, m.body.v.y),
+        .Kite => kite(mut g, a, ink),
+        .Serpent => serpent(mut g, a, ink, m),
+        .Crawler => crawler(mut g, w, a, ink, m),
+        .Wader => wader(mut g, w, a, ink),
+        .Roller => roller(mut g, w, a, ink),
+        .Swimmer => swimmer(mut g, a, ink, m),
+        .Bell => bell(mut g, a, ink),
+        .Stilt => stilt(mut g, w, a, ink),
+        .Burrower => burrower(mut g, w, a, ink),
+        .Bird => bird(mut g, w, a, ink, m.body.v.y),
+        .Giant => giant(mut g, w, a, ink),
+        .Beast => beast(mut g, w, a, ink),
+        .Biped => biped(mut g, w, a, ink),
+        .Cage => cage(mut g, w, a, ink),
+        .Ray => ray(mut g, a, ink),
+    }
+}
+
+/// Whether anything solid hangs over a point.
+fn roofed(w: core.Game, p: core.V3) -> bool {
+    let x = p.x.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    // Underground the air itself is lit, and the shader does the dimming.
+    if core.realm_of(x) == 1 { return false }
+    let y = p.y.floor().to_i32() + 3
+    for k in 0..24i32 { if core.solid_at(w.w, w.r, x, y + k, z) { return true } }
+    false
+}
+
+/// The top of the ground within a step of `p`, so feet stand on slopes instead of in them.
+fn foothold(w: core.Game, p: core.V3) -> f32 {
+    let x = p.x.floor().to_i32()
+    let z = p.z.floor().to_i32()
+    let y = (p.y + 0.95).floor().to_i32()
+    for k in 0..3i32 { if core.solid_at(w.w, w.r, x, y - k, z) { return (y - k + 1).to_f32() } }
+    p.y
+}
+
+/// A two-part leg that walks. `hip` and `home` are in the creature's frame, `bend` says which way
+/// the knee points, and `r` holds the thickness at hip, knee and ankle.
+@derive(Copy) struct Leg { hip: core.V3, home: core.V3, l1: f32, l2: f32, bend: core.V3, r: core.V3, phase: f32, cycle: f32, duty: f32 = 0.6, lift: f32 = 0.22 }
+
+/// Draws a leg from a hip that may ride on a tilted body, and returns where the foot landed.
+fn walk_leg(mut g: Clay, w: core.Game, a: Act, on: Frame, q: Leg, top: core.V3, low: core.V3, ink: Ink) -> core.V3 {
+    let (z, up) = tread(a.gait / q.cycle + q.phase, q.duty)
+    let reach = q.cycle * q.duty * 0.5 * a.go
+    let hip = on.p(q.hip.x, q.hip.y, q.hip.z)
+    // Asleep, the legs fold up under the body; dead, they stick out stiffly.
+    let fold = a.sleep * 0.45
+    let foot = a.f.p(q.home.x * (1.0 - fold), up * q.lift * a.go + a.dying * 0.12, q.home.z * (1.0 - fold) + z * reach + (a.clock * 9.0 + q.phase * 40.0).sin() * 0.05 * a.dying * (1.0 - a.dying))
+    if a.near { foot.y += foothold(w, foot) - a.f.o.y }
+    let (knee, end) = joint(hip, foot, q.l1 * a.s, q.l2 * a.s, a.f.x.mul(q.bend.x).add(a.f.y.mul(q.bend.y)).add(a.f.z.mul(q.bend.z)))
+    if ink.fine && q.r.y > 0.05 { bead(mut g, hip, q.r.x * 1.08 * a.s, top, 0.0); bead(mut g, knee, q.r.y * 1.05 * a.s, tint(top, low, 0.5), 0.0) }
+    limb(mut g, hip, knee, q.r.x * a.s, q.r.y * a.s, top, tint(top, low, 0.5), 0.0, ink.fine)
+    limb(mut g, knee, end, q.r.y * a.s, q.r.z * a.s, tint(top, low, 0.6), low, 0.0, ink.fine)
+    end
+}
+
+/// A curved run of limbs through three points: necks, tails, trunks.
+fn curve(mut g: Clay, a: core.V3, b: core.V3, c: core.V3, ra: f32, rc: f32, ca: core.V3, cc: core.V3, glow: f32, n: u32, fine: bool) {
+    let was = a
+    for i in 1..=n {
+        let t = i.to_f32() / n.to_f32()
+        let t0 = (i - 1).to_f32() / n.to_f32()
+        let p = tint(tint(a, b, t), tint(b, c, t), t)
+        limb(mut g, was, p, core.mix(ra, rc, t0), core.mix(ra, rc, t), tint(ca, cc, t0), tint(ca, cc, t), glow, fine)
+        was = p
+    }
+}
+
+/// A frame at `o` that keeps the body's axes.
+fn Frame.at(f: Frame, o: core.V3) -> Frame { Frame { o, x: f.x, y: f.y, z: f.z } }
+/// Turns a frame left or right.
+fn Frame.swing(f: Frame, a: f32) -> Frame { Frame { o: f.o, x: f.x.mul(a.cos()).sub(f.z.mul(a.sin())), y: f.y, z: f.z.mul(a.cos()).add(f.x.mul(a.sin())) } }

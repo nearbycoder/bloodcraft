@@ -1,0 +1,161 @@
+/// Living in the Morrowless: its air and light, its heat, its burning sea and its creatures.
+namespace core
+
+/// Vigor lost each second in gall.
+pub const GALL_BURN: f32 = 20.0
+
+// ---- finding the floor ----
+
+/// The lowest cell of the open space under the roof, or 0 where a column is solid throughout.
+pub fn World.roof_over(w: World, r: Registry, x: i32, z: i32) -> i32 {
+    let y = CH - 1
+    while y > 0 && r.blocks[w.get(x, y, z).to_u64()].shape is .Cube { y -= 1 }
+    y
+}
+
+/// The first solid block at or below `y`.
+pub fn World.floor_under(w: World, r: Registry, x: i32, y: i32, z: i32) -> i32 {
+    let q = if y >= CH { CH - 1 } else { y }
+    while q > 0 && !(r.blocks[w.get(x, q, z).to_u64()].shape is .Cube) { q -= 1 }
+    q
+}
+
+/// Whether someone can stand on the block at `y`: solid, not burning, with room above.
+pub fn World.stands(w: World, r: Registry, x: i32, y: i32, z: i32) -> bool {
+    if y < 2 || !solid_at(w, r, x, y, z) { return false }
+    for k in 1..=3i32 { let b = w.get(x, y + k, z); if b == GALL || r.blocks[b.to_u64()].shape is .Cube { return false } }
+    true
+}
+
+// ---- air ----
+
+/// What the renderer needs to light a point of the realm. Colors are linear.
+@derive(Copy) pub struct UnderAir { pub fog: V3, pub fill: V3, pub lamp: V3, pub heat: f32 }
+
+/// Fog, ambient light and lamplight for each organ, in the order of `Organ`.
+const AIR_FOG: [[f32; 3]; 6] = [[0.115, 0.040, 0.028], [0.008, 0.078, 0.082], [0.170, 0.030, 0.008], [0.055, 0.066, 0.010], [0.022, 0.042, 0.115], [0.048, 0.014, 0.105]]
+const AIR_FILL: [[f32; 3]; 6] = [[0.23, 0.150, 0.125], [0.075, 0.20, 0.21], [0.20, 0.085, 0.060], [0.15, 0.155, 0.085], [0.105, 0.155, 0.28], [0.155, 0.095, 0.25]]
+const AIR_LAMP: [[f32; 3]; 6] = [[1.50, 0.86, 0.46], [0.50, 1.32, 1.15], [1.75, 0.62, 0.20], [1.05, 1.25, 0.28], [0.62, 0.92, 1.50], [1.10, 0.62, 1.55]]
+/// How fast each organ warms you.
+const AIR_HEAT: [f32; 6] = [0.30, 0.05, 1.50, 0.70, -0.60, 0.25]
+
+/// Air changes slowly from organ to organ, so fog never jumps.
+pub fn under_air(seed: u32, x: f32, z: f32) -> UnderAir {
+    let (a, b, _) = u_plane(seed, x - REALM_WIDTH.to_f32(), z)
+    let w = organ_share(a, b)
+    let o = UnderAir { fog: V3 {}, fill: V3 {}, lamp: V3 {}, heat: 0.0 }
+    for i in 0..6u64 {
+        o.fog = o.fog.add(v3(AIR_FOG[i][0], AIR_FOG[i][1], AIR_FOG[i][2]).mul(w[i]))
+        o.fill = o.fill.add(v3(AIR_FILL[i][0], AIR_FILL[i][1], AIR_FILL[i][2]).mul(w[i]))
+        o.lamp = o.lamp.add(v3(AIR_LAMP[i][0], AIR_LAMP[i][1], AIR_LAMP[i][2]).mul(w[i]))
+        o.heat += AIR_HEAT[i] * w[i]
+    }
+    o
+}
+
+/// Embers over the hot ground, spores and dust elsewhere, drifting round whoever is looking.
+fn Game.under_motes(mut g: Game, dt: f32) {
+    let at = g.p.body.p
+    if realm_of(at.x.floor().to_i32()) != 1 || g.serving || g.motes.len() > 200 { return }
+    let n = (dt * 60.0 + g.rng.f()).to_u32()
+    for _i in 0..n {
+        let p = at.add(v3(g.rng.range(-26.0, 26.0), g.rng.range(-9.0, 17.0), g.rng.range(-26.0, 26.0)))
+        if solid_at(g.w, g.r, p.x.floor().to_i32(), p.y.floor().to_i32(), p.z.floor().to_i32()) { continue }
+        let (color, up): (u32, f32) = match organ_at(g.w.seed, p.x.floor().to_i32(), p.z.floor().to_i32()) {
+            .Ribvault => (0xffb870, 0.25), .Alveola => (0x8ff5e6, -0.20), .Scorchgut => (0xff7a2a, 1.30), .Gallmere => (0xd8f05a, 0.70), .Vitreous => (0xcfe6ff, -0.12), .Nervewood => (0xc79aff, 0.15),
+        }
+        g.mote(Puff { kind: P_SPORE, at: p, to: v3(0.0, up, 0.0), color, n: 1, size: g.rng.range(0.03, 0.09), life: g.rng.range(3.0, 6.0), glow: 1.0 })
+    }
+}
+
+// ---- heat ----
+
+@inline pub fn Game.in_gall(g: Game, b: Body) -> bool {
+    b.wet && g.w.get(b.p.x.floor().to_i32(), (b.p.y + b.tall * 0.4).floor().to_i32(), b.p.z.floor().to_i32()) == GALL
+}
+
+/// How the warmth meter moves here, where it measures how cool you are. Gall and embers burn it
+/// away; a breathpod, still full of the giant's last cold breath, brings it back.
+fn Game.under_air_gain(g: Game) -> f32 {
+    let x = g.p.body.p.x.floor().to_i32()
+    let y = g.p.body.p.y.floor().to_i32()
+    let z = g.p.body.p.z.floor().to_i32()
+    let hot: f32 = 0.0
+    for dy in -3..=3i32 { for dz in -5..=5i32 { for dx in -5..=5i32 {
+        let b = g.w.get(x + dx, y + dy, z + dz)
+        if b == BREATHPOD || b == PODLAMP { return 9.0 }
+        if b == GALL || b == EMBERPORE { hot = 2.6 }
+    } } }
+    -(under_air(g.w.seed, g.p.body.p.x, g.p.body.p.z).heat) - hot
+}
+
+/// What eating does for the warmth meter. Below, where it shows how cool you are, a hot dish is no help
+/// and a dewsac is a cold drink.
+fn Game.comfort_of(g: Game, item: u32, warmth: f32) -> f32 {
+    if realm_of(g.p.body.p.x.floor().to_i32()) != 1 { return warmth }
+    if item == DEWSAC { 100.0 } else { 0.0 }
+}
+
+// ---- creatures ----
+
+pub fn under_kinds() -> Vec<Kind> {
+    [
+        // Grazes the Ribvault on many legs, wearing a cage of its own ribs.
+        Kind { name: "ossling", build: .Cage, habit: .Graze, hp: 34.0, speed: 1.9, size: 1.25, color: 0xe0cdaa, accent: 0xb2505a, drop: PALE_MEAT, prey: true },
+        // The same frame, grown hungry: hunts the Scorchgut and the shores.
+        Kind { name: "scorchling", build: .Cage, habit: .Pack, hp: 28.0, speed: 4.4, size: 0.85, color: 0x3a2026, accent: 0xff7a2a, hostile: true, damage: 11.0, glow: 0.35, drop: PYRELITH, hunts: true },
+        // A mound of living gall that wades out of the sea.
+        Kind { name: "gallmaw", build: .Blob, hp: 52.0, speed: 2.6, size: 1.7, color: 0x8fb01c, accent: 0xfff6c0, hostile: true, damage: 15.0, glow: 0.45, drop: CHOLER, splits: true },
+        // Glides under the roof and pays you no mind.
+        Kind { name: "lungray", build: .Ray, hp: 40.0, speed: 3.0, size: 2.3, color: 0x2f7f83, accent: 0xa8fff0, glow: 0.8, drop: RAYSILK },
+        // A loose thought, looking for a head.
+        Kind { name: "qualm", build: .Kite, habit: .Drain, hp: 15.0, speed: 4.6, size: 0.7, color: 0x5a3a9c, accent: 0xf0c8ff, hostile: true, damage: 7.0, glow: 1.0, drop: GANGLITE },
+    ]
+}
+
+/// The daylight a creature lives by. Below there is no dawn to wait for, so nothing there ever beds down.
+fn Game.body_clock(g: Game, x: f32) -> f32 { if realm_of(x.floor().to_i32()) == 1 { 0.5 } else { g.daylight() } }
+
+/// Natives of the realm don't burn in gall, nor do the animals at home here.
+fn Game.under_native(g: Game, kind: u32) -> bool { let first = g.find_kind("ossling") ?? 0; kind >= first && kind < first + 5 || g.kinds[kind.to_u64()].home.share(IN_UNDER) >= 1.0 }
+
+/// The height a flier keeps: rays high under the roof, others near the floor.
+fn Game.under_cruise(g: Game, m: Mob) -> f32 {
+    let x = m.body.p.x.floor().to_i32()
+    let y = m.body.p.y.floor().to_i32()
+    let z = m.body.p.z.floor().to_i32()
+    let low = g.w.floor_under(g.r, x, y, z)
+    let base = if low < UNDER_SEA { UNDER_SEA } else { low }
+    base.to_f32() + (if g.kinds[m.kind.to_u64()].build is .Ray { 20.0 } else { 6.0 })
+}
+
+/// Picks a ledge at about the player's height and puts something there that belongs to the place.
+fn Game.under_spawn(mut g: Game, by: V3) {
+    let a = g.rng.range(0.0, 6.283)
+    let d = g.rng.range(22.0, 50.0)
+    let x = (by.x + a.cos() * d).floor().to_i32()
+    let z = (by.z + a.sin() * d).floor().to_i32()
+    if !g.w.has(x >> 4, z >> 4) || realm_of(x) != 1 { return }
+    let from = (by.y + g.rng.range(-6.0, 22.0)).to_i32()
+    let y = g.w.floor_under(g.r, x, from, z)
+    let sea = g.w.get(x, y + 1, z) == GALL
+    if g.rng.f() < 0.2 { g.under_guest(x, y, z, sea); return }
+    let roll = g.rng.f()
+    let pick: u32 = match organ_at(g.w.seed, x, z) {
+        .Ribvault => if roll < 0.62 { 0 } else if roll < 0.80 { 1 } else { 3 },
+        .Alveola => if roll < 0.55 { 3 } else if roll < 0.85 { 0 } else { 4 },
+        .Scorchgut => if roll < 0.75 { 1 } else { 2 },
+        .Gallmere => if roll < 0.60 { 2 } else if roll < 0.85 { 3 } else { 1 },
+        .Vitreous => if roll < 0.60 { 0 } else { 4 },
+        .Nervewood => if roll < 0.65 { 4 } else { 0 },
+    }
+    if sea && pick != 2 && pick != 3 { return }
+    if !sea && !g.w.stands(g.r, x, y, z) { return }
+    let lift: f32 = if pick == 3 { 12.0 } else if pick == 4 { 4.0 } else if sea { (UNDER_SEA - y).to_f32() } else { 0.0 }
+    let at = v3(x.to_f32() + 0.5, y.to_f32() + 1.1 + lift, z.to_f32() + 0.5)
+    let kind = (g.find_kind("ossling") ?? 0) + pick
+    // Big bodies need more room than a ledge promises.
+    let k = g.kinds[kind.to_u64()].size
+    if collides(g.w, g.r, at, k * 0.42, k) { return }
+    let _ = g.spawn(kind, at, 1.0)
+}

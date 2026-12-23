@@ -1,0 +1,47 @@
+/// Light for things that aren't blocks. Meshing a chunk floods sky and lamp light through it; this
+/// packs the result so the renderer can light creatures, dropped things and dusty air with it.
+namespace core
+
+/// Where light from cold sources, bluer than they are red, reaches.
+struct Cold { lit: Vec<u8>, q: Vec<u32>, blue: Vec<bool>, known: u64 = 0 }
+fn Cold.new() -> Cold { Cold { lit: [], q: [], blue: [] } }
+
+/// One word a cell, in x, z, y order: four bits each of sky, lamp, whether it is open, and how cold
+/// the lamp light is. Call straight after meshing, while the light is still in the scratch; `tall` is
+/// how many layers were meshed.
+pub fn Scratch.light(mut s: Scratch, tall: i32, r: Registry) -> Vec<u16> {
+    let c = std.mem.replace(mut s.cold, Cold.new())
+    let out: Vec<u16> = Vec.with_capacity<u16>((256 * CH).to_u64())
+    let layer = (SPAN * SPAN).to_u64()
+    if c.known != r.blocks.len() {
+        c.known = r.blocks.len()
+        c.blue.clear()
+        for b in r.blocks { let t = r.texs[b.side.to_u64()].base; c.blue.push(b.glow > 0 && (t & 255) > ((t >> 16) & 255) + 24) }
+    }
+    c.q.clear()
+    let used = layer * tall.to_u64()
+    for i in 0..used { if s.lamp[i] > 0 && s.glow[s.b[i].to_u64()] > 0 && s.b[i].to_u64() < c.known && c.blue[s.b[i].to_u64()] { c.q.push(i.to_u32()) } }
+    let any = c.q.len() > 0
+    if any {
+        c.lit.clear()
+        c.lit.resize_u8(used, 0)
+        for i in c.q { c.lit[i.to_u64()] = s.glow[s.b[i.to_u64()].to_u64()] }
+        flood(s.f, mut c.lit, mut c.q, tall)
+    }
+    for y in 0..CH {
+        for z in 0..16i32 { for x in 0..16i32 {
+            let i = at3(x + PAD, y, z + PAD)
+            // Above the highest block there is only sky.
+            if y >= tall { out.push(0xf0f0); continue }
+            if !s.open[s.b[i].to_u64()] { out.push(0); continue }
+            let lamp = s.lamp[i].to_i32()
+            let cold = if any && lamp > 0 { clampf((c.lit[i].to_i32() - lamp + 5).to_f32() * 3.0, 0.0, 15.0).to_u16() } else { 0 }
+            out.push((s.sky[i].to_u16() << 12) | (lamp.to_u16() << 8) | 0xf0 | cold)
+        } }
+    }
+    s.cold = move c
+    out
+}
+
+/// Layers in the last chunk `build_mesh` made.
+pub fn Scratch.tall(s: Scratch) -> i32 { s.nine.tall }

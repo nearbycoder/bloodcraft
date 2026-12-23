@@ -1,0 +1,233 @@
+namespace core
+
+/// A creature of a kind, grown and kept by the lone player, at a spot in the arena.
+fn kept(mut g: Game, kind: str, at: V3) -> u32 {
+    let id = g.spawn(g.find_kind(kind) ?? 0, at, 1.0)
+    if g.mob_at(id) is .Some(i) { let who = g.actor(); let _ = g.adopt(i, who) }
+    id
+}
+
+fn pet(g: Game, id: u32) -> Pet { if g.pet_of(id) is .Some(k) { Pet { owner: g.herd.pets[k].owner.clone(), name: g.herd.pets[k].name.clone(), ..g.herd.pets[k] } } else { Pet { id: 0 } } }
+fn mob(g: Game, id: u32) -> Mob { if g.mob_at(id) is .Some(i) { g.mobs[i] } else { Mob { id: 0, kind: 0, body: Body {}, hp: 0.0 } } }
+/// The world alone, without the player's hunger and cold.
+fn live(mut g: Game, secs: f32) { for _i in 0..(secs * 60.0).to_u32() { g.tick_world(STEP) } }
+/// Puts a creature in front of the player and uses the held item on it.
+fn offer(mut g: Game, id: u32, input: Input) {
+    if g.mob_at(id) is .Some(i) { g.mobs[i].body.p = v3(g.p.body.p.x, 41.0, g.p.body.p.z - 1.8) }
+    g.p.yaw = 0.0
+    g.p.pitch = (41.0 + mob(g, id).body.tall * 0.5 - g.eye().y).atan2(1.8)
+    g.p.swing = 0.0
+    g.tick(Input { place: true, ..input }, STEP)
+}
+
+test "a favorite food wins a wild creature over, and anything else does not" {
+    let g = arena()
+    let id = g.spawn(g.find_kind("lampling") ?? 0, v3(0.5, 41.0, -1.3), 1.0)
+    g.p.bag[0] = Stack { item: YIELDS + BULBROOT, n: 9 }
+    offer(mut g, id, Input {})
+    assert !mob(g, id).tame && g.p.bag[0].n >= 8
+    g.p.bag[0] = Stack { item: YIELDS + ICHORCANE, n: 40 }
+    let tries: u32 = 0
+    while !mob(g, id).tame && tries < 40 { offer(mut g, id, Input {}); tries += 1 }
+    assert mob(g, id).tame && g.p.bag[0].n == 40 - tries
+    assert pet(g, id).mind is .Follow && pet(g, id).owner == g.actor()
+}
+
+test "orders go round with an empty hand, and a knot gives a name that shields it" {
+    let g = arena()
+    let id = kept(mut g, "lampling", v3(0.5, 41.0, -1.3))
+    offer(mut g, id, Input {})
+    assert pet(g, id).mind is .Follow
+    offer(mut g, id, Input {})
+    assert pet(g, id).mind is .Stay
+    g.p.bag[0] = Stack { item: NAME_KNOT, n: 1 }
+    offer(mut g, id, Input {})
+    assert pet(g, id).name.len() > 0 && g.p.bag[0].n == 0
+    assert g.spared(id)
+    assert g.exec("name Old Moss") == "ok" && pet(g, id).name == "old_moss"
+}
+
+test "one told to stay stays, and one told to follow comes along" {
+    let g = arena()
+    let a = kept(mut g, "lampling", v3(3.5, 41.0, 3.5))
+    let b = kept(mut g, "lampling", v3(-3.5, 41.0, 3.5))
+    if g.pet_of(a) is .Some(k) { g.herd.pets[k].mind = .Stay }
+    if g.pet_of(b) is .Some(k) { g.herd.pets[k].mind = .Follow }
+    live(mut g, 0.5)
+    let was = mob(g, a).body.p
+    g.p.body.p = v3(18.5, 41.0, 18.5)
+    live(mut g, 8.0)
+    assert mob(g, a).body.p.sub(was).len() < 0.3
+    assert mob(g, b).body.p.sub(g.p.body.p).len() < 6.0
+}
+
+test "a pen one block high holds what grazes in it" {
+    let g = arena()
+    let _ = g.exec("fill -6 41 -6 6 41 6 bonestone")
+    let _ = g.exec("fill -5 41 -5 5 41 5 air")
+    g.p.body.p = v3(0.5, 50.0, 14.5)
+    let ids: Vec<u32> = []
+    for kind in ["loper", "lampling", "creel", "whirr", "trundle", "clot"] { ids.push(kept(mut g, kind, v3(ids.len().to_f32() - 2.5, 41.2, 0.5))) }
+    live(mut g, 90.0)
+    for id in ids { let p = mob(g, id).body.p; assert p.x.abs() < 7.0 && p.z.abs() < 7.0 && p.y > 40.5 }
+}
+
+test "ripe produce is collected with its tool or left on the ground, and comes again" {
+    let g = arena()
+    let a = kept(mut g, "loper", v3(0.5, 41.0, -1.3))
+    g.p.bag[0] = Stack { item: BONE_CUP, n: 2 }
+    offer(mut g, a, Input {})
+    assert g.count(LOPER_MILK) == 0
+    if g.pet_of(a) is .Some(k) { g.herd.pets[k].ready = 0.0 }
+    offer(mut g, a, Input {})
+    assert g.count(LOPER_MILK) == 1 && g.count(BONE_CUP) == 1
+    offer(mut g, a, Input {})
+    assert g.count(LOPER_MILK) == 1
+    assert pet(g, a).ready > 200.0
+    let b = kept(mut g, "lampling", v3(6.5, 41.0, 6.5))
+    if g.pet_of(b) is .Some(k) { g.herd.pets[k].ready = 0.1 }
+    live(mut g, 0.5)
+    assert g.drops.len() == 1 && g.drops[0].s.item == AMBER_EGG
+}
+
+test "two fond creatures have one young that grows up" {
+    let g = arena()
+    let a = kept(mut g, "lampling", v3(2.5, 41.0, 2.5))
+    let b = kept(mut g, "lampling", v3(5.5, 41.0, 2.5))
+    for id in [a, b] { if g.pet_of(id) is .Some(k) { g.herd.pets[k].fond = FOND } }
+    live(mut g, 12.0)
+    assert g.mobs.len() == 3
+    let c = g.mobs[2].id
+    assert pet(g, c).age < 20.0 && pet(g, a).rest > 200.0 && pet(g, a).fond == 0.0
+    let small = mob(g, c).size
+    if g.pet_of(c) is .Some(k) { g.herd.pets[k].age = GROWN - 1.0 }
+    live(mut g, 2.0)
+    assert mob(g, c).size > small * 1.7
+    // The young one was never fond, so nothing more comes of it.
+    live(mut g, 20.0)
+    assert g.mobs.len() == 3
+}
+
+test "feeding without end never fills the world" {
+    let g = arena()
+    let _ = kept(mut g, "lampling", v3(2.5, 41.0, 2.5))
+    let _ = kept(mut g, "lampling", v3(4.5, 41.0, 2.5))
+    // Everyone always fed, rested and grown: the worst a keeper could do.
+    for _i in 0..60u32 {
+        for k in 0..g.herd.pets.len() { g.herd.pets[k].fond = FOND; g.herd.pets[k].rest = 0.0; g.herd.pets[k].age = GROWN; g.herd.pets[k].ready = 999.0 }
+        live(mut g, 1.0)
+    }
+    assert g.mobs.len() > 6 && g.mobs.len().to_u32() <= CROWD + 1
+    // Wild ones still come: kept ones don't take their places.
+    assert g.wild_count() == 0
+}
+
+test "a guard fights what hunts its owner" {
+    let g = arena()
+    let id = kept(mut g, "trundle", v3(2.5, 41.0, 2.5))
+    if g.pet_of(id) is .Some(k) { g.herd.pets[k].mind = .Follow }
+    let foe = g.spawn(g.find_kind("clot") ?? 0, v3(6.5, 41.0, 4.5), 1.0)
+    g.time = 0.75
+    let full = mob(g, foe).hp
+    let secs: u32 = 0
+    while secs < 20 && g.mob_at(foe).is_some() && mob(g, foe).hp >= full { live(mut g, 1.0); secs += 1 }
+    assert mob(g, foe).hp < full
+    assert mob(g, id).tame
+}
+
+test "kept creatures are saved, near and far, and wild ones are not" {
+    let s = Server.new(7)
+    s.g = arena()
+    s.g.serving = true
+    let a = kept(mut s.g, "loper", v3(2.5, 41.0, 2.5))
+    let b = kept(mut s.g, "creel", v3(4.5, 41.0, 2.5))
+    let _ = s.g.spawn(s.g.find_kind("lampling") ?? 0, v3(6.5, 41.0, 2.5), 1.0)
+    if s.g.pet_of(a) is .Some(k) { s.g.herd.pets[k].name = "bramble"; s.g.herd.pets[k].owner = "ivo"; s.g.herd.pets[k].mind = .Stay }
+    if s.g.pet_of(b) is .Some(k) { s.g.herd.pets[k].age = 60.0 }
+    // The far one leaves the world but not the save.
+    if s.g.mob_at(b) is .Some(i) { s.g.herd.away.push(s.g.mobs.swap_remove(i) ?? s.g.mobs[0]) }
+    let raw = s.save()
+    let .Some(t) = Server.load(raw) else { assert false; return }
+    assert t.g.herd.pets.len() == 2 && t.g.herd.away.len() == 2
+    let names = [p.name.clone() for p in t.g.herd.pets]
+    let k = names.find_index({ n => n == "bramble" }) ?? 9
+    assert k < 2 && t.g.herd.pets[k].owner == "ivo" && t.g.herd.pets[k].mind is .Stay
+    assert t.g.herd.pets[1 - k].age == 60.0
+    assert t.g.herd.away.all({ m => m.tame && m.body.p.y == 41.0 })
+    // Walking up brings them back.
+    let raised = arena()
+    raised.herd = std.mem.replace(mut t.g.herd, Herd.new())
+    raised.next_id = t.g.next_id
+    t.g = move raised
+    live(mut t.g, 2.5)
+    assert t.g.mobs.len() == 2 && t.g.herd.away.len() == 0
+    assert t.g.herd.pets.len() == 2
+}
+
+/// A loper beside the first player of a party, saddled up.
+fn mounted(mut s: Server) -> u32 {
+    let _ = s.g.sit(0)
+    let at = s.g.p.body.p
+    let id = s.g.spawn(s.g.find_kind("loper") ?? 0, at, 1.0)
+    if s.g.mob_at(id) is .Some(i) { let who = s.g.actor(); let k = s.g.adopt(i, who); s.g.climb_on(i, k) }
+    id
+}
+
+test "a rider's screen and the server agree at a gallop" {
+    let (s, cs, ids) = party(2)
+    let id = mounted(mut s)
+    turns(mut s, mut cs, ids, 12, Input {})
+    assert cs[0].g.p.mount == id && s.g.seats[0].p.mount == id
+    // Both screens know it is kept, and by whom.
+    turns(mut s, mut cs, ids, 24, Input {})
+    for c in cs { assert mob(c.g, id).tame && pet(c.g, id).owner == "player" }
+    let from = cs[0].g.p.body.p
+    let worst: f32 = 0.0
+    for t in 0..90u32 {
+        turns(mut s, mut cs, ids, 1, Input { fwd: 1.0, sprint: true, side: if t > 40 { 1.0 } else { 0.0 }, jump: t % 30 == 5 })
+        let off = cs[0].g.p.body.p.sub(s.g.seats[0].p.body.p).len()
+        if off > worst { worst = off }
+    }
+    assert cs[0].g.p.body.p.sub(from).len() > 3.0
+    assert worst < 0.45
+    // The creature goes where its rider goes, on both sides.
+    assert mob(s.g, id).body.p.sub(s.g.seats[0].p.body.p).len() < 0.5
+    turns(mut s, mut cs, ids, 6, Input { sink: true })
+    assert cs[0].g.p.mount == 0 && s.g.seats[0].p.mount == 0
+    assert cs[0].g.p.body.p.sub(s.g.seats[0].p.body.p).len() < 0.2
+    turns(mut s, mut cs, ids, 4, Input {})
+    assert pet(s.g, id).rider == 0
+}
+
+test "a gallop is faster than a run and clears two blocks" {
+    let g = arena()
+    let _ = g.exec("fill -16 41 -14 16 42 -14 bonestone")
+    g.p.body.p = v3(0.5, 41.0, 14.5)
+    let id = kept(mut g, "loper", g.p.body.p)
+    if g.mob_at(id) is .Some(i) { let k = g.adopt(i, ""); g.climb_on(i, k) }
+    g.p.yaw = 0.0
+    run(mut g, Input {}, 0.3)
+    run(mut g, Input { fwd: 1.0, sprint: true }, 1.5)
+    let v = v3(g.p.body.v.x, 0.0, g.p.body.v.z).len()
+    assert v > 9.0
+    let secs: u32 = 0
+    while g.p.body.p.z > -11.0 && secs < 300 { g.tick(Input { fwd: 1.0, sprint: true }, STEP); secs += 1 }
+    for _i in 0..60u32 { g.tick(Input { fwd: 1.0, sprint: true, jump: true }, STEP) }
+    assert g.p.body.p.z < -14.5
+    assert g.p.mount == id
+}
+
+test "a rider is set down when the mount dies, and the mount is let go when the rider leaves" {
+    let (s, cs, ids) = party(2)
+    let id = mounted(mut s)
+    turns(mut s, mut cs, ids, 6, Input {})
+    if s.g.mob_at(id) is .Some(i) { s.g.mobs[i].hp = -1.0 }
+    turns(mut s, mut cs, ids, 70, Input {})
+    assert s.g.mob_at(id).is_none() && s.g.seats[0].p.mount == 0 && cs[0].g.p.mount == 0
+    let two = mounted(mut s)
+    turns(mut s, mut cs, ids, 6, Input {})
+    if s.peer(ids[0]) is .Some(p) { s.peers[p].gone = true }
+    for _i in 0..30u32 { s.step() }
+    assert s.crowd() == 1
+    assert pet(s.g, two).rider == 0 && mob(s.g, two).tame
+}

@@ -1,0 +1,343 @@
+/// Signals: a nervous system for the world. Levers, plates and eyes give a pulse of 0 to 15, nerve
+/// threads carry it and lose one step per block, gates weigh pulses, and muscles, lamps and the
+/// rest act on them.
+///
+/// Time moves in beats, ten a second. In each beat every organ that was stirred first reads its
+/// neighbours, then all of them change at once, then nerves settle. Reading before writing means
+/// the order of work can't change the outcome, and a loop simply takes one step per beat. What a
+/// beat may do is capped; the rest waits its turn in the same order, so nothing can stall a server.
+namespace core
+
+pub const PULSE_BEAT: f32 = 0.1
+const MAX_NODES: u64 = 40000
+/// Most organs judged, nerve cells settled, actions taken and blocks redrawn in one beat.
+pub const JUDGED: u64 = 1500
+pub const SETTLED: u64 = 5000
+pub const ACTS: u64 = 48
+pub const REDRAWN: u64 = 400
+
+/// Faces in mesh order. A face's opposite is `face ^ 1`.
+const WAYS6: [(i32, i32, i32); 6] = [(0, 1, 0), (0, -1, 0), (1, 0, 0), (-1, 0, 0), (0, 0, 1), (0, 0, -1)]
+
+/// One block that takes part in signals.
+@derive(Copy) pub struct Node {
+    pub x: i32
+    pub y: i32
+    pub z: i32
+    pub base: u32
+    pub kind: Sig
+    pub face: u8 = 0
+    /// What it gives, or for things that only listen, what they last heard.
+    pub level: u8 = 0
+    /// The choice a player clicks through: a delay, a note, a mode.
+    pub set: u8 = 0
+    /// The input it saw last, to notice a rise.
+    pub was: u8 = 0
+    /// A count, or how far a muscle is out.
+    pub n: u32 = 0
+    /// The beat a button or plate lets go.
+    pub until: u64 = 0
+    /// The last sixteen beats of input, four bits each, for a delay.
+    pub past: u64 = 0
+    /// What a spitter or setter is loaded with.
+    pub s: Stack = Stack {}
+    queued: bool = false
+    drawn: bool = true
+    fresh: u8 = 0
+    mark: u32 = 0
+}
+
+pub struct Nerves {
+    pub nodes: Vec<Node> = []
+    at: Map<u64, u64>
+    /// Places waiting to be judged, settled, acted on or redrawn, oldest first.
+    due: Vec<u64> = []
+    wet: Vec<u64> = []
+    acts: Vec<u64> = []
+    looks: Vec<u64> = []
+    pub beat: u64 = 0
+    t: f32 = 0.0
+    mark: u32 = 0
+    /// Steps of work the last beat took. Tests hold it to a limit.
+    pub work: u64 = 0
+    pub bridles: u32 = 0
+}
+
+pub fn Nerves.new() -> Nerves { Nerves { at: Map.new() } }
+
+fn Node.key(n: Node) -> u64 { spot(n.x, n.y, n.z) }
+fn Node.mid(n: Node) -> V3 { v3(n.x.to_f32() + 0.5, n.y.to_f32() + 0.5, n.z.to_f32() + 0.5) }
+fn Node.beside(n: Node, face: u64, far: i32) -> (i32, i32, i32) { let (dx, dy, dz) = WAYS6[face]; (n.x + dx * far, n.y + dy * far, n.z + dz * far) }
+
+fn thread(k: Sig) -> bool { k is .Nerve | .Sheath }
+/// Gives its level to every neighbour.
+fn beacon(k: Sig) -> bool { k is .Lever | .Button | .Plate | .SunEye | .ProwlEye | .GutEye | .Source | .Own }
+
+pub fn Game.node_at(g: Game, x: i32, y: i32, z: i32) -> Option<u64> { if g.s.nodes.len() == 0 { .None } else { g.s.at.lookup(spot(x, y, z)) } }
+
+/// What the world holds, and whether we can tell. Away from everyone, terrain isn't loaded.
+fn Game.loaded(g: Game, x: i32, z: i32) -> bool { g.w.has(x >> 4, z >> 4) }
+
+/// Called for every block that changed, however it changed.
+pub fn Game.signal_edit(mut g: Game, e: Edit) {
+    let cell = if g.loaded(e.x, e.z) { g.w.cell(e.x, e.y, e.z) } else { e.b }
+    let q = g.r.blocks[(cell & ID).to_u64()].signs
+    if q.kind is .None && g.s.nodes.len() == 0 { return }
+    let face = g.face_of(cell)
+    if g.node_at(e.x, e.y, e.z) is .Some(i) {
+        if g.s.nodes[i].base == q.base && g.s.nodes[i].face == face && !(q.kind is .None) { return }
+        g.drop_node(i)
+    }
+    if !(q.kind is .None) { g.add_node(e.x, e.y, e.z, cell) }
+}
+
+fn Game.face_of(g: Game, cell: u32) -> u8 {
+    if !g.r.blocks[(cell & ID).to_u64()].turns { return 0 }
+    let f = ((cell >> STATE) & 7).to_u8()
+    if f < 6 { f } else { 0 }
+}
+
+fn Game.add_node(mut g: Game, x: i32, y: i32, z: i32, cell: u32) {
+    let q = g.r.blocks[(cell & ID).to_u64()].signs
+    if q.kind is .None || g.s.nodes.len() >= MAX_NODES || g.node_at(x, y, z).is_some() { return }
+    let n = Node { x, y, z, base: q.base, kind: q.kind, face: g.face_of(cell), set: first_set(q.kind) }
+    // A lever placed already thrown counts as thrown.
+    if q.kind is .Lever && (cell & ID) != q.base { n.level = 15 }
+    if q.kind is .Muscle | .Grip && (cell & ID) != q.base { n.n = 1 }
+    if q.kind is .Bridle { g.s.bridles += 1 }
+    g.s.at.insert(n.key(), g.s.nodes.len())
+    g.s.nodes.push(n)
+    let i = g.s.nodes.len() - 1
+    g.wake(i)
+    g.redraw(i)
+    g.twitch(x, y, z)
+}
+
+fn Game.drop_node(mut g: Game, i: u64) {
+    let n = g.s.nodes[i]
+    if n.kind is .Bridle && g.s.bridles > 0 { g.s.bridles -= 1 }
+    if n.s.n > 0 { g.toss(n.mid(), n.s) }
+    let _ = g.s.at.remove(n.key())
+    let _ = g.s.nodes.swap_remove(i) ?? n
+    if i < g.s.nodes.len() { g.s.at.insert(g.s.nodes[i].key(), i) }
+    // A muscle torn out takes its tendon with it.
+    if n.kind is .Muscle | .Grip && n.n > 0 {
+        let (x, y, z) = n.beside(n.face.to_u64(), 1)
+        if g.loaded(x, z) && g.w.get(x, y, z) == TENDON { let _ = g.w.set(x, y, z, AIR) }
+    }
+    g.twitch(n.x, n.y, n.z)
+}
+
+/// Puts one node in line: threads to settle, everything else to be judged.
+fn Game.wake(mut g: Game, i: u64) {
+    if g.s.nodes[i].queued { return }
+    g.s.nodes[i].queued = true
+    let p = g.s.nodes[i].key()
+    if thread(g.s.nodes[i].kind) { g.s.wet.push(p) } else { g.s.due.push(p) }
+}
+
+/// Something beside this place changed: whatever stands here should look again, organ or machine.
+fn Game.nudge(mut g: Game, x: i32, y: i32, z: i32) {
+    if g.node_at(x, y, z) is .Some(j) { g.wake(j) } else if g.f.units.len() > 0 { g.obey(spot(x, y, z)) }
+}
+
+fn Game.twitch(mut g: Game, x: i32, y: i32, z: i32) {
+    for (dx, dy, dz) in WAYS6 { g.nudge(x + dx, y + dy, z + dz) }
+}
+
+fn Game.redraw(mut g: Game, i: u64) {
+    if !g.s.nodes[i].drawn { return }
+    g.s.nodes[i].drawn = false
+    let p = g.s.nodes[i].key()
+    g.s.looks.push(p)
+}
+
+/// Changes what a node gives and wakes whoever can feel it.
+fn Game.pulse(mut g: Game, i: u64, level: u8) {
+    let was = g.s.nodes[i].level
+    if was == level { return }
+    g.s.nodes[i].level = level
+    if g.s.nodes[i].kind is .Lamp && (was == 0 || level == 0) { let at = g.s.nodes[i].mid(); g.sound_at(if level > 0 { "lamp_on" } else { "lamp_off" }, at, 0.6, 1.0) }
+    g.redraw(i)
+    let n = g.s.nodes[i]
+    if beacon(n.kind) { g.twitch(n.x, n.y, n.z) }
+    else if gate_like(n.kind) {
+        let (x, y, z) = n.beside(n.face.to_u64(), 1)
+        g.nudge(x, y, z)
+    }
+}
+
+/// What a node feels on one face. The bool says whether anything is attached there at all.
+fn Game.feel(g: Game, n: Node, face: u64) -> (bool, u8) {
+    let (x, y, z) = n.beside(face, 1)
+    let .Some(j) = g.node_at(x, y, z) else {
+        // A signal put in a plain place, see `Game.set_signal`.
+        if g.f.signals.len() == 0 { return (false, 0) }
+        let v = g.f.signals.lookup(spot(x, y, z)) ?? 0
+        return (v > 0, v)
+    }
+    let m = g.s.nodes[j]
+    if thread(m.kind) || beacon(m.kind) { return (true, m.level) }
+    if gate_like(m.kind) && m.face.to_u64() == face ^ 1 { return (true, m.level) }
+    (false, 0)
+}
+
+pub fn Game.tick_signals(mut g: Game, dt: f32) {
+    if g.s.nodes.len() == 0 { return }
+    g.s.t += dt
+    if g.s.t < PULSE_BEAT { return }
+    g.s.t = if g.s.t > PULSE_BEAT * 2.0 { 0.0 } else { g.s.t - PULSE_BEAT }
+    g.signal_beat()
+}
+
+/// One beat. See the top of this file.
+pub fn Game.signal_beat(mut g: Game) {
+    g.s.beat += 1
+    g.s.work = 0
+    g.feel_steps()
+    let due = std.mem.take(mut g.s.due)
+    let k = if due.len() < JUDGED { due.len() } else { JUDGED }
+    // Whoever waited goes before whoever is woken now.
+    for j in k..due.len() { g.s.due.push(due[j]) }
+    let says: Vec<(u64, u8)> = []
+    for j in 0..k {
+        g.s.work += 1
+        let .Some(i) = g.s.at.lookup(due[j]) else { continue }
+        if thread(g.s.nodes[i].kind) { continue }
+        g.s.nodes[i].queued = false
+        let v = g.judge(i)
+        if v != g.s.nodes[i].level { says.push((i, v)) }
+    }
+    for (i, v) in says { g.pulse(i, v) }
+    g.settle()
+    let acts = std.mem.take(mut g.s.acts)
+    for j in 0..acts.len() {
+        if j >= ACTS { g.s.acts.push(acts[j]); continue }
+        g.s.work += 1
+        if g.s.at.lookup(acts[j]) is .Some(i) { g.act(i) }
+    }
+    let looks = std.mem.take(mut g.s.looks)
+    for j in 0..looks.len() {
+        if j >= REDRAWN { g.s.looks.push(looks[j]); continue }
+        g.s.work += 1
+        if g.s.at.lookup(looks[j]) is .Some(i) { g.s.nodes[i].drawn = true; g.redress(i) }
+    }
+}
+
+/// Puts the right one of a family's ids in the world, unless something else stands there now.
+fn Game.redress(mut g: Game, i: u64) {
+    let n = g.s.nodes[i]
+    let q = g.r.blocks[n.base.to_u64()].signs
+    // A block with a job of its own looks after its own ids and state.
+    if n.kind is .Own && q.lit == q.base { return }
+    let id = q.shown(if n.kind is .Muscle | .Grip { n.n.to_u8() } else { n.level })
+    let turn: u32 = if g.r.blocks[n.base.to_u64()].turns { n.face.to_u32() << STATE } else { 0 }
+    if g.loaded(n.x, n.z) {
+        let now = g.w.get(n.x, n.y, n.z)
+        if now == id || g.r.blocks[now.to_u64()].signs.base != n.base { return }
+        let _ = g.w.write(n.x, n.y, n.z, id | turn, g.r.blocks[now.to_u64()].glow != g.r.blocks[id.to_u64()].glow)
+    } else { let _ = g.w.set(n.x, n.y, n.z, id | turn) }
+}
+
+/// Works out nerve strength around every nerve that was stirred. A pulse dies after fifteen blocks,
+/// so only cells that near can change, however long the nerve is.
+fn Game.settle(mut g: Game) {
+    let spent: u64 = 0
+    let head: u64 = 0
+    while head < g.s.wet.len() && spent < SETTLED {
+        g.s.mark += 1
+        let mark = g.s.mark
+        let near: Vec<u64> = []
+        while head < g.s.wet.len() && near.len() < 32 {
+            let p = g.s.wet[head]
+            head += 1
+            let .Some(i) = g.s.at.lookup(p) else { continue }
+            if !thread(g.s.nodes[i].kind) || !g.s.nodes[i].queued { continue }
+            g.s.nodes[i].queued = false
+            if g.s.nodes[i].mark == mark { continue }
+            g.s.nodes[i].mark = mark
+            near.push(i)
+        }
+        spent += near.len() + g.settle_near(mut near, mark)
+    }
+    g.s.work += spent
+    let wet = std.mem.take(mut g.s.wet)
+    for j in head..wet.len() { g.s.wet.push(wet[j]) }
+}
+
+fn Game.settle_near(mut g: Game, mut near: Vec<u64>, mark: u32) -> u64 {
+    // Gather the cells in reach, one ring at a time.
+    let from: u64 = 0
+    for _ring in 0..14u32 {
+        let to = near.len()
+        for k in from..to {
+            let n = g.s.nodes[near[k]]
+            for f in 0..6u64 {
+                let (x, y, z) = n.beside(f, 1)
+                let .Some(j) = g.node_at(x, y, z) else { continue }
+                if g.s.nodes[j].kind == n.kind && g.s.nodes[j].mark != mark { g.s.nodes[j].mark = mark; near.push(j) }
+            }
+        }
+        from = to
+    }
+    // Start from what feeds each cell from outside, then let the strongest spread first.
+    let rings: Vec<Vec<u64>> = []
+    for _k in 0..16u32 { let v: Vec<u64> = []; rings.push(move v) }
+    for i in near {
+        let n = g.s.nodes[i]
+        let best: u8 = 0
+        for f in 0..6u64 {
+            let (x, y, z) = n.beside(f, 1)
+            let .Some(j) = g.node_at(x, y, z) else { let (_, v) = g.feel(n, f); if v > best { best = v }; continue }
+            let m = g.s.nodes[j]
+            if thread(m.kind) {
+                if m.kind == n.kind && m.mark != mark && m.level > best + 1 { best = m.level - 1 }
+            } else { let (_, v) = g.feel(n, f); if v > best { best = v } }
+        }
+        g.s.nodes[i].fresh = best
+        rings[best.to_u64()].push(i)
+    }
+    for level in [15u8, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2] {
+        let k: u64 = 0
+        while k < rings[level.to_u64()].len() {
+            let i = rings[level.to_u64()][k]
+            k += 1
+            let n = g.s.nodes[i]
+            if n.fresh != level { continue }
+            for f in 0..6u64 {
+                let (x, y, z) = n.beside(f, 1)
+                let .Some(j) = g.node_at(x, y, z) else { continue }
+                if g.s.nodes[j].kind != n.kind || g.s.nodes[j].mark != mark || g.s.nodes[j].fresh + 1 >= level { continue }
+                g.s.nodes[j].fresh = level - 1
+                rings[level.to_u64() - 1].push(j)
+            }
+        }
+    }
+    for i in near {
+        let n = g.s.nodes[i]
+        if n.fresh == n.level { continue }
+        g.s.nodes[i].level = n.fresh
+        g.redraw(i)
+        for f in 0..6u64 {
+            let (x, y, z) = n.beside(f, 1)
+            if g.node_at(x, y, z) is .Some(j) && thread(g.s.nodes[j].kind) { continue }
+            g.nudge(x, y, z)
+        }
+    }
+    near.len()
+}
+
+/// Gives a body to signal blocks already standing, for an old save or a plugin that came later.
+pub fn Game.adopt_nodes(mut g: Game) {
+    let found: Vec<Edit> = []
+    for i in 0..g.w.edits.len() {
+        let (cx, cz) = key_chunk(g.w.edits.keys_view()[i])
+        for k in 0..g.w.edits.values_view()[i].len() {
+            let b = g.w.edits.values_view()[i].values_view()[k]
+            if g.r.blocks[(b & ID).to_u64()].signs.kind is .None { continue }
+            let c = g.w.edits.values_view()[i].keys_view()[k].to_i32()
+            found.push(Edit { x: cx * 16 + (c & 15), y: c >> 8, z: cz * 16 + ((c >> 4) & 15), b })
+        }
+    }
+    for e in found { g.add_node(e.x, e.y, e.z, e.b) }
+}

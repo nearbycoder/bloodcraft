@@ -1,0 +1,719 @@
+/// The authority. It owns the world and every player, takes controls and requests from clients, and
+/// tells them what happened. It does no I/O: bytes arrive in `inb` and leave in `out`, so the same
+/// code serves a dedicated machine, a game with friends in it and a lone player.
+namespace core
+
+pub struct Peer {
+    pub id: u32
+    /// The owner's handle for this connection.
+    pub link: i32
+    stops_rev: u32 = 0
+    pub inb: Vec<u8> = []
+    pub out: Vec<u8> = []
+    pub joined: bool = false
+    pub gone: bool = false
+    /// An AI companion: it has a body and a name but no screen.
+    pub agent: bool = false
+    /// The key of the player on another machine a companion answers to. See roles.blood.
+    boss: str = ""
+    asks: Vec<Ask> = []
+    /// What it has been told, and the chunks it holds and wants. See scene, lean and ground.
+    view: Glance = Glance.new()
+    last: Map<u8, Vec<u8>> = Map.new<u8, Vec<u8>>()
+    holds: Map<u64, u8> = Map.new<u64, u8>()
+    wants: Vec<u64> = []
+    acts: u32 = 0
+    /// The shortest its queue of steps has been lately: that much is delay nobody needs.
+    standing: u64 = 0
+    ask_left: f32 = ASK_BURST
+    /// Ground closed to them, what it was made from, and whether they have been told. See plots.blood.
+    fence: Fence = Fence {}
+    fence_key: FenceKey = FenceKey {}
+    fence_told: bool = true
+    /// Private words for them, whom to answer with `r`, and lines they may still say. See chat.blood.
+    words: Vec<Word> = []
+    friend: str = ""
+    breath: f32 = BREATH
+    /// Files it may still send for now.
+    files_left: f32 = FILES_BURST
+    pub goal: V3 = V3 {}
+    token: str = ""
+    /// The address it comes from, empty for this machine's own player.
+    pub from: str = ""
+    /// The number its hello must sign.
+    nonce: Vec<u8> = []
+    /// What this player was called here before keys, for the host's own saves.
+    pub old_token: str = ""
+    /// Milliseconds there and back.
+    pub ping: u32 = 0
+    steps: Vec<Step> = []
+    credit: f32 = 0.0
+    seq: u32 = 0
+    begun: u64 = 0
+    quiet: f32 = 0.0
+    bag: Vec<Stack> = []
+    carried: Stack = Stack {}
+    /// Whether it has been told of vehicles, and which hulls it has seen in which state.
+    fleet: bool = false
+    hulls: Vec<(u32, u32)> = []
+    trains: Vec<Told> = []
+    /// Which edition of the marks it has. See marks.blood.
+    marks_rev: u32 = 0
+    worn: [Stack; 4] = [Stack {}; 4]
+    shots: u32 = 0
+    /// Chunks just sent, whose factories it hasn't been told of, and whether it was last told of anything moving.
+    fresh: Vec<u64> = []
+    gliding: bool = false
+    /// See assets.blood.
+    art: Wants = Wants {}
+    /// The plugin screen it has open, and which edition of the keys it knows. See offers.blood.
+    page: str = ""
+    keys_rev: u32 = 0
+    /// How many more keys and clicks for plugins it may send just now.
+    clicks: f32 = 30.0
+    /// The skin it wears, changes it may still make, and skins it has been sent. See wardrobe.blood.
+    skin: str = ""
+    wear_left: f32 = WEAR_BURST
+    sought: Vec<str> = []
+}
+
+/// Work for the program around the server. `id` is whose place it is done from. `finish` takes the
+/// answer to whoever asked: `to`, under `tag` or as the answer to question `ask`.
+pub struct Errand { pub id: u32, pub tag: u32 = 0, pub line: str, pub to: u32 = 0, pub ask: u32 = 0 }
+
+/// Who a player is between visits.
+pub struct Saved { pub token: str, pub name: str, pub p: Player }
+
+pub struct Server {
+    pub g: Game
+    /// Answers kept for whoever loses their line, and when the first visitor came. See kept.blood.
+    told: Vec<Kept> = []
+    up_since: f64 = 0.0
+    pub peers: Vec<Peer>
+    /// What the world is called, in menus and on the local network.
+    pub title: str = "home"
+    /// Made from the password; empty when there is none. See door.blood.
+    key: Vec<u8> = []
+    salt: Vec<u8> = []
+    pepper: Vec<u8> = []
+    nonces: u64 = 0
+    tries: Vec<Tries> = []
+    pub access: Access = Access {}
+    pub vault: Vec<Saved>
+    /// Lines only the program around the server can carry out: (peer, line).
+    pub errands: Vec<Errand>
+    /// Tool calls from players elsewhere. See asking.blood.
+    pub calls: Vec<Call> = []
+    pub bundles: Bundles = Bundles {}
+    claim: Option<Claim> = .None
+    /// Connections that are over: the last bytes to send, then close.
+    pub closed: Vec<(i32, Vec<u8>)>
+    pub most: u64 = 32
+    /// Chunks around players are made by someone else and installed from outside. See crew.blood.
+    pub away: bool = false
+    /// Who wears what. See wardrobe.blood.
+    wardrobe: Wardrobe = Wardrobe {}
+    next: u32 = 1
+    beat: u32 = 0
+    spade: u32 = 0
+    past: Vec<Past> = []
+    work: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
+    roster_new: bool = false
+    /// What everyone was last seen doing, by id. See deeds.blood.
+    deeds: Vec<(u32, u32)> = []
+    pub marks: Marks = Marks {}
+    pub plots: Vec<Plot> = []
+    plots_rev: u32 = 1
+    said: Vec<Word> = []
+    pub shelf: Shelf = Shelf {}
+    pub offers: Offers = Offers {}
+}
+
+pub fn Server.new(seed: u32) -> Server {
+    let g = Game.new(seed)
+    g.serving = true
+    g.p.spawn = first_camp(g.r, seed, find_spawn(seed))
+    g.p.body.p = g.p.spawn
+    Server { g, peers: [], vault: [], errands: [], closed: [] }
+}
+
+pub fn Server.open(mut s: Server, link: i32) -> u32 { s.open_from(link, "") }
+
+/// Takes a connection and greets it. `from` is the address at the other end.
+pub fn Server.open_from(mut s: Server, link: i32, from: str) -> u32 {
+    let id = s.next
+    s.next += 1
+    if s.up_since == 0.0 { s.up_since = wall() }
+    s.peers.push(Peer { id, link, from: from.clone() })
+    let i = s.peers.len() - 1
+    s.greet_first(i)
+    id
+}
+
+fn Server.seat(s: Server, id: u32) -> i32 { for i in 0..s.g.seats.len() { if s.g.seats[i].id == id { return i.to_i32() } }; -1 }
+pub fn Server.peer(s: Server, id: u32) -> Option<u64> { s.peers.find_index { p => p.id == id } }
+pub fn Server.name_of(s: Server, id: u32) -> str { let i = s.seat(id); if i >= 0 { s.g.seats[i.to_u64()].name.clone() } else { "console" } }
+/// A player's name and the start of a digest of who they really are, for records: names can be reused.
+pub fn Server.sender(s: Server, id: u32) -> str {
+    let .Some(i) = s.peer(id) else { return "console" }
+    if s.peers[i].token.len() == 0 { return s.name_of(id) }
+    "${s.name_of(id)}#${hex_of(std.crypto.sha256(s.peers[i].token))[0..8]}"
+}
+fn Server.named(s: Server, name: str) -> Option<u64> {
+    for i in 0..s.g.seats.len() { if s.g.seats[i].name == name { let id = s.g.seats[i].id; return s.peers.find_index { p => p.id == id } } }
+    .None
+}
+/// How many people, not counting companions.
+pub fn Server.crowd(s: Server) -> u64 { let n: u64 = 0; for p in s.peers { if p.joined && !p.agent { n += 1 } }; n }
+
+fn Server.drop_peer(mut s: Server, i: u64, why: str) {
+    s.bye(i, if why == "Bad data." { .Garbled } else if why == "Timed out." { .LostTouch } else { .Other }, why)
+}
+
+/// Removes connections marked gone, keeping what the player owned.
+pub fn Server.sweep(mut s: Server) {
+    let i: u64 = 0
+    while i < s.peers.len() {
+        if !s.peers[i].gone { i += 1; continue }
+        s.unseat(i)
+        let q = s.peers.swap_remove(i) ?? Peer { id: 0, link: -1 }
+        if q.link >= 0 { s.closed.push((q.link, q.out.clone())) }
+    }
+}
+
+/// Takes a player's body out of the world and puts their things away until they are back.
+fn Server.unseat(mut s: Server, i: u64) {
+    let seat = s.seat(s.peers[i].id)
+    s.peers[i].joined = false
+    if seat < 0 { return }
+    s.g.sit(seat)
+    s.g.stow()
+    s.g.climb_off()
+    s.g.sit(-1)
+    let gone = s.g.seats.remove(seat.to_u64()) ?? Seat { id: 0, name: "", p: Player {} }
+    s.g.say("${gone.name} left.")
+    s.g.events.push("leave ${gone.name}")
+    s.roster_new = true
+    if !s.peers[i].agent { let token = s.peers[i].token.clone(); s.keep(token, gone.name, move gone.p) }
+}
+
+fn Server.keep(mut s: Server, token: str, name: str, move p: Player) {
+    s.vault.retain { v => v.token != token }
+    // Old visitors make room for new ones, or a stranger could fill the save file.
+    if s.vault.len() >= 500 { let _ = s.vault.remove(0) ?? Saved { token: "", name: "", p: Player {} } }
+    s.vault.push(Saved { token: token.clone(), name: name.clone(), p: move p })
+}
+
+pub fn hex_of(b: [u8]) -> str { let v: Vec<u8> = []; for x in b { v.push_hex(x.to_u64(), 2, .Lower) }; std.text.from_utf8_lossy(v) }
+
+fn clean_name(raw: str) -> str {
+    let out: Vec<u8> = []
+    let b: [u8] = raw
+    for c in b {
+        if out.len() >= 16 { break }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' { out.push(c) } else if c >= 'A' && c <= 'Z' { out.push(c + 32) }
+    }
+    if out.len() == 0 { "traveler" } else { std.text.from_utf8_lossy(out) }
+}
+
+fn Server.add_seat(mut s: Server, i: u64, name: str, move p: Player) {
+    let n = clean_name(name)
+    let base = n.clone()
+    let k: u32 = 2
+    while s.g.seats.any({ q => q.name == n }) { n = "$base$k"; k += 1 }
+    s.g.seats.push(Seat { id: s.peers[i].id, name: n.clone(), p: move p })
+    s.peers[i].joined = true
+    s.roster_new = true
+    s.g.say("$n joined.")
+    s.g.events.push("join $n")
+}
+
+fn Server.newcomer(mut s: Server) -> Player {
+    let p = Player.new()
+    // Newcomers land in a loose ring, not inside each other.
+    let k = s.g.seats.len().to_f32()
+    let at = s.g.p.spawn.add(v3((k * 2.4).sin() * 1.8 * k.sqrt(), 0.0, (k * 2.4).cos() * 1.8 * k.sqrt()))
+    let _ = s.g.w.stream(s.g.r, at, 1, 9)
+    p.body.p = s.g.open_ground(at, 14)
+    p.spawn = p.body.p
+    p.suit(s.g.mode)
+    p
+}
+
+/// Puts an AI companion in the world beside someone.
+pub fn Server.summon(mut s: Server, name: str, near: V3) -> u32 {
+    let id = s.open(-1)
+    let i = s.peers.len() - 1
+    s.peers[i].agent = true
+    let p = Player.new()
+    p.mode = .Creative
+    p.flying = true
+    p.body.p = near.add(v3(1.5, 1.0, 1.5))
+    p.spawn = p.body.p
+    s.peers[i].goal = p.body.p
+    s.add_seat(i, name, move p)
+    s.g.seats[s.g.seats.len() - 1].helper = true
+    id
+}
+
+fn Server.greet(mut s: Server, i: u64, mut r: std.bytes.Reader) -> Option<()> {
+    let (token, name) = match s.read_hello(i, mut r)? { .Ok(q) => q, .Err(why) => { s.bye(i, why, ""); return .Some(()) } }
+    if s.peers[i].link >= 0 { if s.unwelcome(i, token, name) is .Some(why) { s.bye(i, why, ""); return .Some(()) } }
+    if s.peers[i].old_token.len() > 0 { let old = s.peers[i].old_token.clone(); s.adopt(old, token) }
+    let twin = s.peers.find_index { q => q.joined && !q.gone && q.token == token }
+    if twin is .Some(k) {
+        // Back after a drop the server hasn't noticed yet: the old connection makes way. One that is
+        // still talking is the same player in another window.
+        if s.peers[k].link < 0 || s.peers[k].quiet < 2.0 { s.bye(i, .AlreadyHere, ""); return .Some(()) }
+        s.bye(k, .LostTouch, "")
+        s.unseat(k)
+    }
+    if s.peers[i].link >= 0 && s.crowd() >= s.most { s.bye(i, .Full, ""); return .Some(()) }
+    s.peers[i].token = token.clone()
+    // Whoever's machine a world runs on owns it, and still does when it moves to a server.
+    if s.peers[i].link < 0 && s.role_of(token) != .Owner { s.set_role(token, clean_name(name), .Owner) }
+    let at = s.vault.find_index { v => v.token == token }
+    let p: Player = if at is .Some(k) { (s.vault.remove(k) ?? Saved { token: "", name: "", p: Player {} }).p } else { s.newcomer() }
+    s.add_seat(i, name, move p)
+    let id = s.peers[i].id
+    let seat = s.seat(id).to_u64()
+    let b = std.mem.take(mut s.peers[i].out)
+    // Definitions first, so the ids in everything after them mean something.
+    let w = begin(mut b, WELCOME)
+    b.push_u32_le(id)
+    b.push_u32_le(s.g.w.seed)
+    b.push(s.role(id).level())
+    put_v(mut b, s.g.seats[seat].p.body.p)
+    put_f(mut b, s.g.seats[seat].p.yaw)
+    end(mut b, w)
+    for d in s.g.r.numbering() { text_frame(mut b, DEFINE, d) }
+    for d in s.g.defs { text_frame(mut b, DEFINE, d) }
+    put_huds(mut b, s.g.huds)
+    put_rules_frame(mut b, s.g)
+    put_sky_frame(mut b, s.g.sky)
+    for q in s.g.signs { put_sign(mut b, q) }
+    s.g.redraw_sketch(s.g.seats[seat].name.clone())
+    s.peers[i].out = move b
+    .Some(())
+}
+
+fn put_sky_frame(mut b: Vec<u8>, s: Sky) { let at = begin(mut b, SKY); put_sky(mut b, s); end(mut b, at) }
+
+fn put_rules_frame(mut b: Vec<u8>, g: Game) { let at = begin(mut b, RULES); put_rules(mut b, g); end(mut b, at) }
+
+fn put_huds(mut b: Vec<u8>, h: Vec<Hud>) {
+    let at = begin(mut b, HUDS)
+    b.push(h.len().to_u8())
+    for q in h { put_f(mut b, q.x); put_f(mut b, q.y); b.push_u32_le(q.color); put_s(mut b, q.text) }
+    end(mut b, at)
+}
+
+/// Reads everything a client has sent.
+pub fn Server.receive(mut s: Server, i: u64) {
+    let b = std.mem.take(mut s.peers[i].inb)
+    // The start of a frame that never ends is not a sign of life.
+    if b.len() > s.peers[i].begun { s.peers[i].quiet = 0.0 }
+    s.peers[i].begun = 0
+    let at: u64 = 0
+    while !s.peers[i].gone {
+        // Only a skin is ever this long, and only from someone who is in.
+        match next_frame(b, at, if s.peers[i].joined { SKIN_PACK_MOST.to_u32() + 64 } else { 8192 }) {
+            .Wait => break
+            .Bad => s.drop_peer(i, "Bad data.")
+            .Rest(to) => at = to
+            .Got(from, to) => {
+                let r = std.bytes.Reader.new(b.view_of()[from + 1..to])
+                if s.take_frame(i, b[from], mut r) is .None { s.drop_peer(i, "Bad data.") }
+                at = to
+            }
+        }
+    }
+    if at < b.len() && !s.peers[i].gone { s.peers[i].inb = [b[k] for k in at..b.len()]; s.peers[i].begun = b.len() - at }
+}
+
+fn Server.take_frame(mut s: Server, i: u64, kind: u8, mut r: std.bytes.Reader) -> Option<()> {
+    if kind == HELLO { return s.greet(i, mut r) }
+    if kind == ASK && s.peers[i].joined { return s.take_ask(i, mut r) }
+    if kind == DROP_ASK && s.peers[i].joined { return s.take_drop(i, mut r) }
+    if kind == LEAVE { s.peers[i].gone = true; return .Some(()) }
+    if !s.peers[i].joined { return .None }
+    if kind == ASSET_NEED { return s.take_need(i, mut r) }
+    if kind == PLUG_KEY || kind == PLUG_DEED { return s.take_offer(i, kind, mut r) }
+    let id = s.peers[i].id
+    match kind {
+        MOVE => {
+            let st = get_step(mut r)?
+            // A client that sends faster than time passes only fills its own short queue.
+            if s.peers[i].steps.len() < 90 { s.peers[i].steps.push(st) }
+        }
+        WANT => return s.take_want(i, mut r)
+        FORGET => return s.take_forget(i, mut r)
+        ACT => {
+            let what = r.u8()?
+            let a = r.u32_le()?
+            let half = r.u8()? != 0
+            s.peers[i].acts += 1
+            s.g.sit(s.seat(id))
+            if what == ACT_CRAFT { for _k in 0..(if half { 20u32 } else { 1 }) { if !s.g.craft(a.to_u64()) { break } } }
+            else if s.g.satchel_act(what, a, half) {}
+            else if what == ACT_BAG { s.g.bag_click(a.to_u64(), half) }
+            else if what == ACT_PICK { s.g.pick(a); if half && s.g.p.carried.n > 1 { s.g.p.carried.n = 1 } }
+            else if what == ACT_CLOSE { s.g.stow(); s.g.p.open = .None; s.g.p.open_ride = 0 }
+            else if what == ACT_ALIGHT { s.g.dismount() }
+            else if what == ACT_UNIT && s.g.p.open_ride != 0 { s.g.cargo_click(a.to_u64(), half) }
+            else if what == ACT_BUTTON && s.g.p.open_ride != 0 { if s.g.fleet.find(s.g.p.open_ride) is .Some(i) { s.g.engine_press(i, a.to_u64()) } }
+            else if what == ACT_TOSS { s.g.toss_held() }
+            else if what == ACT_WORN { s.g.worn_click(a.to_u64(), half) }
+            else if what == ACT_PIN_RECIPE { s.g.toggle_pin(a) }
+            else if s.g.p.open is .Some((x, y, z)) {
+                if s.g.unit_at(x, y, z) is .Some(u) {
+                    if what == ACT_FORGE { let _ = s.g.forge_order(u, a.to_u64()) }
+                    else if what == ACT_STOKE { let _ = s.g.stoke(u) }
+                    else if what >= ACT_SIDE && what <= ACT_ORDER { s.g.unit_act(u, what, a, half) }
+                    else if what == ACT_UNIT { s.g.unit_click(u, a.to_u64(), half) }
+                    else if what == ACT_BUTTON && s.g.machine_of(s.g.f.units[u].block) is .Some(m) {
+                        if a.to_u64() < s.g.f.machines[m].buttons.len() { let who = s.g.actor(); s.g.events.push("press ${s.g.f.machines[m].buttons[a.to_u64()]} $x $y $z $who") }
+                    }
+                }
+            }
+            s.g.sit(-1)
+        }
+        RAILS => {
+            let a = (get_i(mut r)?, get_i(mut r)?, get_i(mut r)?)
+            let b = (get_i(mut r)?, get_i(mut r)?, get_i(mut r)?)
+            let how = r.u8()?
+            for q in [a, b] { if q.0.abs() > 8000000 || q.1.abs() > 1000 || q.2.abs() > 8000000 { return .None } }
+            s.g.sit(s.seat(id))
+            if how == 255 { s.g.unlay_by_hand() } else { s.g.lay_by_hand(a, b, how & 15) }
+            s.g.sit(-1)
+        }
+        // The stamp is whatever they say it is: one from the future, or from long ago, is no use.
+        PONG => { let at = r.u32_le()?; if at <= s.beat && s.beat - at < 3600 { s.peers[i].ping = (s.peers[i].ping * 3 + (s.beat - at) * 50 / 3) / 4 } }
+        WEAR => return s.take_wear(i, mut r)
+        SEEK => return s.take_seek(i, mut r)
+        LINE => {
+            let tag = r.u32_le()?
+            let line = get_s(mut r)?
+            let n = s.errands.len()
+            let out = s.command(id, line)
+            if out == "host" { for k in n..s.errands.len() { s.errands[k].to = id; s.errands[k].tag = tag } } else { s.answer(id, tag, out) }
+        }
+        _ => return .None
+    }
+    .Some(())
+}
+
+/// Delivers the answer to a client's command.
+pub fn Server.answer(mut s: Server, id: u32, tag: u32, text: str) {
+    let .Some(i) = s.peer(id) else { return }
+    let b = std.mem.take(mut s.peers[i].out)
+    let at = begin(mut b, REPLY)
+    b.push_u32_le(tag)
+    put_s(mut b, text)
+    end(mut b, at)
+    s.peers[i].out = move b
+}
+
+const OPEN_TO_ALL: str = " sounds help pos bag look blocks items kinds who get unit waypoint name pets dishes sign "
+
+/// Runs a line for someone; id 0 is this machine's console and tools.
+pub fn Server.command(mut s: Server, id: u32, raw: str) -> str { s.run_line(s.speaker(id), id, raw) }
+
+/// Runs a line with one speaker's rights from another's place in the world.
+fn Server.run_line(mut s: Server, by: Speaker, id: u32, raw: str) -> str {
+    // People used to other games start commands with a slash.
+    let line = raw.trim().strip_prefix("/") ?? raw.trim()
+    if line.len() == 0 { return "ok" }
+    if line.len() > 8000 { return "error: that line is too long" }
+    let a = words(line)
+    let c = a[0].clone()
+    if s.offers.verbs.len() > 0 { if s.exec_verb(by, id, a, line) is .Some(r) { return r } }
+    if c == "help" { return "ok\n$HELP${s.help_verbs()}" }
+    let power = if c == "seed" && s.g.rule_on("share_seed") { Power.Look } else { power_of(a) }
+    if !s.allows(by, power) { return s.denial(by, c, power) }
+    // Plain chat, and prompts for a companion, start with say or @.
+    if s.exec_chat(by, id, a, line) is .Some(r) { return r }
+    if c == "plot" { return s.exec_plot(by, id, a) }
+    if c.starts_with("@") { s.errands.push(Errand { id, line: line.clone() }); return "host" }
+    if s.exec_role(by, a) is .Some(r) { return r }
+    if s.exec_access(by, id, a, line) is .Some(r) { return r }
+    if c == "who" { return "ok ${std.text.join([q.name.clone() for q in s.g.seats], " ")}" }
+    if c == "skin" { return s.exec_skin(by, a) }
+    if c == "sign" && !s.allows(by, .World) { return s.pen_sign(id, a) }
+    if c == "waypoint" { return s.exec_waypoint(id, a) }
+    if c == "marker" { return s.exec_marker(a) }
+    if c == "as" { return s.exec_as(by, a) }
+    // Tools with no player of their own act from the first person's place in the world.
+    let seat = if id == 0 { if s.g.seats.len() > 0 { 0 } else { -1 } } else { s.seat(id) }
+    s.g.sit(seat)
+    let out = s.g.exec(line)
+    s.g.sit(-1)
+    while s.g.host.len() > 0 { let l = s.g.host.pop() ?? ""; s.errands.push(Errand { id, line: l }) }
+    out
+}
+
+/// `as NAME COMMAND`: from NAME's place in the world, but never with more rights than whoever says it.
+fn Server.exec_as(mut s: Server, by: Speaker, a: Vec<str>) -> str {
+    if a.len() < 3 { return "error: as NAME COMMAND" }
+    let .Some(i) = s.named(a[1]) else { return "error: no player named ${a[1]}" }
+    let rest: Vec<str> = [a[k].clone() for k in 2..a.len()]
+    if rest[0] == "as" { return "error: as NAME COMMAND, once" }
+    let who = s.peers[i].id
+    // This machine's tools are how a companion acts. They lend it their voice, not their rights.
+    if s.peers[i].agent && by.voice is .Console { return s.act_as_agent(i, std.text.join(rest, " ")) }
+    if by.voice is .Player && who != by.id {
+        if !s.above(by, s.peers[i].token, s.at_home(who)) || s.peers[i].agent { return "error: ${a[1]} stands as high as you do" }
+    }
+    if !(by.voice is .Console) && (rest[0] == "say" || rest[0].starts_with("@")) && who != by.id { return "error: nobody else can speak for ${a[1]}" }
+    s.run_line(by, who, std.text.join(rest, " "))
+}
+
+/// A companion's command. Its body heads for whatever it is working on, so people can follow it.
+fn Server.act_as_agent(mut s: Server, i: u64, line: str) -> str {
+    let id = s.peers[i].id
+    let seat = s.seat(id)
+    if seat < 0 { return "error: the companion is gone" }
+    let a = words(line)
+    if a[0] == "say" { return s.command(id, line) }
+    let by = s.speaker(id)
+    // `~` means the person it works for, not its own drifting body.
+    let boss: i32 = 0
+    for k in 0..s.g.seats.len() { if s.g.seats[k].id != id { boss = k.to_i32(); break } }
+    let from: u64 = if a[0] == "spawn" { 2 } else { 1 }
+    s.g.sit(boss)
+    let spot: Option<V3> = if a.len() >= from + 3 { s.g.point(a, from) } else { .None }
+    s.g.sit(-1)
+    if spot is .Some(q) { s.peers[i].goal = q.add(v3(1.8, 2.6, 1.8)); s.g.sit(seat); s.g.act_out(DEED_USE); s.g.sit(-1) }
+    if a[0] == "come" { s.peers[i].goal = s.g.seats[boss.to_u64()].p.body.p.add(v3(1.8, 1.2, 1.8)); return "ok" }
+    let who = s.g.seats[boss.to_u64()].id
+    s.run_line(by, if who == id { 0 } else { who }, line)
+}
+
+/// One sixtieth of a second.
+pub fn Server.step(mut s: Server) {
+    for i in 0..s.peers.len() { s.receive(i) }
+    s.sweep()
+    s.g.sit(-1)
+    for i in 0..s.peers.len() {
+        let id = s.peers[i].id
+        if s.peers[i].agent { s.move_agent(i); continue }
+        s.peers[i].quiet += STEP
+        if s.peers[i].link >= 0 && s.peers[i].quiet > (if s.peers[i].joined { 20.0 } else { 6.0 }) { s.drop_peer(i, "Timed out."); continue }
+        if !s.peers[i].joined { continue }
+        // Steps spend credit that only real time earns, so nobody moves faster than the clock.
+        s.peers[i].credit = clampf(s.peers[i].credit + 1.0, 0.0, 30.0)
+        let q = std.mem.take(mut s.peers[i].steps)
+        let used: u64 = 0
+        s.refence(i)
+        s.g.w.fence = std.mem.take(mut s.peers[i].fence)
+        s.g.sit(s.seat(id))
+        while used < q.len() && s.peers[i].credit >= 1.0 {
+            let st = q[used]
+            used += 1
+            s.peers[i].credit -= 1.0
+            s.peers[i].seq = st.seq
+            s.g.p.yaw = st.yaw
+            s.g.p.pitch = st.pitch
+            s.g.p.held = st.held.to_u64()
+            s.g.p.sneak = st.input.sink
+            if st.input.lift && s.g.may_fly() { s.g.p.flying = !s.g.p.flying }
+            let moved = if s.peers[i].link >= 0 && s.g.about_to_strike(st.input) { s.rewind(st.seen) } else { [] }
+            s.g.tick_player(st.input, STEP)
+            if moved.len() > 0 { s.unwind(moved) }
+        }
+        s.g.sit(-1)
+        s.peers[i].fence = std.mem.take(mut s.g.w.fence)
+        s.hurry(i, q, used)
+    }
+    let at: Vec<V3> = [q.p for q in s.g.people()]
+    s.load_ground(at)
+    s.g.tick_world(STEP)
+    s.beat += 1
+    // Twice a second for each, but not for all of them in the same step.
+    { for i in 0..s.peers.len() { if (s.beat.to_u64() + i) % 30 == 0 && s.peers[i].joined && !s.peers[i].agent { s.g.sit(s.seat(s.peers[i].id)); s.g.tend_journal() } }; s.g.sit(-1) }
+    s.g.hear_events()
+    s.note_deaths()
+    s.tick_door()
+    s.push_answers()
+    s.age_claim(STEP)
+    if s.beat % 60 == 0 { s.put_pings() }
+    if s.beat % 60 == 0 { s.g.clear_signs() }
+    if s.beat % 2 == 0 { s.keep_past(); s.publish() } else if s.g.changes.len() > 0 && s.g.defs_new.len() == 0 { s.publish_edits() }
+}
+
+/// Block changes don't wait for the next full picture of the world, so a broken block is gone at once.
+fn Server.publish_edits(mut s: Server) {
+    let edits = blobs_of(std.mem.take(mut s.g.changes))
+    for i in 0..s.peers.len() {
+        if !s.peers[i].joined || s.peers[i].agent || s.peers[i].gone { continue }
+        let b: Vec<u8> = []
+        put_blobs(mut b, edits, s.peers[i].holds)
+        if b.len() > 0 { s.send(i, b) }
+    }
+}
+
+fn Server.move_agent(mut s: Server, i: u64) {
+    let seat = s.seat(s.peers[i].id)
+    if seat < 0 { return }
+    let k = seat.to_u64()
+    let to = s.peers[i].goal.sub(s.g.seats[k].p.body.p)
+    let far = to.len()
+    s.g.seats[k].p.swing = clampf(s.g.seats[k].p.swing - STEP * 2.0, 0.0, 1.0)
+    if far < 0.15 { return }
+    let pace = clampf(far * 2.5, 1.0, 26.0) * STEP
+    s.g.seats[k].p.body.p = s.g.seats[k].p.body.p.add(to.mul(if pace >= far { 1.0 } else { pace / far }))
+    if far > 0.6 { s.g.seats[k].p.yaw = to.x.atan2(-to.z) }
+}
+
+/// Tells every client what changed since last time.
+fn Server.publish(mut s: Server) {
+    let shared: Vec<u8> = []
+    for d in s.g.defs_new { text_frame(mut shared, DEFINE, d) }
+    s.g.defs_new.clear()
+    for t in s.g.posts { text_frame(mut shared, TEXT, t) }
+    s.g.posts.clear()
+    for w in s.said { put_word(mut shared, w) }
+    s.said.clear()
+    if s.g.huds_new { put_huds(mut shared, s.g.huds); s.g.huds_new = false }
+    if s.g.rules_new { put_rules_frame(mut shared, s.g); s.g.rules_new = false }
+    s.put_wardrobe(mut shared)
+    s.put_deeds(mut shared, s.roster_new)
+    if s.roster_new {
+        let at = begin(mut shared, ROSTER)
+        shared.push(s.g.seats.len().to_u8())
+        for q in s.g.seats { shared.push_u32_le(q.id); shared.push_u32_le(s.tint(q.id)); put_s(mut shared, q.name) }
+        end(mut shared, at)
+        s.roster_new = false
+    }
+    if s.g.sky.changed { put_sky_frame(mut shared, s.g.sky); s.g.sky.changed = false }
+    for q in s.g.signs_new { put_sign(mut shared, q) }
+    s.g.signs_new.clear()
+    let fx = std.mem.take(mut s.g.fx)
+    let shows = std.mem.take(mut s.g.shows)
+    let news = std.mem.take(mut s.g.f.news)
+    let motes = std.mem.take(mut s.g.motes)
+    let edits = blobs_of(std.mem.take(mut s.g.changes))
+    let stage = s.stage()
+    let turn = s.beat / 2
+    for i in 0..s.peers.len() {
+        if !s.peers[i].joined || s.peers[i].agent || s.peers[i].gone { continue }
+        let k = s.seat(s.peers[i].id).to_u64()
+        // What the line hasn't taken yet. When it is behind, whatever will be said again next time
+        // anyway waits; blocks and words never do.
+        let behind = s.peers[i].out.len()
+        let b: Vec<u8> = []
+        b.append_copy(shared)
+        put_blobs(mut b, edits, s.peers[i].holds)
+        s.put_looks(mut b, i, news)
+        for t in s.g.seats[k].p.mail { text_frame(mut b, TEXT, t) }
+        s.g.seats[k].p.mail.clear()
+        for w in s.peers[i].words { put_word(mut b, w) }
+        s.peers[i].words.clear()
+        s.peers[i].breath = clampf(s.peers[i].breath + TALK * STEP * 2.0, 0.0, BREATH)
+        if !s.peers[i].fence_told { put_fence(mut b, s.peers[i].fence); s.peers[i].fence_told = true }
+        if behind > LATE { s.send(i, b); continue }
+        let lean = b.len()
+        s.put_fleet(mut b, i, k)
+        s.g.put_saddle(mut b, s.g.seats[k].p)
+        s.put_stops(mut b, i)
+        s.put_me(mut b, i, k)
+        s.lean(mut b, i, lean)
+        if s.beat % 20 == 0 { s.g.put_tags(mut b, s.g.seats[k].p.body.p) }
+        if s.beat % 20 == 0 { s.put_hum(mut b, k) }
+        s.put_scene(mut b, i, k, stage, turn)
+        put_doom(mut b, s.g, s.g.seats[k].p.body.p, turn)
+        s.put_panel(mut b, k)
+        s.put_works(mut b, i, k)
+        s.put_marks(mut b, i, k)
+        s.put_shots(mut b, i, k)
+        if s.g.seats[k].p.journal.fresh { put_journal(mut b, s.g.seats[k].p); s.g.seats[k].p.journal.fresh = false }
+        s.put_shelf(mut b, i)
+        s.put_offers(mut b, i)
+        let name = s.g.seats[k].name.clone()
+        s.g.put_sketch(mut b, name)
+        let me = s.g.seats[k].p.body.p
+        let near = [f for f in fx if f.at.sub(me).len() < s.g.carries(f.a)]
+        if near.len() > 0 {
+            let at = begin(mut b, EFFECTS)
+            b.push_u16_le(near.len().to_u16())
+            for f in near { put_v(mut b, f.at); b.push_u32_le(f.a); put_f(mut b, f.v); put_f(mut b, f.pitch) }
+            end(mut b, at)
+        }
+        put_shows(mut b, shows, me)
+        put_puffs(mut b, [q for q in motes if q.at.sub(me).len() < (if q.kind == P_BOLT { 400.0 } else { 80.0 })])
+        s.serve_chunks(mut b, i, behind)
+        s.send(i, b)
+    }
+}
+
+/// Bytes waiting for a line beyond which it is behind.
+const LATE: u64 = 24000
+
+fn Server.send(mut s: Server, i: u64, b: Vec<u8>) {
+    let from = s.peers[i].out.len()
+    s.peers[i].out.append_copy(b)
+    if s.peers[i].link >= 0 { let o = std.mem.take(mut s.peers[i].out); pack_frames(mut o, from, mut s.work); s.peers[i].out = move o }
+    // A client too slow to read is dropped before it can fill the server's memory.
+    if s.peers[i].out.len() > 16000000 { s.peers[i].out.clear(); s.drop_peer(i, "Your connection fell too far behind.") }
+}
+
+fn Server.put_me(mut s: Server, mut b: Vec<u8>, i: u64, k: u64) {
+    let same = s.peers[i].bag.len() == 32 && s.peers[i].carried == s.g.seats[k].p.carried
+    if same { for q in 0..32u64 { if s.peers[i].bag[q] != s.g.seats[k].p.bag[q] { same = false; break } } }
+    if same { for q in 0..4u64 { if s.peers[i].worn[q] != s.g.seats[k].p.worn[q] { same = false } } }
+    if !same {
+        s.peers[i].bag = s.g.seats[k].p.bag.clone()
+        s.peers[i].carried = s.g.seats[k].p.carried
+        s.peers[i].worn = s.g.seats[k].p.worn
+        let c = begin(mut b, BAG)
+        for st in s.peers[i].bag { put_stack(mut b, st) }
+        put_stack(mut b, s.peers[i].carried)
+        for st in s.peers[i].worn { put_stack(mut b, st) }
+        end(mut b, c)
+    }
+    let at = begin(mut b, ME)
+    b.push_u32_le(s.peers[i].seq)
+    b.push_u16_le((s.peers[i].acts & 0xffff).to_u16())
+    b.push_u16_le((s.beat & 0xffff).to_u16())
+    put_v(mut b, s.g.seats[k].p.body.p)
+    put_v(mut b, s.g.seats[k].p.body.v)
+    b.push((if s.g.seats[k].p.body.grounded { 1u8 } else { 0 }) | (if s.g.seats[k].p.body.wet { 2u8 } else { 0 }) | (if s.g.seats[k].p.flying { 4u8 } else { 0 }) | (if s.g.seats[k].p.mode is .Creative { 8u8 } else { 0 }) | (s.role(s.peers[i].id).level() << 4) | (if s.g.seats[k].p.sat { 64u8 } else { 0 }))
+    put_stride(mut b, s.g.seats[k].p.foot)
+    s.put_ride(mut b, k)
+    for v in [s.g.seats[k].p.health, s.g.seats[k].p.food, s.g.seats[k].p.warmth, s.g.seats[k].p.stamina, s.g.seats[k].p.hurt, s.g.seats[k].p.swing, s.g.seats[k].p.mine_t] { put_f(mut b, v) }
+    put_fight(mut b, s.g.seats[k].p)
+    put_f(mut b, s.g.seats[k].p.air)
+    put_gifts(mut b, s.g.seats[k].p.lent)
+    put_f(mut b, s.g.seats[k].p.struck)
+    end(mut b, at)
+}
+
+fn Server.seat_is_agent(s: Server, i: u64) -> bool { let id = s.g.seats[i].id; if s.peer(id) is .Some(k) { s.peers[k].agent } else { false } }
+
+fn Server.put_panel(mut s: Server, mut b: Vec<u8>, k: u64) {
+    if s.put_cargo(mut b, k) { return }
+    let .Some((x, y, z)) = s.g.seats[k].p.open else { return }
+    let u = s.g.unit_at(x, y, z)
+    let far = s.g.seats[k].p.body.p.sub(v3(x.to_f32(), y.to_f32(), z.to_f32())).len() > 8.0
+    let at = begin(mut b, PANEL)
+    let m: Option<u64> = if u is .Some(i) { s.g.machine_of(s.g.f.units[i].block) } else { .None }
+    if far || m.is_none() { s.g.seats[k].p.open = .None; b.push(0); end(mut b, at); return }
+    let i = u ?? 0
+    let q = m ?? 0
+    b.push(1)
+    put_s(mut b, s.g.f.machines[q].title)
+    put_s(mut b, if s.g.f.units[i].block == COOK_POT { s.g.pot_note(i) } else { s.g.f.units[i].note.clone() })
+    b.push(s.g.f.machines[q].ins.to_u8())
+    put_f(mut b, s.g.f.units[i].power)
+    put_f(mut b, s.g.f.machines[q].store)
+    put_f(mut b, s.g.f.units[i].done)
+    b.push(if s.g.f.units[i].busy { 1 } else { 0 })
+    b.push(s.g.f.units[i].slots.len().to_u8())
+    for st in s.g.f.units[i].slots { put_stack(mut b, st) }
+    b.push(s.g.f.machines[q].buttons.len().to_u8())
+    for t in s.g.f.machines[q].buttons { put_s(mut b, t) }
+    put_n(mut b, s.g.f.units[i].block)
+    put_n(mut b, s.g.f.units[i].want)
+    put_f(mut b, s.g.f.units[i].fuel)
+    end(mut b, at)
+}

@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# package [OUT]   makes OUT/Bloodcraft-linux-ARCH, a folder that runs without building anything, and a
+#                 .tar.gz of it. OUT is .build/dist unless you say otherwise.
+set -eu
+cd "$(dirname "$(readlink -f "$0")")/.."; export PATH="$PATH:$HOME/.blood/bin"
+[ -x .build/bloodcraft ] && [ -z "$(find core game sdk cli workspace.blood -type f -newer .build/bloodcraft -print -quit)" ] || tools/x build
+out=${1:-.build/dist}; name=Bloodcraft-linux-$(uname -m); d=$out/$name
+if [ -e "$d" ] && [ ! -e "$d/bin/bloodcraft" ]; then echo "$d exists and isn't one of these packages; not touching it."; exit 1; fi
+rm -rf "$d"; mkdir -p "$d"/{bin,lib,plugins,prebuilt,assets,tools}
+cp .build/bloodcraft .build/bcraft "$d/bin/"; strip "$d/bin/"* 2>/dev/null || true
+cp tools/Bloodcraft.sh "$d/Bloodcraft"; ln -s Bloodcraft "$d/bcraft"; cp tools/desktop "$d/tools/desktop"; chmod +x "$d/Bloodcraft" "$d/tools/desktop"
+cp -r sdk "$d/sdk"; cp -r docs "$d/docs"; rm -rf "$d/docs/shots"; cp -r plugins/. "$d/plugins/"; cp assets/icon.svg "$d/assets/"; [ ! -d audio ] || cp -r audio "$d/audio"
+sdl=$(ldd .build/bloodcraft | awk '/libSDL3/ {print $3}'); cp -L "$sdl" "$d/lib/$(basename "$sdl")"
+for l in /usr/share/licenses/sdl3/LICENSE* /usr/share/doc/libsdl3*/copyright /usr/share/licenses/SDL3/LICENSE*; do [ -e "$l" ] && cp "$l" "$d/lib/SDL3-license.txt" && break; done || true
+
+# The helper that lets friends join by invite code, when it has been fetched. It carries its licence.
+# The script goes along too: the menu runs it when the helper is missing and the player asks for it.
+cp tools/fetch-tailcat "$d/tools/"
+from=${TAILCAT_FROM:-.build}
+if [ -x "$from/tailcat" ]; then cp "$from/tailcat" "$d/bin/"; cp "$from"/tailcat-LICENSE* "$d/bin/" 2>/dev/null || { echo "The invite helper's licence text is missing, so it is left out."; rm "$d/bin/tailcat"; }
+else echo "Without the invite helper (tools/fetch-tailcat), friends can join only on the same network."; fi
+
+# Plugins compiled here run on computers without Blood, as long as nobody edits them.
+h=$(mktemp -d "$PWD/.build/pack.XXXX"); trap 'rm -rf "$h" 2>/dev/null || { sleep 2; rm -rf "$h"; }' EXIT    # a compiler may still be writing its last file
+mkdir "$h/plugins"; ln -s "$PWD/sdk" "$h/sdk"; cp -r plugins/. "$h/plugins/"
+want=$(ls plugins | wc -l)
+BLOODCRAFT_HOME=$h BLOODCRAFT_SOCKET=$h/s .build/bloodcraft --hidden 150 --solo --fresh --size 320,200 > "$h/log" 2>&1 & g=$!
+# The game runs a quick build first and records the optimized one when that is done, which is the one to pack.
+n=0; for _ in $(seq 480); do sleep 0.25; n=$(ls "$h"/.build/plugins/*/built 2>/dev/null | wc -l); [ "$n" = "$want" ] && break; kill -0 $g 2>/dev/null || break; done
+kill -INT $g; wait $g || true
+[ "$n" = "$want" ] || { echo "Only $n of $want plugins compiled:"; ls "$h"/.build/plugins; tail -5 "$h/log"; exit 1; }
+# Each is named by a key for its exact content; see Host.build.
+so=; for b in "$h"/.build/plugins/*/built; do read -r key so < "$b" || [ -n "${so:-}" ] || { echo "No compiled copy of $(basename "$(dirname "$b")") was recorded."; exit 1; }; n=$(basename "$(dirname "$b")"); cp "$(dirname "$b")/$so" "$d/prebuilt/$n-$key.so"; done
+
+floor() { objdump -T "$@" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1 | tr _ ' ' | sed 's/GLIBC/glibc/'; }
+own=$(floor "$d/bin/bloodcraft" "$d/bin/bcraft" "$d"/prebuilt/*.so); ours=$(floor "$d"/lib/*.so*)
+cat > "$d/README.txt" <<END
+BLOODCRAFT
+
+Double-click "Bloodcraft". Some file managers ask whether to run it (say yes), and some want a
+right-click and "Run as a Program". Nothing needs installing, and the folder can live anywhere.
+
+To put it in your application menu, run tools/desktop once. tools/desktop --remove takes it out.
+
+Your worlds, settings and texture packs are in ~/.local/share/bloodcraft (or \$XDG_DATA_HOME/bloodcraft).
+Put texture packs in its packs folder. Deleting this program folder leaves them alone.
+
+WHAT THE COMPUTER NEEDS
+  64-bit Linux ($(uname -m)) with $own or newer
+  a graphics driver with OpenGL 3.3 (libGL), which any Linux desktop has
+  SDL3: used from your system if it's there. If not, the copy in lib/ is used, which needs $ours.
+  The Blood compiler only if you write or change plugins: https://github.com/anomalyco/blood
+
+$(if [ -x "$d/bin/tailcat" ]; then echo "Friends anywhere can join by invite code: in a world, press Escape, then Open to friends. bin/tailcat does the connecting. It is a
+separate program by Tailscale, and its licence is beside it."; else echo "Friends anywhere can join by invite code: in a world, press Escape, then Open to friends. The game offers to download the helper it needs."; fi)
+
+From a terminal, ./Bloodcraft --help lists every option, ./Bloodcraft --server hosts with no window, and
+./bcraft talks to a running game. docs/ explains plugins and the rest.
+END
+tar -C "$out" -czf "$out/$name.tar.gz" "$name"
+echo "$d"; echo "$out/$name.tar.gz ($(du -h "$out/$name.tar.gz" | cut -f1))"
+echo "It needs $own, or $ours where SDL3 isn't installed. To reach older systems, run this on the oldest one you care about."

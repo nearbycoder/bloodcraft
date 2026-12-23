@@ -1,0 +1,111 @@
+/// While you play in someone else's world, tools on this computer still talk to this game. It passes
+/// their commands on as yours, so what you may do there is all they may do, and waits for the answers.
+namespace game
+
+/// How a line's answer comes: at once, as the reply to a typed command, or as the answer to a question.
+enum Reply { Here, Typed(u32), Asked(u32) }
+
+pub struct Relay {
+    /// Lines not passed on yet, last first.
+    todo: Vec<str> = []
+    /// Answers in the order the lines came.
+    said: Vec<(Reply, str)> = []
+    /// Where the world is, as a screen may show it: an invite code stays secret.
+    server: str = ""
+    open: bool = false
+    age: f32 = 0.0
+    /// Seconds without a connection.
+    down: f32 = 0.0
+    /// Questions that may be asked right now: a server takes ten a second.
+    left: f32 = 12.0
+}
+
+/// How long a tool is kept waiting. A plugin that has to be built takes a few seconds.
+const RELAY_WAIT: f32 = 100.0
+/// And how long for a line that dropped to come back.
+const RELAY_HOPE: f32 = 45.0
+
+/// Whether a line, or its answer, may be too long for a typed command.
+fn is_long(l: str) -> bool { l.len() > 1000 || l.starts_with("plugin") || l.starts_with("query ") || l == "blocks" || l == "items" || l == "kinds" }
+
+fn Relay.waits(q: Relay) -> bool { q.said.any({ a => !(a.0 is .Here) }) }
+
+/// While there is no connection and the game tries to get back in, a question on its way waits: it is asked again once the
+/// game is in (`Client.resume`), and answered with what became of it.
+fn Relay.turn(mut q: Relay, mut sh: Shell, mut c: core.Client, mut robot: Robot, mut req: Vec<u8>, dt: f32, line: Line, again: Again) needs { Ctl, Gl, std.sys.Fs, std.sys.Random } {
+    Ctl.push()
+    q.left = core.clampf(q.left + dt * 9.0, 0.0, 12.0)
+    let up = line.wire >= 0
+    let hopes = again.hopes(c)
+    if q.open {
+        q.age += dt
+        for k in 0..q.said.len() { if q.said[k].0 is .Asked(id) { if c.answer_to(id) is .Some(a) { q.said[k] = (.Here, a.text.trim().clone()) } } }
+        q.down = if up { 0.0 } else { q.down + dt }
+        // A typed command has no mark, so nobody can say what became of it.
+        if !up { for k in 0..q.said.len() { if q.said[k].0 is .Typed(_) { q.said[k] = (.Here, "error: the line to ${q.server} dropped before it answered; look whether this was done") } } }
+        let lost = !up && (!hopes || q.down > RELAY_HOPE || !q.said.any({ a => a.0 is .Asked(_) }))
+        if !up && !lost { return }
+        if q.age > RELAY_WAIT || lost || (up && c.ended.len() > 0) {
+            let why = if c.ended.len() > 0 && !hopes { "error: ${c.ended}" } else if !up { "error: ${q.server} is out of reach. This game keeps trying to get back in" } else { "error: the server did not answer" }
+            for k in 0..q.said.len() { if !(q.said[k].0 is .Here) { q.said[k] = (.Here, why.clone()) } }
+            if q.todo.len() > 0 { q.said.push((.Here, why)); q.todo.clear() }
+        }
+        q.pass(mut sh, mut c, mut robot)
+        if q.todo.len() > 0 || q.waits() { return }
+        Ctl.reply("${std.text.join([a.1.clone() for a in q.said], "\n")}\n")
+        q.open = false
+        return
+    }
+    if c.g.watched { c.g.watched = Ctl.tell(c.g.gossip()) > 0 }
+    let n = Ctl.poll(mut req)
+    if n <= 0 { return }
+    let body = std.text.from_utf8_lossy(req.view_of()[0..n.to_u64()])
+    // Only what the server tells this player can be watched from here.
+    if body.trim() == "watch" { if Ctl.keep() > 0 { c.g.watched = true; let _ = Ctl.tell("watching\n") } else { Ctl.reply("error: too many are watching already\n") }; return }
+    q.open = true
+    q.server = if again.place is .Some(p) { p.label() } else { "" }
+    q.age = 0.0
+    q.said.clear()
+    q.todo = [l.trim().clone() for l in body.lines() if l.trim().len() > 0]
+    q.todo.reverse()
+    q.pass(mut sh, mut c, mut robot)
+}
+
+/// Passes lines on in order. A long one goes alone, since questions and commands travel apart.
+fn Relay.pass(mut q: Relay, mut sh: Shell, mut c: core.Client, mut robot: Robot) needs { Gl, std.sys.Fs, std.sys.Random } {
+    while q.todo.len() > 0 {
+        let l = q.todo[q.todo.len() - 1].clone()
+        let long = is_long(l)
+        if q.said.any({ a => a.0 is .Asked(_) }) || (long && (q.waits() || q.left < 1.0)) { return }
+        // A client keeps a hundred answers between two frames, so no more than that may be on their way.
+        let away: u64 = 0
+        for a in q.said { if a.0 is .Typed(_) { away += 1 } }
+        if away >= 60 { return }
+        let _ = q.todo.pop() ?? ""
+        let here = robot.hear(l)
+        if l == "place" { here = .Some("ok {\"world\":${std.json.encode(c.greeting.title.clone())},\"server\":${std.json.encode(q.server.clone())},\"role\":\"${c.role.name()}\"}") }
+        // `here COMMAND` asks this game's own copy of the world, to see what has reached it.
+        if l.starts_with("here ") { let w = l[5..l.len()].clone(); here = .Some(if w.starts_with("query ") || w.starts_with("get ") || w == "blocks" || w == "items" || w == "kinds" { c.g.exec(w) } else { "error: only looking works here" }) }
+        if here is .None { here = sh.own(c.g, l) }
+        if here is .None { here = sh.perform(mut c.g, l) }
+        if here is .Some(r) { q.said.push((.Here, r.clone())) }
+        else if long { q.left -= 1.0; q.said.push((.Asked(c.request(l)), "")) }
+        else { q.said.push((.Typed(c.ask(l)), "")) }
+    }
+}
+
+/// The player left that world: whoever still waits is told so, and none of it carries into the next one.
+fn Relay.finish(mut q: Relay) needs { Ctl } {
+    if q.open {
+        for k in 0..q.said.len() { if !(q.said[k].0 is .Here) { q.said[k] = (.Here, "error: the player left that world") } }
+        for _l in q.todo { q.said.push((.Here, "error: the player left that world")) }
+        Ctl.reply("${std.text.join([a.1.clone() for a in q.said], "\n")}\n")
+    }
+    q = Relay {}
+}
+
+/// Keeps an answer some tool is waiting for. False when it is for the player.
+fn Relay.heard(mut q: Relay, tag: u32, text: str) -> bool {
+    for k in 0..q.said.len() { if q.said[k].0 is .Typed(t) { if t == tag { q.said[k] = (.Here, text.clone()); return true } } }
+    false
+}

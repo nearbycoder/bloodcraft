@@ -1,0 +1,67 @@
+/// Pictures that are sheets. Some packs keep several pictures in one file, for a shader of their own or
+/// for a pattern that turns, and have the block's model show only a part of it.
+namespace skin
+
+/// A square part of a picture, in sixteenths of its width: left, top and width.
+@derive(Copy, Eq) struct Part { x: u64 = 0, y: u64 = 0, w: u64 = 16 }
+
+/// Which part of its picture a full block shows. The whole, unless its model plainly says otherwise.
+fn Source.part(s: Source, block: str) -> Part needs { std.sys.Fs } {
+    for raw in s.models(block) {
+        let c = std.json.Cursor.new(raw)
+        let .Ok(list) = (try c.field("elements")) else { continue }
+        // The first model in the line that has boxes is the one that counts.
+        let it = list
+        for _k in 0..64u32 {
+            let next: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+            let .Some(box) = next else { break }
+            if numbers(box, "from") != [0.0, 0.0, 0.0] || numbers(box, "to") != [16.0, 16.0, 16.0] { continue }
+            let .Ok(faces) = (try box.field("faces")) else { continue }
+            for f in ["north", "up"] {
+                let .Ok(face) = (try faces.field(f)) else { continue }
+                if square(numbers(face, "uv")) is .Some(p) { return p }
+            }
+        }
+        break
+    }
+    Part {}
+}
+
+/// A square in whole sixteenths, whichever way round its corners are given.
+fn square(uv: Vec<f64>) -> Option<Part> {
+    if uv.len() != 4 { return .None }
+    for v in uv { if !(v >= 0.0 && v <= 16.0) || v != v.to_u64().to_f64() { return .None } }
+    let x = if uv[0] < uv[2] { uv[0] } else { uv[2] }
+    let y = if uv[1] < uv[3] { uv[1] } else { uv[3] }
+    let w = uv[0] + uv[2] - x * 2.0
+    if w < 1.0 || w != uv[1] + uv[3] - y * 2.0 { return .None }
+    .Some(Part { x: x.to_u64(), y: y.to_u64(), w: w.to_u64() })
+}
+
+fn numbers(c: std.json.Cursor, name: str) -> Vec<f64> {
+    let out: Vec<f64> = []
+    let .Ok(list) = (try c.field(name)) else { return out }
+    let it = list
+    for _k in 0..5u32 {
+        let next: Option<std.json.Cursor> = try { it.next_elem()? } catch { std.json.Bad { .. } => .None }
+        let .Some(v) = next else { break }
+        let .Some(n) = (try v.as_f64()).ok() else { return [] }
+        out.push(n)
+    }
+    out
+}
+
+/// Cuts the same part out of each frame of a picture `w` wide, whose frames are `fw` by `fh`.
+/// Returns the pixels and the new frame size, or nothing where the part is less than a pixel.
+fn Part.cut(p: Part, px: Vec<u8>, w: u64, fw: u64, fh: u64, count: u64) -> Option<(Vec<u8>, u64, u64)> {
+    let (nw, nh) = (fw * p.w / 16, fh * p.w / 16)
+    let (x, y) = (fw * p.x / 16, fh * p.y / 16)
+    if nw == 0 || nh == 0 || x + nw > fw || y + nh > fh { return .None }
+    let out: Vec<u8> = Vec.with_capacity(nw * nh * count * 4)
+    for f in 0..count { for row in 0..nh {
+        let at = ((f * fh + y + row) * w + x) * 4
+        if at + nw * 4 > px.len() { return .None }
+        for v in px[at..at + nw * 4] { out.push(v) }
+    } }
+    .Some((out, nw, nh))
+}

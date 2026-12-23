@@ -1,0 +1,216 @@
+namespace core
+
+/// Carries bytes both ways between a server and its clients, as a perfect network would.
+fn exchange(mut s: Server, mut cs: Vec<Client>, ids: [u32]) {
+    for i in 0..cs.len() {
+        let .Some(p) = s.peer(ids[i]) else { continue }
+        s.peers[p].inb.append_copy(cs[i].out)
+        cs[i].out.clear()
+        cs[i].inb.append_copy(s.peers[p].out)
+        s.peers[p].out.clear()
+        assert cs[i].receive()
+    }
+}
+
+fn party(n: u32) -> (Server, Vec<Client>, Vec<u32>) {
+    let s = Server.new(7)
+    s.g.time = 0.25
+    s.g.spawn_t = 1000000.0
+    let cs: Vec<Client> = []
+    let ids: Vec<u32> = []
+    for i in 0..n {
+        // Remote links from the second on: the first is the host.
+        ids.push(s.open(if i == 0 { -1 } else { i.to_i32() }))
+        let c = Client.new()
+        let token: [u8; 16] = [i.to_u8() + 1; 16]
+        c.hello(token, "Player", "")
+        cs.push(move c)
+    }
+    for _i in 0..60u32 { exchange(mut s, mut cs, ids); s.step(); for k in 0..cs.len() { let _ = cs[k].stream(3, 8) } }
+    exchange(mut s, mut cs, ids)
+    (move s, move cs, move ids)
+}
+
+fn turns(mut s: Server, mut cs: Vec<Client>, ids: [u32], n: u32, input: Input) {
+    for _i in 0..n {
+        for k in 0..cs.len() { cs[k].step(if k == 0 { input } else { Input {} }); let _ = cs[k].stream(3, 4) }
+        exchange(mut s, mut cs, ids)
+        s.step()
+        exchange(mut s, mut cs, ids)
+        // Each has a screen: blows, dodges and glides play out on it.
+        for k in 0..cs.len() { cs[k].animate(STEP) }
+    }
+}
+
+test "two players join, get different names and see each other" {
+    let (s, cs, ids) = party(2)
+    assert s.crowd() == 2
+    assert cs[0].joined && cs[1].joined
+    assert cs[0].others.len() == 1 && cs[1].others.len() == 1
+    assert s.g.seats[0].name == "player" && s.g.seats[1].name == "player2"
+    assert cs[1].names.len() == 2
+}
+
+test "prediction and server agree on where a player walked" {
+    let (s, cs, ids) = party(2)
+    let from = cs[0].g.p.body.p
+    turns(mut s, mut cs, ids, 90, Input { fwd: 1.0, jump: true })
+    let p = cs[0].g.p.body.p
+    assert p.sub(from).len() > 1.0
+    assert p.sub(s.g.seats[0].p.body.p).len() < 0.2
+    assert cs[1].others[0].goal.sub(p).len() < 0.6
+}
+
+test "a block one player's command places reaches the other's world" {
+    let (s, cs, ids) = party(2)
+    let _ = cs[0].ask("set ~2 ~5 ~ emberlamp")
+    let at = cs[0].g.p.body.p
+    turns(mut s, mut cs, ids, 6, Input {})
+    let x = at.x.floor().to_i32() + 2
+    let y = at.y.floor().to_i32() + 5
+    let z = at.z.floor().to_i32()
+    assert cs[0].g.w.get(x, y, z) == EMBERLAMP
+    assert cs[1].g.w.get(x, y, z) == EMBERLAMP
+    assert cs[0].replies[0].1.starts_with("ok")
+}
+
+test "a late joiner gets earlier edits and definitions with the same ids" {
+    let (s, cs, ids) = party(1)
+    assert s.command(0, "defblock gearbox paint=brick base=806040").starts_with("ok")
+    assert s.command(0, "fill ~-3 ~4 ~-3 ~3 ~4 ~3 gearbox").starts_with("ok")
+    let at = s.g.seats[0].p.body.p
+    let id = s.open(5)
+    let c = Client.new()
+    c.hello([9u8; 16], "Late", "")
+    cs.push(move c)
+    ids.push(id)
+    turns(mut s, mut cs, ids, 60, Input {})
+    let b = s.g.r.find_block("gearbox") ?? 0
+    assert b > 0 && cs[1].g.r.find_block("gearbox") == .Some(b)
+    assert cs[1].g.w.get(at.x.floor().to_i32(), at.y.floor().to_i32() + 4, at.z.floor().to_i32()) == b
+}
+
+test "guests cannot run operator commands until made one" {
+    let (s, cs, ids) = party(2)
+    assert s.command(ids[1], "give coal 5").starts_with("error")
+    assert s.command(ids[1], "@ivo build a tower").starts_with("error")
+    assert s.command(ids[1], "op player2").starts_with("error")
+    assert s.command(ids[1], "as player give coal").starts_with("error")
+    assert s.command(ids[1], "who").starts_with("ok")
+    assert s.command(ids[0], "op player2").starts_with("ok")
+    assert s.command(ids[1], "give coal 5") == "ok"
+    assert s.g.seats[1].p.bag[0].n == 5 && s.g.seats[0].p.bag[0].n == 0
+}
+
+test "garbage from the network never joins and never traps" (seed: u64) {
+    let (s, cs, ids) = party(1)
+    let q = Rng { s: seed.to_u32() | 1 }
+    let id = s.open(8)
+    let i = s.peer(id) ?? 0
+    let b: Vec<u8> = []
+    // Well-framed nonsense reaches deeper than noise does, so send that, as a joined player.
+    let c = Client.new()
+    c.hello([7u8; 16], "noise", "")
+    c.inb.append_copy(s.peers[i].out)
+    assert c.receive()
+    b.append_copy(c.out)
+    for _k in 0..40u32 {
+        let at = begin(mut b, (q.next() % 8).to_u8())
+        for _j in 0..(q.next() % 40) { b.push((q.next() >> 7).to_u8()) }
+        end(mut b, at)
+    }
+    s.peers[i].inb = move b
+    for _k in 0..5u32 { s.step() }
+    assert s.crowd() == 1
+}
+
+test "a flood of steps moves a player no faster than time" {
+    let (s, cs, ids) = party(2)
+    let from = s.g.seats[1].p.body.p
+    // Half a second may be saved up for a line that stalls, and nothing more.
+    let most = cs[1].seq + 30
+    for _i in 0..80u32 { cs[1].step(Input { fwd: 1.0 }) }
+    exchange(mut s, mut cs, ids)
+    s.step()
+    assert s.peers[1].seq <= most && s.g.seats[1].p.body.p.sub(from).len() < 2.5
+    for k in 0..40u32 {
+        for _i in 0..10u32 { cs[1].step(Input { fwd: 1.0 }) }
+        exchange(mut s, mut cs, ids)
+        s.step()
+        assert s.peers[1].credit < 1.0 && s.peers[1].steps.len() <= 90
+    }
+}
+
+test "a macerator fed by pipe and wire doubles ore" {
+    let s = Server.new(7)
+    s.g = arena()
+    s.g.serving = true
+    for l in [
+        "defblock wire glow=2", "defwire wire rate=500", "defblock pipe", "defpipe pipe rate=10",
+        "defblock burner", "defmachine burner in=1 store=1000 makes=50 fuel=burn",
+        "defblock crate", "defmachine crate in=9", "defblock mill", "defmachine mill in=1 out=1 store=200",
+        "defitem ore_dust color=aa2233", "defprocess mill ore_dust 2 = hemite_ore 1 secs=1 power=20",
+        "set 4 42 4 burner", "set 5 42 4 wire", "set 6 42 4 mill", "set 7 42 4 pipe", "set 8 42 4 crate",
+    ] { let r = s.command(0, l); assert r.starts_with("ok") }
+    s.g.tick_world(STEP)
+    assert s.command(0, "put 4 42 4 coal 3") == "ok"
+    assert s.command(0, "put 8 42 4 hemite_ore 6") == "ok"
+    for _i in 0..1200u32 { s.g.tick_world(STEP) }
+    let u = s.g.unit_at(8, 42, 4) ?? 0
+    assert s.command(0, "unit 8 42 4").contains("ore_dust:12")
+    assert !s.command(0, "unit 8 42 4").contains("hemite_ore")
+}
+
+test "a broken machine spills what it held" {
+    let s = Server.new(7)
+    s.g = arena()
+    s.g.serving = true
+    for l in ["defblock crate", "defmachine crate in=9", "set 4 42 4 crate"] { let _ = s.command(0, l) }
+    s.g.tick_world(STEP)
+    assert s.command(0, "put 4 42 4 coal 7") == "ok"
+    assert s.command(0, "set 4 42 4 air").starts_with("ok")
+    s.g.tick_world(STEP)
+    assert s.g.f.units.len() == 0
+    assert s.g.drops.len() == 1 && s.g.drops[0].s.n == 7
+}
+
+test "a companion follows its work and builds for the player it serves" {
+    let (s, cs, ids) = party(1)
+    let _ = s.summon("ivo", s.g.seats[0].p.body.p)
+    let at = s.g.seats[0].p.body.p
+    assert s.command(0, "as ivo set ~8 ~3 ~ emberlamp").starts_with("ok")
+    turns(mut s, mut cs, ids, 120, Input {})
+    assert cs[0].g.w.get(at.x.floor().to_i32() + 8, at.y.floor().to_i32() + 3, at.z.floor().to_i32()) == EMBERLAMP
+    assert cs[0].others.len() == 1
+    assert cs[0].others[0].goal.sub(at).len() > 5.0
+}
+
+test "a saved world comes back whole" {
+    let (s, cs, ids) = party(2)
+    for l in ["defblock crate base=aa8844", "defmachine crate in=9 title=Old_crate", "defitem cog color=998877", "give cog 9", "set ~3 ~4 ~ crate", "time 0.6"] { let r = s.command(ids[0], l); assert r.starts_with("ok") }
+    s.step()
+    let at = s.g.seats[0].p.body.p
+    let x = at.x.floor().to_i32() + 3
+    let y = at.y.floor().to_i32() + 4
+    let z = at.z.floor().to_i32()
+    assert s.command(0, "put $x $y $z cog 4") == "ok"
+    let raw = s.save()
+    let .Some(t) = Server.load(raw) else { assert false; return }
+    assert t.vault.len() == 2
+    assert t.g.unit_at(x, y, z).is_some() && t.g.f.units.len() == 1
+    assert t.command(0, "unit $x $y $z").contains("cog:4")
+    assert t.vault[0].p.bag[0].n == 9
+    assert (t.g.time - 0.6).abs() < 0.001
+    // Cut short anywhere, a save is refused rather than half read.
+    for k in 1..40u64 { assert Server.load(raw.view_of()[0..raw.len() * k / 40]).is_none() }
+}
+
+test "people who join together don't stand inside each other" {
+    let (s, _cs, _ids) = party(5)
+    let at = s.g.people()
+    assert at.len() == 5
+    for i in 0..at.len() { for j in i + 1..at.len() {
+        let d = at[i].p.sub(at[j].p)
+        assert d.x.abs() > 0.6 || d.z.abs() > 0.6
+    } }
+}

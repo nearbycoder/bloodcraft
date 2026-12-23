@@ -1,0 +1,505 @@
+/// Vehicles on the wire, on a client's screen and in the save file.
+///
+/// A driver's own vehicle comes with the driver's correction and is replayed with it. All others come
+/// in a frame of their own and glide between reports on the speed they had. Someone standing on a deck
+/// is corrected in the deck's frame, so the ship's motion never shows up as an error of theirs.
+namespace core
+
+/// Older saves kept a cart's place on its rail here. A cart finds its rail again by itself.
+fn skip_track(mut r: std.bytes.Reader) -> Option<()> { if r.u8()? & 1 != 0 { let _ = r.take(20)? }; .Some(()) }
+
+fn put_motion(mut b: Vec<u8>, m: Motion) {
+    put_v(mut b, m.body.p)
+    put_v(mut b, m.body.v)
+    put_f(mut b, m.yaw)
+    put_f(mut b, m.spin)
+    put_f(mut b, m.tilt)
+    b.push(if m.body.grounded { 1 } else { 0 })
+    b.push(0)
+}
+
+/// `body` gives the size, which is the craft's and never sent.
+fn get_motion(mut r: std.bytes.Reader, body: Body) -> Option<Motion> {
+    let m = Motion { body }
+    m.body.p = get_v(mut r)?
+    m.body.v = get_v(mut r)?
+    m.yaw = get_f(mut r)?
+    m.spin = get_f(mut r)?
+    m.tilt = get_f(mut r)?
+    m.body.grounded = r.u8()? != 0
+    skip_track(mut r)?
+    .Some(m)
+}
+
+fn put_perch(mut b: Vec<u8>, q: Perch) {
+    b.push_u32_le(q.on)
+    if q.on == 0 { return }
+    b.push((q.seat + 1).to_u8())
+    if q.seat < 0 { put_v(mut b, q.rel) }
+}
+
+fn get_perch(mut r: std.bytes.Reader) -> Option<Perch> {
+    let on = r.u32_le()?
+    if on == 0 { return .Some(Perch {}) }
+    let seat = r.u8()?.to_i32() - 1
+    if seat > 4 { return .None }
+    .Some(Perch { on, seat, rel: if seat < 0 { get_v(mut r)? } else { V3 {} } })
+}
+
+/// The part of a player's correction that is about what they ride.
+fn Server.put_ride(s: Server, mut b: Vec<u8>, k: u64) {
+    let q = s.g.seats[k].p.perch
+    let at = s.g.fleet.find(q.on)
+    put_perch(mut b, if at.is_none() { Perch {} } else { q })
+    if q.seat == 0 && at is .Some(i) {
+        // A motion, a whole train, or nothing: someone else drives this train.
+        b.push_u32_le(s.g.fleet.list[i].craft)
+        let k = s.g.fleet.train(s.g.fleet.list[i].train)
+        if k is .Some(t) { if s.g.fleet.trains[t].hand == q.on { b.push(1); put_train(mut b, s.g.fleet.trains[t]) } else { b.push(2) } }
+        else { b.push(0); put_motion(mut b, s.g.fleet.list[i].m) }
+    }
+}
+
+const FLEET_FAR: f32 = 140.0
+
+fn Server.put_fleet(mut s: Server, mut b: Vec<u8>, i: u64, k: u64) {
+    if s.g.fleet.list.len() == 0 && !s.peers[i].fleet { return }
+    let me = s.g.seats[k].p.body.p
+    let near: Vec<u64> = []
+    for v in 0..s.g.fleet.list.len() { if s.g.fleet.list[v].m.body.p.sub(me).len() < FLEET_FAR { near.push(v) } }
+    // One empty frame says the last of them is gone.
+    if near.len() == 0 && !s.peers[i].fleet { return }
+    s.peers[i].fleet = near.len() > 0
+    let at = begin(mut b, FLEET)
+    b.push_u16_le(near.len().to_u16())
+    for v in near {
+        b.push_u32_le(s.g.fleet.list[v].id)
+        b.push(s.g.fleet.list[v].craft.to_u8())
+        // Where a cart in a train is, its train says.
+        b.push(if s.g.fleet.list[v].train != 0 { 1 } else { 0 })
+        if s.g.fleet.list[v].train == 0 {
+            put_v(mut b, s.g.fleet.list[v].m.body.p)
+            put_v(mut b, s.g.fleet.list[v].m.body.v)
+            put_f(mut b, s.g.fleet.list[v].m.yaw)
+            put_f(mut b, s.g.fleet.list[v].m.tilt)
+        }
+        let full: u32 = 0
+        for q in s.g.fleet.list[v].hold { if q.n > 0 { full += 1 } }
+        b.push(if full == 0 { 0u8 } else { (full * 255 / s.g.fleet.list[v].hold.len().to_u32()).to_u8() })
+        if s.g.fleet.craft_of(v).haul > 0.0 { b.push(if s.g.fleet.list[v].fire > 0.0 { 1 } else { 0 }) }
+        if s.g.fleet.craft_of(v).tank > 0 { b.push_u16_le(s.g.fleet.list[v].tank.fluid.to_u16()); b.push_u32_le(s.g.fleet.list[v].tank.n) }
+    }
+    end(mut b, at)
+    s.put_trains(mut b, i, near)
+    let ids: Vec<u32> = [s.g.fleet.list[v].id for v in near]
+    let known = [q for q in s.peers[i].hulls if ids.contains(q.0)]
+    for v in near {
+        if s.g.fleet.list[v].hull.len() == 0 { continue }
+        let id = s.g.fleet.list[v].id
+        let cut = s.g.fleet.list[v].cut
+        if known.contains((id, cut)) { continue }
+        known.retain { q => q.0 != id }
+        known.push((id, cut))
+        let h = begin(mut b, HULL)
+        b.push_u32_le(id)
+        put_hull(mut b, s.g.fleet.list[v].hull[0])
+        end(mut b, h)
+    }
+    s.peers[i].hulls = move known
+}
+
+fn put_hull(mut b: Vec<u8>, w: World) {
+    let all = hull_cells(w)
+    b.push_u16_le(all.len().to_u16())
+    for (x, y, z, c) in all { b.push(x.to_u8()); b.push(y.to_u8()); b.push(z.to_u8()); put_cell(mut b, c) }
+}
+
+fn get_hull(mut r: std.bytes.Reader, g: Registry) -> Option<World> {
+    let w = empty_hull()
+    let n = r.u16_le()?
+    if n.to_u64() > HULL_MOST + 60 { return .None }
+    for _i in 0..n {
+        let x = r.u8()?.to_i32()
+        let y = r.u8()?.to_i32()
+        let z = r.u8()?.to_i32()
+        let c = get_cell(mut r)?
+        if !hull_fits(x, y, z) || (c & ID).to_u64() >= g.blocks.len() { return .None }
+        let _ = w.set(x, y, z, c)
+    }
+    .Some(move w)
+}
+
+/// The screen of a cargo cart: the same one machines have.
+fn Server.put_cargo(mut s: Server, mut b: Vec<u8>, k: u64) -> bool {
+    let id = s.g.seats[k].p.open_ride
+    if id == 0 { return false }
+    if id & BAGS_OPEN != 0 { return s.put_bags(mut b, k) }
+    let at = begin(mut b, PANEL)
+    let v = s.g.fleet.find(id)
+    let far = if v is .Some(i) { s.g.fleet.list[i].m.body.p.sub(s.g.seats[k].p.body.p).len() > 7.0 } else { true }
+    if far { s.g.seats[k].p.open_ride = 0; b.push(0); end(mut b, at); return true }
+    let i = v ?? 0
+    b.push(1)
+    put_s(mut b, label_of(s.g.fleet.craft_of(i).name))
+    let (talk, names) = s.g.engine_talk(i)
+    put_s(mut b, talk)
+    b.push(s.g.fleet.list[i].hold.len().to_u8())
+    for _k in 0..3u32 { put_f(mut b, 0.0) }
+    b.push(0)
+    b.push(s.g.fleet.list[i].hold.len().to_u8())
+    for st in s.g.fleet.list[i].hold { put_stack(mut b, st) }
+    b.push(names.len().to_u8())
+    for t in names { put_s(mut b, t) }
+    // No block, nothing chosen; the fire takes the place of a furnace's.
+    put_n(mut b, AIR)
+    put_n(mut b, 0)
+    put_f(mut b, s.g.fleet.list[i].fire)
+    end(mut b, at)
+    true
+}
+
+/// The bags of a creature, on the same screen.
+fn Server.put_bags(mut s: Server, mut b: Vec<u8>, k: u64) -> bool {
+    let was = s.g.turn
+    s.g.sit(k.to_i32())
+    let open = s.g.open_bags()
+    if open.is_none() { s.g.p.open_ride = 0 }
+    let at = begin(mut b, PANEL)
+    if open is .Some(p) {
+        let n = s.g.herd.pets[p].bag.len().to_u8()
+        let name = s.g.herd.pets[p].name
+        b.push(1)
+        put_s(mut b, if name.len() > 0 { "${cap(name)}'s bags" } else { "Bags" })
+        put_s(mut b, "")
+        b.push(n)
+        for _k in 0..3u32 { put_f(mut b, 0.0) }
+        b.push(0)
+        b.push(n)
+        for st in s.g.herd.pets[p].bag { put_stack(mut b, st) }
+        b.push(0)
+        // No block, nothing chosen, no fire.
+        put_n(mut b, AIR)
+        put_n(mut b, 0)
+        put_f(mut b, 0.0)
+    } else { b.push(0) }
+    end(mut b, at)
+    s.g.sit(was)
+    true
+}
+
+// ---- the client's side ----
+
+/// What the client keeps so vehicles look smooth.
+pub struct Wake {
+    /// The driven vehicle a step ago, and what is left of its last correction.
+    before: V3 = V3 {}
+    yaw: f32 = 0.0
+    slip: V3 = V3 {}
+    slip_yaw: f32 = 0.0
+    /// The driven train as it was before a correction.
+    was: Vec<Train> = []
+    /// Where the player was last drawn.
+    seen: V3 = V3 {}
+}
+
+/// The vehicle this player drives.
+pub fn Client.driven(c: Client) -> Option<u64> { c.g.drives() }
+
+/// The place `before` and `slip` are measured from: the ship someone stands on, or the world.
+fn Client.base(c: Client) -> V3 {
+    if c.g.p.perch.on == 0 || c.g.p.perch.seat >= 0 { return V3 {} }
+    if c.g.fleet.find(c.g.p.perch.on) is .Some(i) { c.g.fleet.list[i].m.body.p } else { V3 {} }
+}
+
+fn Client.add_vehicle(mut c: Client, id: u32, craft: u32, p: V3, yaw: f32) -> Option<u64> {
+    if craft.to_u64() >= c.g.fleet.crafts.len() { return .None }
+    let v = Vehicle { id, craft, m: Motion { body: c.g.fleet.crafts[craft.to_u64()].body(p), yaw }, show: p, show_yaw: yaw, goal: p, goal_yaw: yaw }
+    if c.g.fleet.crafts[craft.to_u64()].drive is .Ship { v.hull = [empty_hull()] }
+    c.g.fleet.list.push(move v)
+    .Some(c.g.fleet.list.len() - 1)
+}
+
+fn Client.take_fleet(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let mine = c.driven()
+    let drive = if mine is .Some(i) { c.g.fleet.list[i].id } else { 0 }
+    let seen: Vec<u32> = []
+    for _i in 0..r.u16_le()? {
+        let id = r.u32_le()?
+        let craft = r.u8()?.to_u32()
+        let rolls = r.u8()? != 0
+        let p = if rolls { V3 {} } else { get_v(mut r)? }
+        let v = if rolls { V3 {} } else { get_v(mut r)? }
+        let yaw = if rolls { 0.0 } else { get_f(mut r)? }
+        let tilt = if rolls { 0.0 } else { get_f(mut r)? }
+        let fill = r.u8()?.to_f32() / 255.0
+        if craft.to_u64() >= c.g.fleet.crafts.len() || id == 0 { return .None }
+        let fire = if c.g.fleet.crafts[craft.to_u64()].haul > 0.0 { r.u8()?.to_f32() } else { 0.0 }
+        let tank = if c.g.fleet.crafts[craft.to_u64()].tank > 0 { Sip { fluid: r.u16_le()?.to_u32(), n: r.u32_le()? } } else { Sip {} }
+        let i = if c.g.fleet.find(id) is .Some(k) { k } else { c.add_vehicle(id, craft, p, yaw)? }
+        if c.g.fleet.list[i].craft != craft { return .None }
+        seen.push(id)
+        c.g.fleet.list[i].fill = fill
+        c.g.fleet.list[i].tank = tank
+        c.g.fleet.list[i].fire = fire
+        if tank.fluid > 0 && tank.fluid.to_u64() <= c.g.f.fluids.len() { c.g.fleet.list[i].tint = c.g.f.fluids[tank.fluid.to_u64() - 1].color }
+        if id == drive || rolls { continue }
+        if c.g.fleet.list[i].train != 0 { c.leave_train(i) }
+        c.g.fleet.list[i].goal = p
+        c.g.fleet.list[i].goal_yaw = yaw
+        c.g.fleet.list[i].age = 0.0
+        c.g.fleet.list[i].m.tilt = tilt
+        c.g.fleet.list[i].m.body.v = v
+    }
+    // What is ridden stays until the server says otherwise.
+    let keep = c.g.p.perch.on
+    c.g.fleet.list.retain { v => v.id == keep || seen.contains(v.id) }
+    .Some(())
+}
+
+fn Client.take_hull(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let id = r.u32_le()?
+    let w = get_hull(mut r, c.g.r)?
+    let .Some(i) = c.g.fleet.find(id) else { return .Some(()) }
+    if c.g.fleet.list[i].hull.len() == 0 { return .None }
+    let cut = c.g.fleet.list[i].cut
+    let v = c.g.fleet.list.remove(i) ?? Vehicle { id: 0, craft: 0 }
+    v.hull = [move w]
+    weigh(mut v, c.g.r)
+    v.cut = cut + 1
+    c.g.fleet.list.push(move v)
+    .Some(())
+}
+
+/// Reads what the server says this player rides, in the middle of a correction. The driven vehicle
+/// goes back to where the server had it; the replay that follows brings it forward again.
+fn Client.take_ride(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let q = get_perch(mut r)?
+    c.g.p.perch = q
+    if q.on == 0 { return .Some(()) }
+    if q.seat == 0 {
+        let craft = r.u32_le()?
+        if craft.to_u64() >= c.g.fleet.crafts.len() { return .None }
+        let kind = r.u8()?
+        if kind == 2 { return .Some(()) }
+        if kind == 1 {
+            let k = get_train(mut r, c.g.w, c.g.fleet.crafts)?
+            if k.hand != q.on { return .None }
+            if c.g.fleet.find(q.on).is_none() { let _ = c.add_vehicle(q.on, craft, k.point(k.s), 0.0)? }
+            c.wake.was = []
+            if c.g.fleet.train(k.id) is .Some(j) { c.wake.was.push(c.g.fleet.trains[j].clone()); c.g.fleet.trains[j] = move k; c.own_train(j) } else { c.meet_train(k) }
+            return .Some(())
+        }
+        let m = get_motion(mut r, c.g.fleet.crafts[craft.to_u64()].body(V3 {}))?
+        let i = if c.g.fleet.find(q.on) is .Some(k) { k } else { c.add_vehicle(q.on, craft, m.body.p, m.yaw)? }
+        if c.g.fleet.list[i].craft != craft || c.g.fleet.list[i].hull.len() == 0 && c.g.fleet.crafts[craft.to_u64()].drive is .Ship { return .None }
+        if c.g.fleet.list[i].train != 0 { c.leave_train(i) }
+        c.g.fleet.list[i].m = m
+    } else if q.seat < 0 && c.g.fleet.find(q.on) is .Some(i) { c.g.p.body.p = c.g.fleet.list[i].m.body.p.add(q.rel) }
+    .Some(())
+}
+
+/// Spreads a correction over the next few frames. `was`, `rode` and `drove` are from before it.
+fn Client.settle_ride(mut c: Client, was: V3, rode: Perch, drove: Motion) {
+    let now = c.g.p.perch
+    if now.on != rode.on || now.seat != rode.seat {
+        // Into a seat, onto a deck or back to the ground: glide there from where the eye was.
+        c.before = c.g.p.body.p.sub(c.base())
+        if c.driven() is .Some(i) {
+            c.wake.before = c.g.fleet.list[i].m.body.p
+            c.wake.yaw = c.g.fleet.list[i].m.yaw
+            c.wake.slip = c.g.fleet.list[i].show.sub(c.wake.before)
+            if c.wake.slip.len() > 3.0 { c.wake.slip = V3 {} }
+            c.wake.slip_yaw = turn_to(c.wake.yaw, c.g.fleet.list[i].show_yaw)
+        }
+        let off = c.wake.seen.sub(c.g.p.body.p)
+        c.slip = if off.len() > 5.0 { V3 {} } else { off }
+        return
+    }
+    if now.on == 0 || now.seat < 0 {
+        let off = if now.on == 0 { was.sub(c.g.p.body.p) } else { rode.rel.sub(now.rel) }
+        if off.len() > c.jolt { c.jolt = off.len() }
+        c.before = c.before.sub(off)
+        c.slip = if off.len() > 4.0 { V3 {} } else { c.slip.add(off) }
+        return
+    }
+    let .Some(i) = c.driven() else { return }
+    if c.g.fleet.train(c.g.fleet.list[i].train) is .Some(k) {
+        if c.wake.was.len() == 0 { return }
+        let old = c.wake.was.pop() ?? Train { id: 0, cars: [], path: [] }
+        let .Some(d) = between(old, c.g.fleet.trains[k]) else { return }
+        if d.abs() > c.jolt { c.jolt = d.abs() }
+        c.g.fleet.trains[k].make_up(d, old)
+        return
+    }
+    let off = drove.body.p.sub(c.g.fleet.list[i].m.body.p)
+    let turn = turn_to(c.g.fleet.list[i].m.yaw, drove.yaw)
+    if off.len() > c.jolt { c.jolt = off.len() }
+    c.wake.before = c.wake.before.sub(off)
+    c.wake.yaw -= turn
+    c.wake.slip = if off.len() > 4.0 { V3 {} } else { c.wake.slip.add(off) }
+    c.wake.slip_yaw += turn
+}
+
+/// Moves vehicles between reports. Riders in the back turn with the vehicle, as its driver does.
+fn Client.glide(mut c: Client, dt: f32) {
+    let mine = c.driven()
+    let k = 1.0 - (-dt * 11.0).exp()
+    for i in 0..c.g.fleet.list.len() {
+        if mine is .Some(q) { if q == i { continue } }
+        if c.g.fleet.list[i].train != 0 { continue }
+        c.g.fleet.list[i].age += dt
+        let t = clampf(c.g.fleet.list[i].age, 0.0, 0.25)
+        let v = c.g.fleet.list[i].m.body.v
+        let to = c.g.fleet.list[i].goal.add(v.mul(t))
+        let on = c.g.fleet.list[i].show.add(v.mul(if c.g.fleet.list[i].age < 0.25 { dt } else { 0.0 }))
+        let off = to.sub(on)
+        c.g.fleet.list[i].show = if off.len() > 12.0 { to } else { on.add(off.mul(k)) }
+        let turn = turn_to(c.g.fleet.list[i].show_yaw, c.g.fleet.list[i].goal_yaw) * k
+        c.g.fleet.list[i].show_yaw += turn
+        c.g.fleet.list[i].m.body.p = c.g.fleet.list[i].show
+        c.g.fleet.list[i].m.yaw = c.g.fleet.list[i].show_yaw
+        if c.g.p.perch.on == c.g.fleet.list[i].id && c.g.p.perch.seat > 0 { c.g.p.yaw += turn }
+    }
+    c.glide_trains(dt)
+    if c.g.p.perch.on != 0 && mine.is_none() { c.g.p.body.p = c.aboard(c.g.p.perch, c.g.p.perch.rel) }
+    let fade = (-dt * 12.0).exp()
+    c.wake.slip = c.wake.slip.mul(fade)
+    c.wake.slip_yaw *= fade
+    for i in 0..c.others.len() {
+        let q = c.others[i].perch
+        if q.on == 0 { c.others[i].rel = V3 {}; continue }
+        let by = q.rel.sub(c.others[i].rel)
+        if by.len() < 6.0 && c.others[i].rel.len() > 0.0 { by = by.mul(1.0 - (-dt * 16.0).exp()) }
+        c.others[i].rel = c.others[i].rel.add(by)
+        c.others[i].gait += v3(by.x, 0.0, by.z).len()
+    }
+    for i in 0..c.g.fleet.list.len() { if c.g.fleet.list[i].train != 0 { continue }; let v = c.g.fleet.list[i].m.body.v; c.g.fleet.list[i].gait += dot3(v, ahead(c.g.fleet.list[i].show_yaw)) * dt }
+    for i in 0..c.g.fleet.list.len() { if c.g.fleet.craft_of(i).drive is .Walker { c.pace_legs(i, dt) } }
+}
+
+/// Which way is on and which is up for someone in a cart; nothing for everyone else.
+pub fn Game.leaning(g: Game, q: Perch) -> (V3, V3) {
+    if q.on == 0 || q.seat < 0 { return (V3 {}, V3 {}) }
+    let .Some(i) = g.fleet.find(q.on) else { return (V3 {}, V3 {}) }
+    if g.fleet.list[i].train == 0 { (V3 {}, V3 {}) } else { (g.fleet.list[i].fore, g.fleet.list[i].over) }
+}
+
+/// Where someone aboard is drawn, following the vehicle as it is drawn.
+fn Client.aboard(c: Client, q: Perch, rel: V3) -> V3 {
+    let .Some(i) = c.g.fleet.find(q.on) else { return c.g.p.body.p }
+    if q.seat < 0 { c.g.fleet.list[i].show.add(rel) } else { c.g.seat_place(i, c.g.fleet.list[i].show, c.g.fleet.list[i].show_yaw, q.seat) }
+}
+
+/// Where to draw the player, given how far the clock is into the next step (0 to 1). Puts the driven
+/// vehicle and everyone riding anything in their places too.
+pub fn Client.view_at(mut c: Client, part: f32) -> V3 {
+    if c.driven() is .Some(i) { if c.g.fleet.train(c.g.fleet.list[i].train) is .Some(k) {
+        // The driver looks round with the cart, as it is drawn.
+        let was = c.g.fleet.list[i].show_yaw
+        c.show_train(k, part, false)
+        c.g.p.yaw += turn_to(was, c.g.fleet.list[i].show_yaw)
+    } else {
+        c.g.fleet.list[i].show = c.wake.before.add(c.g.fleet.list[i].m.body.p.sub(c.wake.before).mul(part)).add(c.wake.slip)
+        c.g.fleet.list[i].show_yaw = c.wake.yaw + turn_to(c.wake.yaw, c.g.fleet.list[i].m.yaw) * part + c.wake.slip_yaw
+    } }
+    for i in 0..c.others.len() { if c.others[i].perch.on != 0 && c.g.fleet.find(c.others[i].perch.on).is_some() { c.others[i].p = c.aboard(c.others[i].perch, c.others[i].rel) }; let (f, u) = c.g.leaning(c.others[i].perch); c.others[i].fore = f; c.others[i].over = u }
+    let q = c.g.p.perch
+    let at = if q.on == 0 { c.before.add(c.g.p.body.p.sub(c.before).mul(part)) } else if q.seat < 0 { c.aboard(q, c.before.add(q.rel.sub(c.before).mul(part))) } else { c.aboard(q, V3 {}) }
+    c.wake.seen = at.add(c.slip)
+    c.wake.seen
+}
+
+/// Walks a machine's legs: a foot too far from where it should stand lifts, while its opposite pair
+/// stays down, and swings to ground it can stand on.
+fn Client.pace_legs(mut c: Client, i: u64, dt: f32) {
+    let size = c.g.fleet.craft_of(i).size
+    let p = c.g.fleet.list[i].show
+    let yaw = c.g.fleet.list[i].show_yaw
+    let v = c.g.fleet.list[i].m.body.v
+    let flat = v3(v.x, 0.0, v.z)
+    let air = !c.g.fleet.list[i].m.body.grounded && v.y.abs() > 3.0
+    if c.g.fleet.list[i].feet.len() == 0 { for k in 0..4u32 { let q = rest_spot(c.g.w, c.g.r, p, yaw, size, k, V3 {}); c.g.fleet.list[i].feet.push(Foot { at: q, from: q, to: q }) } }
+    let up = [false, false]
+    for k in 0..4u64 { if c.g.fleet.list[i].feet[k].t < 1.0 { up[pair_of(k)] = true } }
+    for k in 0..4u64 {
+        let f = c.g.fleet.list[i].feet[k]
+        let want = rest_spot(c.g.w, c.g.r, p, yaw, size, k.to_u32(), flat.mul(0.16))
+        let off = want.sub(f.at)
+        if off.len() > 7.0 * size || air { f = Foot { at: want, from: want, to: want } }
+        else if f.t < 1.0 {
+            f.t = clampf(f.t + dt * (3.6 + flat.len() * 0.45), 0.0, 1.0)
+            f.to = want
+            let e = f.t * f.t * (3.0 - 2.0 * f.t)
+            f.at = f.from.add(f.to.sub(f.from).mul(e)).add(v3(0.0, (f.t * 3.14159).sin() * 0.55 * size, 0.0))
+        } else if off.len() > (0.5 + flat.len() * 0.06) * size && !up[1 - pair_of(k)] { f.t = 0.001; f.from = f.at; f.to = want; up[pair_of(k)] = true }
+        c.g.fleet.list[i].feet[k] = f
+    }
+}
+
+fn dot3(a: V3, b: V3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+
+/// Diagonal legs move together.
+fn pair_of(k: u64) -> u64 { if k == 0 || k == 3 { 0 } else { 1 } }
+
+/// Where a leg would like to stand: out from its hip, on the ground there or hanging if there is none.
+fn rest_spot(w: World, r: Registry, p: V3, yaw: f32, size: f32, k: u32, lead: V3) -> V3 {
+    let side: f32 = if k % 2 == 0 { -1.0 } else { 1.0 }
+    let end: f32 = if k < 2 { 1.0 } else { -1.0 }
+    let q = p.add(right_of(yaw).mul(side * 1.15 * size)).add(ahead(yaw).mul(end * 1.05 * size)).add(lead)
+    let y = foothold(w, r, q, 0.4, 7) ?? (p.y - LEGS * size)
+    v3(q.x, y, q.z)
+}
+
+// ---- the save file ----
+
+fn Server.save_fleet(s: Server) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(s.g.fleet.list.len().to_u32())
+    for i in 0..s.g.fleet.list.len() {
+        put_s(mut b, s.g.fleet.craft_of(i).name)
+        put_motion(mut b, s.g.fleet.list[i].m)
+        b.push(s.g.fleet.list[i].hold.len().to_u8())
+        for q in s.g.fleet.list[i].hold { save_stack(mut b, s.g.r, q) }
+        let cells: Vec<(i32, i32, i32, u32)> = if s.g.fleet.list[i].hull.len() > 0 { hull_cells(s.g.fleet.list[i].hull[0]) } else { [] }
+        b.push_u16_le(cells.len().to_u16())
+        for (x, y, z, c) in cells { b.push(x.to_u8()); b.push(y.to_u8()); b.push(z.to_u8()); b.push_u16_le((c >> STATE).to_u16()); put_s(mut b, s.g.r.blocks[(c & ID).to_u64()].name) }
+    }
+    b
+}
+
+/// A kind of vehicle that no longer exists is read past, along with what it held.
+fn Server.load_fleet(mut s: Server, mut r: std.bytes.Reader) -> Option<()> {
+    s.g.fleet.loaded = []
+    for _i in 0..r.u32_le()? {
+        let name = get_s(mut r)?
+        let craft = s.g.fleet.crafts.find_index { q => q.name == name }
+        let m = get_motion(mut r, if craft is .Some(k) { s.g.fleet.crafts[k].body(V3 {}) } else { Body {} })?
+        let hold: Vec<Stack> = []
+        for _k in 0..r.u8()? { hold.push(load_stack(mut r, s.g.r, false)?) }
+        let hull = empty_hull()
+        let n = r.u16_le()?
+        for _k in 0..n {
+            let x = r.u8()?.to_i32()
+            let y = r.u8()?.to_i32()
+            let z = r.u8()?.to_i32()
+            let state = r.u16_le()?.to_u32()
+            let block = get_s(mut r)?
+            if !hull_fits(x, y, z) { return .None }
+            if s.g.r.find_block(block) is .Some(q) { let _ = hull.set(x, y, z, q | (state << STATE)) }
+        }
+        let .Some(k) = craft else { s.g.fleet.loaded.push(0); continue }
+        let id = s.g.park(k.to_u32(), m.body.p, m.yaw)
+        s.g.fleet.loaded.push(id)
+        let .Some(i) = s.g.fleet.find(id) else { continue }
+        if s.g.fleet.list[i].train == 0 { s.g.fleet.list[i].m = m }
+        while hold.len() < s.g.fleet.crafts[k].hold.to_u64() { hold.push(Stack {}) }
+        s.g.fleet.list[i].hold = move hold
+        if n > 0 && s.g.fleet.list[i].hull.len() > 0 {
+            let v = s.g.fleet.list.pop() ?? Vehicle { id: 0, craft: 0 }
+            v.hull = [move hull]
+            weigh(mut v, s.g.r)
+            s.g.fleet.list.push(move v)
+        }
+    }
+    .Some(())
+}

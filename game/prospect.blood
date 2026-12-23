@@ -1,0 +1,113 @@
+/// A map of land nobody has walked yet, painted from a seed alone: the same two functions the terrain
+/// itself starts from, so what it shows is what will be there.
+namespace game
+
+const PROSPECT_W: u64 = 240
+const PROSPECT_H: u64 = 135
+/// Blocks to a point of the map.
+const PROSPECT_STEP: i32 = 4
+
+pub struct Prospect {
+    pub seed: u32
+    /// The middle of the map: where a new player starts.
+    pub x: i32
+    pub z: i32
+    px: Vec<u8>
+    row: u64 = 0
+}
+
+pub fn Prospect.new(seed: u32) -> Prospect {
+    let at = core.find_spawn(seed)
+    // Bare paper has the page's own dark tone, so a slow painting never looks like a hole.
+    let px: Vec<u8> = Vec.filled<u8>(PROSPECT_W * PROSPECT_H * 4, 14)
+    for i in 0..PROSPECT_W * PROSPECT_H { px[i * 4] = 32 }
+    Prospect { seed, x: at.x.floor().to_i32(), z: at.z.floor().to_i32(), px }
+}
+
+pub fn Prospect.done(p: Prospect) -> bool { p.row >= PROSPECT_H }
+
+/// Which line of the picture is painted `n`th: the middle one, then outward by turns.
+fn nth_row(n: u64) -> u64 { let half = (n + 1) / 2; if n % 2 == 1 { PROSPECT_H / 2 - half } else { PROSPECT_H / 2 + half } }
+
+/// Paints rows from the middle outward until `ns` have gone by.
+pub fn Prospect.paint(mut p: Prospect, ns: u64) {
+    let from = std.perf.now_ns()
+    let first = true
+    while p.row < PROSPECT_H && (first || std.perf.now_ns() - from < ns) {
+        // At least one, so even the slowest machine gets there.
+        first = false
+        p.line(nth_row(p.row))
+        p.row += 1
+    }
+}
+
+fn Prospect.line(mut p: Prospect, y: u64) {
+    let wz = p.z + (y.to_i32() - (PROSPECT_H / 2).to_i32()) * PROSPECT_STEP
+    let west = core.height_at(p.seed, p.x - (PROSPECT_W / 2 + 1).to_i32() * PROSPECT_STEP, wz)
+    for i in 0..PROSPECT_W {
+        let wx = p.x + (i.to_i32() - (PROSPECT_W / 2).to_i32()) * PROSPECT_STEP
+        let h = core.height_at(p.seed, wx, wz)
+        let north = core.height_at(p.seed, wx, wz - PROSPECT_STEP)
+        // Light from the north west, as on the map in the game.
+        let lit = 1.0 + core.clampf(((h - west) + (h - north)).to_f32() * 0.055, -0.42, 0.42)
+        west = h
+        let (c, k) = ground_tone(p.seed, wx, wz, h)
+        let at = (y * PROSPECT_W + i) * 4
+        for n in 0..3u32 { p.px[at + n.to_u64()] = core.clampf(channel(c, n) * (if k { lit } else { 1.0 }), 0.0, 255.0).to_u8() }
+        p.px[at + 3] = 255
+    }
+}
+
+/// The color of the ground from above, and whether light falls on it as on a slope.
+fn ground_tone(seed: u32, x: i32, z: i32, h: i32) -> (u32, bool) {
+    if h <= core.SEA { let deep = core.SEA - h; return (if deep > 14 { 0x5a0f22 } else if deep > 6 { 0x7a162c } else { 0x9a2038 }, false) }
+    if h <= core.SEA + 1 { return (0xd9c6a4, true) }
+    let r = core.region_at(seed, x, z)
+    if r is .Rime || h > 96 { return (0xcfdcea, true) }
+    if r is .Ash { return (0xcfb995, true) }
+    // Crowns, about as thick as they stand.
+    let die = core.hash3(seed ^ 0xf00d, x, 0, z) % 100
+    if r is .Goldwood { return (if die < 46 { 0xd19a2c } else { 0x98303e }, true) }
+    (if die < 12 { 0xc8486a } else { 0xa52a44 }, true)
+}
+
+/// What kind of country a seed starts in, and what lies nearest to it, in one line.
+pub fn country(seed: u32) -> str {
+    let at = core.find_spawn(seed)
+    let x = at.x.floor().to_i32()
+    let z = at.z.floor().to_i32()
+    let home = core.region_at(seed, x, z)
+    let water = false
+    let next: Option<core.Region> = .None
+    for ring in 1..=10i32 {
+        for k in 0..8u64 {
+            let (dx, dz) = [(1i32, 0i32), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)][k]
+            let qx = x + dx * ring * 24
+            let qz = z + dz * ring * 24
+            if ring <= 5 && core.height_at(seed, qx, qz) < core.SEA { water = true }
+            let q = core.region_at(seed, qx, qz)
+            if next is .None && q != home { next = .Some(q) }
+        }
+    }
+    let t = "You start ${region_words(home)}"
+    if water { t.push(", close to an ichor shore") }
+    if next is .Some(q) { "$t, with ${region_name(q)} not far off." } else { "$t, with nothing else for a long way." }
+}
+
+fn region_name(r: core.Region) -> str { match r { .Moor => "the Scarlet Moor", .Goldwood => "Goldwood", .Ash => "the Ash Flats", .Rime => "the pale Rime" } }
+fn region_words(r: core.Region) -> str { match r { .Moor => "on the Scarlet Moor", .Goldwood => "in Goldwood", .Ash => "on the Ash Flats", .Rime => "in the pale Rime" } }
+
+test "a map of a seed reaches every line, is the same every time, and shows where one starts" {
+    let seen: Vec<u64> = []
+    for n in 0..PROSPECT_H { let y = nth_row(n); assert y < PROSPECT_H && !seen.contains(y); seen.push(y) }
+    let a = Prospect.new(77)
+    let b = Prospect.new(77)
+    for _i in 0..3u32 { a.paint(1) }
+    assert a.row == 3 && !a.done()
+    for n in 0..3u64 { b.line(nth_row(n)) }
+    assert a.px == b.px
+    let row = nth_row(1)
+    for x in 0..PROSPECT_W { assert a.px[(row * PROSPECT_W + x) * 4 + 3] == 255 }
+    assert core.height_at(77, a.x, a.z) > core.SEA
+    assert country(77).starts_with("You start ") && country(77).ends_with(".")
+}

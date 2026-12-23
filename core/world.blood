@@ -1,0 +1,263 @@
+/// Loaded terrain: a table of chunk slots over one flat byte array, so a block read is one index in
+/// the common case and plugins can read the world without copying it. Chunks whose homes collide,
+/// as happens when players are far apart, fall back to one of seven other slots.
+namespace core
+
+pub const CW: i32 = 16
+pub const CH: i32 = 128
+pub const TABLE: u64 = 4096
+const WAYS: u64 = 8
+pub const CELLS: u64 = 32768
+pub const SEA: i32 = 42
+/// A cell is a block id in its low sixteen bits and that block's own state in the other sixteen: how full
+/// a liquid is, how hot a fire. `get` gives the bare id, `cell` everything, and `set` takes either.
+pub const ID: u32 = 0xffff
+pub const STATE: u32 = 16
+/// One more than the highest id: what a table needs to be looked up by any cell without a check.
+pub const IDS: u64 = 0x10000
+
+@derive(Copy, Eq) pub enum Mode { Survival, Creative }
+
+@derive(Copy) pub struct Slot {
+    pub cx: i32 = 0
+    pub cz: i32 = 0
+    /// Where its cells live: `cells[page * CELLS ..]`. Pages are reused, so memory follows what is loaded.
+    pub page: u32 = 0
+    pub ready: bool = false
+    /// Needs a new mesh.
+    pub dirty: bool = false
+    /// An edit by a player or plugin: remesh before chunks that only came into view.
+    pub urgent: bool = false
+    /// Exactly as generated: nothing was ever changed in it.
+    pub pure: bool = false
+    /// No block in it lies above this height, though the top one may since have gone.
+    pub top: i32 = 0
+}
+
+@derive(Copy) pub struct Edit { pub x: i32, pub y: i32, pub z: i32, pub b: u32 }
+
+pub struct World {
+    pub seed: u32
+    pub cells: Vec<u32>
+    pub free: Vec<u32>
+    pub slots: Vec<Slot>
+    /// Every change made to generated terrain, by chunk and then by cell. This is the save file, and
+    /// it is all a client needs besides the seed.
+    pub edits: Map<u64, Map<u32, u32>>
+    /// Changes not yet sent to clients. Only a server fills this.
+    pub log: Vec<Edit>
+    pub logging: bool = false
+    /// Chunks that loaded since the ground last looked. Only kept while logging.
+    pub fresh: Vec<(i32, i32)> = []
+    /// Goes up when all terrain is thrown away, so chunks made elsewhere before that are not used.
+    pub epoch: u32 = 1
+    /// Chunks changed while not loaded, for a client that draws them from afar.
+    pub away: Vec<u64> = []
+    pub watching: bool = false
+    /// Chunks that arrived or changed, for whoever draws the map. Only kept while `noting`.
+    pub changed: Vec<u64> = []
+    pub noting: bool = false
+    /// Ground closed to whoever's turn it is, cairns aside: the dead rest anywhere. See plots.blood.
+    pub fence: Fence = Fence {}
+    /// What a building command changed, to undo it. See build.blood.
+    pub trace: Vec<Was> = []
+    pub tracing: bool = false
+    /// Places where a rail came, went or changed, until the trains have heard.
+    pub railed: Vec<(i32, i32, i32)> = []
+    /// Rails a texture pack has pictures for. Those are drawn flat, as the pack means them.
+    pub flat_rails: Vec<u32> = []
+    /// One bit for every block that is only half as high when it has no state, so rails over it lie lower. Empty when no block is.
+    pub low: Vec<u64> = []
+    low_of: u64 = 0
+}
+
+pub fn World.new(seed: u32) -> World {
+    World { seed, cells: [], free: [], slots: Vec.filled<Slot>(TABLE, Slot {}), edits: Map.new(), log: [] }
+}
+
+@inline fn home(cx: i32, cz: i32) -> u64 { ((cx & 63) + (cz & 63) * 64).to_u64() }
+@inline pub fn cell_at(x: i32, y: i32, z: i32) -> u64 { (x + z * 16 + y * 256).to_u64() }
+
+/// The slot holding a chunk, or TABLE when it isn't loaded.
+@inline
+pub fn World.find(w: World, cx: i32, cz: i32) -> u64 {
+    let i = home(cx, cz)
+    let s = w.slots[i]
+    if s.ready && s.cx == cx && s.cz == cz { i } else { w.find_far(i, cx, cz) }
+}
+
+fn World.find_far(w: World, at: u64, cx: i32, cz: i32) -> u64 {
+    for k in 1..WAYS {
+        let i = (at + k * 521) % TABLE
+        let s = w.slots[i]
+        if s.ready && s.cx == cx && s.cz == cz { return i }
+    }
+    TABLE
+}
+
+@inline pub fn World.base(w: World, slot: u64) -> u64 { w.slots[slot].page.to_u64() * CELLS }
+
+@inline pub fn World.has(w: World, cx: i32, cz: i32) -> bool { w.find(cx, cz) != TABLE }
+
+@inline pub fn World.get(w: World, x: i32, y: i32, z: i32) -> u32 { w.cell(x, y, z) & ID }
+
+@inline
+pub fn World.cell(w: World, x: i32, y: i32, z: i32) -> u32 {
+    if y < 0 { return ROOTBED }
+    if y >= CH { return AIR }
+    let s = w.find(x >> 4, z >> 4)
+    if s == TABLE { return AIR }
+    w.cells[w.base(s) + cell_at(x & 15, y, z & 15)]
+}
+
+pub fn chunk_key(cx: i32, cz: i32) -> u64 { ((cx + 0x800000).to_u64() << 32) | (cz + 0x800000).to_u64() }
+pub fn key_chunk(k: u64) -> (i32, i32) { ((k >> 32).to_i32() - 0x800000, (k & 0xffffffff).to_i32() - 0x800000) }
+
+/// Records an edit without needing the chunk to be loaded.
+pub fn World.remember(mut w: World, cx: i32, cz: i32, cell: u32, b: u32) {
+    let k = chunk_key(cx, cz)
+    let _ = w.edits.update_or_insert(k, || { let m: Map<u32, u32> = Map.new(); m.insert(cell, b); m }, |mut m| { m.insert(cell, b) })
+}
+
+pub fn World.set(mut w: World, x: i32, y: i32, z: i32, b: u32) -> bool { w.write(x, y, z, b, true) }
+
+/// `set`, but when `wide` is false the change can't alter light, so only chunks that touch it remesh.
+pub fn World.write(mut w: World, x: i32, y: i32, z: i32, b: u32, wide: bool) -> bool {
+    if y < 0 || y >= CH || x.abs() > 8000000 || z.abs() > 8000000 { return false }
+    if (w.fence.all || w.fence.shut.len() > 0) && w.fence.bars(x, z) && b != CAIRN && w.get(x, y, z) != CAIRN { return false }
+    let cx = x >> 4
+    let cz = z >> 4
+    let c = cell_at(x & 15, y, z & 15)
+    let s = w.find(cx, cz)
+    if s != TABLE && w.cells[w.base(s) + c] == b { return false }
+    let was = if s != TABLE { w.cells[w.base(s) + c] } else { w.rail_cell(x, y, z) }
+    if rail_news(was, b) && w.railed.len() < 8000 { w.railed.push((x, y, z)) }
+    if w.low.len() > 0 && w.is_low(was) != w.is_low(b) && is_rail(w.rail_cell(x, y + 1, z) & ID) && w.railed.len() < 8000 { w.railed.push((x, y + 1, z)) }
+    w.remember(cx, cz, c.to_u32(), b)
+    if w.logging { w.log.push(Edit { x, y, z, b }) }
+    if w.noting { w.note(chunk_key(cx, cz)) }
+    if s == TABLE {
+        if w.watching { let k = chunk_key(cx, cz); if w.away.len() == 0 || w.away[w.away.len() - 1] != k { w.away.push(k) } }
+        return false
+    }
+    if w.tracing { w.trace.push(Was { x, y, z, old: w.cells[w.base(s) + c], new: b }) }
+    w.cells[w.base(s) + c] = b
+    w.slots[s].pure = false
+    if b != AIR && y > w.slots[s].top { w.slots[s].top = y }
+    w.wake(x, y, z, wide)
+    true
+}
+
+/// Has the chunks that show this cell drawn again.
+pub fn World.wake(mut w: World, x: i32, y: i32, z: i32, wide: bool) {
+    let cx = x >> 4
+    let cz = z >> 4
+    // Light reaches across chunk borders, so neighbours remesh too; only the touched ones hurry.
+    for dz in -1..=1i32 {
+        for dx in -1..=1i32 {
+            let near = (dx == 0 || (dx < 0 && x & 15 == 0) || (dx > 0 && x & 15 == 15)) && (dz == 0 || (dz < 0 && z & 15 == 0) || (dz > 0 && z & 15 == 15))
+            if near || wide { w.touch(cx + dx, cz + dz, near) }
+        }
+    }
+}
+
+fn World.note(mut w: World, k: u64) {
+    let n = w.changed.len()
+    if n > 0 && w.changed[n - 1] == k || n > 20000 { return }
+    w.changed.push(k)
+}
+
+pub fn World.touch(mut w: World, cx: i32, cz: i32, urgent: bool) {
+    let s = w.find(cx, cz)
+    if s == TABLE { return }
+    w.slots[s].dirty = true
+    if urgent { w.slots[s].urgent = true }
+}
+
+pub fn World.touch_all(mut w: World) {
+    for i in 0..w.slots.len() { if w.slots[i].ready { w.slots[i].dirty = true } }
+}
+
+/// Installs a generated chunk, replays edits over it and wakes its neighbours. False when every
+/// slot this chunk could use is taken.
+pub fn World.install(mut w: World, cx: i32, cz: i32, cells: [u32]) -> bool {
+    let s = w.find(cx, cz)
+    if s == TABLE { for k in 0..WAYS { let i = (home(cx, cz) + k * 521) % TABLE; if !w.slots[i].ready { s = i; break } } }
+    if s == TABLE { return false }
+    let page: u32 = 0
+    if w.slots[s].ready { page = w.slots[s].page }
+    else if w.free.len() > 0 { page = w.free.pop() ?? 0 }
+    else { page = (w.cells.len() / CELLS).to_u32(); w.cells.append_copy(Vec.filled<u32>(CELLS, AIR)) }
+    let at = page.to_u64() * CELLS
+    w.cells.items.copy_from_slice(at, cells, 0, CELLS)
+    let pure = true
+    if w.edits.get_view(chunk_key(cx, cz)) is .Some(m) {
+        pure = m.len() == 0
+        for i in 0..m.len() { w.cells[at + m.keys_view()[i].to_u64()] = m.values_view()[i] }
+    }
+    let n = CELLS
+    while n > 1 && w.cells[at + n - 1] == AIR { n -= 1 }
+    w.slots[s] = Slot { cx, cz, page, ready: true, dirty: true, pure, top: ((n - 1) >> 8).to_i32() }
+    if w.noting { w.note(chunk_key(cx, cz)) }
+    for dz in -1..=1i32 { for dx in -1..=1i32 { w.touch(cx + dx, cz + dz, false) } }
+    if w.logging { w.fresh.push((cx, cz)) }
+    true
+}
+
+/// Takes a chunk another world has already generated, if nothing was changed in it since.
+pub fn World.adopt(mut w: World, from: World, cx: i32, cz: i32) -> bool {
+    let i = from.find(cx, cz)
+    if i == TABLE || !from.slots[i].pure || w.seed != from.seed { return false }
+    w.install(cx, cz, from.cells.view_of()[from.base(i)..from.base(i) + CELLS])
+}
+
+/// Unloads chunks further than `radius` from every centre. Edits are kept.
+pub fn World.trim(mut w: World, at: [V3], radius: i32) {
+    let near_to: Vec<(i32, i32)> = [(p.x.floor().to_i32() >> 4, p.z.floor().to_i32() >> 4) for p in at]
+    for i in 0..w.slots.len() {
+        let s = w.slots[i]
+        if !s.ready { continue }
+        let near = false
+        for (px, pz) in near_to {
+            let dx = s.cx - px
+            let dz = s.cz - pz
+            if dx.abs() <= radius && dz.abs() <= radius { near = true; break }
+        }
+        if !near { w.slots[i].ready = false; w.free.push(s.page) }
+    }
+}
+
+/// Unloads everything so it is generated afresh.
+pub fn World.forget(mut w: World) {
+    let none: Vec<V3> = []
+    w.trim(none, 0)
+    w.epoch += 1
+}
+
+/// Loads up to `budget` missing chunks around a point, nearest first. Returns how many it made.
+pub fn World.stream(mut w: World, r: Registry, at: V3, radius: i32, budget: u32) -> u32 {
+    let made: u32 = 0
+    let px = at.x.floor().to_i32() >> 4
+    let pz = at.z.floor().to_i32() >> 4
+    for q in 0..=radius { for dz in -q..=q { for dx in -q..=q {
+        if (dx.abs() != q && dz.abs() != q) || dx * dx + dz * dz > radius * radius + 2 || w.has(px + dx, pz + dz) { continue }
+        if made >= budget { return made }
+        let _ = w.install(px + dx, pz + dz, generate_with(w.seed, px + dx, pz + dz, r))
+        made += 1
+    } } }
+    made
+}
+
+/// Loads the chunk holding a column, so tools can read places nobody is standing near.
+pub fn World.fetch(mut w: World, r: Registry, x: i32, z: i32) -> bool {
+    if x.abs() > 8000000 || z.abs() > 8000000 { return false }
+    w.has(x >> 4, z >> 4) || w.install(x >> 4, z >> 4, generate_with(w.seed, x >> 4, z >> 4, r))
+}
+
+/// Highest non-air, non-plant block in a column.
+pub fn World.ground(w: World, r: Registry, x: i32, z: i32) -> i32 {
+    if realm_of(x) == 1 { return w.floor_under(r, x, w.roof_over(r, x, z), z) }
+    let y = CH - 1
+    while y > 0 && !(r.blocks[w.get(x, y, z).to_u64()].shape is .Cube) && !r.blocks[w.get(x, y, z).to_u64()].dim { y -= 1 }
+    y
+}

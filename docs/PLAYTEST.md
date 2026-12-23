@@ -1,0 +1,24 @@
+# The scripted player
+
+`bloodcraft --script FILE` starts a game with no window and plays it through the same keys, mouse and typed text that a person uses. It exits with 1 if any step fails.
+
+    tools/x play tests/play/first.play     or tools/play.py FILE, which also takes game options
+    python3 tests/play/ladder.py [SEED]    empty hands to a hemite pick, timing each rung
+    tools/play.py survival                 a longer play that looks at the world and decides what to do
+
+Pictures land in `.build/play/NAME/shots/`. Look at them: a script only notices what it was told to check.
+
+One step a line, `#` for comments. A first line like `# options: --creative` adds game options. The list of steps is at the top of [script.blood](../game/script.blood). The ones worth knowing:
+
+- `on TEXT` puts the pointer on words the screen is showing, and `click` presses there, so a script keeps working when a layout moves.
+- `expect clear` fails when two pieces of text overlap. Use it after opening anything.
+- `expect COMMAND = TEXT` asks the game; `until SECS COMMAND = TEXT` waits for it.
+- `run COMMAND` skips the player's hands. Use it only to set a scene.
+
+When you add a screen, a key or a thing to do, add a short `.play` file for it in `tests/play/`. For plays that must react, `tools/play.py` is also a Python module: `Game("name")` starts a game with `--script -`, `do("walk 10 4; dig 10 32 5")` plays steps and waits, `scan()` and `near()` look at the blocks around.
+
+A line `# pack NAME block/grass_block_top 90 180 60` puts a picture of that color in a tiny texture pack for the play to wear.
+
+A world keeps the mode it was made with, so a play that needs creative starts with the line `# options: --creative`.
+
+A play that needs plugins names them on a line starting `# plugins:`, and waits for one with something only that plugin makes, `until 60 give red_notes 1 = ok`, since building takes a moment.

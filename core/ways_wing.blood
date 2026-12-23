@@ -1,0 +1,627 @@
+/// What sets the animals of air, water and small life apart: one habit each, wild and kept. See ways.blood
+/// for when each of these is called. Those of the ichor and its shores are in ways_tide.blood.
+///
+/// They look for places by asking about a few cells at random now and then, never by searching a volume,
+/// so a sky full of them costs little.
+namespace core
+
+fn wing_mind(mut g: Game, mut m: Mob, who: Person, far: f32, aware: bool) -> bool {
+    match g.kinds[m.kind.to_u64()].body - WING_BODIES {
+        0 => tatter_mind(mut g, mut m, far, aware), 1 => vane_mind(mut g, mut m, who, far, aware), 2 => shiver_mind(mut g, mut m, aware), 3 => lull_mind(mut g, mut m, far),
+        4 => sidle_mind(mut g, mut m, who, far, aware), 5 => thrum_mind(mut g, mut m, who, far, aware), 6 => dapple_mind(mut g, mut m, who, far), 7 => tindle_mind(mut g, mut m),
+        8 => nib_mind(mut g, mut m, aware), 9 => delf_mind(mut g, mut m, who, far, aware), _ => false
+    }
+}
+
+fn wing_kept(mut g: Game, mut m: Mob, k: u64, boss: Option<V3>, dt: f32) -> bool {
+    m.busy -= dt
+    match g.kinds[m.kind.to_u64()].body - WING_BODIES {
+        0 => tatter_kept(mut g, mut m, k, boss), 1 => vane_kept(mut g, mut m, k, boss), 4 => sidle_kept(mut g, mut m, k, boss), 5 => thrum_kept(mut g, mut m, k, boss),
+        6 => dapple_kept(mut g, mut m, k, boss), 8 => nib_kept(mut g, mut m, k, boss), 9 => delf_kept(mut g, mut m, k, boss), _ => false
+    }
+}
+
+fn wing_use(mut _g: Game, _i: u64, _k: u64) -> bool { false }
+
+fn wing_hurt(mut g: Game, mut m: Mob, _from: V3) {
+    let body = g.kinds[m.kind.to_u64()].body
+    if body == SHIVER { net_fish(mut g, mut m) }
+    // Whatever flies takes wing, and a sleeper is awake.
+    if (body == TATTER || body == VANE) && !m.tame && !(m.pose is .Fly) { take_wing(mut g, mut m, 5.0) }
+    if body == DAPPLE && !m.tame { m.angry = true; m.mind = 9.0 }
+}
+
+/// Whether one of these could live right here, beyond standing here at all: asked when it would appear.
+fn Game.own_spot(g: Game, kind: u64, x: i32, y: i32, z: i32) -> bool {
+    let body = g.kinds[kind].body
+    if body / 100 != 2 { return true }
+    match body - WING_BODIES {
+        0 => tree_near(g, x, y, z), 2 => depth_at(g, x, y, z) >= 3, 3 => depth_at(g, x, y, z) >= 7,
+        4 | 5 => g.liquid_near(x, y - 2, z, 7), 9 => g.r.blocks[g.w.get(x, y - 1, z).to_u64()].hard <= 1.0, _ => true
+    }
+}
+
+fn depth_at(g: Game, x: i32, y: i32, z: i32) -> i32 { let n = 0i32; while n < 12 && g.r.blocks[g.w.get(x, y - 1 - n, z).to_u64()].shape is .Liquid { n += 1 }; n }
+
+fn tree_near(g: Game, x: i32, y: i32, z: i32) -> bool {
+    for i in 0..18i32 {
+        let t = i.to_f32() * 2.4
+        let r = 1.5 + i.to_f32() * 0.6
+        let (a, b) = (x + (t.cos() * r).to_i32(), z + (t.sin() * r).to_i32())
+        for up in 2..7i32 { if is_leaf(g.w.get(a, y + up * 2, b)) { return true } }
+    }
+    false
+}
+
+/// One look around: every `n` steps, a different step for each creature.
+fn Game.turn_of(g: Game, m: Mob, n: u32) -> bool { (g.beat + m.id) % n == 0 }
+fn spot_cell(p: V3) -> (i32, i32, i32) { (p.x.floor().to_i32(), p.y.floor().to_i32(), p.z.floor().to_i32()) }
+fn mid_of(x: i32, y: i32, z: i32) -> V3 { v3(x.to_f32() + 0.5, y.to_f32(), z.to_f32() + 0.5) }
+fn Game.any_near(mut g: Game, p: V3, reach: f32) -> V3 { p.add(v3(g.rng.range(-reach, reach), 0.0, g.rng.range(-reach, reach))) }
+
+// ---- tatter ----
+
+/// `m.mark`: 0 on foot, 1 circling, 2 on its way down, 3 on its way to the nest, 4 in it. `m.way` is where
+/// its nest is or will be, once it has found a tree.
+fn take_wing(mut g: Game, mut m: Mob, secs: f32) {
+    m.hold(.Fly)
+    m.mark = 1
+    m.busy = secs
+    m.hop = 0.0
+    m.body.v.y = 4.2
+    let away = if m.mind > 0.0 { m.body.p.sub(m.last) } else { heading(m.yaw) }
+    let d = flat_len(away) + 0.01
+    m.goal = m.body.p.add(v3(away.x / d * 12.0, 8.0, away.z / d * 12.0))
+}
+
+/// The top of a tall tree close by, if the column it happens to look at is one.
+fn treetop(mut g: Game, p: V3) -> Option<V3> {
+    let q = g.any_near(p, 14.0)
+    let (x, _, z) = spot_cell(q)
+    if !g.w.has(x >> 4, z >> 4) { return .None }
+    let top = g.w.ground(g.r, x, z)
+    if !is_leaf(g.w.get(x, top, z)) { return .None }
+    // Tall enough: nothing to stand on for six blocks under the crown.
+    let y = top
+    while y > top - 20 && !(solid_at(g.w, g.r, x, y, z) && !is_leaf(g.w.get(x, y, z)) && !is_wood(g.w.get(x, y, z))) { y -= 1 }
+    if top - y < 6 || top + 3 >= CH { .None } else { .Some(mid_of(x, top + 1, z)) }
+}
+
+/// A nest within `reach` of a treetop, so that a wood doesn't fill with them.
+fn nest_near(g: Game, at: V3, reach: i32) -> Option<V3> {
+    let (x, y, z) = spot_cell(at)
+    for dy in -3..=3i32 { for dz in -reach..=reach { for dx in -reach..=reach { if g.w.get(x + dx, y + dy, z + dz) == TATTER_NEST { return .Some(mid_of(x + dx, y + dy, z + dz)) } } } }
+    .None
+}
+
+fn tatter_mind(mut g: Game, mut m: Mob, far: f32, aware: bool) -> bool {
+    let day = g.daylight()
+    if m.way.y < 1.0 && g.turn_of(m, 24) { if treetop(mut g, m.body.p) is .Some(at) { m.way = nest_near(g, at, 7) ?? at } }
+    let home = m.way.y > 1.0
+    let late = day < 0.22 || g.rain_on(m.body.p.x.floor().to_i32(), m.body.p.y.floor().to_i32() + 1, m.body.p.z.floor().to_i32()) > 0.3
+    if m.mark == 4 {
+        // At home. It leaves with the light, and something of it stays.
+        m.pace = 0.0
+        m.hold(if day < 0.22 { .Sleep } else { .Sit })
+        let (x, y, z) = spot_cell(m.way)
+        if g.w.get(x, y, z) != TATTER_NEST { m.way = V3 {}; take_wing(mut g, mut m, 6.0); return true }
+        if aware && far < 5.0 || !late && m.pose_t > 6.0 && g.rng.f() < 0.004 {
+            let n = g.w.cell(x, y, z) >> STATE
+            if n < NEST_FULL { let _ = g.w.write(x, y, z, TATTER_NEST | (n + 1) << STATE, false) }
+            take_wing(mut g, mut m, 14.0)
+        }
+        return true
+    }
+    if !(m.pose is .Fly) {
+        m.mark = 0
+        if m.mind > 0.0 && far < 11.0 { take_wing(mut g, mut m, 9.0); return true }
+        // A few minutes on foot under its tree, then up again; to bed when the light goes.
+        if home && late || m.busy <= 0.0 && m.body.grounded && g.rng.f() < 0.0012 { take_wing(mut g, mut m, g.rng.range(9.0, 20.0)); return true }
+        if late { m.pace = 0.0; m.hold(.Sleep); return true }
+        return false
+    }
+    m.pace = 1.0
+    let p = m.body.p
+    if home && (late || m.mark == 3) && m.mark != 2 {
+        // In over the crown, then down onto the nest with its legs out.
+        m.mark = 3
+        let d = flat_len(m.way.sub(p))
+        m.goal = m.way.add(v3(0.0, if d > 4.0 { 2.6 } else { 0.9 }, 0.0))
+        m.pace = clampf(d * 0.22, 0.22, 1.0)
+        if d < 0.9 && (p.y - m.way.y).abs() < 2.2 {
+            let (x, y, z) = spot_cell(m.way)
+            if g.w.get(x, y, z) == AIR {
+                // Another may have built here since it chose the tree.
+                if nest_near(g, m.way, 7) is .Some(at) { m.way = at; return true }
+                let _ = g.w.set(x, y, z, TATTER_NEST)
+                g.sound_at("place_leaves", m.way, 0.8, 1.0)
+            }
+            m.mark = 4
+            m.body.p = v3(m.way.x, y.to_f32() + 1.0, m.way.z)
+            m.body.v = V3 {}
+            m.hold(.Sit)
+        }
+        return true
+    }
+    if m.mark == 1 {
+        if m.busy > 0.0 {
+            // Round its tree, a little above the crown.
+            let c = if home { m.way } else { m.last }
+            if !home && m.mind <= 0.0 { c = m.goal }
+            if flat_len(m.goal.sub(p)) < 5.0 || g.turn_of(m, 90) {
+                let d = p.sub(c)
+                let a = d.x.atan2(-d.z) + 0.9 * m.bias
+                let y = floor_below(g.w, g.r, p) + 7.0
+                m.goal = c.add(heading(a).mul(9.0 + (m.id % 5).to_f32()))
+                m.goal.y = if home { m.way.y + 3.0 + (m.id % 3).to_f32() } else { y }
+            }
+            return true
+        }
+        // Down again, somewhere open.
+        let q = g.any_near(if home { m.way } else { p }, 12.0)
+        let (x, _, z) = spot_cell(q)
+        let y = g.w.ground(g.r, x, z)
+        if g.w.has(x >> 4, z >> 4) && !is_leaf(g.w.get(x, y, z)) && !(g.r.blocks[g.w.get(x, y + 1, z).to_u64()].shape is .Liquid) { m.goal = mid_of(x, y + 1, z); m.mark = 2 } else { m.busy = 0.4 }
+        return true
+    }
+    alight(g, mut m)
+    true
+}
+
+/// The last of a flight: slower as the ground comes up, and on its feet when they touch it.
+fn alight(g: Game, mut m: Mob) {
+    let d = flat_len(m.goal.sub(m.body.p))
+    let up = m.body.p.y - floor_below(g.w, g.r, m.body.p)
+    if d < 1.6 { m.goal = m.body.p.add(heading(m.yaw).mul(1.0)); m.goal.y = m.body.p.y - up - 0.5 }
+    m.pace = clampf(0.25 + d * 0.09, 0.25, 1.0)
+    if up < 0.35 || m.body.grounded || m.body.wet { m.hold(.Calm); m.mark = 0; m.busy = 20.0; m.think = 1.0; m.aim = m.yaw; m.head = m.yaw }
+}
+
+/// Kept, it stays by its person on foot and flies to catch up, and roosts on the ground where it is told to.
+fn tatter_kept(mut g: Game, mut m: Mob, k: u64, boss: Option<V3>) -> bool {
+    let follow = g.herd.pets[k].mind is .Follow
+    if m.pose is .Fly {
+        m.pace = 1.0
+        if follow { if boss is .Some(b) { if b.sub(m.body.p).len() > 7.0 { m.goal = b.add(v3(0.0, 3.0, 0.0)); m.mark = 1; return true } } }
+        if m.mark == 1 { m.goal = m.body.p.add(heading(m.yaw).mul(4.0)); m.goal.y = floor_below(g.w, g.r, m.body.p); m.mark = 2 }
+        alight(g, mut m)
+        return true
+    }
+    if follow { if boss is .Some(b) { if b.sub(m.body.p).len() > 11.0 && g.herd.pets[k].age >= GROWN * 0.5 { take_wing(mut g, mut m, 5.0); return true } } }
+    false
+}
+
+// ---- vane ----
+
+/// `m.mark`: 0 grounded, 1 soaring, 2 coming down, 3 skimming the ichor. `m.way` is the middle of its circle.
+fn vane_mind(mut g: Game, mut m: Mob, who: Person, far: f32, aware: bool) -> bool {
+    let day = g.daylight()
+    if m.way.y < 1.0 { m.way = m.body.p }
+    let p = m.body.p
+    if !(m.pose is .Fly) {
+        m.mark = 0
+        m.pace = 0.0
+        if m.angry && m.mind > 0.0 || day > 0.3 && m.pose_t > 4.0 && g.rng.f() < 0.01 { launch(mut m); return true }
+        // It lets you come close, if you come slowly; it only lifts its head.
+        if aware && far < 6.0 && !(m.pose is .Alert) { m.hold(.Alert) }
+        m.face(who.p)
+        if !(m.pose is .Alert) || m.pose_t > 6.0 { m.hold(if day < 0.3 { .Sleep } else { .Calm }) }
+        return true
+    }
+    m.pace = 1.0
+    if day < 0.25 || m.mark == 2 { return come_down(mut g, mut m) }
+    // The whole circle goes where the wind goes, slowly, but not far from where someone can see it.
+    if g.turn_of(m, 30) {
+        let w = g.wind_at(p)
+        m.way = m.way.add(v3(w.x * 0.05, 0.0, w.z * 0.05))
+        let d = m.way.sub(who.p)
+        if flat_len(d) > 62.0 { m.way = m.way.sub(v3(d.x * 0.1, 0.0, d.z * 0.1)) }
+        let d2 = p.sub(m.way)
+        let a = d2.x.atan2(-d2.z) + 0.75 * m.bias
+        m.goal = m.way.add(heading(a).mul(24.0 + (m.id % 4).to_f32() * 3.0))
+        let under = floor_below(g.w, g.r, p)
+        m.goal.y = (under.max(SEA.to_f32()) + 20.0 + (g.sky.t * 0.05 + (m.id % 7).to_f32()).sin() * 5.0).min(CH.to_f32() - 10.0)
+        // Over open ichor it sometimes stoops and drinks on the wing.
+        if m.mark == 3 && m.busy <= 0.0 { m.mark = 1; m.busy = g.rng.range(25.0, 60.0) }
+        if m.mark == 1 && m.busy <= 0.0 && over_ichor(g, p) && over_ichor(g, p.add(heading(m.yaw).mul(14.0))) { m.mark = 3; m.busy = 7.0 }
+        if m.mark == 3 { m.goal = p.add(heading(m.yaw).mul(20.0)); m.goal.y = under + 0.15; if !over_ichor(g, p.add(heading(m.yaw).mul(8.0))) { m.busy = 0.0 } }
+    }
+    m.sign = if m.mark == 3 && p.y - floor_below(g.w, g.r, p) < 0.9 { 1 } else { 0 }
+    if m.sign == 1 && g.turn_of(m, 6) { g.burst(p.add(heading(m.yaw).mul(m.size * 0.9)), 0xd2243c, 3, 1.6, 0.2) }
+    true
+}
+
+fn over_ichor(g: Game, p: V3) -> bool {
+    let (x, _, z) = spot_cell(p)
+    let y = floor_below(g.w, g.r, p).to_i32() - 1
+    g.r.blocks[g.w.get(x, y, z).to_u64()].shape is .Liquid
+}
+
+fn launch(mut m: Mob) {
+    m.hold(.Fly)
+    m.mark = 1
+    m.busy = 20.0
+    m.hop = 0.0
+    m.sign = 0
+    m.body.v = heading(m.yaw).mul(5.0)
+    m.body.v.y = 6.5
+    m.goal = m.body.p.add(heading(m.yaw).mul(20.0))
+    m.goal.y = m.body.p.y + 16.0
+}
+
+/// A long spiral down to open ground. Over ichor and trees it holds its height and looks further.
+fn come_down(mut g: Game, mut m: Mob) -> bool {
+    let p = m.body.p
+    let up = p.y - floor_below(g.w, g.r, p)
+    m.mark = 2
+    m.sign = 0
+    if g.turn_of(m, 20) || flat_len(m.goal.sub(p)) < 3.0 {
+        let (x, _, z) = spot_cell(p.add(heading(m.yaw).mul(4.0)))
+        let y = g.w.ground(g.r, x, z)
+        let good = !over_ichor(g, p) && !is_leaf(g.w.get(x, y, z)) && !(g.r.blocks[g.w.get(x, y + 1, z).to_u64()].shape is .Liquid)
+        let a = m.yaw + (if up > 7.0 || !good { 0.8 * m.bias } else { 0.15 * m.bias })
+        m.goal = p.add(heading(a).mul(12.0))
+        m.goal.y = if good { p.y - 6.0 } else { p.y + (if up < 8.0 { 2.0 } else { 0.0 }) }
+    }
+    m.pace = clampf(0.35 + up * 0.08, 0.35, 1.0)
+    if up < 0.4 || m.body.grounded { m.hold(.Calm); m.mark = 0; m.body.v = m.body.v.mul(0.3) }
+    true
+}
+
+/// Follows on the wing and settles beside whoever keeps it once they stand still.
+fn vane_kept(mut g: Game, mut m: Mob, k: u64, boss: Option<V3>) -> bool {
+    let mind = g.herd.pets[k].mind
+    let near = if boss is .Some(b) { b } else { m.body.p }
+    let d = flat_len(near.sub(m.body.p))
+    let grown = g.herd.pets[k].age >= GROWN
+    if !(m.pose is .Fly) {
+        m.pace = 0.0
+        if mind is .Follow && d > 16.0 && grown { launch(mut m); return true }
+        if mind is .Follow { return false }
+        if mind is .Roam && grown && g.daylight() > 0.5 && g.rng.f() < 0.0006 { launch(mut m); m.way = g.herd.pets[k].home; return true }
+        m.hold(if mind is .Stay || g.daylight() < 0.25 { .Sleep } else { .Calm })
+        return true
+    }
+    m.pace = 1.0
+    if mind is .Follow && d > 9.0 && m.mark != 2 || mind is .Follow && d > 22.0 {
+        m.mark = 1
+        m.goal = near.add(v3(0.0, 5.0, 0.0))
+        return true
+    }
+    if mind is .Roam && m.busy > 0.0 && g.daylight() > 0.3 {
+        if g.turn_of(m, 30) { let q = m.body.p.sub(g.herd.pets[k].home); m.goal = g.herd.pets[k].home.add(heading(q.x.atan2(-q.z) + 0.8 * m.bias).mul(18.0)); m.goal.y = g.herd.pets[k].home.y + 13.0 }
+        return true
+    }
+    come_down(mut g, mut m)
+}
+
+/// Under its rider it flies when they do.
+fn wing_ridden(mut m: Mob, dt: f32) { m.hold(if m.body.grounded || m.body.wet { .Calm } else { .Fly }); m.pose_t += dt }
+
+// ---- dapple ----
+
+fn is_bloom(b: u32) -> bool { b == HOOKROSE || b == SUNWHEEL || b == INKSTAR || b == BELLWORT || b == GLOWBUD || b >= WILD_CROPS && b < WILD_CROPS + CROP_COUNT }
+
+/// A flower or a growing crop, if the cell it happens to look at is one.
+fn bloom_near(mut g: Game, p: V3) -> Option<V3> {
+    let q = g.any_near(p, 9.0)
+    let (x, y, z) = spot_cell(q)
+    for k in -5..=3i32 {
+        let b = g.w.get(x, y + k, z)
+        if is_bloom(b) { return .Some(mid_of(x, y + k, z)) }
+        if crop_of(b) is .Some((_, s)) { if s < 3 { return .Some(mid_of(x, y + k, z)) } }
+        if g.r.breed_of(b) is .Some(q) { if sprout_of(g.w.cell(x, y + k, z)).stage < q.ripe() { return .Some(mid_of(x, y + k, z)) } }
+    }
+    .None
+}
+
+/// A place for a well: under a leaf, with room to fly beneath, and no other near.
+fn well_spot(mut g: Game, p: V3) -> Option<V3> {
+    let q = g.any_near(p, 11.0)
+    let (x, y, z) = spot_cell(q)
+    for k in 0..12i32 {
+        if g.w.get(x, y + k, z) == DAPPLE_WELL { return .Some(mid_of(x, y + k, z)) }
+        if !is_leaf(g.w.get(x, y + k + 1, z)) || g.w.get(x, y + k, z) != AIR || g.w.get(x, y + k - 1, z) != AIR || g.w.get(x, y + k - 2, z) != AIR { continue }
+        for dy in -6..=6i32 { for dz in -10..=10i32 { for dx in -10..=10i32 { if g.w.get(x + dx, y + k + dy, z + dz) == DAPPLE_WELL { return .Some(mid_of(x + dx, y + k + dy, z + dz)) } } } }
+        return .Some(mid_of(x, y + k, z))
+    }
+    .None
+}
+
+/// `m.way` is its well, `m.sign` the pollen on it, `m.mark` 1 while it is at a flower and 2 on the way home.
+fn dapple_mind(mut g: Game, mut m: Mob, who: Person, far: f32) -> bool {
+    if m.angry && m.mind > 0.0 && who.prey && far < 18.0 {
+        m.hold(.Chase)
+        m.goal = who.p.add(v3(0.0, 0.7, 0.0))
+        m.pace = 1.9
+        m.keen = true
+        return true
+    }
+    if m.way.y < 1.0 && g.turn_of(m, 20) { if well_spot(mut g, m.body.p) is .Some(at) { m.way = at } }
+    gather_pollen(mut g, mut m, m.body.p)
+    true
+}
+
+/// The day's work: a flower, another, and home with it. At night it hangs under its well.
+fn gather_pollen(mut g: Game, mut m: Mob, about: V3) {
+    let home = m.way.y > 1.0
+    let p = m.body.p
+    m.pace = 1.0
+    if g.daylight() < 0.2 || g.rain_on(p.x.floor().to_i32(), p.y.floor().to_i32() + 1, p.z.floor().to_i32()) > 0.3 {
+        m.goal = if home { m.way.add(v3(0.0, -1.3, 0.0)) } else { v3(p.x, floor_below(g.w, g.r, p) + 0.1, p.z) }
+        if m.goal.sub(p).len() < 0.7 { m.hold(.Sleep); m.pace = 0.2 } else { m.hold(.Calm) }
+        return
+    }
+    if m.mark == 1 {
+        let (x, y, z) = spot_cell(m.goal)
+        let b = g.w.get(x, y, z)
+        if m.goal.sub(p).len() > 0.8 { m.hold(.Calm); if m.busy < -12.0 { m.mark = 0 }; return }
+        if !(m.pose is .Feed) { m.hold(.Feed); m.busy = 3.0 + g.rng.f() * 2.0; return }
+        if m.busy > 0.0 { return }
+        m.mark = 0
+        m.busy = 0.0
+        let crop = crop_of(b).is_some() || g.r.breed_of(b).is_some()
+        if is_bloom(b) || crop {
+            if m.sign < 4 { m.sign += 1 }
+            // What it carries from flower to flower is what makes a field bear. A stage at most, now and then.
+            if crop && g.rng.f() < 0.30 { g.random_tick(x, y, z, b); g.burst(m.goal.add(v3(0.0, 0.5, 0.0)), 0xffd76a, 7, 0.7, 0.4) }
+        }
+        return
+    }
+    m.hold(.Calm)
+    if home && m.sign >= 4 {
+        let (x, y, z) = spot_cell(m.way)
+        m.mark = 2
+        m.goal = m.way.add(v3(0.0, -1.2, 0.0))
+        if m.goal.sub(p).len() > 0.8 { return }
+        if g.w.get(x, y, z) == AIR { let _ = g.w.set(x, y, z, DAPPLE_WELL); g.sound_at("place_flesh", m.way, 0.7, 1.2) }
+        else if g.w.get(x, y, z) == DAPPLE_WELL { let n = g.w.cell(x, y, z) >> STATE; if n < WELL_FULL { let _ = g.w.write(x, y, z, DAPPLE_WELL | (n + 1) << STATE, false) } }
+        else { m.way = V3 {} }
+        m.sign = 0
+        m.mark = 0
+        return
+    }
+    if g.turn_of(m, 14) {
+        if bloom_near(mut g, about) is .Some(at) { m.goal = at.add(v3(0.0, 0.15, 0.0)); m.mark = 1; m.busy = 0.0; return }
+        if m.goal.sub(p).len() < 1.0 || m.goal.y < 1.0 || g.rng.f() < 0.08 { let q = g.any_near(if home && flat_len(m.way.sub(p)) > 22.0 { m.way } else { about }, 6.0); m.goal = v3(q.x, floor_below(g.w, g.r, q) + 1.2 + g.rng.f(), q.z) }
+        // A full well drips.
+        if home && flat_len(m.way.sub(p)) < 12.0 { let (x, y, z) = spot_cell(m.way); if g.w.cell(x, y, z) >> STATE == WELL_FULL && g.w.get(x, y, z) == DAPPLE_WELL { g.burst(m.way.add(v3(0.0, -0.1, 0.0)), 0xffb52e, 2, 0.3, 0.6) } }
+    }
+}
+
+fn dapple_kept(mut g: Game, mut m: Mob, k: u64, boss: Option<V3>) -> bool {
+    let about = if g.herd.pets[k].mind is .Follow { boss ?? g.herd.pets[k].home } else { g.herd.pets[k].home }
+    if m.way.y < 1.0 && g.turn_of(m, 20) { if well_spot(mut g, about) is .Some(at) { m.way = at } }
+    if about.sub(m.body.p).len() > 14.0 { m.hold(.Calm); m.mark = 0; m.goal = about.add(v3(0.0, 2.0, 0.0)); m.pace = 1.8; return true }
+    gather_pollen(mut g, mut m, about)
+    true
+}
+
+/// Someone uses a nest or a well. True if the block was one of ours.
+fn Game.use_wild_home(mut g: Game, t: Hit) -> bool {
+    let b = g.w.get(t.x, t.y, t.z)
+    if b != TATTER_NEST && b != DAPPLE_WELL || g.p.swing > 0.0 { return b == TATTER_NEST || b == DAPPLE_WELL }
+    let n = g.w.cell(t.x, t.y, t.z) >> STATE
+    let at = mid_of(t.x, t.y, t.z).add(v3(0.0, 1.0, 0.0))
+    if b == TATTER_NEST {
+        // Blocks go on top of it as they do on others.
+        if n == 0 { if g.held().n > 0 { return false }; g.p.swing = 1.0; g.tell("The nest is empty. A tatter leaves a feather each morning."); return true }
+        g.p.swing = 1.0
+        let _ = g.w.write(t.x, t.y, t.z, b, false)
+        g.sound_at("pickup", at, 0.9, 1.1)
+        g.toss(at, Stack { item: TATTER_PLUME, n: n })
+        return true
+    }
+    if g.held().n == 0 || g.held().item != BONE_CUP { g.p.swing = 1.0; g.tell(if n > 0 { "Syrup. Bring a bone cup." } else { "The well is dry. It fills as the dapple visits flowers." }); return true }
+    g.p.swing = 1.0
+    if n == 0 { g.tell("The well is dry. It fills as the dapple visits flowers."); return true }
+    let _ = g.w.write(t.x, t.y, t.z, b | (n - 1) << STATE, false)
+    g.spend_one()
+    g.sound_at("step_liquid", at, 1.0, 1.2)
+    let s = Stack { item: DAPPLE_SYRUP, n: 1 }
+    g.stash(mut s)
+    if s.n > 0 { g.toss(at, s) }
+    // By day it is watched, unless you keep low. The ones you keep don't mind.
+    if g.daylight() > 0.2 && !g.p.foot.low {
+        let cross = false
+        for i in 0..g.mobs.len() {
+            if g.kinds[g.mobs[i].kind.to_u64()].body != DAPPLE || g.mobs[i].tame || g.mobs[i].body.p.sub(at).len() > 16.0 { continue }
+            g.mobs[i].angry = true
+            g.mobs[i].mind = 9.0
+            g.mobs[i].last = g.p.body.p
+            cross = true
+        }
+        if cross { g.tell("They saw that. Next time go low, or come at night.") }
+    }
+    true
+}
+
+/// What lay in a nest comes down with it.
+fn Game.wild_home_broken(mut g: Game, cell: u32, x: i32, y: i32, z: i32) {
+    if cell & ID == TATTER_NEST && cell >> STATE > 0 { g.toss(mid_of(x, y, z).add(v3(0.0, 0.6, 0.0)), Stack { item: TATTER_PLUME, n: (cell >> STATE) }) }
+}
+
+// ---- tindle ----
+
+/// A lamp in one of the few columns it happens to look at.
+fn lamp_near(mut g: Game, p: V3) -> Option<V3> {
+    for _k in 0..8u32 {
+        let (x, y, z) = spot_cell(g.any_near(p, 9.0))
+        for dy in -5..=4i32 { let b = g.w.get(x, y + dy, z); if b != AIR && g.r.blocks[b.to_u64()].glow >= 9 && !(g.r.blocks[b.to_u64()].shape is .Liquid) { return .Some(mid_of(x, y + dy, z)) } }
+    }
+    .None
+}
+
+/// `m.way` is the lamp it has found. It goes dark while anything that hunts is near.
+fn tindle_mind(mut g: Game, mut m: Mob) -> bool {
+    let p = m.body.p
+    if g.daylight() > 0.45 { m.goal = v3(p.x, floor_below(g.w, g.r, p) - 0.4, p.z); m.pace = 0.4; m.hold(.Sleep); m.way = V3 {}; return true }
+    if g.turn_of(m, 10) {
+        if g.hunter_near(p, 14.0) is .Some(at) {
+            if !(m.pose is .Flee) { g.burst(p.add(v3(0.0, 0.4, 0.0)), 0xffe2b0, 8, 1.5, 0.7) }
+            m.hold(.Flee)
+            m.mind = 3.0
+            let d = p.sub(at)
+            m.goal = p.add(d.mul(5.0 / (d.len() + 0.1)))
+            m.goal.y = p.y + 1.0
+            m.pace = 1.6
+            return true
+        }
+    }
+    if m.mind > 0.0 && m.pose is .Flee { return true }
+    if m.way.y > 1.0 {
+        let (x, y, z) = spot_cell(m.way)
+        if g.r.blocks[g.w.get(x, y, z).to_u64()].glow < 9 { m.way = V3 {} }
+        else {
+            m.goal = m.way.add(v3(0.0, 0.1, 0.0))
+            m.pace = 1.0
+            let there = m.goal.sub(p).len() < 1.6
+            m.hold(if there { .Play } else { .Calm })
+            // Dust comes off their wings as they go round: a pinch every few minutes, and never a heap.
+            if there && m.cool <= 0.0 {
+                if m.cool > -900.0 && m.sign > 0 { let lying: u32 = 0; for d in g.drops { if d.s.item == TINDLE_DUST && d.body.p.sub(m.way).len() < 8.0 { lying += d.s.n } }; if lying < 3 { g.toss(p.add(v3(0.0, -0.4, 0.0)), Stack { item: TINDLE_DUST, n: 1 }) } }
+                m.sign = 1
+                m.cool = g.rng.range(80.0, 140.0)
+            }
+            return true
+        }
+    }
+    m.hold(.Calm)
+    m.pace = 0.5
+    if g.turn_of(m, 16) {
+        if lamp_near(mut g, p) is .Some(at) { m.way = at; return true }
+        if m.goal.sub(p).len() < 1.2 || g.rng.f() < 0.1 { let q = g.any_near(p, 7.0); m.goal = v3(q.x, floor_below(g.w, g.r, q) + 1.4 + g.rng.f() * 1.5, q.z) }
+    }
+    true
+}
+
+// ---- nib ----
+
+fn nib_mind(mut g: Game, mut m: Mob, aware: bool) -> bool {
+    // It stops, sits up, and only then runs.
+    if aware && m.pose is .Alert && m.pose_t < 0.7 && !m.angry { m.pace = 0.0; m.face(m.last); return true }
+    if !aware && m.pose is .Sit { m.pace = 0.0; if m.pose_t > 3.5 { m.hold(.Calm) }; return true }
+    if !aware && m.pose is .Calm && m.pace <= 0.0 && m.body.grounded && g.rng.f() < 0.004 && g.daylight() < 0.85 { m.hold(.Sit); return true }
+    false
+}
+
+fn Player.bearing(p: Player) -> (V3, f32, bool) { (p.body.p, p.yaw, p.foot.low || p.mount != 0) }
+/// Where a person is and faces, and whether they keep low.
+fn Game.bearer(g: Game, name: str) -> Option<(V3, f32, bool)> {
+    if g.seats.len() == 0 { return .Some(g.p.bearing()) }
+    for i in 0..g.seats.len() { if g.seats[i].name == name { return .Some(if g.turn == i.to_i32() { g.p.bearing() } else { g.seats[i].p.bearing() }) } }
+    .None
+}
+/// The place on a shoulder it sits on.
+pub fn shoulder(p: V3, yaw: f32) -> V3 { p.add(v3(yaw.cos() * 0.27 - yaw.sin() * 0.04, 1.42, yaw.sin() * 0.27 + yaw.cos() * 0.04)) }
+
+fn nib_kept(mut g: Game, mut m: Mob, k: u64, _boss: Option<V3>) -> bool {
+    let up = m.pose is .Perch
+    m.pace = 0.0
+    if !(g.herd.pets[k].mind is .Follow) { if up { m.hold(.Calm); m.body.v = v3(0.0, 2.0, 0.0) }; return false }
+    let who = g.herd.pets[k].owner.clone()
+    let .Some((at, yaw, low)) = g.bearer(who) else { if up { m.hold(.Calm) }; return false }
+    if low {
+        // Kneel and it hops down, to be fed or told something.
+        if up { m.hold(.Calm); m.body.p = at.add(heading(yaw).mul(0.7)).add(v3(0.0, 0.5, 0.0)); m.body.v = heading(yaw).mul(1.5) }
+        return false
+    }
+    if !up {
+        let far = at.sub(m.body.p).len()
+        if far > 9.0 || m.pose_t < 0.4 { return false }
+        // The last of the way it runs right up to you, instead of stopping where others would.
+        if far > 1.9 { m.hold(.Calm); m.face(at); m.pace = 1.0; return true }
+        m.hold(.Perch)
+        m.busy = 0.0
+        g.voice(m, IDLE, 0.8)
+    }
+    m.body.p = shoulder(at, yaw)
+    m.body.v = V3 {}
+    m.body.grounded = true
+    m.yaw = yaw
+    m.aim = yaw
+    // It hears what hunts before you do: it stiffens, and tells you which way.
+    if g.turn_of(m, 20) {
+        if g.hunter_near(at, 22.0) is .Some(q) {
+            let d = q.sub(at)
+            m.sign = 1 + ((wrap(d.x.atan2(-d.z) - yaw) + 3.1415927) / 6.2831853 * 8.0).round().to_u32() % 8
+            if m.busy <= 0.0 {
+                m.busy = 30.0
+                g.voice(m, ALERT, 1.0)
+                let way = ["behind you", "behind you to the left", "to your left", "ahead to the left", "ahead", "ahead to the right", "to your right", "behind you to the right"][(m.sign - 1).to_u64()]
+                g.whisper(who, "${g.title_of_mob(m)} stiffens on your shoulder. Something hunts $way.")
+            }
+        } else { m.sign = 0 }
+    }
+    true
+}
+
+fn Game.title_of_mob(g: Game, m: Mob) -> str { if g.pet_of(m.id) is .Some(k) { if g.herd.pets[k].name.len() > 0 { return cap(g.herd.pets[k].name) } }; "Your ${g.kinds[m.kind.to_u64()].name}" }
+
+// ---- delf ----
+
+/// `m.mark`: 0 above ground, 1 gone under, until `busy` runs out.
+fn delf_mind(mut g: Game, mut m: Mob, who: Person, far: f32, aware: bool) -> bool {
+    let soft = soft_ground(g, m)
+    if m.mark == 1 {
+        // A ridge of earth runs away from you, and stops where it feels safe.
+        m.hold(.Buried)
+        let d = flat_len(who.p.sub(m.body.p))
+        m.pace = if d < 9.0 && soft { 1.5 } else { 0.0 }
+        if d < 9.0 { m.face(who.p); m.aim += 3.1415927 + 0.4 * m.bias }
+        if m.busy <= 0.0 && d > 5.0 || !soft && m.busy < 2.0 { m.mark = 0; m.hold(.Sit); g.sound_at("break_soil", m.body.p, 0.5, 1.2); m.busy = 0.0 }
+        return true
+    }
+    // Come at it running and it is gone. Stoop, or stand still, and it only looks.
+    let quiet = who.p.y > 0.0 && g.hushed(who)
+    if m.angry && aware || aware && far < (if quiet { 2.2 } else { 8.0 }) {
+        if soft && m.body.grounded { m.mark = 1; m.busy = 6.0; m.hold(.Buried); g.voice(m, ALERT, 1.0); g.burst(m.body.p.add(v3(0.0, 0.2, 0.0)), 0x5b3a3c, 16, 2.4, 0.0); return true }
+        return false
+    }
+    if aware { m.pace = 0.0; m.hold(.Sit); m.face(who.p); m.aim = m.yaw; return true }
+    dig_about(mut g, mut m)
+}
+
+/// Digs, stands up to look about, digs again.
+fn dig_about(mut g: Game, mut m: Mob) -> bool {
+    if m.pose is .Dig {
+        m.pace = 0.0
+        if g.turn_of(m, 14) && soft_ground(g, m) { let (x, y, z) = spot_cell(m.body.p.add(v3(0.0, -0.4, 0.0))); g.burst(m.body.p.add(heading(m.yaw).mul(0.4)), g.r.texs[g.r.blocks[g.w.get(x, y, z).to_u64()].side.to_u64()].base, 3, 1.8, 0.0) }
+        if m.pose_t > 4.5 { m.hold(.Sit) }
+        return true
+    }
+    if m.pose is .Sit { m.pace = 0.0; if m.pose_t > 4.0 { m.hold(.Calm); m.think = 0.0 }; return true }
+    if m.pose is .Calm && m.pace <= 0.0 && m.body.grounded && g.daylight() > 0.2 && g.rng.f() < 0.006 { m.hold(if soft_ground(g, m) { .Dig } else { .Sit }); return true }
+    false
+}
+
+/// Whether whoever is nearest keeps low or stands still.
+fn Game.hushed(g: Game, who: Person) -> bool {
+    let q = if g.seats.len() == 0 || who.seat < 0 || g.turn == who.seat { g.p } else { g.seats[who.seat.to_u64()].p }
+    q.foot.low || flat_len(q.body.v) < 0.4
+}
+
+/// Kept, it turns the ground where it lives: a furrow made rich now and then, and something small turned up.
+fn delf_kept(mut g: Game, mut m: Mob, k: u64, _boss: Option<V3>) -> bool {
+    if g.herd.pets[k].mind is .Stay || g.herd.pets[k].age < GROWN * 0.5 { return false }
+    if m.pose is .Dig && m.pose_t > 4.0 && m.busy <= 0.0 {
+        let (x, y, z) = spot_cell(m.body.p)
+        m.busy = 70.0
+        for i in 0..14u32 {
+            let q = (x + (g.rng.next() % 7).to_i32() - 3, y - 1 + (g.rng.next() % 2).to_i32(), z + (g.rng.next() % 7).to_i32() - 3)
+            let b = g.w.get(q.0, q.1, q.2)
+            if b == FURROW || b == WET_FURROW { let _ = g.w.set(q.0, q.1, q.2, RICH_FURROW); g.burst(mid_of(q.0, q.1, q.2).add(v3(0.0, 1.0, 0.0)), 0x7a5a3c, 10, 1.4, 0.0); break }
+            if i == 13 && g.herd.pets[k].ready <= 0.0 && soft_ground(g, m) {
+                g.herd.pets[k].ready = 420.0
+                let finds = [SPLINTER, COAL, AMBER, SEEDS + (g.rng.next() % 8), NUGGET + M_COPPER, NUGGET + M_GOLD]
+                g.toss(m.body.p.add(v3(0.0, 0.4, 0.0)), Stack { item: finds[(g.rng.next() % 6).to_u64()], n: 1 })
+                g.voice(m, IDLE, 1.0)
+            }
+        }
+    }
+    if m.pose is .Dig | .Sit { return dig_about(mut g, mut m) }
+    if g.herd.pets[k].mind is .Follow { return false }
+    m.pace = 0.0
+    if m.busy <= 0.0 && g.rng.f() < 0.006 { m.hold(.Dig); return true }
+    false
+}

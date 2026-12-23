@@ -1,0 +1,91 @@
+/// Loose blocks. One with nothing under it leaves the grid, drops as a body and settles where it
+/// lands. Clients are told once, when it lets go, and drop their own copy the same way.
+namespace core
+
+/// `x`, `z` are its column; `y` is where its underside is.
+@derive(Copy) pub struct Faller { pub x: i32, pub y: f32, pub z: i32, pub b: u32, pub v: f32 = 0.0, pub rest: f32 = 0.0 }
+
+const MOST_FALLERS: u64 = 256
+/// Effects at or above this are a block letting go.
+pub const FX_FALL: u32 = 0x10000
+
+@inline fn gives_way(w: World, r: Registry, x: i32, y: i32, z: i32) -> bool { y >= 0 && r.blocks[w.get(x, y, z).to_u64()].shape is .Air | .Plant | .Liquid }
+
+fn Game.work_loose(mut g: Game, x: i32, y: i32, z: i32, b: u32) {
+    if y < 1 || !gives_way(g.w, g.r, x, y - 1, z) { return }
+    if g.flow.fallers.len() >= MOST_FALLERS { g.flow.wake(x, y, z, 8); return }
+    if !g.w.set(x, y, z, AIR) { return }
+    g.flow.sets += 1
+    g.flow.fallers.push(Faller { x, y: y.to_f32(), z, b })
+    if g.serving && g.fx.len() < 600 { g.fx.push(Fx { at: v3(x.to_f32() + 0.5, y.to_f32(), z.to_f32() + 0.5), a: FX_FALL | (b & ID) }) }
+}
+
+/// Moves it on. True once it stands on something.
+fn Faller.drop_by(mut f: Faller, w: World, r: Registry, dt: f32) -> bool {
+    let here = (f.y + 0.01).floor().to_i32()
+    let most: f32 = if r.blocks[w.get(f.x, here, f.z).to_u64()].shape is .Liquid { 3.5 } else { 26.0 }
+    f.v = clampf(f.v + 22.0 * dt, 0.0, most)
+    // The one below may have landed a moment before this one reached it.
+    if !gives_way(w, r, f.x, here, f.z) { f.y = (here + 1).to_f32(); return true }
+    let to = f.y - f.v * dt
+    if to < here.to_f32() && !gives_way(w, r, f.x, here - 1, f.z) { f.y = here.to_f32(); return true }
+    f.y = to
+    false
+}
+
+fn Game.tick_fallers(mut g: Game, dt: f32) {
+    let i: u64 = 0
+    while i < g.flow.fallers.len() {
+        let f = g.flow.fallers[i]
+        let down = f.drop_by(g.w, g.r, dt)
+        g.flow.fallers[i] = f
+        if !down { i += 1; continue }
+        let _ = g.flow.fallers.swap_remove(i) ?? f
+        g.land_block(f)
+    }
+}
+
+fn Game.land_block(mut g: Game, f: Faller) {
+    let y = f.y.floor().to_i32()
+    let at = v3(f.x.to_f32() + 0.5, f.y + 0.4, f.z.to_f32() + 0.5)
+    g.burst(at, g.r.texs[g.r.blocks[(f.b & ID).to_u64()].side.to_u64()].base, 5, 1.2, 0.0)
+    g.hear_block("place", f.b & ID, at, 1.0)
+    // It breaks on whoever stands there, rather than bury them where they can't move.
+    let hit = false
+    let was = g.turn
+    for q in g.people() { if body_in(q.p, f.x, y, f.z) { hit = true; g.sit(q.seat); g.hurt_player(4.0 + f.v * 0.8, "falling ${g.r.blocks[(f.b & ID).to_u64()].name.replace("_", " ")}") } }
+    g.sit(was)
+    if hit || !gives_way(g.w, g.r, f.x, y, f.z) || !g.w.set(f.x, y, f.z, f.b) { g.toss(at, Stack { item: (f.b & ID), n: 1 }) }
+}
+
+/// Client side: shows a block the server said let go, until the real one appears where it lands.
+fn Game.show_fall(mut g: Game, at: V3, b: u32) {
+    if g.flow.fallers.len() < 600 && (b & ID).to_u64() < g.r.blocks.len() { g.flow.fallers.push(Faller { x: at.x.floor().to_i32(), y: at.y, z: at.z.floor().to_i32(), b, rest: -0.05 }) }
+}
+
+fn Game.show_falls(mut g: Game, dt: f32) {
+    let i: u64 = 0
+    while i < g.flow.fallers.len() {
+        let f = g.flow.fallers[i]
+        // News of the fall can arrive a moment before the block's own cell empties.
+        if f.rest < 0.0 { g.flow.fallers[i].rest = if f.rest + dt >= 0.0 { 0.0 } else { f.rest + dt }; i += 1; continue }
+        if f.rest > 0.0 || f.drop_by(g.w, g.r, dt) { f.rest += dt }
+        g.flow.fallers[i] = f
+        if f.rest > 0.5 || !gives_way(g.w, g.r, f.x, (f.y + 0.01).floor().to_i32(), f.z) { let _ = g.flow.fallers.swap_remove(i) ?? f } else { i += 1 }
+    }
+}
+
+/// Blocks still in the air when the world is saved.
+fn put_fallers(mut b: Vec<u8>, g: Game) {
+    b.push_u32_le(g.flow.fallers.len().to_u32())
+    for f in g.flow.fallers { put_i(mut b, f.x); put_f(mut b, f.y); put_i(mut b, f.z); put_s(mut b, g.r.blocks[(f.b & ID).to_u64()].name) }
+}
+
+fn Game.get_fallers(mut g: Game, mut r: std.bytes.Reader) -> Option<()> {
+    for _i in 0..r.u32_le()? {
+        let f = Faller { x: get_i(mut r)?, y: get_f(mut r)?, z: get_i(mut r)?, b: AIR }
+        let name = get_s(mut r)?
+        if g.r.find_block(name) is .Some(b) { f.b = b; if g.flow.fallers.len() < MOST_FALLERS && f.y >= 1.0 && f.y < 128.0 { g.flow.fallers.push(f) } }
+    }
+    .Some(())
+}

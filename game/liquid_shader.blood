@@ -1,0 +1,83 @@
+/// Liquid: what lies beneath bends and dims with depth, what lies above is mirrored, and foam
+/// gathers where it meets the shore.
+namespace game
+
+const LIQUID_FS: str = """
+    in vec3 world; in vec3 at_b; in vec2 uv; flat in uint layer; flat in uint face; flat in uint run; in float ao; in vec2 lit; out vec4 o;
+    // How much of a pack's own picture shows: 0 keeps only its color.
+    uniform sampler2D scene; uniform sampler2D depth; uniform vec4 drawn;
+    #define painted drawn.x
+    vec2 slope(vec2 p) {
+        float t = clock.x; vec2 a = textureLod(noise, p * 0.041 + vec2(t * 0.0060, t * 0.0041), 0.0).rb, b = textureLod(noise, p.yx * 0.093 - vec2(t * 0.0083, -t * 0.0067), 0.0).br, c = textureLod(noise, p * 0.31 + vec2(-t * 0.021, t * 0.017), 0.0).gb;
+        return (a - 0.5) * 0.13 + (b - 0.5) * 0.11 + (c - 0.5) * (0.05 + 0.20 * air.z);
+    }
+    // The scene as seen in this surface. a is how sure we are.
+    vec4 mirror(vec3 r, vec3 d) {
+    #if SSR_STEPS
+        float t = 0.25, dt = 0.45 * (0.6 + 0.8 * ign(gl_FragCoord.xy)), was_t = 0.0;
+        for (int i = 0; i < SSR_STEPS; i++) {
+            vec3 p = r + d * t; vec4 c = cam * vec4(p, 1.0); if (c.w < 0.1) return vec4(0.0);
+            vec2 s = c.xy / c.w * 0.5 + 0.5; if (s.x < 0.0 || s.y < 0.0 || s.x > 1.0 || s.y > 1.0) return vec4(0.0);
+            float gap = c.w - deep(textureLod(depth, s, 0.0).r);
+            if (gap > 0.0) {
+                if (gap > dt * 1.6 + 0.5) { was_t = t; t += dt; dt *= 1.28; continue; }
+                float lo = was_t, hi = t;
+                for (int j = 0; j < 5; j++) { float m = (lo + hi) * 0.5; c = cam * vec4(r + d * m, 1.0); s = c.xy / c.w * 0.5 + 0.5; if (c.w > deep(textureLod(depth, s, 0.0).r)) hi = m; else lo = m; }
+                vec2 e = smoothstep(0.0, 0.10, min(s, 1.0 - s)); return vec4(textureLod(scene, s, 0.0).rgb, e.x * e.y);
+            }
+            was_t = t; t += dt; dt *= 1.28;
+        }
+    #endif
+        return vec4(0.0);
+    }
+    void main() {
+        vec3 r = world - eye.xyz, flat_n = FN[face]; float dist = length(r), here = dot(r, fwd.xyz) / dot(fwd.xyz, fwd.xyz); vec3 v = r / dist; vec2 at = gl_FragCoord.xy * screen.zw;
+        bool below = dot(v, flat_n) > 0.0; vec3 n = flat_n;
+        // Where it runs: 1 to 8 are eighths of a turn, 9 is falling.
+        float turn = float(run) * 0.7853982 - 0.7853982; vec2 drift = run > 0u && run < 9u ? vec2(cos(turn), sin(turn)) * clock.x * 0.8 : vec2(0.0);
+        if (face == 0u) { vec2 s = slope(world.xz - drift) * (run > 0u ? 1.7 : 1.0) * mix(1.0, 0.35, smoothstep(10.0, 90.0, dist)); n = normalize(vec3(s.x, 1.0, s.y)); } else n = normalize(flat_n + vec3(slope(world.xy + world.zz + vec2(0.0, run == 9u ? clock.x * 2.2 : 0.0)), 0.0).xzy * 0.5);
+        if (below) n = -n;
+        vec3 tone = textureLod(atlas, vec3(0.5, 0.5, float(layer & 65535u)), 9.0).rgb, skin; vec2 go = n.xz * 0.25 * (1.0 - painted) - (face < 2u ? drift : vec2(0.0, run == 9u ? clock.x * 1.1 : 0.0)); Surface look = surface(layer, face, uv + go, at_b + FU[face] * go.x + FV[face] * go.y, true); skin = look.c; vec3 pure = tone / max(max(tone.r, max(tone.g, tone.b)), 0.02);
+        // Clear liquid shows what lies in it; the rest is thick and lit from within.
+        float thick = look.a < 0.75 ? 0.28 : 1.0;
+        vec3 l = light_on(flat_n, flat_n, lit, 1.0, world, true);
+        // What lies behind, bent by the ripples. A bent ray must not pick up something in front.
+        vec3 dn = n - (below ? -flat_n : flat_n); vec2 bend = vec2(dot(dn, side.xyz) / dot(side.xyz, side.xyz), dot(dn, upv.xyz) / dot(upv.xyz, upv.xyz)) * 0.35 / (1.0 + here * 0.12);
+        float z = deep(texture(depth, at).r); bend *= clamp((z - here) * 0.7, 0.0, 1.0);
+        float z2 = deep(texture(depth, at + bend).r); if (z2 < here) { bend = vec2(0.0); z2 = z; }
+        vec3 bot = ray(at + bend) * z2, back = texture(scene, at + bend).rgb; float path = max(length(bot) - dist, 0.0), under = max(world.y - (eye.y + bot.y), 0.0);
+        vec3 col; float fr = 0.03 + 0.97 * pow(clamp(1.0 + dot(v, n), 0.0, 1.0), 5.0);
+        vec3 k = reflect(v, n); if (!below && face == 0u) k.y = abs(k.y);
+        if (below) {
+            // From inside, only a window overhead shows the world; past it the surface is a mirror.
+            float window = smoothstep(0.62, 0.72, dot(v, flat_n)); col = mix(murk.rgb * (own_glow() + l * 0.35), back * mix(vec3(1.0), pure, 0.35), window * 0.9) + skin * 0.05 * thick * thick; fr = 0.0;
+        } else {
+            vec3 T = exp(-path * 0.42 * thick * (1.22 - pure)) * (1.0 - 0.6 * painted);
+            if (z2 < 600.0 && caught > 0.0 && under < 8.0) {
+                vec2 p = (eye.xz + bot.xz) * 0.23; float w = 1.0 - abs(texture(noise, p + clock.x * 0.021).g - texture(noise, p.yx * 1.3 - clock.x * 0.017).g) * 3.2;
+                back *= 1.0 + pow(max(w, 0.0), 6.0) * 2.2 * caught * exp(-under * 0.4);
+            }
+            vec3 body = (tone * (l * 0.55 + 0.055) + skin * skin * (0.10 + 0.25 * lum(l))) * (thick < 0.5 ? l * 0.35 + 0.04 : vec3(1.0));
+            body = mix(body, skin * (l * 0.9 + 0.06) + skin * look.glow, painted);
+            col = back * T + body * (1.0 - T);
+            // Foam where it is shallow, broken up by drifting cells.
+            float edge = 0.0; if (face == 0u) { vec3 g = vec3(world.xz, floor(world.y + 0.04) + 0.5), sz = vec3(textureSize(lightvol, 0)); vec2 k2 = vec2(0.55, -0.55); edge = 1.0 - (texture(lightvol, (g + k2.xxx * vec3(1, 1, 0)) / sz).b + texture(lightvol, (g + k2.xyx * vec3(1, 1, 0)) / sz).b + texture(lightvol, (g + k2.yxx * vec3(1, 1, 0)) / sz).b + texture(lightvol, (g + k2.yyx * vec3(1, 1, 0)) / sz).b) * 0.25; edge = clamp(edge * 1.7, 0.0, 1.0) * smoothstep(210.0, 120.0, dist); edge = max(edge, 1.0 - smoothstep(0.0, 0.3, under)); }
+            float cells = texture(noise, world.xz * 0.21 + vec2(clock.x * 0.010, sin(clock.x * 0.5) * 0.012)).g;
+            float foam = smoothstep(0.62, 0.86, cells * 0.62 + edge * 0.60) * smoothstep(0.02, 0.3, edge);
+            // Falling liquid tears into pale streaks, and running liquid carries flecks.
+            if (run == 9u) foam = max(foam, smoothstep(0.48, 0.72, texture(noise, vec2((world.x + world.z) * 0.33, world.y * 0.045 + clock.x * 0.30)).b) * 0.75);
+            else if (run > 0u) foam = max(foam, smoothstep(0.66, 0.80, texture(noise, (world.xz - drift) * 0.19).g) * 0.45);
+            col = mix(col, mix(vec3(1.0), pure, 0.25) * 0.80 * (l + 0.05), foam * 0.75 * (1.0 - painted)); fr *= (1.0 - foam * 0.7) * (1.0 - 0.5 * painted);
+        }
+        vec3 shine = vec3(0.0);
+        if (fr > 0.0) {
+            vec4 m = mirror(r + n * 0.02, k); shine = mix(sky(k) * lit.x * lit.x, m.rgb, m.a);
+            shine += key.rgb * caught * pow(max(dot(normalize(reflect(v, normalize(n * vec3(1.0, 1.4, 1.0)))), sun.xyz), 0.0), 420.0) * 26.0;
+        }
+        col = mix(col, shine, fr);
+    #ifdef HAS_LIGHT
+        col = shade(col, tone, flat_n, world);
+    #endif
+        o = vec4(haze(col, world), 1.0);
+    }
+    """

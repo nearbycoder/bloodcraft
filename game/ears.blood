@@ -1,0 +1,504 @@
+/// Notices what should be heard. The server sends only what it alone knows (a block broke, someone
+/// was hurt); footsteps, wingbeats, idle calls, wind, rooms and the interface are worked out here
+/// from what the player's own copy of the world shows.
+namespace game
+
+/// What is remembered about someone who moves.
+@derive(Copy) struct EarTrack { id: u32, gait: f32, y: f32, fall: f32 = 0.0, talk: f32, seen: bool = true }
+
+const SND_RAYS: u64 = 26
+
+/// The weather over the player, as heard, each 0 to 1. `feel` works it out from core/weather.blood.
+@derive(Copy) pub struct SkyFeel { pub rain: f32 = 0.0, pub wind: f32 = 0.0, pub snow: f32 = 0.0, pub ash: f32 = 0.0, pub petals: f32 = 0.0 }
+
+pub struct Ears {
+    pub ear: Hearer = Hearer {}
+    pub sky: SkyFeel = SkyFeel {}
+    tracks: Vec<EarTrack>
+    ray: u64 = 0
+    reach: [f32; 26] = [40.0; 26]
+    soak: [f32; 26] = [0.5; 26]
+    /// Straight up is clear.
+    pub open: f32 = 1.0
+    t: f32 = 0.0
+    walked: f32 = 0.0
+    last: core.V3 = core.V3 {}
+    fall: f32 = 0.0
+    ground: bool = true
+    wet: bool = false
+    sunk: f32 = 0.0
+    awake: bool = false
+    screen: Screen = .Paused
+    held: u64 = 0
+    purse: u32 = 0
+    beat: f32 = 0.0
+    gust: f32 = 3.0
+    call: f32 = 9.0
+    talk: f32 = 0.0
+    layer: i32 = -5
+    /// The nearest of each kind of thing that makes a steady sound, and the search still under way.
+    found: [HumSource; 5] = [HumSource {}; 5]
+    next: [HumSource; 5] = [HumSource {}; 5]
+    /// Seconds of fright left, and how close the nearest hunter is.
+    pub fright: f32 = 0.0
+    pub hunter: f32 = 100.0
+    pub giant: bool = false
+    pub buried: f32 = 0.0
+    /// Where the ear was a frame ago, once there was one, and seconds left of crossing to somewhere else.
+    stood: core.V3 = core.V3 {}
+    begun: bool = false
+    pub cross: f32 = 0.0
+    /// Not in a world yet; in frozen country; on rails, and for how long.
+    pub title: bool = true
+    pub frost: f32 = 0.0
+    pub rolling: f32 = 0.0
+}
+
+@derive(Copy) struct HumSource { at: core.V3 = core.V3 {}, d: f32 = 100.0, n: f32 = 0.0 }
+
+pub fn Ears.new() -> Ears { Ears { tracks: [] } }
+
+const SND_STEADY: [str; 5] = ["lamp_hum", "forge_roar", "ichor_flow", "fire", "lymph_run"]
+
+fn steady_of(name: str) -> u64 {
+    if name.contains("forge") || name.contains("furnace") || name.contains("kiln") { 1 } else if name == "ichor" { 2 }
+    else if name.contains("fire") || name.contains("torch") || name.contains("brazier") || name.contains("hearth") || name.contains("flame") { 3 }
+    else if name.contains("lamp") || name.contains("lantern") { 0 } else { 5 }
+}
+
+/// Plays a named sound. `at` is nowhere for things in the player's own head.
+pub fn Sound.play(mut s: Sound, g: core.Game, name: str, at: Option<core.V3>, vol: f32, pitch: f32) {
+    if g.sounds.find(name) is .Some(id) { s.play_id(g, id, at, vol, pitch) }
+}
+
+pub fn Sound.play_id(mut s: Sound, g: core.Game, id: u32, at: Option<core.V3>, vol: f32, pitch: f32) {
+    let .Some(q) = sound_for(g, id) else { return }
+    let far: f32 = if at is .Some(p) { p.sub(s.e.ear.at).len() } else { 0.0 }
+    if far > q.range || vol < 0.003 { return }
+    // The same sound many times in one moment is one louder sound.
+    let twins: u32 = 0
+    for k in s.lately { if k.0 == id { twins += 1 } }
+    if twins >= 3 || s.lately.len() > 60 { return }
+    s.lately.push((id, 0.05))
+    let roll = s.rng.next()
+    let take = if q.takes > 1 { roll % q.takes } else { 0 }
+    let bend = 1.0 + (s.rng.f() * 2.0 - 1.0) * q.jitter
+    let muffle = if at is .Some(p) { walls_between(g, s.e.ear.at, p) } else { 0.0 }
+    let v = MixVoice { clip: 0, pos: 0.0, vol: vol, at: at ?? core.V3 {}, placed: at.is_some(), range: q.range, bus: q.bus, muffle }
+    // Sound takes its time over a distance: a far blast is seen before it is heard.
+    // Recordings are all equally loud as they lie; the sound's own volume comes in here.
+    if s.m.recorded(q, roll) is .Some(c) { v.vol *= q.vol; s.m.start(c, pitch * bend, far / 343.0, v); return }
+    s.m.cue(q, id, take, 0, pitch * bend, far / 343.0, v)
+}
+
+/// How many solid blocks stand between two points, counting the way round over the top if that is clearer.
+fn walls_between(g: core.Game, a: core.V3, b: core.V3) -> f32 {
+    let straight = walls_along(g, a, b)
+    if straight < 0.5 { return 0.0 }
+    let up = core.v3(0.0, 2.2, 0.0)
+    let over = walls_along(g, a.add(up), b.add(up)) + 0.5
+    core.clampf(if over < straight { over } else { straight }, 0.0, 6.0)
+}
+
+fn walls_along(g: core.Game, a: core.V3, b: core.V3) -> f32 {
+    let d = b.sub(a)
+    let far = d.len()
+    if far < 1.2 { return 0.0 }
+    let n = (far * 2.0).to_u32()
+    let hit: f32 = 0.0
+    let px: i32 = 9999999
+    let py: i32 = 0
+    let pz: i32 = 0
+    for i in 1..n {
+        let t = i.to_f32() / n.to_f32()
+        // What makes the sound may itself be a block.
+        if (1.0 - t) * far < 0.95 { break }
+        let q = a.add(d.mul(t))
+        let x = q.x.floor().to_i32()
+        let y = q.y.floor().to_i32()
+        let z = q.z.floor().to_i32()
+        if x == px && y == py && z == pz { continue }
+        px = x
+        py = y
+        pz = z
+        if core.solid_at(g.w, g.r, x, y, z) { hit += 1.0; if hit > 6.0 { break } }
+    }
+    hit
+}
+
+/// Looks one way each time it is called, and slowly learns the shape of the place.
+fn Ears.probe(mut e: Ears, g: core.Game) {
+    let i = e.ray
+    e.ray = (e.ray + 1) % SND_RAYS
+    // Points spread evenly over a ball.
+    let y = 1.0 - 2.0 * (i.to_f32() + 0.5) / SND_RAYS.to_f32()
+    let w = (1.0 - y * y).sqrt()
+    let a = i.to_f32() * 2.3999632
+    let d = if i == 0 { core.v3(0.0, 1.0, 0.0) } else { core.v3(a.cos() * w, y, a.sin() * w) }
+    let far: f32 = 0.6
+    let soak: f32 = 1.0
+    while far < 40.0 {
+        let q = e.ear.at.add(d.mul(far))
+        let b = g.w.get(q.x.floor().to_i32(), q.y.floor().to_i32(), q.z.floor().to_i32())
+        if b != core.AIR && g.r.blocks[b.to_u64()].shape is .Cube {
+            let m = g.r.material(b)
+            soak = if m == "leaves" || m == "moss" || m == "snow" { 0.95 } else if m == "soil" || m == "sand" || m == "flesh" { 0.75 } else if m == "wood" { 0.5 } else { 0.15 }
+            break
+        }
+        far += 0.6
+    }
+    e.reach[i] = far
+    e.soak[i] = soak
+    let shut: f32 = 0.0
+    let sum: f32 = 0.0
+    let soft: f32 = 0.0
+    for k in 0..SND_RAYS { if e.reach[k] < 40.0 { shut += 1.0; sum += e.reach[k]; soft += e.soak[k] } }
+    // The ground alone is about half of everything, so half closed is wide open.
+    let closed = core.clampf((shut / SND_RAYS.to_f32() - 0.52) * 2.3, 0.0, 1.0)
+    e.ear.closed += (closed - e.ear.closed) * 0.12
+    e.ear.walls += ((if shut > 0.0 { sum / shut } else { 40.0 }) - e.ear.walls) * 0.12
+    e.ear.soft += ((if shut > 0.0 { soft / shut } else { 1.0 }) - e.ear.soft) * 0.12
+    e.open += ((if e.reach[0] >= 40.0 { 1.0 } else { 0.0 }) - e.open) * 0.1
+}
+
+fn ground_under(g: core.Game, p: core.V3) -> u32 {
+    let x = p.x.floor().to_i32()
+    let y = (p.y - 0.15).floor().to_i32()
+    let z = p.z.floor().to_i32()
+    let b = g.w.get(x, y, z)
+    if b != core.AIR { return b }
+    // Standing on an edge.
+    for (dx, dz) in [(0.3f32, 0.0f32), (-0.3, 0.0), (0.0, 0.3), (0.0, -0.3)] { let q = g.w.get((p.x + dx).floor().to_i32(), y, (p.z + dz).floor().to_i32()); if q != core.AIR { return q } }
+    core.AIR
+}
+
+/// A foot, hoof or belly coming down at a place.
+fn Sound.tread(mut s: Sound, g: core.Game, p: core.V3, vol: f32, pitch: f32) {
+    let b = ground_under(g, p)
+    if b == core.AIR { return }
+    s.play(g, "step_${g.r.material(b)}", .Some(p.add(core.v3(0.0, 0.1, 0.0))), vol, pitch)
+    if g.r.blocks[g.w.get(p.x.floor().to_i32(), (p.y + 0.2).floor().to_i32(), p.z.floor().to_i32()).to_u64()].shape is .Plant { s.play(g, "step_leaves", .Some(p), vol * 0.7, pitch) }
+}
+
+/// Follows the weather overhead. It changes slowly, so a look now and then is enough.
+fn Ears.feel(mut e: Ears, g: core.Game, dt: f32) {
+    let now = SkyFeel { wind: core.clampf((g.wind_at(e.ear.at).len() - 4.0) / 9.0, 0.0, 1.0) }
+    for (i, k) in g.weather_at(e.ear.at.x, e.ear.at.z) {
+        let how = g.sky.kinds[i.to_u64()].thick * k
+        let what = g.sky.kinds[i.to_u64()].falls
+        if what == "rain" { now.rain += how } else if what == "snow" { now.snow += how } else if what == "ash" { now.ash += how } else if what == "petal" || what == "leaf" { now.petals += how }
+    }
+    let k = if e.cross > 0.0 { 1.0 } else { core.clampf(dt * 1.2, 0.0, 1.0) }
+    e.sky.wind += (now.wind - e.sky.wind) * k
+    e.sky.rain += (core.clampf(now.rain, 0.0, 1.0) - e.sky.rain) * k
+    e.sky.snow += (core.clampf(now.snow, 0.0, 1.0) - e.sky.snow) * k
+    e.sky.ash += (core.clampf(now.ash, 0.0, 1.0) - e.sky.ash) * k
+    e.sky.petals += (core.clampf(now.petals, 0.0, 1.0) - e.sky.petals) * k
+}
+
+/// How each body plan is heard moving: the sound, how far it goes between two of them for size 1,
+/// and how loud. "step" stands for whatever is underfoot.
+fn gait_of(b: core.Build, p: core.Pose) -> (str, f32, f32) {
+    match b {
+        .Wader => ("step", 1.1, 0.4), .Stilt => ("step", 1.6, 0.22), .Beast => ("step", 0.7, 0.4), .Biped => ("step", 0.8, 0.45)
+        .Giant => ("stomp", 0.55, 0.8), .Crawler => ("skitter", 0.4, 0.8), .Serpent => ("slither", 0.9, 0.8)
+        .Roller => if p is .Curl { ("roll", 0.9, 1.0) } else { ("step", 0.6, 0.4) }
+        .Burrower => if p is .Buried { ("burrow", 1.0, 1.0) } else { ("step", 0.7, 0.6) }
+        .Swimmer => ("swim", 2.6, 0.35), .Kite => ("wing", 1.9, 0.8), .Bird => ("flit", 0.9, 0.9), .Bell | .Blob => ("", 1.0, 0.0),
+        .Cage => ("skitter", 0.55, 0.7), .Ray => ("wing", 3.4, 0.6)
+        // Striders walk, and so does any body plan nobody has given a gait yet.
+        _ => ("step", 0.75, 0.55)
+    }
+}
+
+/// Seconds in which one place gives way to another after a step through a gate.
+const SND_CROSSING: f32 = 0.5
+
+/// Notices that the player is suddenly elsewhere: through a gate, on another server, or awake again.
+/// What was sounding stays around the ear and fades, what belongs here rises, and nothing is cut.
+fn Sound.crossing(mut s: Sound, g: core.Game, dt: f32) {
+    let at = s.e.ear.at
+    let was = s.e.stood
+    s.e.stood = at
+    s.e.cross = (s.e.cross - dt).max(0.0)
+    if !s.e.begun { s.e.begun = true; return }
+    let jump = at.sub(was)
+    if jump.len() < 40.0 { return }
+    s.e.cross = SND_CROSSING
+    s.m.bring_along(jump, SND_CROSSING)
+    // The new place is felt out at once, not one ray a frame.
+    for _i in 0..SND_RAYS { s.e.probe(g) }
+}
+
+/// Once a frame: everything there is to hear since last time.
+pub fn Sound.notice(mut s: Sound, mut c: core.Client, f: Face, dt: f32) {
+    s.lately.retain { k => k.1 > 0.0 }
+    for i in 0..s.lately.len() { s.lately[i].1 -= dt }
+    let p = c.g.p.body.p
+    s.e.ear.at = c.g.eye()
+    s.e.ear.yaw = c.g.p.yaw
+    let head = c.g.w.get(p.x.floor().to_i32(), s.e.ear.at.y.floor().to_i32(), p.z.floor().to_i32())
+    s.e.ear.under = if c.g.r.blocks[head.to_u64()].shape is .Liquid { 1.0 } else { 0.0 }
+    s.crossing(c.g, dt)
+    s.e.probe(c.g)
+    s.e.feel(c.g, dt)
+    s.e.fright = (s.e.fright - dt).max(0.0)
+    hear_wheels(mut c.g)
+    s.e.title = !c.joined
+    s.e.frost = core.clampf(s.e.frost + (if core.is_cold(c.g.w.seed, p.x, p.z) { dt } else { -dt }), 0.0, 6.0)
+    s.e.rolling = core.clampf(s.e.rolling + (if on_rails(c) { dt } else { -dt * 2.0 }), 0.0, 8.0)
+    let notes = std.mem.take(mut c.g.notes)
+    for n in notes {
+        s.play_id(c.g, n.kind, if n.placed { .Some(n.at) } else { .None }, n.vol, n.pitch)
+        // A startled grazer calls out too; only hunters are worth fearing.
+        if n.kind >= core.VOICE_BASE {
+            let k = ((n.kind - core.VOICE_BASE) / 4).to_u64()
+            if (n.kind - core.VOICE_BASE) % 4 == core.ALERT && k < c.g.kinds.len() && c.g.kinds[k].hostile { s.e.fright = 14.0 }
+        }
+        else if n.kind.to_u64() < c.g.sounds.list.len() {
+            let nm = c.g.sounds.list[n.kind.to_u64()].name.clone()
+            let hunter = nm.ends_with("_alert") && c.g.kinds.any({ k => k.hostile && nm == "${k.name}_alert" })
+            if hunter || nm == "pain" && n.at.sub(s.e.ear.at).len() < 1.0 { s.e.fright = 14.0 }
+            if nm == "undone" { s.e.fright = 0.0 }
+        }
+    }
+    s.own(c, dt)
+    s.crowd(c, dt)
+    s.interface(c, f)
+    s.steady(c, dt)
+    s.far_off(c, dt)
+}
+
+/// Vehicles: wash under a skiff, wheels on rails, a walker's tread, a ship's timbers.
+fn Sound.traffic(mut s: Sound, c: core.Client, dt: f32) {
+    for i in 0..c.g.fleet.list.len() {
+        let at = c.g.fleet.list[i].show
+        let far = at.sub(s.e.ear.at).len()
+        if far > 60.0 { continue }
+        let pace = c.g.fleet.list[i].m.body.v.len()
+        let id = c.g.fleet.list[i].id
+        let drive = c.g.fleet.craft_of(i).drive
+        let k = core.clampf(pace / 8.0, 0.0, 1.2)
+        let name = match drive { .Skiff => "ride_skiff", .Cart => "ride_cart", .Ship => "ride_ship", .Walker => "" }
+        if drive is .Walker {
+            let q = s.track(id | 0x40000000, c.g.fleet.list[i].gait, at.y)
+            s.e.tracks[q].seen = true
+            let went = (c.g.fleet.list[i].gait - s.e.tracks[q].gait).abs()
+            if went > 1.1 { s.e.tracks[q].gait = c.g.fleet.list[i].gait; s.play(c.g, "stomp", .Some(at), 0.4, 1.5); s.play(c.g, "creak", .Some(at), 0.5, 1.2) }
+            continue
+        }
+        // A ship hums while it hangs in the air; the rest are silent until they move.
+        let vol = if drive is .Ship { 0.35 + k * 0.65 } else if pace > 0.4 { k } else { 0.0 }
+        s.hold(c.g, name, (id | 0x40000000).to_u64() << 1, vol, 0.8 + k * 0.35, .Some(at))
+        if drive is .Ship && s.rng.f() < dt * (0.1 + k * 0.2) { s.play(c.g, "creak", .Some(at), 1.0, 0.8) }
+    }
+}
+
+/// The player's own feet, strokes, landings and heart.
+fn Sound.own(mut s: Sound, c: core.Client, dt: f32) {
+    let b = c.g.p.body
+    let d = b.p.sub(s.e.last)
+    s.e.last = b.p
+    let went = (d.x * d.x + d.z * d.z).sqrt()
+    // A jump across the map is not a walk, and nor is sitting in something that moves.
+    if went > 4.0 || d.y.abs() > 6.0 || c.g.p.perch.on != 0 && c.g.p.perch.seat >= 0 { s.e.ground = true; s.e.fall = 0.0; return }
+    let at = b.p
+    if b.wet {
+        if !s.e.wet { s.play(c.g, if s.e.fall < -5.0 { "splash_in" } else { "step_liquid" }, .Some(at), 1.0, 1.0) }
+        s.e.walked += went + d.y.abs() * 0.6
+        if s.e.walked > 1.7 { s.e.walked = 0.0; s.play(c.g, "swim", .Some(at.add(core.v3(0.0, 0.9, 0.0))), 1.0, 1.0) }
+    } else if s.e.wet && d.y > 0.0 { s.play(c.g, "splash_out", .Some(at), 0.8, 1.0) }
+    s.e.wet = b.wet
+    // Coming up after a long time under.
+    if s.e.ear.under > 0.5 { s.e.sunk += dt } else { if s.e.sunk > 5.0 { s.play(c.g, "breath", .None, 2.0, 1.0) }; s.e.sunk = 0.0 }
+    if b.grounded && !b.wet && !c.g.p.flying {
+        if !s.e.ground && s.e.fall < -4.0 {
+            let hard = core.clampf(-(s.e.fall) / 16.0, 0.2, 1.4)
+            s.tread(c.g, at, 0.9 + hard, 0.82)
+            s.play(c.g, "land", .Some(at), hard, 1.0)
+            s.e.walked = 0.0
+        }
+        let pace = went / dt.max(0.001)
+        s.e.walked += went
+        let stride: f32 = if pace > 6.0 { 2.5 } else { 2.05 }
+        if s.e.walked > stride { s.e.walked = 0.0; s.tread(c.g, at, if pace > 6.0 { 1.25 } else { 1.0 }, 1.0) }
+    }
+    s.e.ground = b.grounded
+    s.e.fall = b.v.y
+    if c.g.p.mode is .Survival && c.g.p.health < 26.0 && c.g.p.health > 0.0 {
+        s.e.beat -= dt
+        if s.e.beat <= 0.0 { s.e.beat = 0.62 + c.g.p.health * 0.022; s.play(c.g, "heart", .None, 1.3 - c.g.p.health * 0.03, 1.0) }
+    }
+}
+
+/// Everyone else's feet, wings and idle talk.
+fn Sound.crowd(mut s: Sound, c: core.Client, dt: f32) {
+    // Walking machines are followed in `traffic`, for as long as they are there.
+    for i in 0..s.e.tracks.len() { let id = s.e.tracks[i].id; s.e.tracks[i].seen = id >> 30 == 1 && c.g.fleet.find(id & 0x3fffffff).is_some() }
+    s.e.hunter = 100.0
+    s.e.giant = false
+    s.e.talk -= dt
+    let me = s.e.ear.at
+    for m in c.g.mobs {
+        let far = m.body.p.sub(me).len()
+        let k = m.kind.to_u64()
+        if c.g.kinds[k].hostile && !m.held && !m.tame {
+            if far < s.e.hunter { s.e.hunter = far }
+            if far < 48.0 && (c.g.kinds[k].hp >= 150.0 || m.size > 2.4) { s.e.giant = true }
+        }
+        if far > 40.0 || m.held { continue }
+        let i = s.track(m.id, m.gait, m.body.p.y)
+        let q = s.e.tracks[i]
+        q.seen = true
+        let pitch = s.voice_pitch(c.g, m)
+        let vy = (m.body.p.y - q.y) / dt.max(0.001)
+        if far < 22.0 {
+            let (how, step, loud) = gait_of(c.g.kinds[k].build, m.pose)
+            let small = core.clampf(1.2 / m.size.max(0.3).sqrt(), 0.45, 1.7)
+            if how.len() > 0 && m.gait - q.gait > step * m.size.max(0.3) {
+                q.gait = m.gait
+                if how == "step" { s.tread(c.g, m.body.p, loud * m.size.min(2.2).sqrt(), small) } else { s.play(c.g, how, .Some(m.body.p), loud, small) }
+            }
+            if q.fall < -2.5 && vy > -0.6 && c.g.kinds[k].build is .Blob { s.play(c.g, "hop", .Some(m.body.p), 0.9, small) }
+        }
+        q.fall = q.fall * 0.5 + vy * 0.5
+        q.y = m.body.p.y
+        q.talk -= dt
+        if q.talk <= 0.0 && s.e.talk <= 0.0 && !(m.pose is .Sleep | .Buried | .Dying) {
+            q.talk = s.rng.range(8.0, 26.0)
+            s.e.talk = s.rng.range(0.6, 2.2)
+            s.play_id(c.g, c.g.voice_id(m.kind, core.IDLE), .Some(m.body.p.add(core.v3(0.0, m.body.tall * 0.7, 0.0))), 1.0, pitch)
+        }
+        s.e.tracks[i] = q
+    }
+    for o in c.others {
+        if o.agent || o.p.sub(me).len() > 22.0 { continue }
+        let i = s.track(o.id | 0x80000000, o.gait, o.p.y)
+        let q = s.e.tracks[i]
+        q.seen = true
+        let vy = (o.p.y - q.y) / dt.max(0.001)
+        if o.gait - q.gait > 2.1 { q.gait = o.gait; if vy.abs() < 3.0 { s.tread(c.g, o.p, 1.0, 1.0) } }
+        if q.fall < -5.0 && vy > -0.8 { s.tread(c.g, o.p, 1.4, 0.82); s.play(c.g, "land", .Some(o.p), 0.7, 1.0) }
+        q.fall = q.fall * 0.5 + vy * 0.5
+        q.y = o.p.y
+        s.e.tracks[i] = q
+    }
+    s.e.tracks.retain { q => q.seen }
+}
+
+fn Sound.voice_pitch(s: Sound, g: core.Game, m: core.Mob) -> f32 { g.voice_pitch(m) }
+
+fn Sound.track(mut s: Sound, id: u32, gait: f32, y: f32) -> u64 {
+    for i in 0..s.e.tracks.len() { if s.e.tracks[i].id == id { return i } }
+    s.e.tracks.push(EarTrack { id, gait, y, talk: s.rng.range(1.0, 16.0) })
+    s.e.tracks.len() - 1
+}
+
+/// Screens opening, the belt turning, things changing hands.
+fn Sound.interface(mut s: Sound, c: core.Client, f: Face) {
+    let g = c.g
+    // Joining is not a click.
+    if !s.e.awake { s.e.awake = c.joined; s.e.screen = f.screen; s.e.held = g.p.held; s.e.purse = g.p.carried.item * 100 + g.p.carried.n; return }
+    if f.screen != s.e.screen { s.play(g, if f.screen is .Play { "ui_close" } else { "ui_open" }, .None, 1.0, 1.0); s.e.screen = f.screen }
+    if g.p.held != s.e.held { s.e.held = g.p.held; s.play(g, "ui_move", .None, 1.0, 1.0) }
+    let purse = g.p.carried.item * 100 + g.p.carried.n
+    if purse != s.e.purse { s.e.purse = purse; if f.screen is .Satchel | .Machine { s.play(g, "ui_slot", .None, 1.0, 1.0) } }
+}
+
+fn Sound.hold(mut s: Sound, g: core.Game, name: str, key: u64, vol: f32, pitch: f32, at: Option<core.V3>) {
+    if g.sounds.find(name) is .Some(id) { s.m.keep(g.sounds.list[id.to_u64()], id, key, vol, pitch, at) }
+}
+
+/// Wind, rain, rooms, lamps, fires and machines: everything that goes on and on.
+fn Sound.steady(mut s: Sound, c: core.Client, dt: f32) {
+    s.m.drop_loops()
+    if !c.joined { return }
+    let e = s.e.ear
+    let under_world = core.realm_of(e.at.x.floor().to_i32()) == 1
+    let night = 1.0 - c.g.daylight()
+    let inside = core.clampf(e.closed * 1.3, 0.0, 1.0)
+    s.e.buried = core.clampf(s.e.buried + (if inside > 0.7 && s.e.open < 0.3 { dt } else { -dt * 1.5 }), 0.0, 8.0)
+    let deep = s.e.buried / 8.0
+    s.e.gust -= dt
+    let high = core.clampf((e.at.y - 58.0) / 50.0, 0.0, 1.0)
+    let out = 1.0 - inside * 0.85
+    if under_world { s.hold(c.g, "under_air", 1, 0.9, 1.0, .None) }
+    else {
+        s.hold(c.g, "wind", 2, out * (0.4 + high * 0.45 + night * 0.15) * (1.0 - s.e.sky.wind * 0.5), 1.0 + high * 0.12, .None)
+        s.hold(c.g, "cave_air", 3, deep, 1.0, .None)
+    }
+    s.hold(c.g, "gale", 4, s.e.sky.wind * out, 1.0, .None)
+    s.hold(c.g, "rain", 5, s.e.sky.rain * out * s.e.open, 1.0, .None)
+    // A roof overhead turns rain into drumming.
+    s.hold(c.g, "rain_roof", 6, s.e.sky.rain * (1.0 - s.e.open) * (1.0 - deep), 1.0, .None)
+    s.hold(c.g, "snowfall", 7, s.e.sky.snow * out, 1.0, .None)
+    s.hold(c.g, "ashfall", 8, s.e.sky.ash * out, 1.0, .None)
+    s.hold(c.g, "petalfall", 10, s.e.sky.petals * out, 1.0, .None)
+    s.hold(c.g, "liquid_deep", 9, e.under, 1.0, .None)
+    s.traffic(c, dt)
+    s.scan(c.g)
+    for i in 0..5u64 {
+        let q = s.e.found[i]
+        if q.d < 14.0 { let vol = core.clampf(0.7 + q.n * 0.04, 0.0, 1.3) * (0.68f32).pow(walls_between(c.g, e.at, q.at)); s.hold(c.g, SND_STEADY[i], 20 + i, vol, 1.0, .Some(q.at)) }
+    }
+    for (x, y, z) in c.hums {
+        let at = core.v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5)
+        if at.sub(e.at).len() > 17.0 { continue }
+        let b = c.g.w.get(x, y, z)
+        let name = c.g.r.blocks[b.to_u64()].name.clone()
+        let own = "hum_$name"
+        let kind = if c.g.sounds.find(own).is_some() { own.clone() } else if c.g.machine_of(b) is .Some(m) { if c.g.f.machines[m].burns { "hum_burner" } else if c.g.f.machines[m].solar { "hum_solar" } else if c.g.f.machines[m].battery { "hum_store" } else { "hum_worker" } } else { "hum_worker" }
+        let key = 1000 + core.hash3(5, x, y, z).to_u64()
+        // Every kind of machine turns at a speed of its own.
+        s.hold(c.g, kind, key, (0.72f32).pow(walls_between(c.g, e.at, at)), 0.86 + 0.28 * core.unit(clip_hash(name)), .Some(at))
+    }
+}
+
+/// Looks through the blocks around the player, one level each frame, for things that hum or burn.
+fn Sound.scan(mut s: Sound, g: core.Game) {
+    let p = s.e.ear.at
+    let x0 = p.x.floor().to_i32()
+    let y = p.y.floor().to_i32() + s.e.layer
+    let z0 = p.z.floor().to_i32()
+    for dz in -9..=9i32 { for dx in -9..=9i32 {
+        let cell = g.w.cell(x0 + dx, y, z0 + dz)
+        let b = cell & core.ID
+        // Clear liquid is heard where it runs; a pool is quiet.
+        let runs = (b == core.LYMPH || core.is_pool(b)) && cell != b
+        if b == core.AIR || !runs && g.r.blocks[b.to_u64()].glow == 0 { continue }
+        let k = if runs { 4 } else if g.r.material(b) == "leaves" { 5 } else { steady_of(g.r.blocks[b.to_u64()].name) }    // a leaf that glows does not hum
+        if k > 4 { continue }
+        let at = core.v3((x0 + dx).to_f32() + 0.5, y.to_f32() + 0.5, (z0 + dz).to_f32() + 0.5)
+        let d = at.sub(p).len()
+        s.e.next[k].n += 1.0
+        if d < s.e.next[k].d { s.e.next[k].d = d; s.e.next[k].at = at }
+    } }
+    s.e.layer += 1
+    if s.e.layer > 5 { s.e.layer = -5; s.e.found = s.e.next; s.e.next = [HumSource {}; 5] }
+}
+
+/// Now and then, something a long way away.
+fn Sound.far_off(mut s: Sound, c: core.Client, dt: f32) {
+    if !c.joined { return }
+    s.e.call -= dt
+    if s.e.call > 0.0 { return }
+    let night = 1.0 - c.g.daylight()
+    let under_world = core.realm_of(s.e.ear.at.x.floor().to_i32()) == 1
+    let deep = s.e.buried > 4.0
+    let (name, lo, hi): (str, f32, f32) = if under_world { ("under_groan", 14.0, 45.0) } else if deep { (if s.rng.f() < 0.8 { "cave_drip" } else { "cave_creak" }, 3.0, 14.0) }
+        else if s.e.sky.rain > 0.3 || s.e.ear.under > 0.5 { ("silence", 10.0, 20.0) }
+        else if night > 0.7 { ("night_chirr", 3.0, 11.0) } else if night > 0.25 { ("dusk_call", 10.0, 24.0) } else { ("day_call", 9.0, 30.0) }
+    s.e.call = s.rng.range(lo, hi)
+    let a = s.rng.range(0.0, 6.283)
+    let d = if deep { s.rng.range(4.0, 16.0) } else { s.rng.range(12.0, 34.0) }
+    let at = s.e.ear.at.add(core.v3(a.cos() * d, if deep { 2.0 } else { s.rng.range(0.0, 9.0) }, a.sin() * d))
+    let take_vol = s.rng.range(0.5, 1.0)
+    // Played without asking about walls: it is the country itself, not one creature in it.
+    if c.g.sounds.find(name) is .Some(id) {
+        if id == 0 { return }
+        let q = c.g.sounds.list[id.to_u64()].clone()
+        let bend = 1.0 + (s.rng.f() * 2.0 - 1.0) * q.jitter
+        let take = s.rng.next() % q.takes
+        s.m.cue(q, id, take, 0, bend, 0.0, MixVoice { clip: 0, pos: 0.0, vol: take_vol * 2.0, at, placed: true, range: q.range, bus: q.bus })
+    }
+}

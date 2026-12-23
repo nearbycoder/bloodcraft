@@ -1,0 +1,140 @@
+/// Trains that come upon each other. Bodies are where their cars are along the line, so a meeting is
+/// one number: the space left on the track between two bumpers.
+namespace core
+
+/// Something standing on the line ahead: whose it is, the room left, and how it lies to the line.
+@derive(Copy) struct Ahead { train: u64, room: f32, way: f32 }
+
+fn rung_key(q: Rung) -> u64 { ((q.x + 8388608).to_u64() << 40) | ((q.z + 8388608).to_u64() << 16) | (q.y.to_u64() << 3) | q.f.to_u64() }
+
+/// The cars standing on each rail, by rail. Both ends and the middle of a car count.
+fn Fleet.crowd(f: Fleet) -> Map<u64, (u32, u32)> {
+    let m: Map<u64, (u32, u32)> = Map.new()
+    for k in 0..f.trains.len() {
+        for c in 0..f.trains[k].cars.len() {
+            let d = f.trains[k].s - f.trains[k].back_of(c)
+            let h = f.trains[k].cars[c].half
+            for e in [d - h, d + h, d] { m.insert(rung_key(f.trains[k].path[f.trains[k].find(e).0].at), (k.to_u32(), c.to_u32())) }
+        }
+    }
+    m
+}
+
+/// The first car of another train within `far` of the front bumper of `k`.
+fn Fleet.look_ahead(f: Fleet, m: Map<u64, (u32, u32)>, k: u64, far: f32) -> Option<Ahead> {
+    let a = f.trains[k]
+    let nose = a.s + a.cars[0].half
+    let (i0, _t) = a.find(a.s)
+    let start = a.starts(i0)
+    let best: Option<Ahead> = .None
+    for i in i0..a.path.len() {
+        if start - nose > far { break }
+        let here = a.path[i]
+        if m.lookup(rung_key(here.at)) is .Some((bk, bc)) {
+            if bk.to_u64() != k {
+                let b = f.trains[bk.to_u64()]
+                let c = bc.to_u64()
+                let (j, u) = b.find(b.s - b.back_of(c))
+                let q = b.path[j]
+                // Its middle, on this line, if it stands on this line at all.
+                let on: Option<(f32, f32)> = .None
+                let at = start
+                for e in i..a.path.len() {
+                    let p = a.path[e]
+                    if p.at == q.at {
+                        if p.from == q.from || p.to == q.to { on = .Some((at + u * p.long, 1.0)) } else if p.from == q.to || p.to == q.from { on = .Some((at + (1.0 - u) * p.long, -1.0)) }
+                        break
+                    }
+                    if e > i + 2 { break }
+                    at += p.long
+                }
+                if on is .Some((d, way)) { if d > a.s { return .Some(Ahead { train: bk.to_u64(), room: d - b.cars[c].half - nose, way }) } }
+                else if i > i0 { return .Some(Ahead { train: bk.to_u64(), room: start - 0.1 - nose, way: 0.0 }) }
+            }
+        }
+        start += here.long
+    }
+    best
+}
+
+/// Bumps, pushes and couples trains that touch, and tells each how far it may go.
+fn Game.meet_trains(mut g: Game, dt: f32) {
+    let m = if g.fleet.trains.len() > 1 { g.fleet.crowd() } else { Map.new() }
+    let joins: Vec<(u32, u32)> = []
+    for k in 0..g.fleet.trains.len() {
+        let v = g.fleet.trains[k].v
+        // Whatever stands still is met by what moves.
+        if v == 0.0 && g.fleet.trains[k].calm > 2 && g.fleet.trains[k].throttle == 0.0 && !g.is_held(k) && !g.fleet.trains[k].duty.blocked { continue }
+        let back = v < 0.0
+        if back { g.fleet.trains[k].about() }
+        let careful = g.fleet.trains[k].careful()
+        let sight = g.fleet.trains[k].sight()
+        let see = if careful { sight } else { 0.4 }
+        let met = g.fleet.look_ahead(m, k, see)
+        let room = g.rail_room(k, sight)
+        let post = g.post_room(k, sight)
+        // A cart with nothing to drive it is set rolling again once the way is clear.
+        let wait = post < 0.2 && v == 0.0
+        if wait != g.fleet.trains[k].duty.blocked { g.fleet.trains[k].duty.blocked = wait; if !wait && g.fleet.trains[k].engine().is_none() { g.fleet.trains[k].v = 3.0; g.fleet.trains[k].rev += 1 } }
+        if post < room { room = post }
+        if met is .Some(a) {
+            if careful && !g.fleet.trains[k].wants(g.fleet.trains[a.train]) { let q = clampf(a.room - 0.45, 0.0, FREE); if q < room { room = q } }
+            else if a.room < 0.02 { if g.bump(k, a) { joins.push((g.fleet.trains[k].id, g.fleet.trains[a.train].id)) } }
+        }
+        if back { g.fleet.trains[k].about() }
+        if g.is_held(k) { g.fleet.trains[k].heed(0.0, 0.0) } else { g.fleet.trains[k].heed(if back { FREE } else { room }, if back { room } else { FREE }) }
+    }
+    for (a, b) in joins { if g.fleet.train(a) is .Some(x) { if g.fleet.train(b) is .Some(y) { let _ = g.couple(x, y) } } }
+}
+
+/// An engine under way by itself keeps its distance. Carts roll up to each other and push.
+fn Train.careful(k: Train) -> bool { k.engine().is_some() && k.hand == 0 && k.throttle != 0.0 }
+/// Whether it means to couple to what is ahead.
+fn Train.wants(k: Train, _b: Train) -> bool { false }
+
+/// Sets how far a train may go each way, and lets clients know if that is news.
+fn Train.heed(mut k: Train, ahead: f32, behind: f32) {
+    if (k.ahead - ahead).abs() > 0.05 || (k.behind - behind).abs() > 0.05 { k.rev += 1; k.calm = 0 }
+    k.ahead = ahead
+    k.behind = behind
+}
+
+/// Two trains touch, `k` nose first. They share what speed they have, lose a little of it, and come
+/// apart by however much they overlapped. True if they should couple.
+fn Game.bump(mut g: Game, k: u64, a: Ahead) -> bool {
+    let b = a.train
+    let va = g.fleet.trains[k].v
+    let vb = g.fleet.trains[b].v * a.way
+    let deep = 0.02 - a.room
+    if va <= vb && deep < 0.02 { return false }
+    let ma = g.fleet.trains[k].mass()
+    let mb = g.fleet.trains[b].mass()
+    let hard = va - vb
+    // Something held where it is doesn't budge.
+    let firm = a.way == 0.0 || g.is_held(b)
+    if hard > 0.6 { let at = g.fleet.trains[k].point(g.fleet.trains[k].s); g.note_at(NOTE_BUMP, clampf(hard * 0.12, 0.15, 1.0), at) }
+    if va > vb {
+        let both = (ma * va + mb * vb) / (ma + mb)
+        let spring = 0.35 * hard
+        let na = if firm { 0.0 } else { both - spring * mb / (ma + mb) }
+        g.fleet.trains[k].v = na
+        if !firm { g.fleet.trains[b].v = (both + spring * ma / (ma + mb)) * a.way }
+        if g.fleet.trains[k].v < 0.0 && g.fleet.trains[k].hand != 0 { g.fleet.trains[k].v = 0.0 }
+    }
+    if deep > 0.02 {
+        // Whoever has no driver gives way. Rolled, so an end of line or a wall still counts.
+        let by = clampf(deep - 0.01, 0.0, 0.12)
+        if !firm && g.fleet.trains[b].hand == 0 { let _ = g.fleet.trains[b].roll(g.w, by * a.way, 0); g.place_cars(b) }
+        else { let _ = g.fleet.trains[k].roll(g.w, -by, 0); g.place_cars(k) }
+    }
+    g.fleet.trains[k].rev += 1
+    g.fleet.trains[b].rev += 1
+    g.fleet.trains[k].calm = 0
+    g.fleet.trains[b].calm = 0
+    // An engine that comes up gently takes hold.
+    let pulls = g.fleet.trains[k].engine().is_some() != g.fleet.trains[b].engine().is_some()
+    pulls && !firm && hard < 3.0 && g.fleet.trains[k].duty.free > 1.0 && g.fleet.trains[b].duty.free > 1.0
+}
+
+/// Standing at a rail that holds or serves it.
+fn Game.is_held(g: Game, k: u64) -> bool { g.fleet.trains[k].duty.rest >= 0.0 || g.fleet.trains[k].duty.held != 0 || g.fleet.trains[k].duty.busy || g.fleet.trains[k].shut }

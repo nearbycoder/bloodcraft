@@ -1,0 +1,163 @@
+/// Habits of the ichor and its shores: shiver, lull, sidle and thrum. Called from ways_wing.blood.
+namespace core
+
+/// Fish in a full shiver. `Mob.sign` counts them.
+pub const SCHOOL: u32 = 14
+
+/// `m.think` is how long it keeps doing what it does; `m.cool` runs until it has one fish more.
+fn shiver_mind(mut g: Game, mut m: Mob, aware: bool) -> bool {
+    if m.sign == 0 { m.sign = 9 + (m.id % 6); m.cool = 45.0 }
+    if m.cool <= 0.0 { m.cool = 45.0; if m.sign < SCHOOL { m.sign += 1 } }
+    if aware || m.mind > 0.0 {
+        m.hold(.Flee)
+        m.face(m.last)
+        m.aim += 3.1415927 + 0.5 * m.bias
+        m.pace = 1.7
+        return true
+    }
+    if m.think > 0.0 { return true }
+    // A stream, then a wheel, then it picks at the bottom.
+    m.think = g.rng.range(4.0, 10.0)
+    let roll = g.rng.f()
+    if roll < 0.55 { m.hold(.Calm); m.aim = m.yaw + g.rng.range(-1.6, 1.6); m.pace = 0.7 } else { m.hold(if roll < 0.75 { .Feed } else { .Calm }); m.pace = 0.0 }
+    true
+}
+
+/// A blow into a school takes fish, not hurt. It is spent when the last is gone.
+fn net_fish(mut g: Game, mut m: Mob) {
+    let full = g.kinds[m.kind.to_u64()].hp
+    let i = g.mob_at(m.id)
+    let was = if i is .Some(j) { g.mobs[j].hp } else { full }
+    if m.sign == 0 { m.sign = 9 }
+    let n: u32 = if was - m.hp > 18.0 && m.sign > 1 { 2 } else { 1 }
+    m.sign -= n
+    m.cool = 45.0
+    g.toss(m.body.p.add(v3(0.0, 0.5, 0.0)), Stack { item: SILVERLING, n: n })
+    m.hp = if m.sign == 0 { 0.0 } else { full }
+    m.bias = -m.bias
+}
+
+/// `m.mark`: 0 in the deep, 1 on its way up to breathe. `m.cool` runs until it needs to.
+fn lull_mind(mut g: Game, mut m: Mob, far: f32) -> bool {
+    let p = m.body.p
+    let (x, y, z) = spot_cell(p)
+    let dusk = g.daylight() > 0.03 && g.daylight() < 0.6
+    // What swims near it finds air in the bubbles it leaves.
+    if g.turn_of(m, 12) && far < 14.0 {
+        g.burst(p.add(v3(0.0, m.body.tall * 0.6, 0.0)), 0xbff0e0, 2, 0.6, 0.6)
+        if g.p.body.p.sub(p).len() < 9.0 { g.p.air = clampf(g.p.air + 9.0, 0.0, 100.0) }
+        for i in 0..g.seats.len() { if g.seats[i].p.body.p.sub(p).len() < 9.0 { g.seats[i].p.air = clampf(g.seats[i].p.air + 9.0, 0.0, 100.0) } }
+    }
+    if m.sign == 0 { m.sign = 1; m.cool = g.rng.range(20.0, 50.0) }
+    if m.cool <= 0.0 && m.mark == 0 { m.mark = 1; m.busy = 25.0 }
+    if m.mark == 1 {
+        // Up to the top, a long breath, and down.
+        let top = y
+        while top < y + 20 && g.r.blocks[g.w.get(x, top, z).to_u64()].shape is .Liquid { top += 1 }
+        m.goal.y = top.to_f32() - m.body.tall * 0.55
+        m.hold(.Calm)
+        m.pace = 0.35
+        if (m.goal.y - p.y).abs() < 0.5 || m.busy <= 0.0 {
+            m.mark = 0
+            m.cool = g.rng.range(60.0, 110.0)
+            m.goal.y = 0.0
+            let blow = p.add(heading(m.yaw).mul(m.size * 0.45)).add(v3(0.0, m.body.tall * 0.8, 0.0))
+            g.burst(blow, 0xffd6dc, 34, 5.5, 0.2)
+            g.call_out(m, "lull_breath", 1.0)
+            // Wax gathers in its brow, and now and then a breath throws some out.
+            m.sign += 1
+            if m.sign % 4 == 0 && far < 48.0 { g.toss(blow, Stack { item: LULLWAX, n: 1 }) }
+            m.hold(.Call)
+        }
+        return true
+    }
+    if dusk && m.pose is .Calm && g.rng.f() < 0.002 { m.hold(.Call); g.call_out(m, "lull_call", 1.0); return true }
+    if m.pose is .Call {
+        m.pace = 0.2
+        if m.pose_t > 9.0 { m.hold(.Calm) }
+        return true
+    }
+    if m.mind > 0.0 && m.angry { m.hold(.Calm); m.face(m.last); m.aim += 3.1415927; m.pace = 1.6; return true }
+    // A little one keeps to its elder's side.
+    if m.kin > 0 && m.size < g.kinds[m.kind.to_u64()].size * 0.8 && flat_len(m.flock.sub(p)) > 4.0 { m.face(m.flock); m.pace = 0.9; m.goal.y = 0.0; return true }
+    if m.think <= 0.0 {
+        m.think = g.rng.range(6.0, 16.0)
+        m.hold(if g.rng.f() < 0.45 { .Feed } else { .Calm })
+        m.aim = m.yaw + g.rng.range(-0.9, 0.9)
+        m.pace = g.rng.range(0.35, 0.8)
+        // It keeps to the middle of the deep.
+        m.goal.y = clampf(p.y + g.rng.range(-2.0, 1.5), 1.0, SEA.to_f32() - 2.5)
+    }
+    true
+}
+
+/// Whether rain is on its way and not here yet.
+fn Game.rain_coming(g: Game, p: V3) -> bool {
+    if g.air_at(p).wet > 0.15 { return false }
+    for f in g.sky.fronts {
+        if g.sky.kinds[f.kind.to_u64()].wet < 0.3 || f.life - f.age < 25.0 { continue }
+        let d = v3(p.x - f.x, 0.0, p.z - f.z)
+        if flat_len(d) < f.reach * 1.7 { return true }
+    }
+    false
+}
+
+/// Digs, shows its fan, hides. The fan opens to its own kind and before rain, which is worth knowing.
+fn sidle_mind(mut g: Game, mut m: Mob, who: Person, far: f32, aware: bool) -> bool {
+    if m.pose is .Curl { m.pace = 0.0; if m.pose_t > 4.0 && far > 3.5 { m.hold(.Calm) }; return true }
+    if m.angry && m.mind > 0.0 || aware && far < 2.6 && !g.hushed(who) { m.pace = 0.0; m.hold(.Curl); return true }
+    if aware && far < 7.0 && !g.hushed(who) { return false }
+    if g.daylight() < 0.12 { m.pace = 0.0; m.hold(.Sleep); return true }
+    if m.pose is .Show { m.pace = 0.0; if m.pose_t > 5.0 { m.hold(.Calm); m.think = 0.0 }; return true }
+    if m.pose is .Dig { m.pace = 0.0; if m.pose_t > 5.0 { m.hold(.Calm); m.think = 0.0 }; return true }
+    if g.turn_of(m, 40) && m.body.grounded {
+        let roll = g.rng.f()
+        if g.rain_coming(m.body.p) { if roll < 0.7 { m.hold(.Show); return true } }
+        else if m.kin > 0 && flat_len(m.flock.sub(m.body.p)) < 6.0 && roll < 0.10 { m.hold(.Show); return true }
+        if roll > 0.80 { m.hold(.Dig); return true }
+        // Never far from the ichor.
+        let (x, y, z) = spot_cell(m.body.p)
+        if m.pace > 0.0 && !g.liquid_near(x, y - 2, z, 6) { m.aim = m.yaw + 3.0; m.think = 3.0 }
+    }
+    false
+}
+
+fn sidle_kept(mut g: Game, mut m: Mob, k: u64, _boss: Option<V3>) -> bool {
+    if !(g.herd.pets[k].mind is .Roam | .Stay) { return false }
+    m.pace = 0.0
+    if m.pose is .Show { if m.pose_t > 5.0 { m.hold(.Calm) }; return true }
+    if m.pose is .Dig { if m.pose_t > 5.0 { m.hold(.Calm) }; return true }
+    if g.turn_of(m, 60) { let roll = g.rng.f(); if g.rain_coming(m.body.p) && roll < 0.7 { m.hold(.Show); return true }; if roll < 0.06 && g.herd.pets[k].mind is .Roam { m.hold(.Dig); return true } }
+    false
+}
+
+/// Sings with its kin from dusk on. Silence means it has seen or heard something that hunts.
+fn thrum_mind(mut g: Game, mut m: Mob, who: Person, far: f32, aware: bool) -> bool {
+    if g.turn_of(m, 12) { if g.hunter_near(m.body.p, 22.0) is .Some(q) { m.busy = 4.0; m.last = q } }
+    let near = aware && far < (if g.hushed(who) { 2.4 } else { 6.0 })
+    if near || m.angry && m.mind > 0.0 { flee(mut m, m.last); return true }
+    if m.busy > 0.0 { m.pace = 0.0; m.face(m.last); m.hold(.Alert); return true }
+    if g.daylight() > 0.85 { m.pace = 0.0; m.hold(.Sleep); return true }
+    sing_along(mut g, mut m, 0.012)
+}
+
+fn sing_along(mut g: Game, mut m: Mob, often: f32) -> bool {
+    if m.pose is .Call {
+        m.pace = 0.0
+        // One boom to each breath of its throat.
+        if g.turn_of(m, 48) { g.call_out(m, "thrum_call", 1.0) }
+        if m.pose_t > 11.0 { m.hold(.Calm); m.think = 0.0 }
+        return true
+    }
+    if m.body.grounded && m.pace <= 0.0 && g.daylight() < 0.7 && g.rng.f() < often { m.hold(.Call); return true }
+    if m.pose is .Feed { m.pace = 0.0; if m.pose_t > 4.0 { m.hold(.Calm) }; return true }
+    if m.body.grounded && m.pose is .Calm && m.pace <= 0.0 && g.rng.f() < 0.003 { m.hold(.Feed); return true }
+    false
+}
+
+fn thrum_kept(mut g: Game, mut m: Mob, k: u64, _boss: Option<V3>) -> bool {
+    if g.turn_of(m, 12) { if g.hunter_near(m.body.p, 22.0) is .Some(q) { m.busy = 4.0; m.last = q } }
+    if m.busy > 0.0 && !(g.herd.pets[k].mind is .Follow) { m.pace = 0.0; m.face(m.last); m.hold(.Alert); return true }
+    if g.herd.pets[k].mind is .Follow { return false }
+    sing_along(mut g, mut m, 0.006)
+}

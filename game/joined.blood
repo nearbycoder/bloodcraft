@@ -1,0 +1,107 @@
+/// Putting joined pictures on: the numbers they go by, and their places on the card. Which one a face
+/// wears is decided in core/joined.blood, and what packs ask for is read in skin/joined.blood.
+namespace game
+
+/// How the book says that a picture runs on into the next block, so its edge isn't rounded.
+const RUNS_ON: u32 = 7
+
+/// How long one frame may spend making them.
+const SEW_NS: u64 = 5_000_000
+
+/// One of a pack's own pictures. It is made when something first wears it; until then `base`, the
+/// picture the block would wear by itself, shows in its place.
+@derive(Copy) struct PackPic { base: u32, how: u32 = 0, state: u8 = 0, tone: u32 = 0 }
+const IDLE: u8 = 0
+const QUEUED: u8 = 1
+const BROKEN: u8 = 2
+
+fn own_pics(t: skin.Tailor) -> Vec<PackPic> {
+    let out = [PackPic { base: t.stands_for(i).to_u32() } for i in 0..t.count()]
+    for f in t.joints {
+        if f.joint.way is .Chance || f.joint.way is .Cap { continue }
+        for p in f.joint.pics { if p > 0 { out[(p - 1).to_u64()].how = RUNS_ON } }
+    }
+    out
+}
+
+/// Tells the mesher which pictures join, and has the world drawn again if that changed.
+pub fn Wardrobe.join(w: Wardrobe, mut g: core.Game) {
+    let list: Vec<(u64, core.Seam)> = []
+    for f in w.tailor.joints {
+        let j = f.joint.clone()
+        for k in 0..j.pics.len() { if j.pics[k] > 0 { j.pics[k] += core.PIC_OWN.to_u32() - 1 } }
+        list.push((f.layer, j))
+    }
+    if g.r.rejoin(list) { g.lore += 1; g.w.touch_all() }
+}
+
+/// Whether a number is for one of the pack's own pictures.
+fn Painter.owns(p: Painter, q: u32) -> bool { q >= core.PIC_OWN.to_u32() && (q - core.PIC_OWN.to_u32()).to_u64() < p.own.len() }
+/// Whether it has a layer of its own yet.
+fn Painter.is_up(p: Painter, q: u32) -> bool { let l = p.shelves.layer(q); l != 0 && p.shelves.blocks.of[l.to_u64()] == q }
+
+/// Something wears it: it goes on the list unless it is there already.
+fn Painter.ask_own(mut p: Painter, q: u32) {
+    if !p.owns(q) || p.is_up(q) { return }
+    let i = (q - core.PIC_OWN.to_u32()).to_u64()
+    p.shelves.book[q.to_u64()] = p.shelves.book[p.own[i].base.to_u64()]
+    p.shelves.changed = true
+    if p.own[i].state == IDLE { p.own[i].state = QUEUED; p.hungry.push(q) }
+}
+
+/// After a change of packs: whichever of them were in use are made afresh. Numbers the packs no longer
+/// use keep the old picture until the land that wears them is drawn again.
+fn Painter.reset_own(mut p: Painter, had: Vec<u32>) {
+    p.hungry.clear()
+    for q in had { p.ask_own(q) }
+    for i in 0..p.own.len() {
+        let q = (core.PIC_OWN + i).to_u32()
+        if p.is_up(q) { let l = p.shelves.layer(q); p.shelves.blocks.free.push(l); p.shelves.blocks.of[l.to_u64()] = 0; p.shelves.book[q.to_u64()] = 0; p.ask_own(q) }
+        else if p.shelves.layer(q) != 0 { p.ask_own(q) }
+    }
+}
+
+/// Makes what came into view, for as long as a frame can spare, or all of it.
+pub fn Wardrobe.sew(w: Wardrobe, mut art: Painter, r: core.Registry, stock: Stock, all: bool) needs { Gl, Art, std.sys.Fs, std.tasks.Tasks } {
+    if art.hungry.len() == 0 || art.made == 0 { return }
+    let start = std.perf.now_ns()
+    let first = core.PIC_OWN.to_u32()
+    let up: Vec<u32> = []
+    Art.begin(0)
+    while art.hungry.len() > 0 && (all || std.perf.now_ns() - start < SEW_NS) {
+        let n: u64 = if art.hungry.len() < 8 { art.hungry.len() } else { 8 }
+        let now: Vec<u32> = []
+        for q in art.hungry[0..n] { if stock.worn[q.to_u64()] > 0 { now.push(q) } else { art.own[(q - first).to_u64()].state = IDLE } }
+        art.hungry.drop_front(n)
+        let made = w.tailor.sew(w.packs, [(q - first).to_u64() for q in now])
+        for k in 0..now.len() {
+            let q = now[k]
+            let i = (q - first).to_u64()
+            let .Some(look) = made[k] else { art.own[i].state = BROKEN; continue }
+            art.own[i].state = IDLE
+            art.shelves.book[q.to_u64()] = 0
+            let l = art.shelves.place(q, stock)
+            // No room now. It is tried again with the others that found none.
+            if l == 0 { art.shelves.book[q.to_u64()] = art.shelves.book[art.own[i].base.to_u64()]; continue }
+            art.shelves.book[q.to_u64()] = l | (art.own[i].how << 16)
+            art.own[i].tone = average(look.px)
+            art.hang(q.to_u64(), look.px, look.relief)
+            up.push(l)
+        }
+    }
+    if up.len() > 0 { Gl.use_program(art.mip); Art.mips(0, art.mip, up) }
+    Art.end()
+    art.shelves.send(r)
+}
+
+/// `pack at X Y Z SIDE`, sides counted top, bottom, east, west, south, north: what that side wears, for tests.
+fn Painter.pack_at(p: Painter, g: core.Game, a: Vec<str>) -> str {
+    let n: [i32; 4] = [0; 4]
+    for i in 0..4u64 { let .Some(v) = (try std.num.parse_i64(a[i + 2])).ok() else { return "error: pack at X Y Z SIDE" }; if v < -8000000 || v > 8000000 { return "error: too far" }; n[i] = v.to_i32() }
+    if n[3] < 0 || n[3] > 5 || n[1] < 1 || n[1] > 254 { return "error: pack at X Y Z SIDE" }
+    let q = g.joined_at(n[0], n[1], n[2], n[3].to_u64())
+    if !p.owns(q) { return "ok own" }
+    if !p.is_up(q) { return "ok waiting" }
+    let c = p.own[q.to_u64() - core.PIC_OWN].tone
+    "ok ${hue_word([(c >> 16).to_u8(), ((c >> 8) & 255).to_u8(), (c & 255).to_u8()])} $c"
+}

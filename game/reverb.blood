@@ -1,0 +1,100 @@
+/// Rooms. Eight delay lines feed each other through a matrix that loses nothing, and what each line
+/// gives back is held under 1, so a room always dies away.
+namespace game
+
+const SND_LINES: [u64; 8] = [1103, 1327, 1559, 1787, 2003, 2269, 2521, 2789]
+const LINE_ROOM: u64 = 4096
+
+pub struct Reverb {
+    buf: Vec<f32>
+    at: u64 = 0
+    low: [f32; 8] = [0.0; 8]
+    keep: [f32; 8] = [0.0; 8]
+    want: [f32; 8] = [0.0; 8]
+    dull: f32 = 0.4
+    size: f32 = 1.0
+    /// Two short allpasses blur the way in, so claps don't come back as separate ticks.
+    in_a: Vec<f32>
+    in_b: Vec<f32>
+    pa: u64 = 0
+    pb: u64 = 0
+    /// The loudest thing still ringing. A silent room costs nothing.
+    pub ring: f32 = 0.0
+}
+
+pub fn Reverb.new(size: f32) -> Reverb {
+    Reverb { buf: Vec.filled<f32>(LINE_ROOM * 8, 0.0), size, in_a: Vec.filled<f32>(347, 0.0), in_b: Vec.filled<f32>(601, 0.0) }
+}
+
+fn Reverb.length(v: Reverb, i: u64) -> u64 { (SND_LINES[i].to_f32() * v.size).to_u64() }
+
+/// `secs` until it has faded by 60 dB; `dull` from 0 (tile) to 1 (moss).
+pub fn Reverb.shape(mut v: Reverb, secs: f32, dull: f32) {
+    let t = core.clampf(secs, 0.15, 9.0)
+    for i in 0..8u64 { v.want[i] = core.clampf((10.0f32).pow(-3.0 * v.length(i).to_f32() / (t * SND_RATE)), 0.0, 0.985) }
+    v.dull = core.clampf(dull, 0.05, 0.92)
+}
+
+/// Adds the room's answer to `send` into `l` and `r`.
+pub fn Reverb.run(mut v: Reverb, send: [f32], n: u64, mut l: [f32], mut r: [f32]) {
+    let loud: f32 = 0.0
+    for i in 0..n { let a = send[i].abs(); if a > loud { loud = a } }
+    if loud < 0.00001 && v.ring < 0.00002 { return }
+    for i in 0..8u64 { v.keep[i] += (v.want[i] - v.keep[i]) * 0.08 }
+    let len: [u64; 8] = [v.length(0), v.length(1), v.length(2), v.length(3), v.length(4), v.length(5), v.length(6), v.length(7)]
+    let ring: f32 = 0.0
+    let open = 1.0 - v.dull
+    let mask = LINE_ROOM - 1
+    for k in 0..n {
+        let x = send[k]
+        let a = v.in_a[v.pa]
+        let y = a - 0.6 * x
+        v.in_a[v.pa] = x + 0.6 * y
+        v.pa = if v.pa + 1 == 347 { 0 } else { v.pa + 1 }
+        let b = v.in_b[v.pb]
+        let z = b - 0.55 * y
+        v.in_b[v.pb] = y + 0.55 * z
+        v.pb = if v.pb + 1 == 601 { 0 } else { v.pb + 1 }
+        let d: [f32; 8] = [0.0; 8]
+        let sum: f32 = 0.0
+        for i in 0..8u64 {
+            let q = v.buf[i * LINE_ROOM + ((v.at + LINE_ROOM - len[i]) & mask)]
+            v.low[i] += (q - v.low[i]) * open
+            d[i] = v.low[i] * v.keep[i]
+            sum += d[i]
+        }
+        // Householder: every line hears every other, and energy is neither made nor lost.
+        let mean = sum * 0.25
+        for i in 0..8u64 { v.buf[i * LINE_ROOM + v.at] = d[i] - mean + (if i & 1 == 0 { z } else { -z }) * 0.35 }
+        v.at = (v.at + 1) & mask
+        l[k] += (d[0] - d[2] + d[4] - d[6]) * 0.7
+        r[k] += (d[1] - d[3] + d[5] - d[7]) * 0.7
+        let m = d[0].abs() + d[5].abs()
+        if m > ring { ring = m }
+    }
+    v.ring = ring
+}
+
+/// A far wall answering: one late copy, handed from side to side.
+pub struct EchoLine { buf: Vec<f32>, at: u64 = 0, low: f32 = 0.0, pub gain: f32 = 0.0, pub late: f32 = 0.2, now: f32 = 0.0, len: f32 = 8820.0, quiet: u64 = 100000 }
+pub fn EchoLine.new() -> EchoLine { EchoLine { buf: Vec.filled<f32>(65536, 0.0) } }
+
+pub fn EchoLine.run(mut e: EchoLine, send: [f32], n: u64, mut l: [f32], mut r: [f32]) {
+    let busy = false
+    for i in 0..n { if send[i].abs() > 0.00001 { busy = true; break } }
+    e.quiet = if busy { 0 } else { e.quiet + n }
+    if e.quiet > 131072 { return }
+    // The wall's distance only moves while nothing is sounding, or it would bend the pitch.
+    if e.quiet > 20000 { e.len = core.clampf(e.late, 0.06, 0.65) * SND_RATE }
+    let d = e.len.to_u64()
+    for k in 0..n {
+        e.now += (e.gain - e.now) * 0.0002
+        let a = e.buf[(e.at + 65536 - d) & 65535]
+        let b = e.buf[(e.at + 65536 - d * 2) & 65535]
+        e.low += (a - e.low) * 0.3
+        e.buf[e.at] = send[k] + e.low * 0.3
+        e.at = (e.at + 1) & 65535
+        l[k] += e.low * e.now
+        r[k] += b * 0.4 * e.now
+    }
+}

@@ -1,0 +1,139 @@
+/// The save format when blocks outgrew sixteen bits, and room for thousands of them.
+namespace core
+
+/// A world in the layout of BLOODCRAFT4: a block and its state in one u32, ten bits and six.
+fn narrow_save() -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_str("BLOODCRAFT4\n")
+    b.push_u32_le(7)
+    put_f(mut b, 0.3)
+    b.push_u32_le(2)
+    b.push(0)
+    put_v(mut b, v3(1.0, 50.0, 1.0))
+    b.push_u32_le(1)
+    put_s(mut b, "defblock oddment paint=glow base=1f8f7a glow=9")
+    b.push_u32_le(4)
+    for n in ["air", "oddment", "ichor", "forge"] { put_s(mut b, n) }
+    b.push_u32_le(1)
+    b.push_u64_le(chunk_key(0, 0))
+    b.push_u32_le(3)
+    for (at, id, state) in [(cell_at(3, 100, 3), 1u16, 0u16), (cell_at(4, 100, 3), 2, 5), (cell_at(5, 100, 3), 3, 0)] { b.push_u16_le(at.to_u16()); b.push_u16_le(id | (state << 10)) }
+    b.push_u32_le(1)
+    for v in [5i32, 100, 3] { put_i(mut b, v) }
+    b.push_u16_le(3)
+    put_f(mut b, 0.0)
+    put_f(mut b, 7.5)
+    put_s(mut b, "hers")
+    b.push(1)
+    put_s(mut b, "coal")
+    b.push(12)
+    b.push_u16_le(0)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    b
+}
+
+test "a world from before cells grew opens as it was, and stays so" {
+    let .Some(s) = Server.load(narrow_save()) else { assert false; return }
+    for _turn in 0..2u32 {
+        let _ = s.g.w.fetch(s.g.r, 4, 3)
+        assert s.g.r.item_name(s.g.w.get(3, 100, 3)) == "oddment"
+        assert s.g.w.cell(4, 100, 3) == ICHOR | (5 << STATE) && s.g.w.get(5, 100, 3) == FORGE
+        let .Some(u) = s.g.unit_at(5, 100, 3) else { assert false; return }
+        assert s.g.f.units[u].fuel == 7.5 && s.g.f.units[u].note == "hers" && s.g.f.units[u].slots[0] == Stack { item: COAL, n: 12 }
+        let .Some(again) = Server.load(s.save()) else { assert false; return }
+        s = move again
+    }
+}
+
+test "numbers, cells and items cross the wire whole" (seed: u64) {
+    let q = Rng { s: seed.to_u32() | 1 }
+    let b: Vec<u8> = []
+    let sent: Vec<(u32, u32, u32)> = []
+    for i in 0..200u32 {
+        let n = q.next() >> (i % 32)
+        let c = (q.next() & ID) | (if i % 3 == 0 { q.next() & ~ID } else { 0 })
+        let it = if i % 2 == 0 { q.next() % ITEM_BASE } else { ITEM_BASE + q.next() % 8000 }
+        put_n(mut b, n); put_cell(mut b, c); put_item(mut b, it)
+        sent.push((n, c, it))
+    }
+    let r = std.bytes.Reader.new(b)
+    for (n, c, it) in sent { assert get_n(mut r) == .Some(n) && get_cell(mut r) == .Some(c) && get_item(mut r) == .Some(it) }
+    assert r.is_empty()
+}
+
+test "thousands of kinds of block, in the world, the bag, a save and a client that comes late" {
+    let (s, cs, ids) = party(1)
+    for i in 0..6000u32 { let _ = s.g.exec("defblock made_$i base=${rgb(i * 2777)}") }
+    let last = s.g.r.find_block("made_5999") ?? 0
+    assert last >= 6000 && s.g.r.blocks.len() > 6200
+    let p = s.g.seats[0].p.body.p
+    let (x, y, z) = (p.x.floor().to_i32(), p.y.floor().to_i32() + 6, p.z.floor().to_i32())
+    for k in 0..40i32 { let _ = s.g.w.set(x + k % 8, y + k / 8, z, last - k.to_u32() * 140) }
+    s.g.seats[0].p.bag[2] = Stack { item: last, n: 5 }
+    turns(mut s, mut cs, ids, 40, Input {})
+    let .Some(old) = Server.load(s.save()) else { assert false; return }
+    let _ = old.g.w.fetch(old.g.r, x, z)
+    let _ = old.g.w.fetch(old.g.r, x + 7, z)
+    for k in 0..40i32 {
+        let (a, b, c) = (x + k % 8, y + k / 8, z)
+        assert cs[0].g.w.get(a, b, c) == last - k.to_u32() * 140
+        assert old.g.r.item_name(old.g.w.get(a, b, c)) == s.g.r.item_name(s.g.w.get(a, b, c))
+    }
+    assert cs[0].g.p.bag[2] == Stack { item: last, n: 5 } && cs[0].g.r.item_name(last) == "made_5999"
+}
+
+test "a full block table says so, and paints over nothing" {
+    let g = Game.new(1)
+    while g.r.blocks.len() < BLOCK_MOST { let t = g.r.blocks[1].top; g.r.blocks.push(Block { name: "x${g.r.blocks.len()}", top: t, side: t, bottom: t }) }
+    let was = g.r.texs.len()
+    let said = g.exec("defblock one_more base=ff0000")
+    assert said.starts_with("error") && said.contains("$BLOCK_MOST") && g.r.texs.len() == was && g.r.find_block("one_more").is_none()
+    assert g.exec("defblock x900 base=00ff00").starts_with("ok")
+}
+
+test "a look and a desk's clicks name any block or item" {
+    for item in [0u32, LOAM, 31999, ITEM_BASE, COAL, ITEM_BASE + 7999] {
+        assert short_item(item) < 65536 && (short_item(item) >= 32768) == (item >= ITEM_BASE)
+        let l = Look { item, stage: 2, spin: 12.5, busy: true, level: 9, fluid: 3 }
+        let q = Look.unpack(l.pack())
+        assert q.item == item && q.stage == 2 && q.spin == 12.5 && q.level == 9 && q.fluid == 3 && !q.shaft
+        assert shelf_code(Stack { item, n: 1, wear: 300, brand: 5 }) & ANY_ITEM == item && order_code(item, 9999) >> ITEM_BITS == 9999
+    }
+}
+
+test "a mesh carries any picture's number and lists each once, near, far and on the move" {
+    let g = Game.new(1)
+    while g.r.texs.len() < 20000 { let _ = g.r.tex(.Stone, 0, 0, "", false) }
+    let (stone, moss, reed, wet) = (12345u32, 19999u32, 1023u32, 16384u32)
+    g.r.blocks[BONESTONE.to_u64()].top = moss; g.r.blocks[BONESTONE.to_u64()].side = stone; g.r.blocks[BONESTONE.to_u64()].bottom = stone
+    g.r.blocks[THREADGRASS.to_u64()].side = reed
+    g.r.blocks[ICHOR.to_u64()].top = wet; g.r.blocks[ICHOR.to_u64()].side = wet; g.r.blocks[ICHOR.to_u64()].bottom = wet
+    let step = g.r.find_block("ribplank_stairs") ?? AIR
+    let pane = g.r.find_block("rose_pane") ?? AIR
+    let (wood, tint) = (17777u32, 18888u32)
+    for (b, p) in [(step, wood), (pane, tint)] { let k = b.to_u64(); g.r.blocks[k].top = p; g.r.blocks[k].side = p; g.r.blocks[k].bottom = p; g.r.blocks[k].made.trim = p }
+    g.r.texs[tint.to_u64()].paint = .Stain
+    let c: Vec<u32> = Vec.filled<u32>(CELLS, AIR)
+    for z in 0..16i32 { for x in 0..16i32 { c[cell_at(x, 40, z)] = if x > 8 { ICHOR } else { BONESTONE } } }
+    c[cell_at(3, 41, 3)] = THREADGRASS
+    c[cell_at(5, 41, 5)] = step
+    c[cell_at(7, 41, 7)] = pane
+    let w = World.new(1)
+    for z in -1..=1i32 { for x in -1..=1i32 { let _ = w.install(x, z, c) } }
+    let s = Scratch.new()
+    let near = build_mesh(w, g.r, 0, 0, mut s)
+    let far = mesh_far(c, g.r, 2, far_edges(1, 0, 0, 2, [false; 4], false))
+    for (m, plant) in [(near, true), (far, false)] {
+        let want: Vec<u32> = [moss, stone, wet]
+        if plant { for p in [reed, wood, tint] { want.push(p) } }
+        for p in want { assert m.pics.filter({ q => q == p }).len() == 1 }
+        assert m.pics.len() <= 6
+        assert (m.shaped.len() > 0) == plant && (m.tint.len() > 0) == plant
+        for i in 0..m.shaped.len() / 2 { assert fine_pic(m.shaped[i * 2], m.shaped[i * 2 + 1]) == wood }
+        for i in 0..m.tint.len() / 2 { assert fine_pic(m.tint[i * 2], m.tint[i * 2 + 1]) == tint }
+        for v in [m.solid.view_of(), m.liquid.view_of()] { for i in 0..v.len() / 2 { assert m.pics.contains(pic_of(v[i * 2], v[i * 2 + 1])) } }
+    }
+    let one = lone_block(g.r, BONESTONE, false)
+    assert pic_of(one[0], one[1]) == moss && pic_of(one[40], one[41]) == stone
+}

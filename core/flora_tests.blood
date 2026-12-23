@@ -1,0 +1,152 @@
+namespace core
+
+/// One tree grown over a wide field of chunks, as a list of (dx, y, dz, block) from its root.
+fn spread(s: Species, x: i32, z: i32, h: u32) -> Vec<(i32, i32, i32, u32)> {
+    let out: Vec<(i32, i32, i32, u32)> = []
+    for cz in -2..=2i32 { for cx in -2..=2i32 {
+        let c: Vec<u32> = Vec.filled<u32>(CELLS, AIR)
+        grow_one(mut c, s, x - cx * 16, 40, z - cz * 16, h)
+        for i in 0..CELLS { if c[i] != AIR { out.push((cx * 16 + (i & 15).to_i32() - x, (i >> 8).to_i32(), cz * 16 + ((i >> 4) & 15).to_i32() - z, c[i])) } }
+    } }
+    out.sort()
+    out
+}
+
+test "trees come out whole across chunk borders and stay within reach" {
+    for s in ALL_SPECIES { for k in 0..6u32 {
+        let h = hash3(k, 5, 6, 7)
+        let a = spread(s, 8, 8, h)
+        assert a.len() > 12
+        for (dx, y, dz, _) in a { assert dx.abs() <= s.reach() && dz.abs() <= s.reach() && y >= 34 && y < 80 }
+        assert a == spread(s, 0, 15, h)
+        assert a == spread(s, -1, 3, h)
+    } }
+}
+
+/// Bare moss at y 40, far enough around for any tree.
+fn meadow() -> Game {
+    let g = Game.new(3)
+    let flat: Vec<u32> = Vec.filled<u32>(CELLS, AIR)
+    for y in 0..=40i32 { for z in 0..16i32 { for x in 0..16i32 { flat[cell_at(x, y, z)] = if y == 0 { ROOTBED } else { VEINMOSS } } } }
+    for cz in -2..=2i32 { for cx in -2..=2i32 { let _ = g.w.install(cx, cz, flat) } }
+    g.p.body.p = v3(20.5, 41.0, 20.5)
+    g.time = 0.25
+    g.spawn_t = 100000.0
+    g
+}
+
+fn tally(g: Game, what: fn(u32) -> bool) -> u32 {
+    let n: u32 = 0
+    for y in 38..CH { for z in -32..48i32 { for x in -32..48i32 { if what(g.w.get(x, y, z)) { n += 1 } } } }
+    n
+}
+
+test "every leaf of every tree is held up by its own wood" {
+    let lost: Vec<u32> = Vec.filled<u32>(ALL_SPECIES.len(), 0)
+    for k in 0..ALL_SPECIES.len() { for seed in 0..8u32 {
+        let g = meadow()
+        assert g.grow_tree(ALL_SPECIES[k], 8, 41, 8, hash3(seed, 1, 2, 3)) > 10
+        for y in 38..90i32 { for z in -8..24i32 { for x in -8..24i32 { if is_leaf(g.w.get(x, y, z)) && !g.leaf_lives(x, y, z) { lost[k] += 1 } } } }
+    } }
+    assert std.text.join(["$n" for n in lost], ",") == "0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0"
+}
+
+test "a planted sapling needs soil, then becomes its tree" {
+    let g = meadow()
+    let _ = g.w.set(9, 41, 8, BONESTONE)
+    assert g.takes_root(8, 41, 8, SAPLING_WEEPER) && !g.takes_root(9, 42, 8, SAPLING_WEEPER)
+    let _ = g.w.set(8, 41, 8, SAPLING_WEEPER)
+    assert g.ripen(v3(8.0, 41.0, 8.0), 1, 40) == 1
+    assert g.w.get(8, 41, 8) == FROSTWOOD && g.w.get(8, 40, 8) == VEINMOSS
+    assert tally(g, is_leaf) > 60
+}
+
+test "a felled tree loses its leaves, an unhurt one keeps them" {
+    let g = meadow()
+    let _ = g.grow_tree(.Ribwood, 8, 41, 8, 77)
+    let full = tally(g, is_leaf)
+    g.doubt_around(8, 46, 8, 7)
+    for _i in 0..6000u32 { g.tick_flora() }
+    assert tally(g, is_leaf) == full && full > 30
+    for y in 41..60i32 { for z in 0..16i32 { for x in 0..16i32 { if is_wood(g.w.get(x, y, z)) { g.break_block(x, y, z, 0, true) } } } }
+    for _i in 0..20000u32 { g.tick_flora() }
+    assert tally(g, is_leaf) == 0
+}
+
+test "strands fall when what held them goes, and flowers stand on soil" {
+    let g = meadow()
+    let _ = g.w.set(4, 46, 4, BONEBRICK)
+    for y in 43..46i32 { let _ = g.w.set(4, y, 4, CANOPY_VINE) }
+    g.break_block(4, 44, 4, 0, false)
+    assert g.w.get(4, 45, 4) == CANOPY_VINE && g.w.get(4, 43, 4) == AIR
+    g.break_block(4, 46, 4, 9, false)
+    assert g.w.get(4, 45, 4) == AIR
+    assert g.takes_root(4, 41, 4, BELLWORT) && !g.takes_root(4, 50, 4, BELLWORT)
+}
+
+test "newcomers arrive on open ground, whatever the seed" {
+    for seed in 1..13u32 {
+        let s = Server.new(seed)
+        let p = s.newcomer()
+        let x = p.body.p.x.floor().to_i32()
+        let y = p.body.p.y.floor().to_i32()
+        let z = p.body.p.z.floor().to_i32()
+        assert !collides(s.g.w, s.g.r, p.body.p, p.body.half, p.body.tall)
+        assert natural(s.g.w.get(x, y - 1, z)) && s.g.open_sky(x, y, z)
+        for dz in -2..=2i32 { for dx in -2..=2i32 { assert !is_wood(s.g.w.get(x + dx, y + 1, z + dz)) } }
+    }
+}
+
+/// How high someone on foot can get, starting outside: one block up at a time, two blocks tall.
+fn climbs_to(g: Game, x: i32, y: i32, z: i32) -> i32 {
+    let clear: Vec<(i32, i32, i32)> = [(x, y, z)]
+    let seen: Map<u64, bool> = Map.new()
+    let best = y
+    let at: u64 = 0
+    while at < clear.len() {
+        let (px, py, pz) = clear[at]
+        at += 1
+        if py > best { best = py }
+        for (dx, dz) in BESIDE { for dy in -3..=1i32 {
+            let q = (px + dx, py + dy, pz + dz)
+            if (q.0 - 8).abs() > 12 || (q.2 - 8).abs() > 12 || q.1 < 41 { continue }
+            let key = (q.0 + 64).to_u64() | (q.2 + 64).to_u64() << 8 | q.1.to_u64() << 16
+            if seen.contains(key) || !solid_at(g.w, g.r, q.0, q.1 - 1, q.2) { continue }
+            let room = true
+            let high = if dy > 0 { q.1 } else { py }
+            for k in q.1..=(high + 1) { if solid_at(g.w, g.r, q.0, k, q.2) { room = false } }
+            if !room || (dy > 0 && solid_at(g.w, g.r, px, py + 2, pz)) { continue }
+            seen.insert(key, true)
+            clear.push(q)
+        } }
+    }
+    best
+}
+
+test "an elderhusk can be walked into and climbed to its crown" {
+    for seed in 0..12u32 {
+        let g = meadow()
+        let _ = g.grow_tree(.Elderhusk, 8, 41, 8, hash3(seed, 4, 4, 4))
+        // The middle is hollow, and the way up starts outside.
+        assert g.w.get(8, 41, 8) == AIR
+        assert climbs_to(g, 20, 41, 20) >= 41 + 18
+    }
+}
+
+test "ground plants always stand on something, and tall grass is whole" {
+    let r = Registry.standard()
+    let n: u32 = 0
+    for i in 0..60i32 {
+        let c = generate(77, i * 23 - 600, i * 31 - 700)
+        drifts(mut c, 77, i * 23 - 600, i * 31 - 700)
+        for k in 256..CELLS {
+            let b = c[k]
+            if b < WHIPGRASS || b > RIMEBERRY_BUSH { continue }
+            n += 1
+            let below = c[k - 256]
+            if b == WHIPGRASS_TOP { assert below == WHIPGRASS } else { assert r.blocks[below.to_u64()].shape is .Cube }
+            if b == WHIPGRASS && k + 256 < CELLS && c[k + 256] == AIR { assert k == 0 }
+        }
+    }
+    assert n > 200
+}

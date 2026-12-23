@@ -1,0 +1,257 @@
+/// Newer crops, as anyone may add them: each way of growing, what stops it, what it gives, what is kept.
+namespace core
+
+/// A floor of furrows with whatever crop `defcrop` makes of `line`. Returns its block.
+fn plot_with(line: str) -> (Game, u32) {
+    let g = arena()
+    let said = g.exec("defcrop $line")
+    if !said.starts_with("ok") { g.tell(said); return (g, 0) }
+    let b = g.r.breeds[g.r.breeds.len() - 1].block
+    let _ = g.exec("fill -6 40 -6 6 40 6 wet_furrow")
+    (g, b)
+}
+
+fn see(mut g: Game, x: i32, y: i32, z: i32, times: u32) { for _i in 0..times { let b = g.w.get(x, y, z); g.random_tick(x, y, z, b) } }
+fn stage_at(g: Game, x: i32, y: i32, z: i32) -> u32 { sprout_of(g.w.cell(x, y, z)).stage }
+fn dropped(g: Game, item: u32) -> u32 { let n: u32 = 0; for d in g.drops { if d.s.item == item { n += d.s.n } }; n }
+
+test "a row crop goes through its stages, and the tall ones stand up as one plant" {
+    let (g, b) = plot_with("oat way=row tall=2 rise=2 pace=1 yield=3")
+    let _ = g.w.set(2, 41, 2, b)
+    let was: u32 = 0
+    for _i in 0..60u32 {
+        see(mut g, 2, 41, 2, 1)
+        let now = stage_at(g, 2, 41, 2)
+        assert now == was || now == was + 1
+        was = now
+        assert (g.w.get(2, 42, 2) == b) == (now >= 2)
+        if now >= 2 { assert sprout_of(g.w.cell(2, 42, 2)) == Sprout { stage: now, up: 1 } }
+    }
+    assert was == 3
+    // Break the top: all of it goes, once.
+    g.break_block(2, 42, 2, 0, true)
+    assert g.w.get(2, 41, 2) == AIR && g.w.get(2, 42, 2) == AIR
+    let oat = g.r.find_item("oat") ?? 0
+    assert dropped(g, oat) >= 1 && dropped(g, oat) <= 3 && dropped(g, g.r.find_item("oat_seed") ?? 0) >= 1
+}
+
+test "a crop waits while it is dry, dark, too bright or has no room, and says so" {
+    let (g, b) = plot_with("oat way=row tall=2 pace=1 thirsty=yes")
+    let _ = g.w.set(2, 40, 2, FURROW)
+    let _ = g.w.set(2, 41, 2, b)
+    see(mut g, 2, 41, 2, 40)
+    let q = g.r.breed_of(b) ?? Breed {}
+    assert stage_at(g, 2, 41, 2) == 0 && g.crop_wants(q, 2, 41, 2) == "too dry"
+    let _ = g.w.set(2, 40, 2, WET_FURROW)
+    g.time = 0.75
+    see(mut g, 2, 41, 2, 40)
+    assert stage_at(g, 2, 41, 2) == 0 && g.crop_wants(q, 2, 41, 2) == "too dark"
+    g.time = 0.25
+    let _ = g.w.set(2, 42, 2, CLEARGLASS)
+    see(mut g, 2, 41, 2, 40)
+    assert g.crop_wants(q, 2, 41, 2) == "no room above" && stage_at(g, 2, 41, 2) == 0
+    let _ = g.w.set(2, 42, 2, AIR)
+    see(mut g, 2, 41, 2, 60)
+    assert stage_at(g, 2, 41, 2) == 3 && g.crop_wants(q, 2, 41, 2) == ""
+    let (h, c) = plot_with("gloomroot glare=8 light=0 pace=1")
+    let _ = h.w.set(2, 41, 2, c)
+    see(mut h, 2, 41, 2, 40)
+    assert stage_at(h, 2, 41, 2) == 0 && h.crop_wants(h.r.breed_of(c) ?? Breed {}, 2, 41, 2) == "too bright"
+}
+
+test "a climber is sown at a pole, climbs it, and is picked block by block" {
+    let (g, b) = plot_with("hop way=climb tall=3 pace=1 yield=2")
+    g.p.pitch = -0.75
+    let seed = g.r.find_item("hop_seed") ?? 0
+    g.p.bag[0] = Stack { item: seed, n: 5 }
+    tap(mut g)
+    let .Some(t) = g.look() else { assert false; return }
+    // Bare furrow won't do.
+    assert g.w.get(t.x, 41, t.z) == AIR && g.p.bag[0].n == 5
+    for y in 41..46i32 { let _ = g.w.set(t.x, y, t.z, POLE) }
+    tap(mut g)
+    assert g.w.get(t.x, 41, t.z) == b && g.p.bag[0].n == 4
+    for _i in 0..60u32 { for y in 41..46i32 { see(mut g, t.x, y, t.z, 1) } }
+    for k in 0..3i32 { assert sprout_of(g.w.cell(t.x, 41 + k, t.z)) == Sprout { stage: 3, up: k.to_u32() } }
+    assert g.w.get(t.x, 44, t.z) == POLE
+    // One picked by hand goes back; the others stay ripe.
+    g.p.bag[0] = Stack {}
+    let .Some(u) = g.look() else { assert false; return }
+    tap(mut g)
+    assert stage_at(g, u.x, u.y, u.z) == 0 && g.w.get(u.x, u.y, u.z) == b
+    // Its foot broken, every pole comes back with it, and one seed at least.
+    g.drops.clear()
+    g.break_block(t.x, 41, t.z, 0, true)
+    assert dropped(g, POLE) == 5 && dropped(g, seed) >= 1
+}
+
+test "a bush is picked again and again, and a root is pulled up whole" {
+    let (g, b) = plot_with("sloe way=bush keeps=2 pace=1 yield=2")
+    let _ = g.w.set(0, 40, -2, LOAM)
+    let _ = g.w.set(0, 41, -2, crop_cell(b, 3, 0))
+    g.p.pitch = -0.4
+    for round in 0..3u32 {
+        let .Some(t) = g.look() else { assert false; return }
+        assert t.y == 41 && t.z == -2
+        tap(mut g)
+        assert stage_at(g, 0, 41, -2) == 2 && dropped(g, g.r.find_item("sloe") ?? 0) + g.count(g.r.find_item("sloe") ?? 0) > round
+        see(mut g, 0, 41, -2, 30)
+        assert stage_at(g, 0, 41, -2) == 3
+    }
+    assert g.exec("defcrop yam gives=yam seed=yam keeps=no yield=4").starts_with("ok") || g.exec("defitem yam").starts_with("ok")
+    assert g.exec("defcrop yam gives=yam seed=yam keeps=no yield=4").starts_with("ok")
+    let c = g.r.breeds[g.r.breeds.len() - 1].block
+    let _ = g.w.set(0, 41, -2, crop_cell(c, 3, 0))
+    let _ = g.w.set(0, 40, -2, WET_FURROW)
+    g.drops.clear()
+    tap(mut g)
+    assert g.w.get(0, 41, -2) == AIR && dropped(g, g.r.find_item("yam") ?? 0) >= 2
+}
+
+test "a pool crop stands on still liquid one block deep, and nowhere else" {
+    let (g, b) = plot_with("padrice way=pool pace=1 in=ichor")
+    let _ = g.w.set(3, 40, 3, ICHOR)
+    let _ = g.w.set(3, 41, 3, b)
+    see(mut g, 3, 41, 3, 60)
+    assert stage_at(g, 3, 41, 3) == 3 && g.w.get(3, 40, 3) == ICHOR
+    // Two deep, or run dry, and it is gone.
+    let _ = g.w.set(3, 39, 3, ICHOR)
+    see(mut g, 3, 41, 3, 1)
+    assert g.w.get(3, 41, 3) == AIR
+    let _ = g.w.set(5, 41, 3, b)
+    see(mut g, 5, 41, 3, 1)
+    assert g.w.get(5, 41, 3) == AIR
+    // The stem below the surface is drawn too.
+    let s = Scratch.new()
+    let _ = g.w.set(3, 39, 3, BONESTONE)
+    let bare = build_mesh(g.w, g.r, 0, 0, mut s).solid.len()
+    let _ = g.w.set(3, 41, 3, b)
+    assert build_mesh(g.w, g.r, 0, 0, mut s).solid.len() == bare + 2 * 4 * 8
+}
+
+test "seeds never come from nothing: sown and broken gives back one, wherever it stopped" {
+    for line in ["oat way=row tall=2", "sloe way=bush keeps=2", "hop way=climb tall=3"] {
+        let (g, b) = plot_with(line)
+        let q = g.r.breed_of(b) ?? Breed {}
+        for stage in 0..3u32 {
+            g.drops.clear()
+            g.set_stage(q, 2, 41, 2, 0, stage)
+            g.break_block(2, 41, 2, 0, true)
+            assert dropped(g, q.seed) == 1 && dropped(g, q.gives) == 0
+            assert g.w.get(2, 41, 2) == AIR && g.w.get(2, 42, 2) == AIR
+        }
+    }
+    let g = Game.new(3)
+    for q in g.r.breeds { assert q.seed != 0 && q.gives != 0 && q.most > 0 }
+}
+
+test "every cell a crop can be in has a picture of its own block" {
+    let g = arena()
+    for line in ["a way=row tall=4 rise=1 stages=8", "b way=climb tall=4 stages=2", "c way=pool tall=2", "d way=bush"] { assert g.exec("defcrop $line").starts_with("ok") }
+    for q in g.r.breeds {
+        let seen: Vec<u32> = []
+        for bits in 0..64u32 { let p = q.picture(sprout_of(q.block | (bits << STATE))); assert p < q.pictures(); if !seen.contains(p) { seen.push(p) } }
+        assert q.poses().len() == q.pictures().to_u64()
+        // Only the stem of a pool crop is never shown by a cell.
+        assert seen.len() == q.pictures().to_u64() - (if q.way is .Pool { 1 } else { 0 })
+        let first = g.r.blocks[q.block.to_u64()].side.to_u64()
+        for i in 0..q.pictures().to_u64() { assert g.r.texs[first + i].form == CROP_FORM + q.look * 64 + q.poses()[i] }
+    }
+}
+
+test "crops are kept with their stage, and a crop of a plugin's comes back with the world" {
+    let s = Server.new(11)
+    assert s.command(0, "defcrop oat way=row tall=2 home=goldwood").starts_with("ok")
+    let b = s.g.r.breeds[s.g.r.breeds.len() - 1].block
+    let _ = s.g.w.fetch(s.g.r, 4, 4)
+    let q = s.g.r.breed_of(b) ?? Breed {}
+    s.g.set_stage(q, 4, 100, 4, 0, 2)
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    let .Some(c) = t.g.r.find_block("oat_plant") else { assert false; return }
+    let _ = t.g.w.fetch(t.g.r, 4, 4)
+    assert t.g.w.cell(4, 100, 4) == crop_cell(c, 2, 0) && t.g.w.cell(4, 101, 4) == crop_cell(c, 2, 1)
+    assert t.g.r.breed_of(c) is .Some(_)
+}
+
+test "a player without the plugin sees its crop grow and builds the same land" {
+    let n = Sim { s: Server.new(5) }
+    let i = n.add(Road {}, 1, "ann")
+    n.run(120)
+    assert n.s.command(0, "defcrop oat way=row tall=2 home=moor,goldwood,ash,rime").starts_with("ok")
+    n.run(60)
+    let b = n.s.g.r.breeds[n.s.g.r.breeds.len() - 1].block
+    assert n.all[i].c.g.r.breed_name(b) == "oat" && n.all[i].c.g.r.blocks[b.to_u64()].side == n.s.g.r.blocks[b.to_u64()].side
+    let at = n.s.g.seats[0].p.body.p
+    let (x, y, z) = (fi(at.x) + 1, fi(at.y) + 3, fi(at.z))
+    n.s.g.set_stage(n.s.g.r.breed_of(b) ?? Breed {}, x, y, z, 0, 3)
+    n.run(60)
+    assert n.all[i].c.g.w.cell(x, y + 1, z) == crop_cell(b, 3, 1)
+    let wild = false
+    for cx in 0..30i32 {
+        let one = generate_with(5, cx, 3, n.s.g.r)
+        assert one == generate_with(5, cx, 3, n.all[i].c.g.r)
+        for c in one { if c & ID == b { wild = true; assert sprout_of(c).wild } }
+    }
+    assert wild
+}
+
+test "wild crops stand on earth in their own country, whole, and give seed" {
+    let (g, b) = plot_with("oat way=row tall=2 home=goldwood")
+    let q = g.r.breed_of(b) ?? Breed {}
+    let n: u32 = 0
+    for cx in 0..40i32 { for cz in 0..6i32 {
+        let c = generate_with(2026, cx, cz, g.r)
+        for y in 1..CH - 1 { for z in 0..16i32 { for x in 0..16i32 {
+            let k = c[cell_at(x, y, z)]
+            if k & ID != b || sprout_of(k).up > 0 { continue }
+            n += 1
+            assert sprout_of(c[cell_at(x, y + 1, z)]) == Sprout { stage: 3, wild: true, up: 1 } && g.r.is_soil(c[cell_at(x, y - 1, z)] & ID)
+        } } }
+    } }
+    assert n > 10
+    // Moving a crop makes the land over, so break one on ground that stays.
+    let (g, b) = plot_with("oat way=row tall=2")
+    let q = g.r.breed_of(b) ?? Breed {}
+    let _ = g.w.set(3, 41, 3, wild_cell(b, 3, 0))
+    let _ = g.w.set(3, 42, 3, wild_cell(b, 3, 1))
+    see(mut g, 3, 41, 3, 10)
+    assert g.w.cell(3, 41, 3) == wild_cell(b, 3, 0)
+    g.break_block(3, 41, 3, 0, true)
+    assert g.w.get(3, 42, 3) == AIR && dropped(g, q.gives) == 1 && dropped(g, q.seed) >= 1
+}
+
+test "marrowmeal hurries a crop and a tall one needs its room" {
+    let (g, b) = plot_with("oat way=row tall=2 rise=1")
+    let _ = g.w.set(0, 41, -2, b)
+    g.p.pitch = -0.4
+    g.p.bag[0] = Stack { item: MARROWMEAL, n: 9 }
+    let _ = g.w.set(0, 42, -2, CLEARGLASS)
+    tap(mut g)
+    assert stage_at(g, 0, 41, -2) == 0
+    let _ = g.w.set(0, 42, -2, AIR)
+    for k in 1..=3u32 { tap(mut g); assert stage_at(g, 0, 41, -2) == k && g.p.bag[0].n == 9 - k }
+    // Nothing in hand can be put in place of a crop.
+    g.p.bag[0] = Stack { item: LOAM, n: 5 }
+    let .Some(t) = g.look() else { assert false; return }
+    assert g.would_place(t, Input { place: true }) is .None
+}
+
+test "a crop can be fodder, and bad definitions are refused" {
+    let (g, b) = plot_with("oat feeds=loper,creel food=4")
+    let q = g.r.breed_of(b) ?? Breed {}
+    assert g.r.fond("loper", q.gives) && !g.r.fond("whirr", q.gives) && !g.r.fond("loper", 0)
+    for bad in ["defcrop", "defcrop Oat", "defcrop x way=sideways", "defcrop x like=nothing", "defcrop x home=mars", "defcrop x in=nothing", "defcrop x bonus=nothing:1", "defcrop x seed=nothing", "defcrop x picture=../etc"] { assert g.exec(bad).starts_with("error") }
+    // Said again, it is the same crop in the same place with new ways.
+    let blocks = g.r.blocks.len()
+    let texs = g.r.texs.len()
+    assert g.exec("defcrop oat like=lampbean leaf=ff0000 light=3").starts_with("ok") && g.r.blocks.len() == blocks && g.r.texs.len() == texs
+    assert g.r.texs[g.r.blocks[b.to_u64()].side.to_u64() + 2].base == 0xff0000 && (g.r.breed_of(b) ?? Breed {}).light == 3.0
+}
+
+test "audit knows the ways to a crop" {
+    let g = Game.new(2026)
+    assert g.exec("defcrop oat home=goldwood bonus=clotjelly:1:0.2").starts_with("ok")
+    let a = g.audit_world()
+    assert !a.lost.contains("oat") && !a.lost.contains("oat_seed") && !a.lost.contains("climbing_pole") && a.gains.len() == 0
+    assert g.found_in(g.r.find_item("oat_seed") ?? 0).any({ s => s.contains("goldwood") })
+}

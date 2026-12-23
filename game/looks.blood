@@ -1,0 +1,149 @@
+/// Shaders anyone can write: one text file in `shaders/` that changes how the whole game looks.
+///
+///     shader                    what is on, and what there is
+///     shader NAME | off         wear one, or none
+///     shader KNOB VALUE         turn one of its knobs
+///
+/// A file is split by lines starting with `//@`. Each part holds one function the game calls; leave
+/// out what should stay as it is. docs/SHADERS.md has the list. Saving the file changes the picture
+/// at once, and a mistake leaves the last working version on.
+namespace game
+
+const PARTS: [str; 6] = ["shape", "paint", "light", "air", "sky", "picture"]
+const MARKS: [str; 6] = ["HAS_SHAPE", "HAS_PAINT", "HAS_LIGHT", "HAS_AIR", "HAS_SKY", "HAS_PICTURE"]
+
+pub struct Knob { pub name: str, pub v: f32, pub lo: f32, pub hi: f32, pub what: str }
+
+pub struct Guise {
+    pub name: str = ""
+    /// The first comment in the file.
+    pub what: str = ""
+    raw: str = ""
+    common: str = ""
+    /// Source for each of PARTS, empty where the file has none.
+    parts: Vec<str> = []
+    pub knobs: Vec<Knob> = []
+    /// Fixed brightness, or 0 to let the eye adapt.
+    pub exposure: f32 = 0.0
+    /// How much of the sun's shafts and the dust in the air to keep.
+    pub shafts: f32 = 1.0
+    /// Goes up when the programs have to be rebuilt.
+    pub version: u32 = 1
+}
+
+fn number(s: str, or: f32) -> f32 { let v = (std.num.parse_f64(s) ?? or.to_f64()).to_f32(); if v > -1000000.0 && v < 1000000.0 { v } else { or } }
+
+/// A number the way a shader wants it: always with a point.
+fn decimal(v: f32) -> str { let t = "$v"; if t.contains(".") || t.contains("e") { t.clone() } else { "$t.0" } }
+
+fn name_ok(s: str) -> bool {
+    let b: [u8] = s
+    if b.len() == 0 || b.len() > 40 { return false }
+    for c in b { if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return false } }
+    true
+}
+
+/// Reads a shader file. Knobs keep the values in `old` if they are still there.
+pub fn Guise.parse(name: str, raw: str, old: Vec<Knob>) -> Guise {
+    let k = Guise { name: name.clone(), raw: raw.clone() }
+    for _i in 0..PARTS.len() { k.parts.push("") }
+    let at: i64 = -1
+    let n: u32 = 0
+    k.common.push("#line 1\n")
+    for l in raw.lines() {
+        n += 1
+        let line = "$l\n"
+        if l.starts_with("//@") {
+            let a = core.words(l)
+            let w = if a.len() > 1 { a[1].clone() } else { "" }
+            if w == "knob" && a.len() > 5 && name_ok(a[2]) {
+                let lo = number(a[4], 0.0)
+                let hi = number(a[5], 1.0)
+                let was = old.find_index({ q => q.name == a[2] })
+                let v = if was is .Some(i) { old[i].v } else { number(a[3], lo) }
+                k.knobs.push(Knob { name: a[2].clone(), v: core.clampf(v, lo, hi), lo, hi, what: std.text.join([a[i].clone() for i in 6..a.len()], " ") })
+            }
+            if w == "exposure" && a.len() > 2 { k.exposure = core.clampf(number(a[2], 1.0), 0.05, 8.0) }
+            if w == "shafts" && a.len() > 2 { k.shafts = core.clampf(number(a[2], 1.0), 0.0, 4.0) }
+            for i in 0..PARTS.len() { if w == PARTS[i] { at = i.to_i64(); k.parts[i].push("#line ${n + 1}\n") } }
+            if at < 0 { k.common.push("\n") } else { k.parts[at.to_u64()].push(if k.parts[at.to_u64()].ends_with("#line ${n + 1}\n") { "" } else { "\n" }) }
+            continue
+        }
+        if n == 1 && l.starts_with("//") { let b: [u8] = l; k.what = std.text.from_utf8_lossy(b[2..b.len()]).trim().clone() }
+        if at < 0 { k.common.push(line) } else { k.parts[at.to_u64()].push(line) }
+    }
+    k
+}
+
+fn Guise.has(k: Guise, part: u64) -> bool { part < k.parts.len() && k.parts[part].len() > 0 }
+
+/// What a program starts with: which hooks exist, the file's shared lines, and the parts it needs.
+fn Guise.head(k: Guise, stage: str, need: [u64]) -> str {
+    let s = "#define STAGE_$stage\n"
+    if k.name.len() == 0 { return s }
+    for q in k.knobs { s.push("#define ${q.name} ${decimal(q.v)}\n") }
+    if k.exposure > 0.0 { s.push("#define EXPOSURE ${decimal(k.exposure)}\n") }
+    if k.shafts != 1.0 { s.push("#define SHAFTS ${decimal(k.shafts)}\n") }
+    // Stages this file leaves alone don't even see its shared lines.
+    if stage == "PICTURE" || need.any({ i => k.has(i) }) { s.push(k.common) }
+    for i in need { if k.has(i) { s.push("#define ${MARKS[i]}\n${k.parts[i]}") } }
+    s
+}
+
+/// The finishing program's two pieces: shared lines first, and the picture part once its tools exist.
+fn Guise.picture(k: Guise) -> (str, str) {
+    (k.head("PICTURE", []), if k.has(5) { "#define HAS_PICTURE\n${k.parts[5]}" } else { "" })
+}
+
+/// Shader files in `shaders/`, by name.
+pub fn list_looks(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("$root/shaders")? } catch { std.sys.IoError { .. } => [] }
+    for e in all { if e.name.ends_with(".glsl") { let b: [u8] = e.name; let n = std.text.from_utf8_lossy(b[0..b.len() - 5]); if name_ok(n) { out.push(n.clone()) } } }
+    out.sort()
+    out
+}
+
+fn look_text(root: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    if !name_ok(name) { return .None }
+    let raw: Vec<u8> = (try std.sys.Fs.read("$root/shaders/$name.glsl")).ok() ?? []
+    if raw.len() == 0 || raw.len() > 262144 { .None } else { .Some(std.text.from_utf8_lossy(raw)) }
+}
+
+/// Puts on a shader by name; "" or "off" takes it off. Nothing changes if there is no such file.
+pub fn Guise.wear(mut k: Guise, root: str, name: str) -> bool needs { std.sys.Fs } {
+    let v = k.version + 1
+    if name.len() == 0 || name == "off" { k = Guise { version: v }; return true }
+    let .Some(raw) = look_text(root, name) else { return false }
+    k = Guise.parse(name, raw, [])
+    k.version = v
+    true
+}
+
+/// Notices when the file was saved.
+pub fn Guise.watch(mut k: Guise, root: str) -> bool needs { std.sys.Fs } {
+    if k.name.len() == 0 { return false }
+    let .Some(raw) = look_text(root, k.name) else { return false }
+    if raw == k.raw { return false }
+    let v = k.version + 1
+    k = Guise.parse(k.name, raw, k.knobs)
+    k.version = v
+    true
+}
+
+/// Carries out a `shader` command, given its words.
+pub fn Guise.command(mut k: Guise, a: Vec<str>, root: str) -> str needs { std.sys.Fs } {
+    if a.len() < 2 {
+        let out = "ok ${if k.name.len() > 0 { "${k.name}: ${k.what}" } else { "no shader is on" }}"
+        for q in k.knobs { out.push("\n  ${q.name} ${q.v}  (${q.lo} to ${q.hi}) ${q.what}") }
+        return "$out\nthere are: ${std.text.join(list_looks(root), " ")}"
+    }
+    if a.len() > 2 {
+        let .Some(i) = k.knobs.find_index({ q => q.name == a[1] }) else { return "error: this shader has no knob ${a[1]}" }
+        k.knobs[i].v = core.clampf(number(a[2], k.knobs[i].v), k.knobs[i].lo, k.knobs[i].hi)
+        k.version += 1
+        return "ok ${a[1]} ${k.knobs[i].v}"
+    }
+    if !k.wear(root, a[1]) { return "error: no shader named ${a[1]}; there are: ${std.text.join(list_looks(root), " ")}" }
+    if k.name.len() > 0 { "ok ${k.name}: ${k.what}" } else { "ok no shader" }
+}

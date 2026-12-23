@@ -1,0 +1,228 @@
+/// Who may do what. Every player has a role, kept by their key and never by name; the server looks it
+/// up again for each request, so a change takes effect at once. Every check in the game asks here.
+///
+///     guest      plays, talks, looks things up
+///     operator   world commands, and kicking and banning those below
+///     admin      also plugins, AI companions, and making operators
+///     owner      also admins, the password and hosting; whoever's machine it runs on is one
+///
+/// Nobody can give a role as high as their own, or act on someone as high as they are. Only the
+/// console of the machine itself can make an owner, or someone with the claim code it printed.
+namespace core
+
+@derive(Copy, Eq) pub enum Rank { Guest, Operator, Admin, Owner }
+
+pub const RANKS: [Rank; 4] = [.Guest, .Operator, .Admin, .Owner]
+
+pub fn Rank.level(r: Rank) -> u8 { match r { .Guest => 0, .Operator => 1, .Admin => 2, .Owner => 3 } }
+pub fn Rank.name(r: Rank) -> str { match r { .Guest => "guest", .Operator => "operator", .Admin => "admin", .Owner => "owner" } }
+pub fn role_named(s: str) -> Option<Rank> { for r in RANKS { if r.name() == s { return .Some(r) } }; .None }
+fn rank_of(k: u8) -> Rank { if k == 3 { .Owner } else if k == 2 { .Admin } else if k == 1 { .Operator } else { .Guest } }
+
+/// Something a role allows. Add one here rather than a check of your own.
+@derive(Copy, Eq) pub enum Power {
+    /// Look things up, talk, keep waypoints.
+    Look
+    /// Change the world with commands.
+    World
+    /// Kick, ban and invite.
+    Moderate
+    /// Give and take roles below their own.
+    Appoint
+    /// Plugins, and tools that write them.
+    Extend
+    /// Direct AI companions, which spend the owner's money.
+    Companions
+    /// Hosting, port, password.
+    Host
+    /// Act on this machine's own screen and files. Only from the machine itself, whatever the role.
+    Screen
+}
+
+/// The lowest role with a power.
+pub fn Power.needs_role(p: Power) -> Rank {
+    match p { .Look => .Guest, .World => .Operator, .Moderate => .Operator, .Appoint => .Admin, .Extend => .Admin, .Companions => .Admin, .Host => .Owner, .Screen => .Owner }
+}
+
+/// Where a line comes from.
+@derive(Copy, Eq) pub enum Voice {
+    /// This machine's console and tools.
+    Console
+    Player
+    /// A plugin: it may change the world and send people away, but never touch roles, hosting or
+    /// other plugins, whoever installed it.
+    Plugin
+    /// An AI companion: at most what its boss may do, and never anything about people.
+    Companion
+}
+
+/// Someone asking for something. `id` is their peer, or 0.
+@derive(Copy) pub struct Speaker { pub id: u32, pub role: Rank, pub voice: Voice, pub here: bool = false }
+
+/// Someone's role in this world.
+pub struct Held { pub name: str, token: str, pub role: Rank }
+
+fn Server.role_of(s: Server, token: str) -> Rank {
+    if token.len() == 0 { return .Guest }
+    for q in s.access.held { if q.token == token { return q.role } }
+    .Guest
+}
+
+/// The role a peer has right now; 0 is this machine's console.
+pub fn Server.role(s: Server, id: u32) -> Rank {
+    if s.at_home(id) { return .Owner }
+    let .Some(i) = s.peer(id) else { return .Guest }
+    if !s.peers[i].agent { return if s.peers[i].joined { s.role_of(s.peers[i].token) } else { .Guest } }
+    // A companion called by someone on this machine has no boss written down.
+    if s.peers[i].boss.len() == 0 { .Owner } else { s.role_of(s.peers[i].boss) }
+}
+
+pub fn Server.speaker(s: Server, id: u32) -> Speaker {
+    if id == 0 { return Speaker { id, role: .Owner, voice: .Console, here: true } }
+    let agent = if s.peer(id) is .Some(i) { s.peers[i].agent } else { false }
+    let role = s.role(id)
+    Speaker { id, role, voice: if agent { .Companion } else { .Player }, here: s.at_home(id) || (agent && role is .Owner) }
+}
+
+/// Whether a player may do something. Ask this, at the moment it is about to happen.
+pub fn Server.may(s: Server, id: u32, p: Power) -> bool { s.allows(s.speaker(id), p) }
+
+/// The one answer behind every check.
+pub fn Server.allows(s: Server, by: Speaker, p: Power) -> bool {
+    if by.voice is .Plugin { return p == .Look || p == .World || p == .Moderate }
+    if by.voice is .Companion && (p == .Moderate || p == .Appoint || p == .Host || p == .Companions) { return false }
+    if p == .Screen && !by.here { return false }
+    by.role.level() >= p.needs_role().level()
+}
+
+/// How high someone stands when they act on another. The console stands above every owner.
+fn Speaker.height(b: Speaker) -> u8 { if b.voice is .Console { 4 } else { b.role.level() } }
+
+fn Server.above(s: Server, by: Speaker, token: str, home: bool) -> bool { by.height() > (if home { 3 } else { s.role_of(token).level() }) }
+
+/// What a command needs. Anything not named here changes the world.
+pub fn power_of(a: Vec<str>) -> Power {
+    let c = a[0].clone()
+    if c == "far" { return .Host }
+    if c.starts_with("@") { return .Companions }
+    if OPEN_TO_ALL.contains(" $c ") || " say msg r reply emote plot players roles claim ".contains(" $c ") || ((c == "rule" || c == "role") && a.len() < 3) || ((c == "weather" || c == "journal") && a.len() < 2) { return .Look }
+    if " kick ban unban bans invite uninvite invites ".contains(" $c ") { return .Moderate }
+    // Someone's own look is asked for at their own computer; taking it away is for moderators.
+    if c == "skin" { return if a.len() == 3 && (a[1] == "reset" || a[1] == "allow") { .Moderate } else { .Screen } }
+    if " role op deop ".contains(" $c ") { return .Appoint }
+    if " plugin plugins reload ".contains(" $c ") { return .Extend }
+    if " host port password address ".contains(" $c ") { return .Host }
+    if " shot heard pack packs sight bob ".contains(" $c ") { return .Screen }
+    .World
+}
+
+fn Server.denial(s: Server, by: Speaker, c: str, p: Power) -> str {
+    if by.voice is .Plugin { return "error: a plugin can't use $c" }
+    if by.voice is .Companion { return "error: a companion can't use $c" }
+    if p == .Screen { return "error: $c works only on the machine it is typed on" }
+    if p == .Host { return "error: only the owner of this world can use $c" }
+    if p == .Companions { return "error: only admins can direct a companion" }
+    "error: only ${p.needs_role().name()}s can use $c here"
+}
+
+/// A plugin's command. It acts from the first person's place in the world, with a plugin's powers.
+pub fn Server.plugin_command(mut s: Server, line: str) -> str { s.run_line(Speaker { id: 0, role: .Operator, voice: .Plugin }, 0, line) }
+
+// ---- giving roles ----
+
+fn Server.set_role(mut s: Server, token: str, name: str, role: Rank) {
+    s.access.held.retain { q => q.token != token }
+    if role != .Guest && token.len() > 0 { s.access.held.push(Held { name: name.clone(), token: token.clone(), role }) }
+}
+
+/// The key behind a name, for someone here or someone who has been. A name two people have used
+/// means neither.
+fn Server.key_named(s: Server, name: str) -> Result<str, str> {
+    if s.named(name) is .Some(i) { return if s.peers[i].agent { .Err("error: $name is a companion") } else { .Ok(s.peers[i].token.clone()) } }
+    let found: Vec<str> = []
+    for q in s.access.held { if q.name == name && !found.contains(q.token) { found.push(q.token.clone()) } }
+    for v in s.vault { if v.name == name && !found.contains(v.token) { found.push(v.token.clone()) } }
+    if found.len() == 0 { return .Err("error: no player named $name has been here") }
+    if found.len() > 1 { return .Err("error: more than one player has been called $name; ask again while they are here") }
+    .Ok(found[0].clone())
+}
+
+fn Server.exec_role(mut s: Server, by: Speaker, a: Vec<str>) -> Option<str> {
+    let c = a[0].clone()
+    if c == "roles" {
+        let out = "ok"
+        for q in s.g.seats { if s.at_home(q.id) { out.push("\n${q.name} owner, at this machine") } }
+        for q in s.access.held { out.push("\n${q.name} ${q.role.name()}") }
+        return .Some(out)
+    }
+    if c == "claim" { return .Some(s.exec_claim(by, a)) }
+    if c != "role" && c != "op" && c != "deop" { return .None }
+    if c == "role" && a.len() < 3 {
+        if a.len() < 2 { return .Some("ok ${by.role.name()}") }
+        if s.named(a[1]) is .Some(i) { if !s.peers[i].agent { return .Some("ok ${s.role(s.peers[i].id).name()}") } }
+        return .Some(match s.key_named(a[1]) { .Ok(k) => "ok ${s.role_of(k).name()}", .Err(e) => e })
+    }
+    if a.len() < 2 { return .Some("error: $c NAME") }
+    let role: Rank = if c == "op" { .Operator } else if c == "deop" { .Guest } else if role_named(a[2]) is .Some(r) { r } else { return .Some("error: a role is guest, operator, admin or owner") }
+    let home = if s.named(a[1]) is .Some(i) { s.at_home(s.peers[i].id) } else { false }
+    if home { return .Some(if role is .Owner { "ok" } else { "error: ${a[1]} is at the machine this world runs on, so they are its owner" }) }
+    let token = match s.key_named(a[1]) { .Ok(k) => k, .Err(e) => return .Some(e) }
+    if role.level() >= by.height() { return .Some("error: you can only give roles below your own") }
+    if !s.above(by, token, false) { return .Some("error: ${a[1]} stands as high as you do") }
+    s.set_role(token, a[1], role)
+    if s.named(a[1]) is .Some(_) { s.g.say("${a[1]} is now ${if role is .Guest { "a guest" } else if role is .Operator { "an operator" } else if role is .Admin { "an admin" } else { "an owner" }}.") }
+    .Some("ok ${a[1]} is ${role.name()}")
+}
+
+// ---- claiming a world nobody owns ----
+
+/// A code that makes whoever enters it owner, once. Only its hash is kept, and only in memory.
+struct Claim { hash: [u8; 32], left: f32 }
+
+/// Minutes a claim code lasts.
+const CLAIM_LASTS: f32 = 60.0
+const CODE_LETTERS: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+pub fn Server.has_owner(s: Server) -> bool { s.access.held.any({ q => q.role is .Owner }) || s.peers.any({ q => q.joined && !q.agent && q.link < 0 }) }
+
+/// Makes a claim code, forgetting any earlier one. Show it on the server's own terminal and nowhere
+/// else. `.None` until `stir` has brought in real randomness.
+pub fn Server.offer_claim(mut s: Server) -> Option<str> {
+    if s.pepper.len() < 32 { return .None }
+    let a: [u8] = CODE_LETTERS
+    let raw = s.fresh_nonce()
+    let more = s.fresh_nonce()
+    raw.append_copy(more)
+    let code: str = ""
+    // 28 letters of 32 kinds: 140 bits.
+    for k in 0..28u64 { if k > 0 && k % 7 == 0 { code.push("-") }; code.push_byte(a[(raw[k] & 31).to_u64()]) }
+    s.claim = .Some(Claim { hash: claim_hash(code), left: CLAIM_LASTS * 60.0 })
+    .Some(code)
+}
+
+fn Server.age_claim(mut s: Server, dt: f32) { if s.claim is .Some(q) { s.claim = if q.left > dt { .Some(Claim { hash: q.hash, left: q.left - dt }) } else { .None } } }
+
+fn claim_hash(code: str) -> [u8; 32] {
+    let v: Vec<u8> = []
+    let b: [u8] = code
+    for x in b { if x >= 'a' && x <= 'z' { v.push(x - 32) } else if x != '-' && x != ' ' { v.push(x) } }
+    std.crypto.sha256(v)
+}
+
+fn Server.exec_claim(mut s: Server, by: Speaker, a: Vec<str>) -> str {
+    if by.voice is .Console {
+        return if s.offer_claim() is .Some(code) { "ok whoever enters this within an hour owns the world: /claim $code" } else { "error: no randomness" }
+    }
+    if !(by.voice is .Player) || a.len() < 2 { return "error: claim CODE" }
+    let i = s.peer(by.id) ?? 0
+    let from = s.peers[i].from.clone()
+    if s.tries_left(from) < 1.0 { return "error: too many wrong codes; wait a minute" }
+    let right = if s.claim is .Some(q) { std.crypto.ct_eq(claim_hash(std.text.join([a[k].clone() for k in 1..a.len()], "")), q.hash) } else { false }
+    if !right { s.wrong_try(from); return "error: that is not the code, or it has been used" }
+    s.claim = .None
+    let token = s.peers[i].token.clone()
+    let name = s.name_of(by.id)
+    s.set_role(token, name, .Owner)
+    s.g.say("$name now owns this world.")
+    "ok this world is yours"
+}

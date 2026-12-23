@@ -1,0 +1,136 @@
+/// What can be set about plugins. A plugin names its options in `mod.blood`; what was chosen for this
+/// server lies in `config/NAME.conf` as `option = value` lines, which may also be edited by hand while
+/// the game runs. A value that an option doesn't take is ignored, so the plugin always reads a good one.
+namespace game
+
+/// Who shows the settings screens. No plugin can have this name.
+const FRONT: str = ".settings"
+
+fn read_choices(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for l in text.lines() {
+        let t = l.trim()
+        if t.len() == 0 || t.starts_with("#") || out.len() >= 200 { continue }
+        let p = t.splitn("=", 2)
+        if p.len() == 2 { out.push((p[0].trim().clone(), p[1].trim().clone())) }
+    }
+    out
+}
+
+fn Plugin.setting(p: Plugin, name: str) -> Option<str> {
+    let k = p.man.options.find_index({ q => q.name == name })?
+    for (n, v) in p.chosen { if n == name && p.man.options[k].takes(v) { return .Some(v.clone()) } }
+    .Some(p.man.options[k].value.clone())
+}
+
+/// Reads the settings of one plugin again if the file changed, and tells it what is different now.
+fn Host.read_settings(mut h: Host, mut s: core.Server, i: u64) needs { std.sys.Fs, Plug } {
+    let path = "${h.root}/config/${h.list[i].name}.conf"
+    let stamp: i64 = try { let st = std.sys.Fs.stat(path)?; st.modified.ns + st.len.to_i64() } catch { std.sys.IoError { .. } => 0 }
+    if stamp == h.list[i].conf { return }
+    h.list[i].conf = stamp
+    let was = [(q.name.clone(), h.list[i].setting(q.name) ?? "") for q in h.list[i].man.options]
+    h.list[i].chosen = read_choices(read_or(path))
+    for (n, v) in was {
+        let now = h.list[i].setting(n) ?? ""
+        if now != v && h.list[i].handle != 0 { let _ = h.send(mut s, i, "config$GAP$n$GAP$now") }
+    }
+}
+
+/// Sets one option, writes the file and tells the plugin. An empty value goes back to the usual one.
+fn Host.set_option(mut h: Host, mut s: core.Server, i: u64, name: str, value: str) -> str needs { std.sys.Fs, Plug } {
+    let me = h.list[i].name.clone()
+    let .Some(k) = h.list[i].man.options.find_index({ q => q.name == name }) else { return "error: $me has no option $name${if h.list[i].man.options.len() > 0 { "; it has ${std.text.join([q.name.clone() for q in h.list[i].man.options], ", ")}" } else { "" }}" }
+    if value.len() > 0 && (!h.list[i].man.options[k].takes(value) || value.contains("\n")) { return "error: $name is ${told_choices(h.list[i].man.options[k])}, not `$value`" }
+    // What is there for options of other versions stays.
+    let all = [(n.clone(), v.clone()) for (n, v) in h.list[i].chosen if n != name]
+    if value.len() > 0 { all.push((name.clone(), value.clone())) }
+    let ok = try {
+        std.sys.Fs.make_dir_all("${h.root}/config")?
+        put_loose("${h.root}/config/$me.conf", "# Settings of the plugin $me. `plugin config $me` lists what there is.\n${std.text.join(["$n = $v\n" for (n, v) in all], "")}")?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { return "error: could not write config/$me.conf" }
+    h.read_settings(mut s, i)
+    "ok $name = ${h.list[i].setting(name) ?? ""}"
+}
+
+fn told_choices(q: Setting) -> str { if q.choices == "text" { "up to 200 letters of text" } else if q.choices.contains("..") { "a number in ${q.choices}" } else { "one of ${q.choices.replace("|", ", ")}" } }
+
+/// `plugin config NAME [OPTION [VALUE]]` and `plugin settings [NAME]`.
+fn Hall.settings_hear(mut h: Hall, e: core.Errand, a: Vec<str>) -> str needs { Plug, std.sys.Fs } {
+    if a[1] == "settings" {
+        let who = if e.id == 0 { if h.s.g.seats.len() > 0 { h.s.g.seats[0].name.clone() } else { "" } } else { h.s.name_of(e.id) }
+        if a.len() > 2 && !h.host.list.any({ p => p.name == a[2] }) { return "error: no plugin named ${a[2]} is switched on" }
+        return h.host.open_settings(mut h.s, who, if a.len() > 2 { a[2].clone() } else { "" })
+    }
+    if a.len() < 3 { return "error: plugin config NAME [OPTION [VALUE]]" }
+    let .Some(i) = h.host.list.find_index({ p => p.name == a[2] }) else { return "error: no plugin named ${a[2]} is switched on" }
+    if a.len() == 3 {
+        let p = h.host.list[i]
+        return "ok [${std.text.join(["{\"name\":${js(q.name)},\"value\":${js(p.setting(q.name) ?? "")},\"usual\":${js(q.value)},\"takes\":${js(q.choices)},\"about\":${js(q.about)}}" for q in p.man.options], ",")}]"
+    }
+    if a.len() == 4 { return if h.host.list[i].setting(a[3]) is .Some(v) { "ok $v" } else { h.host.set_option(mut h.s, i, a[3], "") } }
+    let v = std.text.join([a[k].clone() for k in 4..a.len()], " ")
+    h.host.set_option(mut h.s, i, a[3], if v == "usual" { "" } else { v })
+}
+
+fn Host.open_settings(h: Host, mut s: core.Server, who: str, name: str) -> str {
+    let t = ""
+    if h.list.find_index({ p => p.name == name }) is .Some(i) {
+        let p = h.list[i]
+        t = "page width=460\ntitle ${line_of(if p.man.title.len() > 0 { p.man.title } else { p.name })}\n"
+        if p.man.about.len() > 0 { t.push("text ${line_of(p.man.about)}\n") }
+        t.push("text ${line_of("${if p.man.version.len() > 0 { "version ${p.man.version}, " } else { "" }}${p.status}")} size=8\nline\n")
+        if p.man.options.len() == 0 { t.push("text \"This plugin has nothing to set.\"\n") }
+        else { t.push("list options height=360\n") }
+        for q in p.man.options {
+            let v = line_of(p.setting(q.name) ?? "")
+            let ends = q.choices.split("..")
+            if ends.len() == 2 {
+                let whole = !q.choices.replace("..", "").contains(".") && !q.value.contains(".")
+                let wide = (std.num.parse_f64(ends[1]) ?? 1.0) - (std.num.parse_f64(ends[0]) ?? 0.0)
+                t.push("  slider ${q.name} ${line_of(q.name.replace("_", " "))} value=$v from=${ends[0]} to=${ends[1]} step=${if whole { "1" } else { core.tell_num((wide / 100.0).to_f32()) }}\n")
+            } else if q.choices == "on|off" || q.choices == "off|on" { t.push("  toggle ${q.name} ${line_of(q.name.replace("_", " "))} value=${if v == "\"on\"" { "yes" } else { "no" }}\n") }
+            else if q.choices == "text" { t.push("  text ${line_of(q.name.replace("_", " "))}\n  input ${q.name} ${line_of(q.name.replace("_", " "))} value=$v\n") }
+            else { t.push("  text ${line_of(q.name.replace("_", " "))}\n  choice ${q.name} ${line_of(q.choices)} value=$v\n") }
+            if q.about.len() > 0 { t.push("  text ${line_of(q.about)} size=8\n") }
+            t.push("  space 6\n")
+        }
+        t.push("row\n  button .back \"All plugins\"\n  button .usual \"As it came\" tone=quiet\n  button .done \"Done\" tone=ember\n")
+        return s.show_page(who, core.Page { owner: FRONT, name: name.clone(), at: "", text: t })
+    }
+    t = "page width=460\ntitle \"Plugins\"\n"
+    if h.list.len() == 0 { t.push("text \"No plugins here yet. They live in the plugins folder; docs/PLUGINS.md shows how to write one.\"\n") } else { t.push("list all height=380\n") }
+    for p in h.list {
+        let n = p.man.options.len()
+        let note = if p.handle == 0 { if p.pid != 0 || p.queued != 0 { "building" } else { "not running" } } else if n == 0 { "" } else { "$n to set" }
+        t.push("  item ${p.name} ${line_of(if p.man.title.len() > 0 { p.man.title } else { p.name })} note=${line_of(note)}\n")
+    }
+    t.push("button .done \"Done\" tone=ember\n")
+    s.show_page(who, core.Page { owner: FRONT, name: "all", at: "", text: t })
+}
+
+/// Text in quotes on one line of a page.
+fn line_of(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ")}\"" }
+
+/// Someone used a settings screen. `e` is `screen NAME PLAYER ACT ID VALUE`.
+fn Host.settings_deed(mut h: Host, mut s: core.Server, e: str) needs { std.sys.Fs, Plug } {
+    let a = e.split(GAP)
+    if a.len() < 6 { return }
+    let who = a[2].clone()
+    // They may have lost the role while the screen was open.
+    let able = if s.named(who) is .Some(k) { s.role(s.peers[k].id).level() >= core.Rank.Admin.level() } else { false }
+    let close = !able || a[4] == ".done"
+    if close { let _ = s.show_page(who, core.Page { owner: FRONT, name: a[1].clone(), at: "", text: "" }); return }
+    if a[1] == "all" { if a[3] == "pick" { let _ = h.open_settings(mut s, who, a[4]) }; return }
+    if a[4] == ".back" { let _ = h.open_settings(mut s, who, ""); return }
+    let .Some(i) = h.list.find_index({ p => p.name == a[1] }) else { let _ = h.open_settings(mut s, who, ""); return }
+    if a[4] == ".usual" { for n in [q.name.clone() for q in h.list[i].man.options] { let _ = h.set_option(mut s, i, n, "") } }
+    else if a[3] == "change" || a[3] == "enter" {
+        let v = a[5].clone()
+        if h.list[i].man.options.any({ q => q.name == a[4] && q.choices.contains("on") && q.choices.contains("off") && q.choices.len() == 6 }) { v = if v == "yes" { "on" } else { "off" } }
+        let _ = h.set_option(mut s, i, a[4], v)
+    }
+    let _ = h.open_settings(mut s, who, a[1])
+}

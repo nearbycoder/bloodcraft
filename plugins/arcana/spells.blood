@@ -1,0 +1,303 @@
+/// Workings: a form, what it does and how loudly. A spellbone carries one as its brand.
+namespace arcana
+
+/// Name, what it does, color, tide, and the note that teaches it.
+const WORKS: [(str, str, str, f32, str); 13] = [
+    ("ember", "burns, and goes on burning", "ff7a30", 7.0, "spellbone"), ("rime", "slows, and freezes ichor", "8fd8ff", 6.0, "ember_frost"),
+    ("lift", "throws things upward", "d8f0ff", 5.0, "motion"), ("shove", "throws things away", "ffd9a0", 5.0, "motion"), ("draw", "brings things to you", "c090ff", 5.0, "motion"),
+    ("light", "hangs a light", "fff0a0", 4.0, "light"), ("mend", "closes wounds", "ff8fb0", 9.0, "mending"), ("ward", "stops blows, or stands as a wall", "8ff5e6", 9.0, "ward"),
+    ("dig", "eats stone", "d8bd98", 5.0, "digging"), ("grow", "hurries what is rooted", "8fe070", 7.0, "growth"), ("blink", "puts you where you look", "b070ff", 10.0, "blink"),
+    ("summon", "raises a boneling", "f0e6d0", 16.0, "summon"), ("leech", "takes life for you", "e0203c", 9.0, "leech"),
+]
+/// Name, what it means, how much it multiplies the cost, and the note that teaches it.
+const FORMS: [(str, str, f32, str); 5] = [
+    ("self", "turned on yourself", 1.0, "spellbone"), ("touch", "within arm's reach", 0.7, "spellbone"), ("bolt", "thrown", 1.0, "spellbone"),
+    ("ring", "everything around you", 2.2, "shapes"), ("rain", "falls where you look", 2.6, "shapes"),
+]
+const VOICES: [str; 3] = ["whispered", "spoken", "cried"]
+
+fn work_at(name: str) -> u64 { for i in 0..WORKS.len() { if WORKS[i].0 == name { return i } }; 0 }
+fn form_at(name: str) -> u64 { for i in 0..FORMS.len() { if FORMS[i].0 == name { return i } }; 0 }
+fn hue(work: str) -> str { WORKS[work_at(work)].2.clone() }
+fn price(form: str, work: str, voice: i32) -> f32 { WORKS[work_at(work)].3 * FORMS[form_at(form)].2 * (0.2 + voice.to_f32() * 0.8) }
+
+/// Uses the bone in someone's hand. The working is written in its brand: `sp_FORM_WORK_VOICE`.
+fn cast(who: str) needs { sdk.Game } {
+    let .Some(p) = sdk.player(who) else { return }
+    let .Some(m) = mage(who) else { tell(who, "The bone is silent. Someone who has read the red notes might hear it."); return }
+    if p.sneaking { bench(m); return }
+    let now = sdk.load(0).to_f32()
+    if (now - m.last).abs() < 0.22 { return }
+    m.last = now
+    let b = p.brand().split("_")
+    if b.len() != 4 || b[0] != "sp" { tell(who, "Nothing is carved here yet. Sneak and use it."); return }
+    let voice = whole(b[3])
+    let cost = if p.creative { 0.0 } else { price(b[1], b[2], voice) }
+    let lack = cost - m.tide
+    if lack > 0.0 {
+        if !m.knows("price") || p.health < lack * 0.5 + 4.0 { tell(who, "The tide is out."); sdk.run("burst ${p.eye().add(p.look).text()} 402028 6"); return }
+        sdk.run("as $who hurt ${lack * 0.5}")
+        m.tide = 0.0
+    } else { m.tide -= cost }
+    m.learn("${b[1]}:${b[2]}", "breath", 1)
+    m.save()
+    m.show()
+    let tip = p.eye().add(p.look.mul(0.9)).sub(sdk.v(0.0, 0.25, 0.0))
+    if b[1] == "self" { on_player(p, p, b[2], voice) }
+    else if b[1] == "touch" { reach(p, b[2], voice, tip) }
+    else if b[1] == "bolt" { sdk.after(0.0, "bolt $who ${b[2]} $voice ${p.eye().text()} ${p.look.text()} 28") }
+    else if b[1] == "ring" { ring(p, b[2], voice) }
+    else {
+        let at = if sdk.ray(p.eye(), p.look, 40.0) is .Some(h) { h.at } else { p.eye().add(p.look.mul(24.0)) }
+        sdk.run("fx sigil ${at.add(sdk.v(0.0, 7.0, 0.0)).text()} ${hue(b[2])} size=${2.0 + voice.to_f32()} secs=1.7")
+        for i in 0..3i32 { sdk.after(0.4 + i.to_f32() * 0.4, "rain $who ${b[2]} $voice ${at.text()} $i") }
+    }
+}
+
+/// Workings that are kind to a person, so worth aiming at a friend.
+fn kind_to(work: str) -> bool { work == "mend" || work == "ward" || work == "grow" || work == "ember" || work == "lift" }
+
+/// The first other player along a line.
+fn friend(p: sdk.Player, from: sdk.V, d: sdk.V, far: f32) -> Option<sdk.Player> needs { sdk.Game } {
+    for q in sdk.everyone() {
+        if q.name == p.name { continue }
+        let to = q.at.add(sdk.v(0.0, 0.9, 0.0)).sub(from)
+        let along = to.dot(d)
+        if along > -0.3 && along < far + 0.6 && to.sub(d.mul(along)).len() < 0.9 { return .Some(q.clone()) }
+    }
+    .None
+}
+
+fn reach(p: sdk.Player, work: str, voice: i32, tip: sdk.V) needs { sdk.Game } {
+    let wall = sdk.ray(p.eye(), p.look, 5.5)
+    let far = if wall is .Some(h) { h.far } else { 5.5 }
+    if kind_to(work) && friend(p, p.eye(), p.look, far) is .Some(q) { sdk.run("fx beam ${tip.text()} ${q.at.add(sdk.v(0.0, 1.0, 0.0)).text()} ${hue(work)} secs=0.3"); on_player(p, q, work, voice); return }
+    if sdk.ray_creature(p.eye(), p.look, far) is .Some(c) { sdk.run("fx beam ${tip.text()} ${c.middle().text()} ${hue(work)} secs=0.3"); on_creature(p, c, work, voice); return }
+    if wall is .Some(h) { sdk.run("fx beam ${tip.text()} ${h.at.text()} ${hue(work)} secs=0.3"); on_block(p, h, work, voice) }
+}
+
+/// One twentieth of a second of a thrown working. All it knows travels in the timer's own words.
+fn bolt(e: sdk.Event) needs { sdk.Game } {
+    let who = e.arg(1)
+    let work = e.arg(2)
+    let voice = e.int(3)
+    let at = sdk.v(e.num(4), e.num(5), e.num(6))
+    let d = sdk.v(e.num(7), e.num(8), e.num(9))
+    let .Some(p) = sdk.player(who) else { return }
+    let stride: f32 = 1.7
+    let wall = sdk.ray(at, d, stride)
+    let far = if wall is .Some(h) { h.far } else { stride }
+    let to = at.add(d.mul(far))
+    // It leaves from the hand, though it is aimed from the eye.
+    let seen = if e.int(10) == 28 { at.add(d).sub(sdk.v(0.0, 0.3, 0.0)) } else { at }
+    sdk.run("fx beam ${seen.text()} ${to.text()} ${hue(work)} secs=0.25 size=${0.05 + voice.to_f32() * 0.03}")
+    if kind_to(work) && friend(p, at, d, far) is .Some(q) { on_player(p, q, work, voice); return }
+    if sdk.ray_creature(at, d, far + 0.3) is .Some(c) { if !c.tame || work == "mend" || work == "grow" { sdk.run("burst ${c.middle().text()} ${hue(work)} 16"); on_creature(p, c, work, voice); return } }
+    let id = sdk.block_at(cell(to.x), cell(to.y), cell(to.z))
+    if work == "rime" && !sdk.solid(id) && id == sdk.id_of("ichor") { rime(to, voice); return }
+    if wall is .Some(h) { sdk.run("burst ${h.at.text()} ${hue(work)} 16"); on_block(p, h, work, voice); return }
+    if e.int(10) > 0 { sdk.after(0.05, "bolt $who $work $voice ${to.text()} ${d.text()} ${e.int(10) - 1}") }
+}
+
+fn ring(p: sdk.Player, work: str, voice: i32) needs { sdk.Game } {
+    let wide = 3.0 + voice.to_f32() * 1.5
+    let mid = p.at.add(sdk.v(0.0, 0.6, 0.0))
+    sdk.run("fx ring ${mid.text()} ${hue(work)} size=$wide secs=0.6")
+    sdk.run("fx sigil ${p.at.add(sdk.v(0.0, 0.06, 0.0)).text()} ${hue(work)} size=${wide * 0.6} secs=0.8")
+    for c in sdk.creatures_near(mid, wide) { if !c.tame || work == "mend" || work == "grow" { on_creature(p, c, work, voice) } }
+    if kind_to(work) { for q in sdk.everyone() { if q.at.sub(p.at).len() < wide { on_player(p, q, work, voice) } } }
+    if work == "light" || work == "dig" || work == "grow" || work == "rime" {
+        for i in 0..6i32 {
+            let a = i.to_f32() * 1.0472
+            let out = sdk.v(a.cos(), -0.35, a.sin())
+            if work == "rime" { rime(p.at.add(sdk.v(a.cos() * wide * 0.6, -0.5, a.sin() * wide * 0.6)), voice) } else if sdk.ray(p.eye(), out, wide) is .Some(h) { on_block(p, h, work, voice) }
+        }
+    }
+}
+
+fn rain(e: sdk.Event) needs { sdk.Game } {
+    let .Some(p) = sdk.player(e.arg(1)) else { return }
+    let work = e.arg(2)
+    let voice = e.int(3)
+    let at = sdk.v(e.num(4), e.num(5), e.num(6))
+    let wide = 2.0 + voice.to_f32()
+    let hit: i32 = 0
+    for c in sdk.creatures_near(at, wide + 1.0) { if hit < 4 && !c.tame { hit += 1; sdk.run("fx beam ${c.middle().add(sdk.v(0.4, 7.0, 0.0)).text()} ${c.middle().text()} ${hue(work)} secs=0.3"); on_creature(p, c, work, voice) } }
+    for i in 0..4i32 {
+        let a = (i + e.int(7) * 4).to_f32() * 2.4
+        let top = at.add(sdk.v(a.cos() * wide * 0.7, 6.5, a.sin() * wide * 0.7))
+        if sdk.ray(top, sdk.v(0.0, -1.0, 0.0), 14.0) is .Some(h) { sdk.run("fx beam ${top.text()} ${h.at.text()} ${hue(work)} secs=0.25"); if work != "summon" || i == 0 { on_block(p, h, work, voice) } }
+    }
+}
+
+fn on_creature(p: sdk.Player, c: sdk.Creature, work: str, voice: i32) needs { sdk.Game } {
+    let n = voice.to_f32()
+    let id = c.id
+    let me = p.name.clone()
+    let away = c.at.sub(p.at).unit()
+    if work == "ember" { sdk.run("as $me mob $id hurt ${5.0 * n}"); sdk.after(1.0, "burn $id ${2 + voice} $n $me") }
+    else if work == "rime" { sdk.run("as $me mob $id hurt ${2.0 * n}\nas $me mob $id slow ${3.0 * n}\nfx orb ${c.middle().text()} 8fd8ff size=${c.size * 0.8} secs=0.6") }
+    else if work == "lift" { sdk.run("as $me mob $id push ${c.v.x} ${7.0 + 3.0 * n} ${c.v.z}") }
+    else if work == "shove" { sdk.run("as $me mob $id hurt $n\nas $me mob $id push ${away.x * (8.0 + 5.0 * n)} 5 ${away.z * (8.0 + 5.0 * n)}") }
+    else if work == "draw" { sdk.run("as $me mob $id push ${away.x * -(5.0 + 4.0 * n)} 5 ${away.z * -(5.0 + 4.0 * n)}") }
+    else if work == "light" { sdk.run("as $me mob $id hurt ${if c.hostile { 4.0 * n } else { 0.0 }}\nfx orb ${c.middle().text()} fff0a0 size=${c.size} secs=0.7") }
+    else if work == "mend" || work == "grow" { sdk.run("as $me mob $id mend ${8.0 * n}\nfx helix ${c.at.text()} ${c.at.add(sdk.v(0.0, c.size + 0.6, 0.0)).text()} ${hue(work)} secs=0.8") }
+    else if work == "ward" { sdk.run("as $me mob $id go ${c.at.add(away.mul(12.0)).text()} ${2.0 * n}") }
+    else if work == "dig" { sdk.run("as $me mob $id hurt ${6.0 * n}") }
+    else if work == "blink" { let to = c.at.add(sdk.v(away.z * 7.0, 3.0, away.x * -7.0)); sdk.run("fx implode ${c.middle().text()} b070ff size=1 secs=0.3\nas $me mob $id tp ${to.text()}\nfx orb ${to.text()} b070ff size=1 secs=0.4") }
+    else if work == "summon" { raise(p.name, c.at.add(away.mul(-1.5)), voice) }
+    else if work == "leech" { sdk.run("as $me mob $id hurt ${4.0 * n}\nas $me mend ${3.0 * n}\nfx flow ${c.middle().text()} ${p.at.add(sdk.v(0.0, 1.0, 0.0)).text()} e0203c secs=0.7") }
+}
+
+/// Workings on a person are always kind; those that would harm pass through.
+fn on_player(p: sdk.Player, q: sdk.Player, work: str, voice: i32) needs { sdk.Game } {
+    let n = voice.to_f32()
+    let who = q.name.clone()
+    let chest = q.at.add(sdk.v(0.0, 1.0, 0.0))
+    // Nothing is drawn round the head: it would fill the view of whoever wears it.
+    let foot = q.at.add(sdk.v(0.0, 0.1, 0.0))
+    if work == "ember" { sdk.run("as $who mend 0 0 ${20.0 * n}\nfx ring ${foot.text()} ff7a30 size=1.3 secs=0.6") }
+    else if work == "rime" { sdk.run("as $who shield ${5.0 * n}"); rime(q.at.sub(sdk.v(0.0, 0.5, 0.0)), voice) }
+    else if work == "lift" { sdk.run("as $who launch ${q.v.x} ${8.0 + 4.0 * n} ${q.v.z}\nfx ring ${q.at.text()} d8f0ff size=1.6 secs=0.5"); sdk.after(0.5, "fall $who 60") }
+    else if work == "shove" { sdk.run("as $who launch ${q.look.x * (10.0 + 5.0 * n)} ${3.0 + q.look.y * 9.0} ${q.look.z * (10.0 + 5.0 * n)}") }
+    else if work == "draw" { sdk.run("pull ${chest.text()} ${6.0 + 4.0 * n}\nfx implode ${chest.text()} c090ff size=${3.0 + n} secs=0.6") }
+    else if work == "light" { if sdk.open(sdk.block_at(cell(chest.x), cell(chest.y) + 1, cell(chest.z))) { sdk.run("set ${cell(chest.x)} ${cell(chest.y) + 1} ${cell(chest.z)} motelight") } }
+    else if work == "mend" { sdk.run("as $who mend ${9.0 * n}\nfx helix ${q.at.text()} ${q.at.add(sdk.v(0.0, 2.2, 0.0)).text()} ff8fb0 secs=0.9") }
+    else if work == "ward" { sdk.run("as $who shield ${12.0 * n}\nfx sigil ${foot.text()} 8ff5e6 size=1.5 secs=1.2\nfx ring ${foot.text()} 8ff5e6 size=1.8 secs=0.8") }
+    else if work == "dig" { if sdk.ray(q.eye(), sdk.v(0.0, -1.0, 0.0), 3.0) is .Some(h) { on_block(p, h, work, voice) } }
+    else if work == "grow" { sdk.run("as $who mend 0 ${10.0 * n}\nfx helix ${q.at.text()} ${q.at.add(sdk.v(0.0, 2.2, 0.0)).text()} 8fe070 secs=0.9") }
+    else if work == "blink" { blink(q, 5.0 + 6.0 * n) }
+    else if work == "summon" { raise(who, q.at.add(sdk.v(q.look.x * 2.0, 0.2, q.look.z * 2.0)), voice) }
+    else if work == "leech" && q.health > 6.0 + 5.0 * n {
+        sdk.run("as $who hurt ${5.0 * n}\nfx implode ${chest.text()} e0203c size=1.5 secs=0.5")
+        if mage(who) is .Some(k) { let t = k; t.tide = small(t.tide + 9.0 * n, t.deep); t.save() }
+    }
+}
+
+fn blink(q: sdk.Player, far: f32) needs { sdk.Game } {
+    let to = q.eye().add(q.look.mul(far))
+    if sdk.ray(q.eye(), q.look, far) is .Some(h) { to = sdk.v(h.x.to_f32() + 0.5 + h.nx.to_f32(), h.y.to_f32() + (if h.ny > 0 { 1.0 } else if h.ny < 0 { -2.0 } else { 0.0 }), h.z.to_f32() + 0.5 + h.nz.to_f32()) }
+    let x = cell(to.x)
+    let y = cell(to.y)
+    let z = cell(to.z)
+    // Room for a body, or up to two blocks higher.
+    for k in 0..3i32 {
+        if sdk.solid(sdk.block_at(x, y + k, z)) || sdk.solid(sdk.block_at(x, y + k + 1, z)) { continue }
+        sdk.run("fx implode ${q.at.add(sdk.v(0.0, 1.0, 0.0)).text()} b070ff size=1.2 secs=0.4\nas ${q.name} tp $x ${y + k} $z\nfx orb ${x.to_f32() + 0.5} ${y + k + 1} ${z.to_f32() + 0.5} b070ff size=1.2 secs=0.5")
+        return
+    }
+    tell(q.name, "There is no room for you there.")
+}
+
+fn on_block(p: sdk.Player, h: sdk.Hit, work: str, voice: i32) needs { sdk.Game } {
+    let n = voice.to_f32()
+    let x = h.x + h.nx
+    let y = h.y + h.ny
+    let z = h.z + h.nz
+    let free = sdk.open(sdk.block_at(x, y, z))
+    if work == "rime" { rime(h.at, voice) }
+    else if work == "ember" { if h.block == sdk.id_of("frostloam") { sdk.run("set ${h.x} ${h.y} ${h.z} loam") }; for c in sdk.creatures_near(h.at, 1.0 + n) { if !c.tame { sdk.run("as ${p.name} mob ${c.id} hurt ${2.0 * n}") } } }
+    else if work == "light" { if free { sdk.run("set $x $y $z motelight\nfx orb ${h.at.text()} fff0a0 size=0.8 secs=0.5") } }
+    else if work == "dig" { bite(p.name, h, voice) }
+    else if work == "grow" {
+        sdk.run("ripen ${2 + voice} ${20 * voice} $x $y $z\nfx sigil ${h.at.add(sdk.v(0.0, 0.05, 0.0)).text()} 8fe070 size=${1.0 + n} secs=1")
+        for i in 0..5 * voice {
+            let a = i.to_f32() * 2.4
+            let far = (i.to_f32() * 0.6).sqrt() * n
+            let gx = h.x + (a.cos() * far).round().to_i32()
+            let gz = h.z + (a.sin() * far).round().to_i32()
+            if sdk.block_at(gx, h.y, gz) == sdk.id_of("loam") { sdk.run("set $gx ${h.y} $gz veinmoss") } else if sdk.block_at(gx, h.y, gz) == sdk.id_of("veinmoss") && sdk.block_at(gx, h.y + 1, gz) == 0 { sdk.run("set $gx ${h.y + 1} $gz ${if i % 4 == 3 { "glowcap" } else { "threadgrass" }}") }
+        }
+    }
+    else if work == "mend" { if h.block == sdk.id_of("loam") { sdk.run("set ${h.x} ${h.y} ${h.z} veinmoss") } }
+    else if work == "lift" || work == "shove" || work == "draw" || work == "leech" {
+        if work == "draw" { sdk.run("pull ${p.at.add(sdk.v(0.0, 0.8, 0.0)).text()} ${8.0 + 4.0 * n}") }
+        sdk.run("fx ring ${h.at.text()} ${hue(work)} size=${1.5 + n} secs=0.4")
+        for c in sdk.creatures_near(h.at, 1.5 + n) { if !c.tame { on_creature(p, c, work, voice) } }
+    }
+    else if work == "blink" { blink(p, small(h.far + 60.0, 12.0 + 10.0 * n)) }
+    else if work == "summon" { if free { raise(p.name, sdk.v(x.to_f32() + 0.5, y.to_f32() + 0.1, z.to_f32() + 0.5), voice) } }
+    else if work == "ward" {
+        // A wall across the way you were looking, three wide, that fades.
+        let side = p.look.x.abs() < p.look.z.abs()
+        let all = sdk.everyone()
+        for a in -1..=1i32 { for b in 0..=voice { let wx = x + (if side { a } else { 0 }); let wz = z + (if side { 0 } else { a }); if sdk.block_at(wx, y + b, wz) == 0 && !crowded(all, wx, y + b, wz) { sdk.run("set $wx ${y + b} $wz wardglass"); sdk.after(8.0 * n + a.to_f32() * 0.2, "fade $wx ${y + b} $wz") } } }
+    }
+}
+
+/// Whether somebody is standing in a cell.
+fn crowded(all: Vec<sdk.Player>, x: i32, y: i32, z: i32) -> bool {
+    all.any({ q => (q.at.x - x.to_f32() - 0.5).abs() < 0.8 && (q.at.z - z.to_f32() - 0.5).abs() < 0.8 && q.at.y < y.to_f32() + 1.0 && q.at.y + 1.8 > y.to_f32() })
+}
+
+/// Turns ichor near a point to glass.
+fn rime(at: sdk.V, voice: i32) needs { sdk.Game } {
+    let k = voice + 1
+    for dz in -k..=k { for dx in -k..=k { for dy in -1..=0i32 {
+        if dx * dx + dz * dz > k * k { continue }
+        let x = cell(at.x) + dx
+        let y = cell(at.y) + dy
+        let z = cell(at.z) + dz
+        if sdk.block_at(x, y, z) == sdk.id_of("ichor") { sdk.run("set $x $y $z blackglass") }
+    } } }
+    sdk.run("fx ring ${at.text()} 8fd8ff size=${k.to_f32() + 0.5} secs=0.5")
+}
+
+fn bite(who: str, h: sdk.Hit, voice: i32) needs { sdk.Game } {
+    let r: i32 = if voice > 1 { 1 } else { 0 }
+    for deep in 0..(if voice > 2 { 2i32 } else { 1 }) { for a in -r..=r { for b in -r..=r {
+        // The face that was struck decides which way the nine lie.
+        let x = h.x - h.nx * deep + (if h.nx == 0 { a } else { 0 })
+        let y = h.y - h.ny * deep + (if h.ny == 0 { if h.nx == 0 { b } else { a } } else { 0 })
+        let z = h.z - h.nz * deep + (if h.nz == 0 { b } else { 0 })
+        if sdk.solid(sdk.block_at(x, y, z)) { sdk.run("as $who dig $x $y $z ${voice + 1}") }
+    } } }
+}
+
+fn raise(who: str, at: sdk.V, voice: i32) needs { sdk.Game } {
+    sdk.run("fx sigil ${at.text()} f0e6d0 size=1.2 secs=1.2\nfx helix ${at.text()} ${at.add(sdk.v(0.0, 1.8, 0.0)).text()} f0e6d0 secs=0.8")
+    let r = sdk.get("spawn boneling ${at.text()} 1 1 ids=yes").split(" ")
+    if r.len() < 2 || r[0] != "ok" { return }
+    let id = whole(r[r.len() - 1])
+    sdk.run("mob $id tame")
+    sdk.after(0.6, "ally $id $who ${voice * 24}")
+}
+
+/// Half a second in a boneling's short life.
+fn ally(id: i32, who: str, left: i32) needs { sdk.Game } {
+    let .Some(p) = sdk.player(who) else { sdk.run("mob $id gone"); return }
+    let near = sdk.creatures_near(p.at, 40.0)
+    let me: Option<sdk.Creature> = .None
+    for c in near { if c.id == id { me = .Some(c.clone()) } }
+    let .Some(b) = me else { return }
+    if left <= 0 { sdk.run("fx implode ${b.middle().text()} f0e6d0 size=1.2 secs=0.5\nburst ${b.middle().text()} f0e6d0 20\nmob $id gone"); return }
+    let foe: Option<sdk.Creature> = .None
+    for c in sdk.creatures_near(b.at, 14.0) { if c.hostile && foe.is_none() { foe = .Some(c.clone()) } }
+    if foe is .Some(f) {
+        let to = f.at.sub(b.at)
+        sdk.run("mob $id go ${f.at.text()} 1")
+        if to.len() < 2.4 { let k = to.unit(); sdk.run("as $who mob ${f.id} hurt 6\nas $who mob ${f.id} push ${k.x * 6.0} 4 ${k.z * 6.0}\nfx beam ${b.middle().text()} ${f.middle().text()} f0e6d0 secs=0.2 size=0.04") }
+    } else if b.at.sub(p.at).len() > 4.0 { sdk.run("mob $id go ${p.at.text()} 1") }
+    sdk.after(0.5, "ally $id $who ${left - 1}")
+}
+
+/// Fire that has got into something: a little each second until it is out.
+fn burn(e: sdk.Event) needs { sdk.Game } {
+    let id = e.int(1)
+    let left = e.int(2)
+    if left <= 0 { return }
+    let r = sdk.get("${by(e.arg(4))}mob $id hurt ${1.5 + e.num(3)}")
+    if !r.starts_with("ok") { return }
+    for q in sdk.everyone() { for c in sdk.creatures_near(q.at, 40.0) { if c.id == id { sdk.run("burst ${c.middle().text()} ff7a30 9"); sdk.after(1.0, "burn $id ${left - 1} ${e.num(3)} ${e.arg(4)}"); return } } }
+}
+
+/// Holds up someone who was lifted, until they stand again.
+fn soften(e: sdk.Event) needs { sdk.Game } {
+    let .Some(p) = sdk.player(e.arg(1)) else { return }
+    if e.int(2) <= 0 || p.grounded { return }
+    if p.v.y < -7.0 { sdk.run("as ${p.name} launch ${p.v.x} -6 ${p.v.z}\nfx ring ${p.at.text()} d8f0ff size=0.8 secs=0.3") }
+    sdk.after(0.1, "fall ${p.name} ${e.int(2) - 1}")
+}
+
+/// `as NAME ` while that player is here, so a kill is theirs; nothing once they have left.
+fn by(who: str) -> str needs { sdk.Game } { if sdk.player(who).is_some() { "as $who " } else { "" } }

@@ -1,0 +1,96 @@
+/// A server and its players in one process, joined by links as bad as you like: delay, jitter and a
+/// limit on bytes a second each way, or cut altogether. Everything is counted. It is what the tests
+/// and `bloodcraft --netbench` run on.
+///
+///     let n = Sim.new(server)
+///     let a = n.add(Road { delay: 0.075, jitter: 0.02 })     150 ms there and back
+///     n.play(120, { ... })
+namespace core
+
+/// `loss` is the share of packets that have to be sent again, which holds up all that follow them.
+/// Seconds each way, how much that wanders, and bytes a second each way (0 for no limit).
+@derive(Copy) pub struct Road { pub delay: f32 = 0.0, pub jitter: f32 = 0.0, pub rate: f32 = 0.0, pub cut: bool = false, pub loss: f32 = 0.0 }
+
+/// Bytes on their way, and when they land.
+struct Packet { b: Vec<u8>, due: f32 }
+/// One direction. Like TCP, nothing arrives early or out of order.
+struct Duct { q: Vec<Packet> = [], last: f32 = 0.0, pub bytes: u64 = 0, room: f32 = 0.0 }
+
+pub struct Remote { pub c: Client, pub id: u32, pub wire: Road, up: Duct = Duct {}, down: Duct = Duct {}, pub input: Input = Input {}, pub reach: i32 = 3 }
+
+pub struct Sim { pub s: Server, pub all: Vec<Remote> = [], pub now: f32 = 0.0, rng: Rng = Rng { s: 7 } }
+
+fn Duct.put(mut p: Duct, mut from: Vec<u8>, w: Road, now: f32, shake: f32) {
+    if w.cut { return }
+    if w.rate > 0.0 { p.room = clampf(p.room + w.rate * STEP, 0.0, w.rate * 0.1 + 1500.0) }
+    let n = if w.rate > 0.0 && p.room < from.len().to_f32() { p.room.to_u64() } else { from.len() }
+    if n == 0 { return }
+    p.room -= n.to_f32()
+    p.bytes += n
+    let due = now + w.delay + w.jitter * shake
+    // The other end notices, asks again, and it crosses once more.
+    if w.loss > 0.0 && frac(shake * 977.0) < w.loss { due += w.delay * 2.0 + 0.03 }
+    // What was sent later can't land earlier.
+    if due < p.last { due = p.last }
+    p.last = due
+    p.q.push(Packet { b: [from[k] for k in 0..n], due })
+    from.drop_front(n)
+}
+
+fn Duct.take(mut p: Duct, mut to: Vec<u8>, w: Road, now: f32) {
+    if w.cut { return }
+    let n: u64 = 0
+    while n < p.q.len() && p.q[n].due <= now { to.append_copy(p.q[n].b); n += 1 }
+    if n > 0 { p.q.drop_front(n) }
+}
+
+/// Someone new at the end of a wire. `key` is who they are.
+pub fn Sim.add(mut n: Sim, wire: Road, key: u8, name: str) -> u64 {
+    let c = Client.new()
+    let secret: [u8; 16] = [key; 16]
+    c.hello(secret, name, "")
+    let id = n.s.open_from(100 + key.to_i32(), "10.0.0.$key")
+    n.all.push(Remote { c: move c, id, wire })
+    n.all.len() - 1
+}
+
+/// One step of everything.
+pub fn Sim.step(mut n: Sim) { n.before(); n.s.step(); n.after() }
+
+/// The clients' half of a step, up to where the server takes its own.
+pub fn Sim.before(mut n: Sim) {
+    n.now += STEP
+    for i in 0..n.all.len() {
+        n.all[i].c.animate(STEP)
+        let input = n.all[i].input
+        n.all[i].c.step(input)
+        let reach = n.all[i].reach
+        let _ = n.all[i].c.stream(reach, 4)
+        n.post(i, true)
+    }
+}
+
+/// And what the server said, on its way.
+pub fn Sim.after(mut n: Sim) {
+    n.s.closed.clear()
+    for i in 0..n.all.len() { n.post(i, false) }
+}
+
+fn Sim.post(mut n: Sim, i: u64, up: bool) {
+    let w = n.all[i].wire
+    let shake = n.rng.f()
+    let .Some(k) = n.s.peer(n.all[i].id) else { return }
+    if up {
+        n.all[i].up.put(mut n.all[i].c.out, w, n.now, shake)
+        n.all[i].up.take(mut n.s.peers[k].inb, w, n.now)
+    } else {
+        n.all[i].down.put(mut n.s.peers[k].out, w, n.now, shake)
+        n.all[i].down.take(mut n.all[i].c.inb, w, n.now)
+        if !n.all[i].c.receive() { n.all[i].c.refuse(.Garbled, "") }
+    }
+}
+
+pub fn Sim.run(mut n: Sim, steps: u32) { for _k in 0..steps { n.step() } }
+
+/// Bytes down and up since the last time this was asked, for one player.
+pub fn Sim.traffic(mut n: Sim, i: u64) -> (u64, u64) { let r = (n.all[i].down.bytes, n.all[i].up.bytes); n.all[i].down.bytes = 0; n.all[i].up.bytes = 0; r }

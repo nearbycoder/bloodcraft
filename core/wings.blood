@@ -1,0 +1,202 @@
+/// How the animals of air, water and small life move. Each turns with some lag, trades height for speed,
+/// and gathers itself before a leap, which is what makes them look alive from afar. `own_carry` is asked
+/// before the usual walking, flying and swimming in carry.blood and herd.blood.
+namespace core
+
+/// Moves a creature whose body goes its own way. False leaves it to the usual movement.
+fn own_carry(mut g: Game, mut m: Mob, speed: f32, dt: f32) -> bool {
+    let body = g.kinds[m.kind.to_u64()].body
+    if body / 100 != 2 { return false }
+    match body - WING_BODIES {
+        0 => if m.pose is .Fly { glide_to(mut g, mut m, Wingspan { cruise: 6.4, turn: 2.0, climb: 3.2, sink: 3.4 }, dt); true } else { false }
+        1 => if m.pose is .Fly { glide_to(mut g, mut m, Wingspan { cruise: 7.6, turn: 0.75, climb: 2.0, sink: 2.4 }, dt); true } else { false }
+        2 => { paddle_along(mut g, mut m, speed, Paddle { turn: 3.2, ease: 4.0, over: 0.7, deep: 1.0 }, dt); true }
+        3 => { paddle_along(mut g, mut m, speed, Paddle { turn: 0.42, ease: 0.9, over: 2.0, deep: 2.4 }, dt); true }
+        5 => { leap_along(mut g, mut m, speed, dt); true }
+        6 => { hang(mut g, mut m, speed, 5.0, dt); true }
+        7 => { hang(mut g, mut m, speed, 2.2, dt); true }
+        8 => if m.pose is .Perch { true } else {
+            // It spreads its skin and slides down the air.
+            if !m.body.grounded && !m.body.wet && m.body.v.y < -2.6 {
+                m.body.v.y = -2.6
+                let v = heading(m.yaw).mul(5.0)
+                let k = clampf(dt * 2.0, 0.0, 1.0)
+                m.body.v.x += (v.x - m.body.v.x) * k
+                m.body.v.z += (v.z - m.body.v.z) * k
+                step_body(g.w, g.r, mut m.body, dt, 4.0, false)
+                m.gait += dt * flat_len(m.body.v)
+                true
+            } else { false }
+        }
+        _ => false
+    }
+}
+
+@derive(Copy) struct Wingspan { cruise: f32, turn: f32, climb: f32, sink: f32 }
+
+/// Flies toward `m.goal` on wide curves. `m.hop` is how fast it is turning now, so it banks into a turn
+/// and out of it. `m.pace` under 1 is slow flight, for landing.
+fn glide_to(mut g: Game, mut m: Mob, q: Wingspan, dt: f32) {
+    let to = m.goal.sub(m.body.p)
+    let d = flat_len(to)
+    let want = if d > 0.3 { to.x.atan2(-to.z) } else { m.yaw }
+    // The nearer the goal, the tighter it may turn, or it would circle a perch for ever.
+    let turn = q.turn * (if d < 9.0 { 1.0 + (9.0 - d) * 0.22 } else { 1.0 })
+    m.hop += (clampf(wrap(want - m.yaw) * 1.7, -turn, turn) - m.hop) * clampf(dt * 3.0, 0.0, 1.0)
+    let ahead = heading(m.yaw)
+    let wall = false
+    if (g.beat + m.id) % 3 == 0 || m.body.bumped {
+        for far in [2.0f32, 4.5, 7.5] { let p = m.body.p.add(ahead.mul(far * (0.5 + m.size * 0.25))); if solid_at(g.w, g.r, p.x.floor().to_i32(), (p.y + 0.3).floor().to_i32(), p.z.floor().to_i32()) { wall = d > far; break } }
+        if wall { m.bite = 0.5 }
+    }
+    if m.tame { m.bite -= dt }
+    if m.body.bumped { m.hop += m.bias * 3.0 * dt * 10.0 }
+    m.yaw = wrap(m.yaw + m.hop * dt)
+    m.aim = m.yaw
+    let rise = clampf(to.y * 0.8, -q.sink, q.climb)
+    if m.bite > 0.0 || m.body.bumped { rise = q.climb * 1.3 }
+    // Falling is fast and climbing slow.
+    let speed = q.cruise * m.pace * (1.0 - clampf(m.body.v.y / q.climb, -1.0, 1.0) * 0.28)
+    let k = clampf(dt * 1.9, 0.0, 1.0)
+    m.body.v.x += (ahead.x * speed - m.body.v.x) * k
+    m.body.v.z += (ahead.z * speed - m.body.v.z) * k
+    m.body.v.y += (rise - m.body.v.y) * clampf(dt * 2.6, 0.0, 1.0)
+    step_body(g.w, g.r, mut m.body, dt, 0.0, false)
+    m.gait += dt * flat_len(m.body.v)
+}
+
+@derive(Copy) struct Paddle { turn: f32, ease: f32, over: f32, deep: f32 }
+
+/// Swims at its own depth: `m.goal.y` where one is set, else level. Stays `over` the bottom and under
+/// the top, and turns before the shore.
+fn paddle_along(mut g: Game, mut m: Mob, speed: f32, q: Paddle, dt: f32) {
+    if !m.body.wet && !wet_at(g, m.body.p) {
+        // Out of its element it lies still, or slides back in.
+        m.body.v.x *= 0.96
+        m.body.v.z *= 0.96
+        step_body(g.w, g.r, mut m.body, dt, 14.0, false)
+        return
+    }
+    if (g.beat + m.id) % 4 == 0 {
+        let reach = m.body.half + 1.6 + m.size * 0.7
+        let a = m.body.p.add(heading(m.aim).mul(reach))
+        if !wet_at(g, v3(a.x, m.body.p.y + 0.1, a.z)) || q.deep > 2.0 && !wet_at(g, v3(a.x, m.body.p.y - 1.0, a.z)) { m.aim = wrap(m.aim + 0.9 * m.bias); m.pace = m.pace.min(0.6) }
+    }
+    m.hop += (clampf(wrap(m.aim - m.yaw) * 2.0, -q.turn, q.turn) - m.hop) * clampf(dt * q.ease, 0.0, 1.0)
+    m.yaw = wrap(m.yaw + m.hop * dt)
+    let v = heading(m.yaw).mul(speed * m.pace)
+    let k = clampf(dt * q.ease * 0.6, 0.0, 1.0)
+    m.body.v.x += (v.x - m.body.v.x) * k
+    m.body.v.z += (v.z - m.body.v.z) * k
+    let roof = wet_at(g, m.body.p.add(v3(0.0, m.body.tall + 0.3, 0.0)))
+    let bed = wet_at(g, m.body.p.add(v3(0.0, -q.over, 0.0)))
+    let up: f32 = if m.goal.y > 1.0 { clampf(m.goal.y - m.body.p.y, -1.0, 1.0) } else { 0.0 }
+    if !roof && m.goal.y <= 1.0 { up = -0.6 } else if !bed && up <= 0.0 { up = 0.6 }
+    m.body.v.y += (up - m.body.v.y) * k
+    // The liquid drags on whatever falls in; a body made for it slips through.
+    let (x, y, z) = spot_cell(m.body.p.add(v3(0.0, m.body.tall * 0.4, 0.0)))
+    let drag = 2.2 + g.r.blocks[g.w.get(x, y, z).to_u64()].thick.to_f32() * 0.08
+    if wet_at(g, m.body.p.add(v3(0.0, m.body.tall * 0.4, 0.0))) { m.body.v = m.body.v.mul(1.0 / (1.0 - clampf(dt * drag, 0.0, 0.9))) }
+    step_body(g.w, g.r, mut m.body, dt, 0.0, false)
+    m.gait += dt * flat_len(m.body.v)
+}
+
+/// Goes by leaps: turns on the spot, waits its time, and lets go. Nothing moves its feet between.
+fn leap_along(mut g: Game, mut m: Mob, speed: f32, dt: f32) {
+    m.hop -= dt
+    if m.body.grounded || m.body.wet {
+        let k = clampf(1.0 - dt * 14.0, 0.0, 1.0)
+        m.body.v.x *= k
+        m.body.v.z *= k
+        if m.pace > 0.0 {
+            face_to(mut m, m.aim, 9.0, dt)
+            if m.hop <= 0.0 && wrap(m.aim - m.yaw).abs() < 0.5 {
+                // A leap it can see the end of. In a fright it doesn't look.
+                if !(m.pose is .Flee) && g.drop_ahead(m) && !m.body.wet { m.aim = wrap(m.aim + 1.9 * m.bias); m.hop = 0.3 }
+                else {
+                    let far = speed * clampf(m.pace, 0.5, 1.6) * 1.15
+                    let v = heading(m.yaw).mul(far)
+                    m.body.v = v3(v.x, 5.4 + m.pace.min(1.6) * 1.6, v.z)
+                    m.hop = if m.pace > 1.0 { 0.62 } else { 1.0 + g.rng.f() * 0.9 }
+                    m.gait += 1.0
+                }
+            }
+        } else if m.pose is .Alert | .Chase { face_to(mut m, m.aim, 5.0, dt) }
+    }
+    if m.body.wet { m.body.v.y += 26.0 * dt }
+    step_body(g.w, g.r, mut m.body, dt, 19.0, false)
+}
+
+/// Hangs in the air near `m.goal`, darting and stopping; `quick` is how hard it stops.
+fn hang(mut g: Game, mut m: Mob, speed: f32, quick: f32, dt: f32) {
+    let to = m.goal.sub(m.body.p)
+    let d = to.len()
+    let go = if d > 0.15 && m.pace > 0.0 { to.mul((speed * m.pace * clampf(d * 0.9, 0.0, 1.0)) / d) } else { V3 {} }
+    // Over whatever is in the way.
+    if m.body.bumped { go.y = 2.4 }
+    let k = clampf(dt * quick, 0.0, 1.0)
+    m.body.v = m.body.v.add(go.sub(m.body.v).mul(k))
+    if flat_len(m.body.v) > 0.5 { m.aim = m.body.v.x.atan2(-m.body.v.z) }
+    face_to(mut m, m.aim, 4.0, dt)
+    step_body(g.w, g.r, mut m.body, dt, 0.0, false)
+    m.gait += dt * flat_len(m.body.v)
+}
+
+/// How fast a ridden glider sinks on still wings, flies level, and at most.
+const RIDE_SINK: f32 = 0.9
+const RIDE_CRUISE: f32 = 9.5
+const RIDE_TOP: f32 = 21.0
+
+/// One step in a glider's saddle. On the ground it shuffles; a jump throws it into the air. Aloft it goes
+/// where you look: down for speed, up to spend it, jump held to beat its wings, which tires it, and back
+/// to slow down for landing. Clients predict it with this same code, so it reads only the world, the
+/// input and the player.
+fn Game.gallop_wings(mut g: Game, input: Input, dt: f32) {
+    let b = g.p.body
+    let (sy, cy) = (g.p.yaw.sin(), g.p.yaw.cos())
+    let tired = g.p.foot.winded
+    let beating = input.jump && !tired
+    // The first beat throws it up from whatever it stands on.
+    let foot = !b.grounded && b.v.y < 3.0 && solid_at(g.w, g.r, b.p.x.floor().to_i32(), (b.p.y - 0.3).floor().to_i32(), b.p.z.floor().to_i32())
+    if b.grounded || b.wet || foot && beating {
+        let fwd = if input.fwd < 0.0 { input.fwd * 0.4 } else { input.fwd }
+        let grip = clampf(dt * (if b.wet { 1.4 } else { 5.0 }), 0.0, 1.0)
+        b.v.x += (sy * fwd * 2.6 - b.v.x) * grip
+        b.v.z += (-cy * fwd * 2.6 - b.v.z) * grip
+        if beating { b.v = v3(sy * 6.5, if b.wet { 6.5 } else { 8.4 }, -cy * 6.5); b.grounded = false; g.p.stamina -= 8.0 }
+        walk_body(g.w, g.r, g.w, V3 {}, false, mut b, dt, Gait { rise: VAULT })
+        g.p.stamina = clampf(g.p.stamina + dt * (if g.p.food > 20.0 { 16.0 } else { 6.0 }), 0.0, 100.0)
+        g.p.body = b
+        return
+    }
+    let flat = (b.v.x * b.v.x + b.v.z * b.v.z).sqrt()
+    let look = clampf(g.p.pitch, -1.2, 1.2)
+    // Down gives speed, up takes it, and too little of it means a sink no wish can stop.
+    let rise = if look < 0.0 { look.sin() * (6.0 + flat * 0.5) } else { look.sin() * clampf(flat - 5.5, 0.0, 14.0) * 0.75 }
+    let want = rise - RIDE_SINK * (1.0 + clampf(7.0 - flat, 0.0, 6.0) * 0.35) + (if beating { 4.6 } else { 0.0 })
+    let goal = if input.fwd < 0.0 { 5.0 } else { RIDE_CRUISE }
+    // Speed runs back to cruising slowly, so a dive carries a long way.
+    let gain = (goal - flat) * 0.35 + (if b.v.y < 0.0 { -b.v.y * 1.05 } else { -b.v.y * 0.85 }) + (if beating { 2.0 } else { 0.0 })
+    let speed = clampf(flat + gain * dt, 3.5, RIDE_TOP)
+    // It swings round after your look; the faster it goes, the wider.
+    let grip = clampf(dt * (2.3 - flat * 0.055), 0.0, 1.0)
+    let x = b.v.x + (sy * speed - b.v.x) * grip
+    let z = b.v.z + (-cy * speed - b.v.z) * grip
+    let long = (x * x + z * z).sqrt() + 0.001
+    let keep = (long + (speed - long) * clampf(dt * 4.0, 0.0, 1.0)) / long
+    b.v = v3(x * keep, b.v.y + (want - b.v.y) * clampf(dt * 2.4, 0.0, 1.0), z * keep)
+    let vy = b.v.y
+    walk_body(g.w, g.r, g.w, V3 {}, false, mut b, dt, Gait { rise: 0.0, gravity: 0.0 })
+    g.p.body = b
+    if b.grounded && vy < -13.0 { g.sound_at("land", g.p.body.p, 1.4, 0.8); g.hurt_player((-vy - 13.0) * 3.0, "a long fall") }
+    g.p.stamina = clampf(g.p.stamina + dt * (if beating { -11.0 } else if g.p.food > 20.0 { 5.0 } else { 2.0 }), 0.0, 100.0)
+}
+
+/// Landing on a thrumpad: it takes the fall and gives most of it back, unless you keep low.
+fn Game.bounced(mut g: Game, vy: f32, low: bool) -> bool {
+    let p = g.p.body.p
+    if g.w.get(p.x.floor().to_i32(), (p.y - 0.4).floor().to_i32(), p.z.floor().to_i32()) != THRUMPAD { return false }
+    if !low { g.p.body.v.y = clampf(-vy * 0.86, 0.0, 26.0); g.p.body.grounded = false }
+    g.sound_at("thrumpad", p, clampf(-vy * 0.08, 0.3, 1.2), 1.0)
+    true
+}

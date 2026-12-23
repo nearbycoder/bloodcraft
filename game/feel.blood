@@ -1,0 +1,99 @@
+/// How being here feels: the air around the eye, particles, camera shake and the hand. It belongs to
+/// the viewer alone. `step` runs once a frame, before drawing.
+namespace game
+
+/// What a player may turn down or off, each from 0 to 1.5, kept in `feel.txt`. `feel` lists them and
+/// `feel shake 0` turns one off.
+@derive(Copy) pub struct Comfort {
+    /// The camera being thrown by blasts and heavy blows.
+    pub shake: f32 = 1.0
+    /// The whole sky lighting up with lightning. At 0 it only glows.
+    pub flash: f32 = 1.0
+    /// How many particles, rain and snow included.
+    pub particles: f32 = 1.0
+    /// The hand trailing the view and swaying with your steps.
+    pub hand: f32 = 1.0
+    /// The air trembling over hot ground.
+    pub shimmer: f32 = 1.0
+}
+
+pub const COMFORTS: [str; 5] = ["shake", "flash", "particles", "hand", "shimmer"]
+
+fn Comfort.all(c: Comfort) -> [f32; 5] { [c.shake, c.flash, c.particles, c.hand, c.shimmer] }
+fn Comfort.turn(mut c: Comfort, name: str, value: str) -> bool {
+    let v = (std.num.parse_f64(if value == "off" { "0" } else if value == "on" { "1" } else { value }) ?? -1.0).to_f32()
+    if !(v >= 0.0) { return false }
+    let k = core.clampf(v, 0.0, 1.5)
+    if name == "shake" { c.shake = k } else if name == "flash" { c.flash = k } else if name == "particles" { c.particles = k } else if name == "hand" { c.hand = k } else if name == "shimmer" { c.shimmer = k } else { return false }
+    true
+}
+fn Comfort.text(c: Comfort) -> str { let v = c.all(); std.text.join(["${COMFORTS[i]} ${v[i]}" for i in 0..COMFORTS.len()], "\n") }
+
+pub fn Comfort.load(root: str) -> Comfort needs { std.sys.Fs } {
+    let c = Comfort {}
+    let raw: Vec<u8> = (try std.sys.Fs.read("$root/feel.txt")).ok() ?? []
+    for l in std.text.from_utf8_lossy(raw).lines() { let a = core.words(l); if a.len() == 2 { let _ = c.turn(a[0], a[1]) } }
+    c
+}
+
+/// Carries out a `feel` command, given its words.
+pub fn Comfort.command(mut c: Comfort, a: Vec<str>, root: str) -> str needs { std.sys.Fs } {
+    if a.len() < 2 { return "ok\n${c.text()}" }
+    if a.len() != 3 || !c.turn(a[1], a[2]) { return "error: feel NAME VALUE, from 0 to 1.5, with one of: ${std.text.join([k.clone() for k in COMFORTS], " ")}" }
+    let kept = "${c.text()}\n"
+    let raw: [u8] = kept
+    let _ = try { put_loose("$root/feel.txt", raw)?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+    "ok feel ${a[1]} ${a[2]}"
+}
+
+pub struct Feel {
+    pub motes: Motes
+    pub hand: Hand = Hand {}
+    /// The program for textured and rounded things, and this frame's shapes in the world.
+    pub skin: u32 = 0
+    pub shapes: Vec<f32> = []
+    /// The air at the eye, eased so nothing jumps as a front goes by.
+    pub air: core.Air = core.Air {}
+    /// 1 as lightning strikes, fading.
+    pub flash: f32 = 0.0
+    pub set: Comfort = Comfort {}
+    begun: bool = false
+    trod: Vec<Trod> = []
+}
+
+pub fn Feel.new() -> Feel { Feel { motes: Motes.new(0) } }
+
+fn near_to(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }
+
+pub fn Feel.step(mut f: Feel, mut g: core.Game, c: Cam, dt: f32) {
+    let eye = c.eye
+    let fwd = core.look_dir(c.yaw, c.pitch)
+    f.motes.much = f.set.particles
+    let a = g.air_at(eye)
+    let k = if f.begun { 1.0 - (-dt * 0.8).exp() } else { 1.0 }
+    f.begun = true
+    f.air.thick = near_to(f.air.thick, a.thick, k)
+    f.air.wet = near_to(f.air.wet, a.wet, k)
+    f.air.cloud = near_to(f.air.cloud, a.cloud, k)
+    f.air.fog = near_to(f.air.fog, a.fog, k)
+    f.air.heat = near_to(f.air.heat, a.heat, k)
+    f.air.thunder = near_to(f.air.thunder, a.thunder, k)
+    f.air.gale = near_to(f.air.gale, a.gale, k)
+    f.air.tint = f.air.tint.add(a.tint.sub(f.air.tint).mul(k))
+    f.flash *= (-dt * 7.0).exp()
+    for q in g.motes { if q.kind == core.P_BOLT { let far = q.at.sub(eye).len(); let v = 1.0 / (1.0 + far * 0.006); if v > f.flash { f.flash = v } } }
+    f.tread(g, dt)
+    f.motes.step(mut g, dt)
+    f.motes.ambient(g, eye, fwd, dt)
+    f.hand.step(mut f.motes, g, c, dt)
+}
+
+/// How far the camera is thrown right now. Small knocks don't move it at all.
+pub fn Feel.jolt(f: Feel, shake: f32, clock: f32) -> core.V3 {
+    let k = core.clampf(shake - 0.12, 0.0, 1.4) * f.set.shake
+    if k <= 0.0 { return core.V3 {} }
+    core.v3((clock * 71.0).sin() * 0.6 + (clock * 37.0).sin() * 0.4, (clock * 83.0).sin() * 0.7 + (clock * 29.0).sin() * 0.3, (clock * 59.0).sin() * 0.5).mul(k * k * 0.12)
+}
+
+/// How bright lightning makes the whole sky just now.
+pub fn Feel.glare(f: Feel) -> f32 { f.flash * (0.12 + 0.88 * f.set.flash) }

@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+# ./play            builds Bloodcraft if it needs building, then starts it
+# ./play --server   the same, with no window, for others to join
+# Anything else you add is passed on: ./play --creative --world attic --join 192.168.1.20
+# It never installs anything. If something is missing it says what, and stops.
+set -u
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd); cd "$here" || exit 1
+export PATH="$PATH:$HOME/.blood/bin"
+game=.build/bloodcraft
+
+case " $* " in *" --help "*|*" -h "*) sed -n '2,5s/^# //p' "$0"; echo; sed -n '/^    bloodcraft  /,/^    """/{/"""/d;s/^    //p}' game/usage.blood; exit 0;; esac
+
+headless=no; for a in "$@"; do case $a in --server|--shot|--script|--hidden|--bench|--play) headless=yes;; esac; done
+if [ "$(uname -s)" != Linux ]; then echo "Bloodcraft only builds on Linux so far. Sorry."; exit 1; fi
+
+stale() { [ ! -x "$game" ] || [ ! -x .build/bcraft ] || [ -n "$(find core game sdk cli workspace.blood package.lock -type f -newer "$game" -print -quit)" ]; }
+if stale; then
+  missing=()
+  command -v blood >/dev/null || missing+=("Blood, the language this is written in: https://github.com/anomalyco/blood")
+  cc=$(command -v cc || command -v clang || command -v gcc) || missing+=("a C compiler (your system's gcc or clang package)")
+  if [ -n "${cc:-}" ]; then
+    has() { printf '#include <%s>\n' "$1" | "$cc" $(pkg-config --cflags sdl3 2>/dev/null) -E - >/dev/null 2>&1; }
+    has SDL3/SDL.h || missing+=("SDL3 with its headers (sdl3 on Arch, libsdl3-dev on Debian and Ubuntu, SDL3-devel on Fedora)")
+    has GL/gl.h || missing+=("OpenGL headers (libglvnd on Arch, libgl-dev on Debian and Ubuntu, mesa-libGL-devel on Fedora)")
+  fi
+  if [ ${#missing[@]} -gt 0 ]; then
+    echo "Bloodcraft can't be built yet. This computer still needs:"; printf '  - %s\n' "${missing[@]}"
+    echo "Install those yourself, then run ./play again."; exit 1
+  fi
+  mkdir -p .build; echo "Building Bloodcraft. The first time takes a few minutes; after an update it is quicker."
+  # The first time, Blood needs the two libraries in package.lock (image and zip). They come from Blood's own
+  # repository, are checked against the lock, and stay in Blood's cache; nothing is installed.
+  if ! blood pkg fetch --offline > .build/fetch.log 2>&1; then
+    command -v git >/dev/null || { echo "Fetching two libraries needs git. Install git yourself, then run ./play again."; exit 1; }
+    echo "Fetching two small libraries from Blood's repository, once."
+    if ! blood pkg fetch > .build/fetch.log 2>&1; then
+      tail -n 8 .build/fetch.log; echo; echo "They could not be fetched. This needs the internet the first time. Try ./play again when you are online."; exit 1
+    fi
+  fi
+  for part in "game.main $game" "cli.main .build/bcraft"; do
+    if ! blood build "${part% *}" --release -o "${part#* }" > .build/build.log 2>&1; then
+      tail -n 25 .build/build.log; echo; echo "The build failed. Everything it said is in $here/.build/build.log"; exit 1
+    fi
+  done
+  touch "$game" .build/bcraft
+fi
+
+if [ $headless = no ] && [ -z "${WAYLAND_DISPLAY:-}${DISPLAY:-}" ]; then echo "There is no screen here to open a window on. To host a world without one: ./play --server"; exit 1; fi
+command -v blood >/dev/null || echo "Blood isn't installed, so plugins won't load. Everything else works."
+exec "$game" "$@"

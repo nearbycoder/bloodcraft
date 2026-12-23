@@ -1,0 +1,122 @@
+/// Lines that fall silent, drop and come back.
+namespace core
+
+/// Ruth, back on a new connection, asking again for whatever the old one still waited for.
+fn back(mut s: Server, mut old: Client, link: i32) -> Client {
+    let c = visit(mut s, link, "10.0.0.3", 1, "ruth", "")
+    c.count_past(old)
+    c.resume(mut old)
+    move c
+}
+
+fn hang_up(mut s: Server, name: str) { let i = s.named(name) ?? 0; s.peers[i].gone = true; s.sweep(); s.closed.clear() }
+
+test "empty frames are signs of life and nothing else, on both ends" {
+    let s = far_hall()
+    let c = visit(mut s, 3, "10.0.0.3", 1, "ruth", "")
+    let i = s.named("ruth") ?? 0
+    let words = c.words
+    s.peers[i].quiet = 15.0
+    // Five of them, the last in two parts, with a real frame in between.
+    for _k in 0..8u32 { s.peers[i].inb.push(0); c.inb.push(0) }
+    let _ = c.ask("hello")
+    s.peers[i].inb.append_copy(c.out)
+    c.out.clear()
+    for _k in 0..10u32 { s.peers[i].inb.push(0); c.inb.push(0) }
+    s.receive(i)
+    assert !s.peers[i].gone && s.peers[i].quiet == 0.0 && c.receive() && c.words == words
+    assert s.peers[i].inb.len() == 2 && c.inb.len() == 2
+    for _k in 0..2u32 { s.peers[i].inb.push(0); c.inb.push(0) }
+    s.receive(i)
+    assert !s.peers[i].gone && s.peers[i].inb.len() == 0 && c.receive() && c.inb.len() == 0
+    let id = s.peers[i].id
+    let q = c.request("who")
+    talk(mut s, mut c, id, 4)
+    assert c.answer_to(q) is .Some(_)
+}
+
+test "half a frame that never ends does not keep a dead line alive" {
+    let s = far_hall()
+    let _ = visit(mut s, 3, "10.0.0.3", 1, "ruth", "")
+    let i = s.named("ruth") ?? 0
+    for b in [9u8, 0, 0, 0, 1] { s.peers[i].inb.push(b) }
+    s.receive(i)
+    assert s.peers[i].quiet == 0.0
+    s.peers[i].quiet = 19.0
+    s.receive(i)
+    assert s.peers[i].quiet == 19.0
+}
+
+test "a tool call outlives its line, runs once and is answered to whoever comes back" {
+    let s = far_hall()
+    let c = visit(mut s, 3, "10.0.0.3", 1, "ruth", "")
+    assert s.command(0, "role ruth admin").starts_with("ok")
+    let id = id_of(s, "ruth")
+    let a = c.request_tool("{\"name\": \"push\"}")
+    talk(mut s, mut c, id, 4)
+    assert s.calls.len() == 1
+    let (who, ask) = (s.calls[0].id, s.calls[0].ask)
+    hang_up(mut s, "ruth")
+    // The program around the server still has somebody to work for.
+    assert s.wanted(who, ask)
+    let d = back(mut s, mut c, 4)
+    let id2 = id_of(s, "ruth")
+    assert id2 != id
+    talk(mut s, mut d, id2, 4)
+    assert s.calls.len() == 1 && d.answer_to(a) is .None
+    s.reply(who, ask, true, "ember is running")
+    talk(mut s, mut d, id2, 4)
+    let .Some(said) = d.answer_to(a) else { assert false; return }
+    assert said.ok && said.text == "ember is running" && !s.wanted(who, ask)
+}
+
+test "an answer lost on the way is sent again, and only to the one who asked" {
+    let s = far_hall()
+    let c = visit(mut s, 3, "10.0.0.3", 1, "ruth", "")
+    assert s.command(0, "role ruth admin").starts_with("ok")
+    let id = id_of(s, "ruth")
+    let a = c.request_tool("once")
+    talk(mut s, mut c, id, 4)
+    let (who, ask) = (s.calls[0].id, s.calls[0].ask)
+    hang_up(mut s, "ruth")
+    s.reply(who, ask, true, "done")
+    // Someone else who somehow has the mark gets nothing out of it: theirs is a new question.
+    let m = visit(mut s, 5, "10.0.0.5", 2, "mallory", "")
+    let mid = id_of(s, "mallory")
+    let theirs = m.request("who")
+    m.asks[0].mark = c.asks[0].mark
+    talk(mut s, mut m, mid, 4)
+    let .Some(other) = m.answer_to(theirs) else { assert false; return }
+    assert other.text != "done"
+    let d = back(mut s, mut c, 4)
+    let id2 = id_of(s, "ruth")
+    talk(mut s, mut d, id2, 4)
+    let .Some(said) = d.answer_to(a) else { assert false; return }
+    assert said.ok && said.text == "done" && s.calls.len() == 1
+}
+
+test "a server that started again says so instead of doing it twice" {
+    let s = far_hall()
+    let c = visit(mut s, 3, "10.0.0.3", 1, "ruth", "")
+    let a = c.request_tool("push")
+    c.asks[0].born = wall() - 30.0
+    let t = far_hall()
+    let _ = visit(mut t, 9, "10.0.0.9", 7, "olga", "")
+    let d = back(mut t, mut c, 4)
+    let id = id_of(t, "ruth")
+    assert t.command(0, "role ruth admin").starts_with("ok")
+    talk(mut t, mut d, id, 4)
+    let .Some(said) = d.answer_to(a) else { assert false; return }
+    assert !said.ok && said.text.contains("started again") && t.calls.len() == 0
+}
+
+test "kept answers stay few, and are forgotten in time" {
+    let s = far_hall()
+    let c = visit(mut s, 3, "10.0.0.3", 1, "ruth", "")
+    let id = id_of(s, "ruth")
+    for _k in 0..50u32 { let q = c.request("who"); talk(mut s, mut c, id, 8); assert c.answer_to(q) is .Some(_) }
+    assert s.told.len() <= TOLD_EACH
+    for k in 0..s.told.len() { s.told[k].age = TOLD_FOR }
+    s.step()
+    assert s.told.len() == 0
+}

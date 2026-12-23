@@ -1,0 +1,133 @@
+/// The worlds on this computer. Each is a save file and, beside it, a card: what the player called
+/// it, who may join and with what password. Cards are readable by their owner only.
+namespace game
+
+/// Everyone who could be let in: (what the card says, what the player reads). Another way to open a
+/// world is another row here, plus what `Hall.obey` does about it.
+pub const WHO: [(str, str); 2] = [("me", "Just me"), ("network", "Friends on my network")]
+pub const ALONE: str = "me"
+pub const NETWORK: str = "network"
+
+/// Who can play in a world, and how the menu shows it.
+pub struct Card {
+    /// The file's name, without its ending. It never changes, whatever the world is called.
+    pub slug: str
+    pub title: str
+    pub seed: u32 = 0
+    pub creative: bool = false
+    /// The first part of a row of `WHO`; it opens this way whenever it is played.
+    pub who: str = ALONE
+    pub port: u32 = core.PORT
+    /// Set, but not yet given to the world. The world keeps only a key made from it, so this is
+    /// forgotten the next time it opens.
+    pub password: str = ""
+    /// It has a password.
+    pub locked: bool = false
+    /// Take the password away when it next opens.
+    pub unlock: bool = false
+    /// When it was last played, in seconds since 1970.
+    pub played: u64 = 0
+    /// Seconds spent in it, all visits together, and the day it is there. The day comes from the save.
+    pub time: u64 = 0
+    pub day: u32 = 0
+    /// Bytes on the disk.
+    pub size: u64 = 0
+    /// No save file yet.
+    pub fresh: bool = false
+}
+
+fn world_path(root: str, slug: str) -> str { "$root/worlds/$slug.blood-world" }
+fn card_path(root: str, slug: str) -> str { "$root/worlds/$slug.card" }
+
+fn now_secs() -> u64 needs { std.sys.Clock } { (std.sys.Clock.wall().ns / 1000000000).to_u64() }
+
+/// One line, no control characters: what may go in a card.
+pub fn tidy(s: str, most: u64) -> str {
+    let out: str = ""
+    for c in s.chars() { if c >= 32 && c != 127 && out.len() < most { std.text.push_char(mut out, c) } }
+    out.trim().clone()
+}
+
+fn Card.read(mut c: Card, root: str) needs { std.sys.Fs } {
+    c.take((try std.sys.Fs.read_text(card_path(root, c.slug))).ok() ?? "")
+}
+
+fn Card.take(mut c: Card, t: str) {
+    for (k, v) in pairs(t) {
+        if k == "title" && v.len() > 0 { c.title = tidy(v, 40) }
+        else if k == "who" { for (key, _name) in WHO { if key == v { c.who = v.clone() } } }
+        else if k == "port" { c.port = port_from(v) ?? core.PORT }
+        else if k == "password" { c.password = v.clone() }
+        else if k == "locked" { c.locked = v == "yes" }
+        else if k == "unlock" { c.unlock = v == "yes" }
+        else if k == "time" { c.time = std.num.parse_u64(v) ?? 0 }
+        else if k == "played" { c.played = std.num.parse_u64(v) ?? 0 }
+    }
+}
+
+pub fn port_from(s: str) -> Option<u32> { let n = std.num.parse_u64(s.trim()) ?? 0; if n > 0 && n < 65536 { .Some(n.to_u32()) } else { .None } }
+
+/// Whether joining takes a password, or will once it opens.
+pub fn Card.guarded(c: Card) -> bool { c.locked || c.password.len() > 0 }
+
+pub fn Card.shared(c: Card) -> bool { c.who != ALONE }
+
+pub fn Card.save(c: Card, root: str) -> bool needs { Win } {
+    keep_private(card_path(root, c.slug), "title ${c.title}\nwho ${c.who}\nport ${c.port}\nplayed ${c.played}\ntime ${c.time}\npassword ${c.password}\nlocked ${if c.locked { "yes" } else { "no" }}\nunlock ${if c.unlock { "yes" } else { "no" }}\n")
+}
+
+/// Every world here, last played first.
+pub fn list_worlds(root: str) -> Vec<Card> needs { std.sys.Fs } {
+    let out: Vec<Card> = []
+    let all: Vec<std.sys.DirEntry> = try { std.sys.Fs.list("$root/worlds")? } catch { std.sys.IoError { .. } => [] }
+    for e in all {
+        if !e.name.ends_with(".blood-world") { continue }
+        let slug = e.name[0..e.name.len() - 12].clone()
+        if !plugin_name_ok(slug) { continue }
+        let c = Card { slug: slug.clone(), title: slug.replace("_", " ") }
+        if (try std.sys.Fs.stat(world_path(root, slug))).ok() is .Some(q) { c.played = (q.modified.ns / 1000000000).to_u64(); c.size = q.len }
+        c.read(root)
+        if peek(root, slug) is .Some((seed, creative, day)) { c.seed = seed; c.creative = creative; c.day = day + 1 }
+        out.push(move c)
+    }
+    out.sort_by { a, b => if a.played > b.played { .Less } else if a.played < b.played { .Greater } else { .Equal } }
+    out
+}
+
+pub fn world_card(root: str, slug: str) -> Option<Card> needs { std.sys.Fs } { for c in list_worlds(root) { if c.slug == slug { return .Some(c.clone()) } }; .None }
+
+/// Reads a world's seed, mode and day off the front of its save.
+fn peek(root: str, slug: str) -> Option<(u32, bool, u32)> needs { std.sys.Fs } {
+    let f = (try std.sys.Fs.open(world_path(root, slug), .Read)).ok()?
+    let b: Vec<u8> = (try std.sys.Fs.read_exact_at(f, 0, 25)).ok() ?? []
+    std.sys.Fs.close_quiet(move f)
+    let r = std.bytes.Reader.new(b)
+    let _ = r.take(12)?
+    let seed = r.u32_le()?
+    let _ = r.take(4)?
+    let day = r.u32_le()?
+    .Some((seed, r.u8()? != 0, day))
+}
+
+/// A file name nobody uses yet, close to what the player typed.
+pub fn slug_for(root: str, title: str) -> str needs { std.sys.Fs } {
+    let v: Vec<u8> = []
+    let b: [u8] = title
+    for c in b {
+        if v.len() >= 24 { break }
+        if c >= 'A' && c <= 'Z' { v.push(c + 32) } else if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9' && v.len() > 0) { v.push(c) } else if v.len() > 0 && v[v.len() - 1] != '_' { v.push('_') }
+    }
+    while v.len() > 0 && v[v.len() - 1] == '_' { let _ = v.pop() ?? 0 }
+    let base = if v.len() == 0 { "world" } else { std.text.from_utf8_lossy(v) }
+    let out = base.clone()
+    let k: u32 = 2
+    while (try std.sys.Fs.exists(world_path(root, out))).ok() ?? false { out = "${base}_$k"; k += 1 }
+    out
+}
+
+/// A seed from what was typed, or one out of the hat for nothing.
+pub fn seed_from(s: str) -> u32 needs { std.sys.Random } {
+    if core.seed_of_words(s) is .Some(n) { return n }
+    let b: Vec<u8> = (try std.sys.Random.bytes(4)).ok() ?? [7, 7, 7, 7]
+    b[0].to_u32() | (b[1].to_u32() << 8) | (b[2].to_u32() << 16) | ((b[3] & 127).to_u32() << 24)
+}

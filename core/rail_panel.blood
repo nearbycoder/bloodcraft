@@ -1,0 +1,93 @@
+/// The screen of an engine: its coal, what it is up to, and buttons for all it can be told, so a
+/// line can be set going without a single command. And the names of stations, for every player.
+namespace core
+
+const STOPS_SHOWN: u64 = 9
+
+/// Stations by how near they are to a place.
+fn Game.stops_near(g: Game, p: V3) -> Vec<u64> {
+    let all: Vec<(f32, u64)> = [ (v3(g.fleet.stops[i].x.to_f32(), g.fleet.stops[i].y.to_f32(), g.fleet.stops[i].z.to_f32()).sub(p).len(), i) for i in 0..g.fleet.stops.len() ]
+    let out: Vec<u64> = []
+    while out.len() < STOPS_SHOWN && out.len() < all.len() {
+        let best: u64 = 0
+        for i in 0..all.len() { if all[i].0 < all[best].0 { best = i } }
+        out.push(all[best].1)
+        all[best] = (1.0e9, 0)
+    }
+    out
+}
+
+/// What an engine's screen says, and what its buttons are called.
+fn Game.engine_talk(g: Game, i: u64) -> (str, Vec<str>) {
+    if g.fleet.craft_of(i).haul <= 0.0 { return ("", []) }
+    let .Some((k, _c)) = g.fleet.on_rail(i) else { return ("It has to stand on a rail to do anything.", []) }
+    let t = g.fleet.trains[k]
+    let fire = g.fleet.list[i].fire
+    let heat = if fire > 0.0 { "Fire for ${fire.to_i32()} seconds more, and then more from the box or any cart behind." } else { "The fire is out. Give it anything that burns, or a pulse rail that is on." }
+    let list = t.duty.plan
+    let says = if list.len() > 0 { "It goes to ${write_calls(list)}, over and over." } else if g.fleet.stops.len() < 2 { "Put down two stations beside its line and it can run by itself." } else { "By itself it goes to every station it can reach in turn. Click stations to choose." }
+    let doing = if !t.duty.auto { "" } else if t.duty.rest >= 0.0 { " It is waiting at a station." } else if t.duty.blocked { " A signal post holds it." } else if t.duty.goal == 0 { " It finds no way there." } else { " It is on its way." }
+    let out: Vec<str> = ["get in", if t.duty.auto { "stop" } else { "run by itself" }, "whistle"]
+    if list.len() > 0 {
+        out.push("new list")
+        let w = list[list.len() - 1]
+        out.push(match w.wait { .Time => "wait ${w.secs.to_i32()} s", .Full => "until full", .Empty => "until empty", .Pulse => "until a pulse" })
+    }
+    for s in g.stops_near(g.fleet.list[i].m.body.p) { out.push("to ${g.fleet.stops[s].name}") }
+    ("$heat $says$doing", move out)
+}
+
+fn Game.engine_press(mut g: Game, i: u64, button: u64) {
+    let (_t, names) = g.engine_talk(i)
+    if button >= names.len() { return }
+    let .Some((k, _c)) = g.fleet.on_rail(i) else { return }
+    let n = g.fleet.trains[k].duty.plan.len()
+    let extra: u64 = if n > 0 { 2 } else { 0 }
+    if button == 0 {
+        let id = g.fleet.list[i].id
+        g.p.open_ride = 0
+        for s in 0..g.fleet.craft_of(i).seats.to_i32() { if g.mount(id, s) { g.tell("W and S move the lever, space whistles, F gets you out again."); return } }
+        g.tell("Every seat is taken.")
+        return
+    }
+    if button == 1 { let on = !g.fleet.trains[k].duty.auto; g.run_train(k, on); return }
+    if button == 2 { g.whistle(k); return }
+    if n > 0 && button == 3 { g.fleet.trains[k].duty.plan = []; g.fleet.trains[k].duty.next = 0; g.run_train(k, false); return }
+    if n > 0 && button == 4 {
+        let w = g.fleet.trains[k].duty.plan[n - 1]
+        let (wait, secs): (Halt, f32) = match w.wait { .Time => if w.secs < 15.0 { (Halt.Time, 20.0) } else if w.secs < 45.0 { (Halt.Time, 60.0) } else { (Halt.Full, 0.0) }, .Full => (Halt.Empty, 0.0), .Empty => (Halt.Pulse, 0.0), .Pulse => (Halt.Time, STOP_REST) }
+        g.fleet.trains[k].duty.plan[n - 1].wait = wait
+        g.fleet.trains[k].duty.plan[n - 1].secs = secs
+        return
+    }
+    let near = g.stops_near(g.fleet.list[i].m.body.p)
+    let at = button - 3 - extra
+    if at >= near.len() || n >= 32 { return }
+    g.fleet.trains[k].duty.plan.push(Trip { stop: g.fleet.stops[near[at]].name.clone() })
+}
+
+/// A driver pulls the cord.
+fn Game.cord(mut g: Game, k: u64, pulled: bool) {
+    if pulled && !g.fleet.trains[k].duty.piped && !g.replica && g.fleet.trains[k].engine().is_some() { g.whistle(k) }
+    g.fleet.trains[k].duty.piped = pulled
+}
+
+/// The stations, for a player who hasn't the newest list.
+fn Server.put_stops(mut s: Server, mut b: Vec<u8>, i: u64) {
+    if s.peers[i].stops_rev == s.g.fleet.stops_rev { return }
+    s.peers[i].stops_rev = s.g.fleet.stops_rev
+    let at = begin(mut b, STOPS)
+    let n = if s.g.fleet.stops.len() > 400 { 400 } else { s.g.fleet.stops.len() }
+    b.push_u16_le(n.to_u16())
+    for k in 0..n { let q = s.g.fleet.stops[k]; put_i(mut b, q.x); put_i(mut b, q.y); put_i(mut b, q.z); put_s(mut b, q.name) }
+    end(mut b, at)
+}
+fn Client.take_stops(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    let out: Vec<Stop> = []
+    for _i in 0..r.u16_le()? { out.push(Stop { x: get_i(mut r)?, y: get_i(mut r)?, z: get_i(mut r)?, name: get_s(mut r)? }) }
+    c.g.fleet.stops = move out
+    .Some(())
+}
+
+/// The name of the station at a place, if one is there.
+pub fn Game.stop_named(g: Game, x: i32, y: i32, z: i32) -> str { if g.fleet.stops.find_index({ q => q.x == x && q.y == y && q.z == z }) is .Some(i) { g.fleet.stops[i].name.clone() } else { "" } }

@@ -1,0 +1,335 @@
+/// Light: the values every shader shares, and how light, shadow and fog fall on anything drawn.
+///
+/// To light geometry of your own, add a program to `Lab.build` made of `lit` and your shader, and write
+/// `vec3 c = haze(albedo * light(normal, lit, ao, vec4(world, 1.0)), world); o = vec4(c, soften());`
+/// In the vertex shader, `cam * vec4(world - eye.xyz, 1.0)` is the clip position. Nothing needs
+/// setting: the frame has already filled the block. `lit` is sky and lamp light from 0 to 1; use
+/// `lit_here(world, normal)` when the geometry doesn't carry its own.
+namespace game
+
+const FRAME_FN: str = """
+    layout(std140) uniform Frame {
+        mat4 cam;         // position from the eye to clip space, with this frame's jitter
+        mat4 was;         // the same for the last frame, without jitter
+        mat4 casc[4];     // position from the eye to a shadow map, 0 to 1
+        vec4 casc_k[4];   // texel in blocks, width in blocks, depth in blocks, 1 when used
+        vec4 eye;         // the camera; w is frame number
+        vec4 sun;         // toward whatever casts shadows; w is daylight
+        vec4 mood;        // red hour, 1 when that is the sun, night, realm
+        vec4 fog;         // view reach, above a half under liquid, haze density, how open to the sky the eye is
+        vec4 clock;       // seconds, frame for noise, day, lightning
+        vec4 key;         // light from the sun or moon; w is how far an eclipse has come
+        vec4 up_l;        // sky light on a face looking up
+        vec4 side_l;      // on a wall
+        vec4 down_l;      // bounced off the ground
+        vec4 glow_l;      // extra on a wall facing the sunset
+        vec4 star;        // toward the sun itself; w is the great moon's phase
+        vec4 star_c;      // sunlight above the air; w is how much heat makes the air shimmer
+        vec4 moon_c;      // moonlight above the air
+        vec4 tint;        // color the land gives its haze; w is how thick
+        vec4 murk;        // liquid the eye is in; w is how thick
+        vec4 air;         // cloud cover, wetness, rain, cloud drift
+        vec4 screen;      // width, height and their inverses
+        vec4 fwd; vec4 side; vec4 upv;   // ray through a pixel: fwd + side * x + upv * y
+        vec4 shift;       // jitter in clip units, then whether frames are blended, sharpness
+        vec4 lamp_at[8];  // held lamps and glowing creatures from the eye; w is reach
+        vec4 lamp_c[8];
+        vec4 den;         // haze of a realm without sun or sky; w is 1 there
+        vec4 den_fill;    // its light from everywhere
+        vec4 den_lamp;    // its lamps
+        vec4 den_sea;     // glow from below; w is the height it comes from
+        vec4 wind;        // which way it blows (x, z), blocks a second, seconds; see sway.blood
+        vec4 walk[8];     // feet that part the grass; w is how hard
+        vec4 low_sky;     // hue of this biome's sky at the horizon; w is how strong
+        vec4 high_sky;    // and overhead
+        vec4 omen;        // color an event turns the sky; w is how far
+    };
+    vec3 lin(vec3 c) { return c * c; }
+    float lum(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+    float deep(float d) { return upv.w / (fwd.w - (d * 2.0 - 1.0) * side.w); }   // depth to blocks ahead
+    vec3 ray(vec2 q) { vec2 n = q * 2.0 - 1.0 - shift.xy; return fwd.xyz + side.xyz * n.x + upv.xyz * n.y; }
+    float ign(vec2 p) { p += 5.588238 * clock.y; return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715)))); }
+    """
+
+/// What a shader file may use anywhere. See looks.blood.
+const LOOK_FN: str = """
+    uniform sampler2D skylut; uniform sampler2D noise;
+    vec3 sky(vec3 d);
+    """
+
+/// Sky color from the table drawn at the start of the frame, and the clouds' shape.
+const SKY_FN: str = """
+    // How much the liquid around the eye shines by itself: fog.y is 1 in one that glows, less in a clear one.
+    float own_glow() { return fog.y > 0.8 ? 0.35 : 0.02; }
+    vec3 bare_sky(vec3 d) {
+        if (den.w > 0.5) return den.rgb * (0.55 + 0.75 * exp(-max(d.y + 0.05, 0.0) * 2.6)) + den_sea.rgb * 0.28 * smoothstep(0.05, -0.35, d.y);
+        vec2 a = normalize(d.xz + 1e-5), b = normalize(star.xz + 1e-5);
+        vec3 c = texture(skylut, vec2(acos(clamp(dot(a, b), -1.0, 1.0)) / 3.14159265, sqrt(clamp(d.y, 0.0, 1.0)))).rgb;
+        return mix(c, lum(c) * mix(low_sky.rgb, high_sky.rgb, sqrt(clamp(d.y, 0.0, 1.0))), low_sky.w) + vec3(0.55, 0.62, 0.95) * clock.w * 0.9;
+    }
+    // Where a shader file has its say. The sky pass asks it last, once stars and clouds are in.
+    vec3 dressed(vec3 c, vec3 d) {
+    #if defined(HAS_SKY) && !defined(STAGE_SKY)
+        c = heaven(c, d);
+    #endif
+        return c;
+    }
+    vec3 sky(vec3 d) { return dressed(bare_sky(d), d); }
+    // The same, with the land's haze below the horizon.
+    vec3 beyond(vec3 d) { vec3 c = bare_sky(d); return dressed(d.y < 0.0 && den.w < 0.5 ? mix(c, c * tint.rgb * 0.7, smoothstep(0.0, 0.5, -d.y)) : c, d); }
+    const float CLOUD_Y = 215.0, CLOUD_H = 60.0;
+    float cover_at(vec2 xz) {
+        vec2 p = (xz + vec2(air.w, air.w * 0.35)) / 1500.0;
+        float n = textureLod(noise, p, 0.0).r * 0.68 + textureLod(noise, p * 3.7 + 0.31, 0.0).r * 0.32;
+        return smoothstep(0.0, 0.30, n - (1.0 - air.x));
+    }
+    float cloud_shade(vec3 w) {
+        if (sun.y < 0.06) return 1.0;
+        return 1.0 - 0.78 * cover_at(w.xz + sun.xz / sun.y * (CLOUD_Y + 15.0 - w.y)) * smoothstep(0.06, 0.25, sun.y);
+    }
+    """
+
+const LIGHT_FN: str = """
+    uniform sampler2DArrayShadow shadow; uniform sampler2DArray shadow_raw; uniform sampler3D lightvol;
+    float soft_share = 0.0, openness = 1.0, caught = 0.0;   // set by light() for haze() and soften()
+    const vec2 GOLD = vec2(-0.737369, 0.675490);
+    // How much of the sun reaches a point `r` from the eye. `flat_n` false means the normal is only a guess.
+    float sunlit(vec3 r, vec3 n, bool flat_n) {
+        float nl = max(dot(n, sun.xyz), 0.02);
+        float turn = ign(gl_FragCoord.xy);
+        for (int i = 0; i < CASCADES; i++) {
+            vec4 k = casc_k[i];
+            if (k.w < 0.5) continue;
+            vec3 s = (casc[i] * vec4(r + n * k.x * (0.7 + 1.3 * (1.0 - nl)), 1.0)).xyz;
+            vec2 e = abs(s.xy - 0.5); float m = max(e.x, e.y);
+            // The last few percent of a map fade into the next one.
+            if (m > 0.44 + 0.05 * turn) continue;
+            // The receiving face's own slope across the map, so a wide filter can't shade it with itself.
+            vec3 ax = vec3(casc[i][0][0], casc[i][1][0], casc[i][2][0]) * k.y, ay = vec3(casc[i][0][1], casc[i][1][1], casc[i][2][1]) * k.y;
+            vec2 slope = flat_n ? clamp(vec2(dot(n, ax), dot(n, ay)) / nl, -6.0, 6.0) * (k.y / k.z) : vec2(0.0);
+            float bias = (flat_n ? 0.02 + 0.35 * k.x : 0.16) / k.z;
+            float wide = max(0.045, k.x * 1.1);
+        #if PENUMBRA
+            float found = 0.0, gap = 0.0; vec2 o = vec2(cos(turn * 6.2831853), sin(turn * 6.2831853));
+            float search_r = 0.42 / k.y;
+            for (int j = 0; j < 6; j++) {
+                vec2 t = o * sqrt((float(j) + 0.5) / 6.0) * search_r; o = vec2(o.x * GOLD.x - o.y * GOLD.y, o.x * GOLD.y + o.y * GOLD.x);
+                float z = texture(shadow_raw, vec3(s.xy + t, float(i))).r, here = s.z + dot(slope, t) - bias;
+                if (z < here) { found += 1.0; gap += here - z; }
+            }
+            if (found < 0.5) return 1.0;
+            wide = clamp(gap / found * k.z * 0.022, wide, 0.42);
+        #endif
+            float a = turn * 6.2831853, t = 0.0; vec2 q = vec2(cos(a), sin(a)); float px = wide / k.y;
+            for (int j = 0; j < SHADOW_TAPS; j++) {
+                vec2 off = q * sqrt((float(j) + 0.5) / float(SHADOW_TAPS)) * px; q = vec2(q.x * GOLD.x - q.y * GOLD.y, q.x * GOLD.y + q.y * GOLD.x);
+                t += texture(shadow, vec4(s.xy + off, float(i), s.z + dot(slope, off) - bias));
+            }
+            t /= float(SHADOW_TAPS);
+            return i == CASCADES - 1 ? mix(t, 1.0, smoothstep(0.36, 0.44, m)) : t;
+        }
+        return 1.0;
+    }
+    // Sky and lamp light stored for the cells around a point. Cells inside blocks don't count.
+    vec2 lit_here(vec3 w, vec3 n) {
+        vec3 sz = vec3(textureSize(lightvol, 0)); vec3 p = w + n * 0.55;
+        vec4 v = texture(lightvol, p.xzy / sz); return v.rg / max(v.b, 0.08);
+    }
+    vec3 ambient(vec3 n) {
+        vec3 wall = side_l.rgb + glow_l.rgb * clamp(dot(n.xz, normalize(star.xz + 1e-5)) * 0.6 + 0.4, 0.0, 1.0);
+        return n.y >= 0.0 ? mix(wall, up_l.rgb, n.y) : mix(wall, down_l.rgb, -n.y);
+    }
+    vec3 lamps(vec3 r, vec3 n) {
+        vec3 t = vec3(0.0);
+        for (int i = 0; i < 8; i++) {
+            if (lamp_at[i].w <= 0.0) break;
+            vec3 d = lamp_at[i].xyz - r; float q = dot(d, d), f = max(1.0 - q / (lamp_at[i].w * lamp_at[i].w), 0.0);
+            if (f > 0.0) t += lamp_c[i].rgb * f * f / (1.0 + q * 0.12) * (0.35 + 0.65 * max(dot(n, d) / sqrt(q + 0.01), 0.0));
+        }
+        return t;
+    }
+    // Most lamps burn warm. Fungus and crystal glow cold, which the light volume remembers.
+    vec3 lamp_hue(vec3 w, vec3 n, float l) {
+        if (l < 0.03) return vec3(0.0);
+        vec4 v = texture(lightvol, (w + n * 0.5).xzy / vec3(textureSize(lightvol, 0)));
+        return mix(vec3(1.55, 0.82, 0.38), vec3(0.30, 1.05, 0.98), clamp(v.a / max(v.b, 0.1), 0.0, 1.0));
+    }
+    // `n` may be bent by bumps; `g` is the way the face itself looks, so no bump catches light from behind it.
+    vec3 light_on(vec3 n, vec3 g, vec2 lit, float ao, vec3 world, bool flat_n) {
+        vec3 r = world - eye.xyz; float nl = max(dot(n, sun.xyz), 0.0) * smoothstep(0.0, 0.06, dot(g, sun.xyz));
+        openness = max(smoothstep(0.0, 0.5, lit.x), fog.w);
+        vec3 sunny = vec3(0.0); caught = 0.0;
+        if (nl > 0.0 && lit.x > 0.01 && den.w < 0.5) { caught = sunlit(r, g, flat_n) * smoothstep(0.0, 0.15, lit.x) * cloud_shade(world); sunny = key.rgb * nl * caught; }
+        if (fog.y > 0.5) sunny *= murk.rgb * 1.6;
+        if (den.w > 0.5) {
+            float over = max(world.y - den_sea.w, 0.0), q = lit.y;
+            vec3 fill = den_fill.rgb * (0.62 + 0.20 * n.y + 0.10 * n.x + 0.06 * n.z) + den_sea.rgb * (0.5 - 0.5 * n.y) * exp(-over / 26.0);
+            vec3 l = fill * mix(0.40, 1.0, ao) + den_lamp.rgb * (q * q * (q * 0.9 + 0.3) + q * 0.08) * mix(0.6, 1.0, ao); openness = 1.0;
+            vec3 h = lamps(r, n); soft_share = lum(l) / (lum(l + h) + 1e-5); return l + h;
+        }
+        float open = lit.x * (0.25 + 0.75 * lit.x), l = lit.y, corner = mix(0.42, 1.0, ao);
+        vec3 lamp = lamp_hue(world, g, l) * (l * l * (l * 1.15 + 0.28) + l * 0.05);
+        vec3 soft = ((ambient(n) + vec3(0.9, 1.0, 1.4) * clock.w) * open + vec3(0.0050, 0.0042, 0.0062)) * corner + lamp * mix(0.6, 1.0, ao);
+        vec3 hard = sunny * mix(0.78, 1.0, ao) + lamps(r, n);
+        // Screen-space occlusion darkens only soft light, and less where the block's own corners are dark already.
+        soft_share = lum(soft) * corner / (lum(soft + hard) + 1e-5);
+        return soft + hard;
+    }
+    vec3 light(vec3 n, vec2 lit, float ao, vec4 at) { return light_on(n, n, lit, ao, at.xyz, true); }
+    vec3 thicken(vec3 c, vec3 world) {
+        vec3 d = world - eye.xyz; float r = length(d); vec3 v = d / max(r, 1e-4);
+        if (fog.y > 0.5) { float f = exp(-r * murk.w); soft_share *= f; return mix(murk.rgb * ((up_l.rgb + key.rgb * 0.35) * fog.w + own_glow()), c * mix(vec3(1.0), murk.rgb * 1.2, 1.0 - f), f); }
+        // Air that thins with height, then a veil at the edge of the world so chunks never pop in.
+        float dy = v.y * r, b = 0.030, t = fog.z * exp(-b * max(eye.y - 46.0, -20.0)) * r * (abs(dy) < 0.1 ? 1.0 : (1.0 - exp(-b * dy)) / (b * dy));
+        float air_f = (1.0 - exp(-t)) * openness, edge = smoothstep(0.62, 1.0, r / fog.x);
+        if (den.w > 0.5) { float f = max(1.0 - exp(-pow(r / (fog.x * 0.66), 1.7)), smoothstep(0.70, 0.97, r / fog.x)); soft_share *= 1.0 - f; return mix(c, sky(v) + den_sea.rgb * 0.5 * exp(-max(world.y - den_sea.w, 0.0) / 11.0) * (1.0 - smoothstep(0.60, 0.92, r / fog.x)), f); }
+        vec3 far = sky(normalize(vec3(v.x, max(v.y, 0.0) + 0.03, v.z)));
+        far = mix(far, beyond(v), smoothstep(0.35, 0.9, r / fog.x)); vec3 near = mix(far, up_l.rgb * 0.9 + side_l.rgb * 0.3, 0.45) * tint.rgb; near = mix(near, vec3(lum(near)) * mix(vec3(1.0), tint.rgb, 0.7), tint.w * 0.8);
+        c = mix(c, near, air_f);
+        edge *= edge; c = mix(c, beyond(v) * mix(0.02, 1.0, openness), edge);
+        soft_share *= (1.0 - air_f) * (1.0 - edge);
+        return c;
+    }
+    vec3 haze(vec3 c, vec3 world) {
+        vec3 h = thicken(c, world);
+    #ifdef HAS_AIR
+        h = air_look(h, c, world);
+    #endif
+        return h;
+    }
+    float soften() { return clamp(soft_share, 0.0, 1.0); }
+    // Rain leaves things darker and shinier; level ground gathers puddles.
+    vec3 soak(inout vec3 albedo, vec3 n, vec2 lit, vec3 world) {
+        float w = air.y * smoothstep(0.80, 0.98, lit.x) * (n.y > 0.5 ? 1.0 : 0.4); if (w < 0.01) return vec3(0.0);
+        float pool = n.y > 0.5 ? smoothstep(0.50, 0.62, texture(noise, world.xz / 23.0).r) * w : 0.0;
+        albedo *= mix(1.0, 0.55, w * (0.6 + 0.4 * pool));
+        vec3 v = normalize(world - eye.xyz); vec2 rip = (texture(noise, world.xz * 0.9 + clock.x * 0.21).gb - texture(noise, world.zx * 1.1 - clock.x * 0.17).gb) * 0.10 * air.z;
+        vec3 m = normalize(n + vec3(rip.x, 0.0, rip.y)); vec3 k = reflect(v, m); k.y = abs(k.y);
+        float fr = 0.03 + 0.97 * pow(1.0 - max(dot(-v, m), 0.0), 5.0);
+        return (sky(k) * lit.x + key.rgb * caught * pow(max(dot(k, sun.xyz), 0.0), 220.0) * 6.0) * fr * mix(0.35 * w, 1.0, pool);
+    }
+    """
+
+const TERRAIN_VS: str = """
+    layout(location=0) in uvec2 a; layout(location=1) in vec4 origin;
+    // `base` is where the matrix measures from: the eye, or a shadow map's anchor. Precise far from zero.
+    // Its w is 1 for the wide shadow maps, -1 for the camera.
+    uniform mat4 vp; uniform vec4 base;
+    out vec3 world; out vec3 at_b; out vec2 uv; flat out uint layer; flat out uint face; flat out uint run; out float ao; out vec2 lit;
+    const vec2 C[4] = vec2[](vec2(0,1), vec2(1,1), vec2(1,0), vec2(0,0));
+    void main() {
+        vec3 l, s = vec3(0.0);
+        if (fine == 1) shaped(a, origin.xyz, l, at_b, face, layer, run, uv, ao, lit); else {    // see shape_shader.blood
+        l = vec3(float(a.x & 31u), float((a.x >> 5) & 255u), float((a.x >> 13) & 31u)); vec3 p = l + origin.xyz;
+        at_b = l + mod(origin.xyz, 1024.0);
+        face = (a.x >> 18) & 7u; ao = float((a.x >> 21) & 3u) / 3.0; uv = C[(a.x >> 23) & 3u];
+        // Merged faces have their texture laid over them block by block.
+        if (((a.x >> 26) & 1u) == 1u) uv = face == 0u ? l.xz : face == 1u ? vec2(l.x, -l.z) : face == 2u ? vec2(-l.z, -l.y) : face == 3u ? vec2(l.z, -l.y) : face == 4u ? vec2(l.x, -l.y) : -l.xy;
+    #ifndef LIQUID
+        // Flat things lie a little above what they are on.
+        if (((a.y >> 22) & 63u) == 1u) s.y = 0.06;
+    #endif
+        if (((a.x >> 25) & 1u) == 1u) {
+            if (face == 6u) s = sway_grass(p);
+        #ifndef LIQUID
+            else s = sway_leaf(p);
+        #else
+            else s.y = -float((a.y >> 22) & 63u) / 32.0 - 0.045 * sin(clock.x * 1.4 + p.x * 0.9 + p.z * 0.7) - 0.03 * sin(clock.x * 2.3 - p.z * 1.9);
+        #endif
+        }
+        uint pic = (a.y & 1023u) | ((a.x >> 27) << 10); layer = texelFetch(book, ivec2(pic & 255u, pic >> 8), 0).r; run = a.y >> 28; lit = vec2(float((a.y >> 10) & 63u), float((a.y >> 16) & 63u)) / 60.0;
+        }
+        world = l + origin.xyz + s; vec3 at = l + s + (origin.xyz - base.xyz);
+    #if defined(HAS_SHAPE) && !defined(STAGE_DEPTH)
+        at += shape(world) - world;
+    #endif
+        gl_Position = vp * vec4(at, 1.0);
+        // Grass is too fine for the wide maps.
+        bool gone = base.w > 0.5 && face == 6u, rock = fine == 0 && ((a.y >> 22) & 63u) == 2u;
+    #ifndef HAS_SHAPE
+        // The side of solid ground that looks away from the eye.
+        if (base.w < -0.5 && rock) { float d = face < 2u ? at.y : face < 4u ? at.x : at.z; gone = gone || (((face & 1u) == 0u) ? d > 0.0 : d < 0.0); }
+    #endif
+        if (gone) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    #ifdef ONLY_GLASS
+        // Liquid and glass share a list. See glass_shader.blood.
+        if ((run == 15u) != (ONLY_GLASS == 1)) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    #endif
+    }
+    """
+
+const TERRAIN_FS: str = """
+    in vec3 world; in vec3 at_b; in vec2 uv; flat in uint layer; flat in uint face; flat in uint run; in float ao; in vec2 lit; out vec4 o;
+    void main() {
+        // See surface_shader.blood, and shape_shader.blood for slopes.
+        Surface t = surface(layer, like(face), uv, at_b, false);
+        if (run > 0u && run < 15u && face < 6u) lay_in(t, layer, run, face, uv, at_b);
+        if (t.a < 0.5) discard;
+        vec3 n = facing(face), c = t.c; t.n = bumps(t.n, face, run);
+    #ifdef HAS_PAINT
+        c = paint(c, n, world, uv);
+    #endif
+        vec3 l = light_on(t.n, n, lit, ao, world, face != 6u);
+        vec3 wet = soak(c, n, lit, world); t.c = c;
+        vec3 col = c * (1.0 - 0.72 * t.metal) * l + wet + c * t.glow * 2.0;
+        if (face != 6u) col += shine(t, normalize(eye.xyz - world), lit) * mix(0.5, 1.0, ao);
+        if (fog.y > 0.5 && n.y > 0.5) {
+            // Light gathered by the surface above dances on whatever lies below it.
+            vec2 p = world.xz * 0.23; float w = 1.0 - abs(texture(noise, p + clock.x * 0.021).g - texture(noise, p.yx * 1.3 - clock.x * 0.017).g) * 3.2;
+            col += c * (key.rgb * caught + up_l.rgb * lit.x * 0.4) * pow(max(w, 0.0), 6.0) * 1.3 * murk.rgb;
+        }
+    #ifdef HAS_LIGHT
+        col = shade(col, c, n, world);
+    #endif
+        o = vec4(haze(col, world), 1.0); o.a = soften() * (1.0 - t.glow);
+    }
+    """
+
+const BODY_VS: str = """
+    layout(location=0) in vec3 p; layout(location=1) in vec3 n; layout(location=2) in vec4 c;
+    uniform mat4 vp; uniform vec4 base; out vec3 world; out vec3 nn; out vec4 col;
+    void main() { 
+        world = p; nn = n; col = c; vec3 at = p - base.xyz;
+    #if defined(HAS_SHAPE) && !defined(STAGE_DEPTH)
+        if (dot(at, at) > 2.0) at += shape(p) - p;   // never what is in your own hand
+    #endif
+        gl_Position = vp * vec4(at, 1.0);
+    }
+    """
+
+const BODY_FS: str = """
+    in vec3 world; in vec3 nn; in vec4 col; out vec4 o; uniform sampler2DArray skins; uniform sampler2DArray atlas; uniform usampler2D book;
+    void main() {
+        vec3 c = col.rgb * col.rgb, n = normalize(nn); vec2 uv = vec2(0.5); float glow = col.a;
+        // Alpha below zero: the color is a place in a picture. See skin.blood.
+        vec4 t = texture(skins, vec3(col.rg, floor(col.b + 0.5)));
+        if (col.a < -0.5) { if (t.a < 0.5) discard; c = t.rgb; uv = col.rg; glow = -1.0 - col.a + (1.0 - t.a) * 2.0 * step(t.a, 0.99); }
+        // From 16 up it is a place in the blocks' own pictures: a block in someone's hand.
+        if (col.a > 15.5) { int k = int(col.b + 0.5); t = texture(atlas, vec3(col.rg, float(texelFetch(book, ivec2(k & 255, k >> 8), 0).r & 65535u))); if (t.a < 0.4) discard; c = t.rgb; uv = col.rg; glow = col.a - 16.0 + clamp((t.a - 0.52) * 2.1, 0.0, 1.0); }
+        vec2 lit = lit_here(world, n);
+    #ifdef HAS_PAINT
+        c = paint(c, n, world, uv);
+    #endif
+        vec3 l = light(n, lit, 1.0, vec4(world, 1.0));
+        vec3 wet = soak(c, n, lit, world);
+        // Thin edges catch the sky, which lifts a creature off the ground behind it.
+        float rim = pow(1.0 - abs(dot(normalize(eye.xyz - world), n)), 3.0);
+        vec3 k = c * l + wet + c * glow * 3.0 + (up_l.rgb * lit.x * 0.10 + c * 0.10 * l) * rim;
+    #ifdef HAS_LIGHT
+        k = shade(k, c, n, world);
+    #endif
+        o = vec4(haze(k, world), 1.0); o.a = soften();
+    }
+    """
+
+/// Shadow maps: only shape matters, and leaves have holes.
+const DEPTH_FS: str = """
+#version 330 core
+in vec2 uv; flat in uint layer; uniform sampler2DArray atlas;
+void main() { if (texture(atlas, vec3(uv, float(layer & 65535u))).a < 0.25) discard; }
+"""
+const DEPTH_BODY_FS: str = """
+#version 330 core
+in vec4 col; uniform sampler2DArray skins;
+void main() { if (col.a < -0.5 && texture(skins, vec3(col.rg, floor(col.b + 0.5))).a < 0.5) discard; }
+"""

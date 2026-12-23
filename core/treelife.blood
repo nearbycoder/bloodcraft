@@ -1,0 +1,221 @@
+/// Living plants: saplings that become trees, leaves that wither once their tree is felled, and what
+/// each plant needs to stand. Runs on the server; clients see only the blocks change.
+namespace core
+
+pub struct Flora {
+    /// Leaves that may have lost their tree, to be looked at in time.
+    doubt: Vec<(i32, i32, i32)> = []
+}
+
+/// Chance that a sapling turns into its tree when a random tick finds it, about once in seventy seconds.
+const SPROUT: f32 = 0.35
+/// Leaves live while wood is at most this many leaves away.
+pub const LEAF_REACH: i32 = 9
+
+@inline fn is_sapling(b: u32) -> bool { b >= SAPLING_RIBWOOD && b <= SAPLING_GOURDWOOD }
+@inline fn is_leaf(b: u32) -> bool { b == PETAL || b == GOLDPETAL || (b >= COILLEAF && b <= CAP_GILL) }
+@inline fn is_wood(b: u32) -> bool { b == RIBWOOD || (b >= DUSKWOOD && b <= CORALWOOD) }
+/// Hangs from the block above instead of standing on the one below.
+@inline fn hangs(b: u32) -> bool { (b >= WEEPSTRAND && b <= LANTERN_POD) || b == DRIPVINE }
+
+/// What can drop which sapling.
+const SEEDLINGS: [(u32, u32); 17] = [
+    (PETAL, SAPLING_RIBWOOD),
+    (GOLDPETAL, SAPLING_GOLDWOOD),
+    (COILLEAF, SAPLING_COILWOOD),
+    (SHADELEAF, SAPLING_SHADECROWN),
+    (WEEPLEAF, SAPLING_WEEPER),
+    (CORALFROND, SAPLING_CORALFAN),
+    (CAP_FLESH, SAPLING_TIERCAP),
+    (CAP_GILL, SAPLING_TIERCAP),
+    (HUSKLEAF, SAPLING_ELDERHUSK),
+    (CLAWLEAF, SAPLING_CLIFFCLAW),
+    (SHARDSTEM, SAPLING_SHARDBUSH),
+    (REEDPLUME, SAPLING_PIPEREED),
+    (LAMPLEAF, SAPLING_LAMPWILLOW),
+    (RINGLEAF, SAPLING_RINGWOOD),
+    (EMBER_TIP, SAPLING_CINDERSPIKE),
+    (RIMENEEDLE, SAPLING_RIMEQUILL),
+    (GOURDLEAF, SAPLING_GOURDWOOD),
+]
+
+fn sapling_of(leaf: u32) -> u32 {
+    for (from, to) in SEEDLINGS { if from == leaf { return to } }
+    AIR
+}
+
+/// Earth of any kind, judged by how it is painted, so soils from biomes and plugins count,
+/// and whatever a biome grows its own plants on.
+pub fn Registry.is_soil(r: Registry, b: u32) -> bool {
+    let k = b.to_u64()
+    r.blocks[k].shape is .Cube && r.texs[r.blocks[k].top.to_u64()].paint.loose() || bears(b)
+}
+
+/// Whether a plant could stand, or hang, in this cell. True for anything that isn't a wild plant.
+pub fn Game.takes_root(g: Game, x: i32, y: i32, z: i32, b: u32) -> bool {
+    if !is_sprig(b) { return true }
+    if hangs(b) { let up = g.w.get(x, y + 1, z); return hangs(up) || g.r.blocks[up.to_u64()].shape is .Cube }
+    let down = g.w.get(x, y - 1, z)
+    if b == PIPEREED || b == REEDPLUME || b == WHIPGRASS_TOP { if down == PIPEREED || down == WHIPGRASS { return true } }
+    g.r.is_soil(down)
+}
+
+/// Grows a tree into the world around it. It only takes empty space, so buildings and people are safe.
+/// Returns how many blocks it added.
+pub fn Game.grow_tree(mut g: Game, s: Species, x: i32, y: i32, z: i32, h: u32) -> u32 {
+    let n: u32 = 0
+    let all = g.people()
+    for dz in -1..=1i32 { for dx in -1..=1i32 {
+        let cx = (x >> 4) + dx
+        let cz = (z >> 4) + dz
+        let c: Vec<u32> = Vec.filled<u32>(CELLS, AIR)
+        grow_one(mut c, s, x - cx * 16, y, z - cz * 16, h)
+        for i in 0..CELLS {
+            if c[i] == AIR { continue }
+            let bx = cx * 16 + (i & 15).to_i32()
+            let bz = cz * 16 + ((i >> 4) & 15).to_i32()
+            let by = (i >> 8).to_i32()
+            let was = g.w.get(bx, by, bz)
+            if was != AIR && !is_sprig(was) && !(is_leaf(was) && is_wood(c[i])) { continue }
+            if g.r.blocks[c[i].to_u64()].shape is .Cube && all.any({ q => body_in(q.p, bx, by, bz) }) { continue }
+            if g.w.set(bx, by, bz, c[i]) { n += 1 }
+        }
+    } }
+    n
+}
+
+/// Leaves still to fall, so a tree felled just before a restart doesn't hang in the air after it.
+fn Flora.save(f: Flora) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_u32_le(f.doubt.len().to_u32())
+    for (x, y, z) in f.doubt { put_i(mut b, x); put_i(mut b, y); put_i(mut b, z) }
+    b
+}
+
+fn Flora.read(mut f: Flora, mut r: std.bytes.Reader) -> Option<()> {
+    for _i in 0..r.u32_le()? {
+        let x = get_i(mut r)?
+        let y = get_i(mut r)?
+        let z = get_i(mut r)?
+        if x.abs() > 8000000 || z.abs() > 8000000 || y < 0 || y >= CH { return .None }
+        f.doubt.push((x, y, z))
+    }
+    .Some(())
+}
+
+/// Whether the chunks a tree could touch are all here.
+fn Game.room_loaded(g: Game, x: i32, z: i32) -> bool {
+    for dz in -1..=1i32 { for dx in -1..=1i32 { if !g.w.has((x >> 4) + dx, (z >> 4) + dz) { return false } } }
+    true
+}
+
+/// Looks at a few doubtful leaves each step, more when a giant falls, so it clears in a minute or two.
+fn Game.tick_flora(mut g: Game) {
+    for _i in 0..(1 + g.flora.doubt.len() / 400) {
+        let n = g.flora.doubt.len()
+        if n == 0 { return }
+        if g.rng.f() > 0.35 { continue }
+        let k = g.rng.next().to_u64() % n
+        let (x, y, z) = g.flora.doubt.swap_remove(k) ?? (0, 0, 0)
+        g.wither(x, y, z)
+    }
+}
+
+/// Random ticks for saplings. True if the block was one.
+fn Game.flora_tick(mut g: Game, x: i32, y: i32, z: i32, b: u32) -> bool {
+    if !is_sapling(b) { return false }
+    if g.rounds.rng.f() < SPROUT && g.room_loaded(x, z) { g.sprout(x, y, z) }
+    true
+}
+
+/// Turns a sapling into its tree.
+pub fn Game.sprout(mut g: Game, x: i32, y: i32, z: i32) {
+    let b = g.w.get(x, y, z)
+    if !is_sapling(b) { return }
+    let _ = g.w.set(x, y, z, AIR)
+    let h = g.rng.next()
+    let _ = g.grow_tree(ALL_SPECIES[(b - SAPLING_RIBWOOD).to_u64()], x, y, z, h)
+    let at = v3(x.to_f32() + 0.5, y.to_f32() + 1.0, z.to_f32() + 0.5)
+    g.burst(at, g.r.texs[g.r.blocks[b.to_u64()].side.to_u64()].accent, 40, 3.0, 0.2)
+    g.sound_at("sprout", at, 1.0, 1.0)
+    g.events.push("grown ${g.r.blocks[b.to_u64()].name} $x $y $z")
+}
+
+/// Marrowmeal on a sapling hurries it. True if that is what happened.
+fn Game.use_flora(mut g: Game, t: Hit) -> bool {
+    let h = g.held()
+    if h.n == 0 || h.item != MARROWMEAL || !is_sapling(g.w.get(t.x, t.y, t.z)) { return false }
+    g.spend(t, 0x9dffb0)
+    if g.rng.f() < 0.4 && g.room_loaded(t.x, t.z) { g.sprout(t.x, t.y, t.z) }
+    true
+}
+
+/// Whether wood can be reached from a leaf by way of other leaves.
+pub fn Game.leaf_lives(g: Game, x: i32, y: i32, z: i32) -> bool {
+    let span = LEAF_REACH * 2 + 1
+    let seen: Vec<bool> = Vec.filled<bool>((span * span * span).to_u64(), false)
+    let q: Vec<(i32, i32, i32, i32)> = [(0, 0, 0, 0)]
+    let head: u64 = 0
+    while head < q.len() {
+        let (dx, dy, dz, d) = q[head]
+        head += 1
+        for (sx, sy, sz) in SIDES {
+            let nx = dx + sx
+            let ny = dy + sy
+            let nz = dz + sz
+            let b = g.w.get(x + nx, y + ny, z + nz)
+            if is_wood(b) { return true }
+            if !is_leaf(b) || d + 1 >= LEAF_REACH { continue }
+            let k = (nx + LEAF_REACH + (nz + LEAF_REACH) * span + (ny + LEAF_REACH) * span * span).to_u64()
+            if seen[k] { continue }
+            seen[k] = true
+            q.push((nx, ny, nz, d + 1))
+        }
+    }
+    false
+}
+
+fn Game.wither(mut g: Game, x: i32, y: i32, z: i32) {
+    let b = g.w.get(x, y, z)
+    // A trunk in a chunk that has left still counts, so leave its leaves alone.
+    if !is_leaf(b) || !g.room_loaded(x, z) || g.leaf_lives(x, y, z) { return }
+    let _ = g.w.set(x, y, z, AIR)
+    let at = v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5)
+    g.burst(at, g.r.texs[g.r.blocks[b.to_u64()].side.to_u64()].base, 3, 0.7, 0.0)
+    g.maybe_sapling(b, at, 0.03)
+    if hangs(g.w.get(x, y - 1, z)) { g.break_block(x, y - 1, z, 0, false) }
+    for (sx, sy, sz) in SIDES { g.doubt_leaf(x + sx, y + sy, z + sz) }
+}
+
+fn Game.doubt_leaf(mut g: Game, x: i32, y: i32, z: i32) {
+    if is_leaf(g.w.get(x, y, z)) && g.flora.doubt.len() < 60000 { g.flora.doubt.push((x, y, z)) }
+}
+
+fn Game.maybe_sapling(mut g: Game, b: u32, at: V3, chance: f32) {
+    let s = sapling_of(b)
+    if s != AIR && g.rng.f() < chance { g.toss(at, Stack { item: s, n: 1 }) }
+}
+
+/// Called after a block was broken: drops saplings and starts leaves worrying about a lost trunk.
+pub fn Game.flora_broken(mut g: Game, b: u32, x: i32, y: i32, z: i32, drop: bool) {
+    if drop { g.maybe_sapling(b, v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5), 0.12) }
+    if hangs(g.w.get(x, y - 1, z)) { g.break_block(x, y - 1, z, 0, drop) }
+    if is_wood(b) { g.doubt_around(x, y, z, LEAF_REACH) }
+}
+
+/// Every leaf this close may have lost its tree.
+pub fn Game.doubt_around(mut g: Game, x: i32, y: i32, z: i32, r: i32) {
+    for dy in -r..=r { for dz in -r..=r { for dx in -r..=r { g.doubt_leaf(x + dx, y + dy, z + dz) } } }
+}
+
+/// `grow SPECIES X Y Z [SEED]`
+pub fn Game.exec_grow(mut g: Game, a: Vec<str>) -> str {
+    let names = std.text.join([g.r.blocks[(SAPLING_RIBWOOD + k.to_u32()).to_u64()].name.replace("sapling_", "") for k in 0..ALL_SPECIES.len()], " ")
+    if a.len() < 5 { return "error: grow SPECIES X Y Z [SEED], where SPECIES is one of $names" }
+    let .Some(b) = g.r.find_block("sapling_${a[1]}") else { return "error: no tree called ${a[1]}; there are $names" }
+    let .Some(p) = g.point(a, 2) else { return "error: grow SPECIES X Y Z [SEED]" }
+    if !is_sapling(b) || p.y < 1.0 || p.y >= CH.to_f32() || p.x.abs() > 7000000.0 || p.z.abs() > 7000000.0 { return "error: it can't grow there" }
+    let h = if a.len() > 5 { hash3(9, (std.num.parse_i64(a[5]) ?? 0).to_i32(), 0, 0) } else { g.rng.next() }
+    let n = g.grow_tree(ALL_SPECIES[(b - SAPLING_RIBWOOD).to_u64()], fi(p.x), fi(p.y), fi(p.z), h)
+    "ok $n"
+}

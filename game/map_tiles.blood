@@ -1,0 +1,253 @@
+/// The land a player has seen, as pictures: 128 by 128 blocks to a tile, one pixel a block. Tiles
+/// near the player are drawn from loaded chunks; the rest wait on disk, per world and per server.
+/// A second set at one eighth the size serves the map when it is zoomed far out.
+namespace game
+
+pub const SIDE: i32 = 128
+/// Tiles in memory and on the graphics card, 64 KB each in both.
+pub const HELD: u64 = 256
+/// Tiles kept on disk for one world, about 10 KB each, and worlds kept.
+const KEPT: u64 = 4096
+const WORLDS: u64 = 24
+
+pub const SURFACE: u32 = 0
+pub const CAVES: u32 = 1
+/// The surface again, eight blocks to a pixel.
+pub const FAR: u32 = 2
+
+struct Tile {
+    key: u64 = 0
+    live: bool = false
+    /// Red, green, blue, and 255 where the land has been seen.
+    px: Vec<u8> = []
+    /// The block each pixel shows. See map_dress.blood.
+    ids: Vec<u16> = []
+    /// Not yet on disk, and for how long.
+    unsaved: bool = false
+    age: f32 = 0.0
+    used: u32 = 0
+    /// The part the graphics card hasn't got: left, top, right, bottom. Empty when right is 0.
+    box: [i32; 4] = [0; 4]
+}
+
+pub struct Tiles {
+    dir: str = ""
+    list: Vec<Tile>
+    at: Map<u64, u64>
+    /// Tiles on disk, and when each was written.
+    disk: Map<u64, u64>
+    frame: u32 = 1
+    stamp: u64 = 1
+    /// How many files may still be read this frame.
+    reads: u32 = 0
+    packing: Option<u64> = .None
+    pack: Vec<u8>
+    quarter: u64 = 0
+    /// What packs do to each block's color; empty when none is worn.
+    shift: Vec<Shift> = []
+    wash: Vec<u8> = []
+}
+
+pub fn tile_key(layer: u32, tx: i32, tz: i32) -> u64 { layer.to_u64() << 44 | (tx + 0x100000).to_u64() << 22 | (tz + 0x100000).to_u64() }
+
+pub fn Tiles.new() -> Tiles { Tiles { list: [Tile {} for _i in 0..HELD], at: Map.new(), disk: Map.new(), pack: [] } }
+
+/// Uses the tiles kept in `dir`, or keeps none if it is empty.
+fn Tiles.open(mut t: Tiles, root: str, name: str) needs { std.sys.Fs } {
+    if name.len() == 0 { return }
+    t.dir = "$root/$name"
+    let made = try { std.sys.Fs.make_dir_all(t.dir)?; true } catch { std.sys.IoError { .. } => false }
+    if !made { t.dir = ""; return }
+    forget_worlds(root, name)
+    let found: Vec<(i64, u64)> = []
+    let all: Vec<std.sys.DirEntry> = (try std.sys.Fs.list(t.dir)).ok() ?? []
+    for e in all {
+        if !e.name.ends_with(".tile") { continue }
+        let .Some(key) = (try std.num.parse_u64(e.name[0..e.name.len() - 5])).ok() else { continue }
+        let when: i64 = if (try std.sys.Fs.stat("${t.dir}/${e.name}")) is .Ok(q) { q.modified.ns } else { 0 }
+        found.push((when, key))
+    }
+    found.sort()
+    for (_when, key) in found { t.disk.insert(key, t.stamp); t.stamp += 1 }
+    while t.disk.len() > KEPT { t.drop_oldest() }
+}
+
+/// Removes the maps of worlds unvisited for longest, once there are too many.
+fn forget_worlds(root: str, keep: str) needs { std.sys.Fs } {
+    let all: Vec<std.sys.DirEntry> = (try std.sys.Fs.list(root)).ok() ?? []
+    if all.len() <= WORLDS { return }
+    let found: Vec<(i64, str)> = []
+    for e in all { if e.name != keep && !e.hidden { found.push((if (try std.sys.Fs.stat("$root/${e.name}")) is .Ok(q) { q.modified.ns } else { 0 }, e.name.clone())) } }
+    found.sort()
+    for i in 0..found.len() {
+        if found.len() - i < WORLDS { break }
+        let _ = try { std.sys.Fs.remove_tree("$root/${found[i].1}")?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+    }
+}
+
+fn Tiles.drop_oldest(mut t: Tiles) needs { std.sys.Fs } {
+    let k: u64 = 0
+    for i in 0..t.disk.len() { if t.disk.values_view()[i] < t.disk.values_view()[k] { k = i } }
+    let key = t.disk.keys_view()[k]
+    let _ = t.disk.remove(key)
+    let _ = try { std.sys.Fs.remove("${t.dir}/$key.tile")?; 0u8 } catch { std.sys.IoError { .. } => 1 }
+}
+
+/// Whether anything is known here, in memory or on disk.
+pub fn Tiles.known(t: Tiles, key: u64) -> bool { t.at.contains(key) || t.disk.contains(key) }
+
+/// The tile's place in the texture, reading it from disk if there is time. `make` starts a blank one.
+fn Tiles.get(mut t: Tiles, key: u64, make: bool) -> Option<u64> needs { std.sys.Fs } {
+    if t.at.lookup(key) is .Some(i) { t.list[i].used = t.frame; return .Some(i) }
+    let stored = t.disk.contains(key)
+    if !stored && !make || stored && !make && t.reads == 0 { return .None }
+    let at: u64 = 0
+    let old: u32 = 0xffffffff
+    for i in 0..HELD { if !t.list[i].live { at = i; old = 0; break }; if t.list[i].used < old { old = t.list[i].used; at = i } }
+    // Everything is on screen already.
+    if old == t.frame { return .None }
+    if t.list[at].live {
+        if t.packing is .Some(k) { if k == at { t.packing = .None } }
+        if t.list[at].unsaved { for q in 0..4u64 { t.fold(at, q) }; t.write(at) }
+        let _ = t.at.remove(t.list[at].key)
+    }
+    if t.list[at].px.len() == 0 { t.list[at].px = Vec.zeroed_u8((SIDE * SIDE * 4).to_u64()); t.list[at].ids = Vec.filled<u16>((SIDE * SIDE).to_u64(), 0) }
+    let read = stored && { if t.reads > 0 { t.reads -= 1 }; t.read(at, key) }
+    if !read { for i in 0..t.list[at].px.len() { t.list[at].px[i] = 0 }; for i in 0..t.list[at].ids.len() { t.list[at].ids[i] = 0 } }
+    t.list[at].key = key
+    t.list[at].live = true
+    t.list[at].unsaved = false
+    t.list[at].age = 0.0
+    t.list[at].used = t.frame
+    t.list[at].box = [0, 0, SIDE, SIDE]
+    t.at.insert(key, at)
+    .Some(at)
+}
+
+/// Marks part of a tile as changed.
+fn Tiles.spoil(mut t: Tiles, i: u64, x: i32, z: i32, w: i32, h: i32) {
+    let b = t.list[i].box
+    t.list[i].box = if b[2] == 0 { [x, z, x + w, z + h] } else { [if x < b[0] { x } else { b[0] }, if z < b[1] { z } else { b[1] }, if x + w > b[2] { x + w } else { b[2] }, if z + h > b[3] { z + h } else { b[3] }] }
+    t.list[i].unsaved = true
+}
+
+// ---- disk ----
+/// Each quarter holds its colors, then the low and the high half of its block numbers.
+const TILE_HEAD: str = "BCMAP2"
+const QUARTER: u64 = 20480
+
+/// Packs a quarter of a tile. A whole one would take a third of a millisecond at once.
+fn Tiles.fold(mut t: Tiles, i: u64, quarter: u64) {
+    if quarter == 0 { t.pack.clear(); t.pack.push_str(TILE_HEAD) }
+    let raw: Vec<u8> = Vec.with_capacity<u8>(QUARTER)
+    for k in quarter * 4096..(quarter + 1) * 4096 { for c in 0..3u64 { raw.push(t.list[i].px[k * 4 + c]) } }
+    for k in quarter * 4096..(quarter + 1) * 4096 { raw.push((t.list[i].ids[k] & 255).to_u8()) }
+    for k in quarter * 4096..(quarter + 1) * 4096 { raw.push((t.list[i].ids[k] >> 8).to_u8()) }
+    let d = std.compress.deflate.deflate_level(raw, 1)
+    t.pack.push_u32_le(d.len().to_u32())
+    t.pack.append_copy(d)
+}
+
+fn Tiles.write(mut t: Tiles, i: u64) needs { std.sys.Fs } {
+    t.list[i].unsaved = false
+    if t.dir.len() == 0 { return }
+    let key = t.list[i].key
+    let ok = try { put_loose("${t.dir}/$key.tile", t.pack)?; true } catch { std.sys.IoError { .. } => false }
+    if !ok { return }
+    t.disk.insert(key, t.stamp)
+    t.stamp += 1
+    if t.disk.len() > KEPT { t.drop_oldest() }
+}
+
+/// False when the file is missing or damaged; the land is then simply unseen again.
+fn Tiles.read(mut t: Tiles, i: u64, key: u64) -> bool needs { std.sys.Fs } {
+    let raw: Vec<u8> = (try std.sys.Fs.read("${t.dir}/$key.tile")).ok() ?? []
+    let px = std.mem.take(mut t.list[i].px)
+    let ids = std.mem.take(mut t.list[i].ids)
+    let ok = unfold(raw, mut px, mut ids).is_some()
+    t.list[i].px = move px
+    t.list[i].ids = move ids
+    ok
+}
+
+fn unfold(raw: [u8], mut px: Vec<u8>, mut ids: Vec<u16>) -> Option<()> {
+    let r = std.bytes.Reader.new(raw)
+    if std.text.from_utf8_lossy(r.take(TILE_HEAD.len())?) != TILE_HEAD { return .None }
+    for q in 0..4u64 {
+        let n = r.u32_le()?.to_u64()
+        let d: Vec<u8> = (try std.compress.deflate.inflate_raw(r.take(n)?, QUARTER)).ok()?
+        if d.len() != QUARTER { return .None }
+        for k in 0..4096u64 {
+            let o = (q * 4096 + k) * 4
+            let seen = d[k * 3] != 0 || d[k * 3 + 1] != 0 || d[k * 3 + 2] != 0
+            for c in 0..3u64 { px[o + c] = d[k * 3 + c] }
+            px[o + 3] = if seen { 255 } else { 0 }
+            ids[q * 4096 + k] = d[12288 + k].to_u16() | (d[16384 + k].to_u16() << 8)
+        }
+    }
+    .Some(())
+}
+
+/// Copies a surface tile into its corner of the far set.
+fn Tiles.shrink(mut t: Tiles, i: u64) needs { std.sys.Fs } {
+    let key = t.list[i].key
+    if key >> 44 != SURFACE.to_u64() { return }
+    let tx = ((key >> 22) & 0x3fffff).to_i32() - 0x100000
+    let tz = (key & 0x3fffff).to_i32() - 0x100000
+    let .Some(f) = t.get(tile_key(FAR, tx >> 3, tz >> 3), true) else { return }
+    for z in 0..16u64 { for x in 0..16u64 {
+        let sum: [u32; 4] = [0; 4]
+        let at: [u16; 16] = [0; 16]
+        // Every other pixel is plenty for an average.
+        for dz in 0..4u64 { for dx in 0..4u64 {
+            let o = ((z * 8 + dz * 2) * 128 + x * 8 + dx * 2) * 4
+            if t.list[i].px[o + 3] != 0 { for c in 0..3u64 { sum[c] += t.list[i].px[o + c].to_u32() }; at[sum[3].to_u64()] = t.list[i].ids[o / 4]; sum[3] += 1 }
+        } }
+        if sum[3] == 0 { continue }
+        let o = (((tz & 7) * 16).to_u64() + z) * 512 + (((tx & 7) * 16).to_u64() + x) * 4
+        for c in 0..3u64 { t.list[f].px[o + c] = (sum[c] / sum[3]).to_u8() }
+        t.list[f].px[o + 3] = 255
+        // Colored later as the block there is most of.
+        let most: u32 = 0
+        for a in 0..sum[3].to_u64() { let n: u32 = 0; for q in 0..sum[3].to_u64() { if at[q] == at[a] { n += 1 } }; if n > most { most = n; t.list[f].ids[o / 4] = at[a] } }
+    } }
+    t.spoil(f, (tx & 7) * 16, (tz & 7) * 16, 16, 16)
+}
+
+/// Works through unsaved tiles a little each frame.
+fn Tiles.tidy(mut t: Tiles, dt: f32) needs { std.sys.Fs } {
+    if t.packing is .Some(i) {
+        t.fold(i, t.quarter)
+        t.quarter += 1
+        if t.quarter == 4 { t.packing = .None; t.write(i) }
+        return
+    }
+    let best: Option<u64> = .None
+    for i in 0..HELD {
+        if !t.list[i].live || !t.list[i].unsaved { continue }
+        t.list[i].age += dt
+        if t.list[i].age > 4.0 && (if best is .Some(b) { t.list[i].age > t.list[b].age } else { true }) { best = .Some(i) }
+    }
+    let .Some(i) = best else { return }
+    t.list[i].age = 0.0
+    t.list[i].used = t.frame
+    t.shrink(i)
+    // Changes from here on need another save.
+    t.list[i].unsaved = false
+    t.packing = .Some(i)
+    t.quarter = 0
+}
+
+/// Saves everything at once, for leaving a world.
+pub fn Tiles.save_all(mut t: Tiles) needs { std.sys.Fs } {
+    if t.packing is .Some(i) { t.list[i].unsaved = true; t.packing = .None }
+    // Two rounds: the first can change tiles of the far set.
+    for round in 0..2u32 { for i in 0..HELD {
+        if !t.list[i].live || !t.list[i].unsaved { continue }
+        t.frame += 1
+        t.list[i].used = t.frame
+        if round == 0 { t.shrink(i) }
+        for q in 0..4u64 { t.fold(i, q) }
+        t.write(i)
+    } }
+}

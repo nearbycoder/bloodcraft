@@ -1,0 +1,222 @@
+namespace core
+
+/// A server nobody plays at, and people on other machines.
+fn far_hall() -> Server {
+    let s = Server.new(7)
+    s.g.time = 0.25
+    s.g.spawn_t = 1000000.0
+    s.stir([7u8; 32])
+    move s
+}
+
+fn id_of(s: Server, name: str) -> u32 { if s.named(name) is .Some(i) { s.peers[i].id } else { 0 } }
+
+/// Runs a line as a player, however it reaches the server.
+fn says(mut s: Server, name: str, line: str) -> str { let id = id_of(s, name); assert id != 0; s.command(id, line) }
+
+/// Everyone at once: olga owns it, ada and abel are admins, otto and orla operators, gwen a guest.
+fn staffed() -> Server {
+    let s = far_hall()
+    let k: u8 = 1
+    for (n, role) in [("olga", "owner"), ("ada", "admin"), ("abel", "admin"), ("otto", "operator"), ("orla", "operator"), ("gwen", "guest")] {
+        assert visit(mut s, k.to_i32() + 2, "10.0.0.$k", k, n, "").joined
+        assert s.command(0, "role $n $role").starts_with("ok")
+        k += 1
+    }
+    move s
+}
+
+test "each role may do its own things and no more" {
+    let s = staffed()
+    let who = ["gwen", "otto", "ada", "olga"]
+    for (line, least) in [("say hi", 0u64), ("who", 0), ("role", 0), ("give marrow", 1), ("rule chat on", 1), ("bans", 1), ("invite wren", 1), ("plugins", 2), ("reload", 2), ("@ivo hello", 2), ("password", 3), ("host off", 3), ("port 5", 3)] {
+        for k in 0..4u64 {
+            let r = says(mut s, who[k], line)
+            assert r.starts_with("error: ") == (k < least) || (k >= least && !r.contains("only") && !r.contains("can't use"))
+        }
+    }
+    // Nobody elsewhere touches this machine's screen, not even the owner.
+    for n in who { assert says(mut s, n, "shot x").starts_with("error") && says(mut s, n, "as $n shot x").starts_with("error") }
+    assert s.password_kept()
+}
+
+fn Server.password_kept(s: Server) -> bool { !s.locked() }
+
+test "nobody gives a role as high as their own, or acts on someone as high as they are" {
+    let s = staffed()
+    // Every role against every other, by every way there is.
+    let all = ["olga", "ada", "abel", "otto", "orla", "gwen"]
+    for a in all { for b in all {
+        for r in RANKS {
+            let was = s.role(id_of(s, b))
+            let mine = s.role(id_of(s, a))
+            let out = says(mut s, a, "role $b ${r.name()}")
+            let ok = mine.level() >= 2 && r.level() < mine.level() && was.level() < mine.level()
+            assert out.starts_with("ok") == ok
+            assert s.role(id_of(s, b)) == (if ok { r } else { was })
+            assert s.command(0, "role $b ${was.name()}").starts_with("ok")
+        }
+    } }
+    for (a, b) in [("ada", "olga"), ("ada", "abel"), ("otto", "ada"), ("otto", "orla"), ("otto", "olga"), ("gwen", "otto")] {
+        for c in ["kick $b", "ban $b", "deop $b", "op $b", "as $b tp 0 90 0", "as $b role gwen operator", "as $b say I resign"] { assert says(mut s, a, c).starts_with("error") }
+        assert id_of(s, b) != 0
+    }
+    assert says(mut s, "olga", "role olga guest").starts_with("error") && says(mut s, "olga", "role gwen owner").starts_with("error")
+    assert says(mut s, "otto", "as gwen tp 0 90 0").starts_with("ok") && says(mut s, "otto", "as gwen say hi").starts_with("error")
+    assert says(mut s, "otto", "ban gwen") == "ok" && says(mut s, "ada", "kick otto") == "ok" && says(mut s, "olga", "ban ada") == "ok"
+    s.sweep()
+    assert id_of(s, "gwen") == 0 && id_of(s, "otto") == 0 && id_of(s, "ada") == 0
+    // A ban ends a role.
+    assert s.command(0, "unban ada") == "ok" && visit(mut s, 9, "10.0.0.2", 2, "ada", "").role is .Guest
+}
+
+test "borrowing someone's place never borrows their rights" {
+    let s = staffed()
+    assert says(mut s, "ada", "as gwen password x").starts_with("error") && says(mut s, "ada", "as ada host off").starts_with("error")
+    assert says(mut s, "otto", "as gwen plugins").starts_with("error") && says(mut s, "ada", "as gwen as olga pos").starts_with("error")
+    // A plugin changes the world for anyone, and nothing else.
+    assert s.plugin_command("as olga give marrow").starts_with("ok") && s.plugin_command("kick gwen") == "ok"
+    for c in ["role orla admin", "op orla", "as olga role orla admin", "as olga password x", "password x", "host off", "claim", "reload", "@ivo hi", "as olga @ivo hi", "kick olga", "ban ada", "shot x"] { assert s.plugin_command(c).starts_with("error") }
+    // A companion works for its boss, and has no say about people.
+    let id = s.summon("ivo", V3 { x: 0.0, y: 80.0, z: 0.0 })
+    let i = s.peer(id) ?? 0
+    assert s.command(0, "as ivo give marrow").starts_with("ok")
+    for c in ["role orla admin", "kick olga", "password x", "host off", "@ivo hi", "ban orla", "as olga kick orla"] { assert s.command(0, "as ivo $c").starts_with("error") }
+    s.peers[i].boss = s.peers[s.named("ada") ?? 0].token.clone()
+    assert s.command(0, "as ivo plugins") == "host" && s.command(0, "as ivo shot x").starts_with("error")
+    assert s.command(0, "role ada guest").starts_with("ok") && s.command(0, "as ivo give marrow").starts_with("error")
+}
+
+test "a role follows the key and not the name, and a change counts at once" {
+    let s = staffed()
+    let i = s.named("ada") ?? 0
+    s.peers[i].gone = true
+    s.sweep()
+    assert visit(mut s, 20, "10.0.0.9", 77, "ada", "").role is .Guest
+    let back = visit(mut s, 21, "10.0.0.2", 2, "mira", "")
+    assert back.role is .Admin && back.op
+    // Two people have been called ada now, so the name alone means neither once both are gone.
+    for n in ["ada", "mira"] { let k = s.named(n) ?? 0; s.peers[k].gone = true }
+    s.sweep()
+    assert says(mut s, "olga", "role ada operator").contains("more than one")
+    assert says(mut s, "orla", "give marrow").starts_with("ok")
+    assert says(mut s, "abel", "deop orla").starts_with("ok") && says(mut s, "orla", "give marrow").starts_with("error")
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    assert visit(mut t, 3, "10.0.0.1", 1, "olga", "").role is .Owner && visit(mut t, 4, "10.0.0.5", 5, "orla", "").role is .Guest
+}
+
+test "whoever's machine it runs on owns the world, and still does when it moves" {
+    let s = hosted_door()
+    assert s.role(s.peers[0].id) is .Owner && s.has_owner()
+    assert visit(mut s, 3, "10.0.0.3", 1, "ruth", "").joined && s.command(0, "role ruth owner").starts_with("ok")
+    for c in ["role Host guest", "role host guest", "kick host", "ban host", "deop host"] { assert says(mut s, "ruth", c).starts_with("error") }
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    assert visit(mut t, 3, "10.0.0.3", 200, "Host", "").role is .Owner
+}
+
+test "a claim code makes one owner, once, and guessing runs out" {
+    let s = far_hall()
+    assert !s.has_owner()
+    let .Some(code) = s.offer_claim() else { assert false; return }
+    assert code.len() == 31 && s.offer_claim() != .Some(code.clone())
+    let .Some(now) = s.offer_claim() else { assert false; return }
+    assert visit(mut s, 3, "10.0.0.3", 1, "ruth", "").joined && visit(mut s, 4, "10.0.0.4", 2, "mal", "").joined
+    // An older code is dead, and so is a guess.
+    for _k in 0..5u32 { assert says(mut s, "mal", "claim $code").contains("not the code") }
+    assert says(mut s, "mal", "claim $now").contains("too many") && s.role(id_of(s, "mal")) is .Guest
+    assert says(mut s, "ruth", "/claim ${now.lower()}").starts_with("ok") && s.role(id_of(s, "ruth")) is .Owner && s.has_owner()
+    for _k in 0..5u32 { s.tries.clear() }
+    assert says(mut s, "mal", "claim $now").starts_with("error") && s.role(id_of(s, "mal")) is .Guest
+    // It is nowhere in the save, and nowhere anyone was told.
+    assert !std.text.from_utf8_lossy(s.save()).contains(now) && !s.g.posts.any({ p => p.contains(now) }) && !s.g.events.any({ p => p.contains(now) })
+    let dull = Server.new(7)
+    assert dull.offer_claim() is .None
+    let .Some(late) = s.offer_claim() else { assert false; return }
+    s.age_claim(CLAIM_LASTS * 60.0 + 1.0)
+    s.tries.clear()
+    assert says(mut s, "mal", "claim $late").starts_with("error")
+}
+
+/// Passes bytes both ways for a while.
+fn talk(mut s: Server, mut c: Client, id: u32, n: u32) {
+    for _k in 0..n {
+        c.step(Input {})
+        let .Some(i) = s.peer(id) else { return }
+        s.peers[i].inb.append_copy(c.out)
+        c.out.clear()
+        s.step()
+        let .Some(j) = s.peer(id) else { return }
+        c.inb.append_copy(s.peers[j].out)
+        s.peers[j].out.clear()
+        assert c.receive()
+    }
+}
+
+test "a question gets its whole answer, apart from chat" {
+    let s = far_hall()
+    let c = visit(mut s, 3, "10.0.0.3", 1, "ruth", "")
+    let id = id_of(s, "ruth")
+    let a = c.request("give marrow")
+    talk(mut s, mut c, id, 3)
+    let .Some(no) = c.answer_to(a) else { assert false; return }
+    assert !no.ok && no.text.contains("operators")
+    assert s.command(0, "role ruth operator").starts_with("ok")
+    let b = c.request("help")
+    let t = c.request_tool("{\"name\": \"look_around\"}")
+    talk(mut s, mut c, id, 10)
+    let .Some(yes) = c.answer_to(b) else { assert false; return }
+    assert yes.ok && yes.text.contains("claim CODE") && c.replies.len() == 0
+    // A tool call waits for the program around the server.
+    assert s.calls.len() == 1 && s.calls[0].id == id && s.calls[0].body.contains("look_around") && s.wanted(id, s.calls[0].ask)
+    let big = "x".repeat(300000)
+    s.reply(id, s.calls[0].ask, true, big)
+    talk(mut s, mut c, id, 20)
+    assert (c.answer_progress(t) ?? (0, 0)).0 > 10000 && c.answer_to(t) is .None
+    // A short answer overtakes a long one.
+    let q = c.request("who")
+    talk(mut s, mut c, id, 4)
+    assert c.answer_to(q) is .Some(_) && c.answer_to(t) is .None
+    talk(mut s, mut c, id, 80)
+    let .Some(all) = c.answer_to(t) else { assert false; return }
+    assert all.ok && all.text == big && c.answer_progress(t) is .None
+    // A long question, and one too long.
+    let lengthy = c.request_tool("y".repeat(200000))
+    let over = c.request_tool("y".repeat(300000))
+    talk(mut s, mut c, id, 60)
+    assert s.calls.len() == 2 && s.calls[1].body.len() == 200000 && c.answer_to(over) is .Some(_)
+    // One we stopped caring about frees its place, and its answer goes nowhere.
+    let ask = s.calls[1].ask
+    c.drop_ask(lengthy)
+    talk(mut s, mut c, id, 2)
+    assert !s.wanted(id, ask)
+    s.reply(id, ask, true, "late")
+    talk(mut s, mut c, id, 3)
+    assert c.answer_to(lengthy) is .None && s.peers[0].asks.len() == 0
+}
+
+test "someone who asks too much is told so, and one who lies is cut off" {
+    let s = far_hall()
+    let c = visit(mut s, 3, "10.0.0.3", 1, "ruth", "")
+    let id = id_of(s, "ruth")
+    assert s.command(0, "role ruth admin").starts_with("ok")
+    let asked: Vec<u32> = []
+    for _k in 0..60u32 { asked.push(c.request("who")) }
+    talk(mut s, mut c, id, 60)
+    let yes: u32 = 0
+    let no: u32 = 0
+    for q in asked { if c.answer_to(q) is .Some(a) { if a.ok { yes += 1 } else { no += 1 } } }
+    assert yes >= 20 && yes <= 34 && no > 0
+    // Answers nobody asked for are dropped, and an answer longer than it said ends it.
+    let raw = Client.new()
+    raw.joined = true
+    raw.asks.push(Asked { id: 9, kind: 0, body: [], mark: 1, born: wall() })
+    let r = std.bytes.Reader.new([5u8, 0, 0, 0, 3, 1, 0, 0, 0, 'a'])
+    assert raw.take_answer(mut r) is .Some(_) && raw.answers.len() == 0
+    let w = std.bytes.Reader.new([9u8, 0, 0, 0, 3, 1, 0, 0, 0, 'a', 'b'])
+    assert raw.take_answer(mut w) is .None
+    // The same number twice, or a flood of open questions, is not something our client does.
+    let i = s.peer(id) ?? 0
+    for _k in 0..2u32 { let at = begin(mut s.peers[i].inb, ASK); s.peers[i].inb.push_u32_le(500); s.peers[i].inb.push(1); s.peers[i].inb.push(0); end(mut s.peers[i].inb, at) }
+    s.receive(i)
+    assert s.peers[i].gone
+}

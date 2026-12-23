@@ -1,0 +1,388 @@
+/// What lies in the ground and where. `LODES` is the whole table; docs/ORES.md shows what it comes to.
+/// `ores` runs once per chunk, after caves are dug. It is a pure function of seed and place: a deposit
+/// that starts in a neighbour is walked again here, so nothing is cut at a chunk border.
+namespace core
+
+/// How a deposit lies in the rock.
+@derive(Copy, Eq) pub enum Lay {
+    /// A loose handful. What a plugin's vein is unless it says otherwise.
+    Clump
+    /// A thread that winds. `size` is its length.
+    Winding
+    /// A thin tilted bed. `size` is how far it reaches from its middle, and never more than 8.
+    Sheet
+    /// A narrow chimney going up. `size` is its height.
+    Pipe
+    /// A solid ball. `size` is about how many blocks it holds.
+    Lump
+    /// A handful in soil rather than rock, just under the turf wherever that is between `low` and `high`.
+    Soil
+    /// A patch on the bed of a sea or lake, under the liquid. `low` and `high` don't matter.
+    Bed
+}
+
+/// One kind of deposit. `count` is how many start in a chunk on average.
+@derive(Copy) pub struct Vein {
+    pub block: u32
+    pub count: f32
+    pub low: i32
+    pub high: i32
+    pub size: u32
+    /// The same ore in dark stone, if it has a picture of its own.
+    pub deep: u32 = 0
+    pub lay: Lay = .Clump
+    /// How much more or less there is on the moor, in goldwood, on ash and in the rime.
+    pub rich: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    /// How unevenly it is spread over the land, 0 to 1: some country has plenty, some has none.
+    pub moody: f32 = 0.0
+    /// Biomes it lies in whatever `rich` says, one bit each in the order of BIOMES.
+    pub lands: u32 = 0
+}
+
+const EVEN: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+
+const LODES: [Vein; 17] = [
+    Vein { block: COALCLOT, count: 16.0, low: 18, high: 96, size: 9, lay: .Clump },
+    // Seams of coal in cliffs and hills.
+    Vein { block: COALCLOT, count: 1.0, low: 40, high: 90, size: 5, lay: .Sheet, rich: [1.0, 1.6, 0.6, 0.6] },
+    Vein { block: COPPER_ORE, deep: DEEP_COPPER_ORE, count: 4.2, low: 30, high: 84, size: 20, lay: .Winding, rich: [1.0, 0.9, 1.5, 0.8], moody: 0.5 },
+    Vein { block: TIN_ORE, deep: DEEP_TIN_ORE, count: 1.1, low: 26, high: 76, size: 4, lay: .Sheet, rich: [1.0, 0.8, 0.8, 1.6], moody: 0.5 },
+    Vein { block: IRON_ORE, deep: DEEP_IRON_ORE, count: 1.1, low: 12, high: 58, size: 5, lay: .Sheet, rich: [1.3, 1.0, 0.9, 0.9], moody: 0.3 },
+    // Iron in the mountains, for whoever climbs.
+    Vein { block: IRON_ORE, deep: DEEP_IRON_ORE, count: 1.6, low: 66, high: 112, size: 14, lay: .Winding },
+    Vein { block: LEAD_ORE, deep: DEEP_LEAD_ORE, count: 0.45, low: 10, high: 42, size: 22, lay: .Lump, rich: [1.0, 1.0, 1.0, 1.4], moody: 0.6 },
+    Vein { block: SILVER_ORE, deep: DEEP_SILVER_ORE, count: 0.5, low: 6, high: 34, size: 14, lay: .Pipe, rich: [0.8, 0.8, 0.7, 2.2], moody: 0.7 },
+    Vein { block: GOLD_ORE, deep: DEEP_GOLD_ORE, count: 0.7, low: 4, high: 30, size: 12, lay: .Winding, rich: [0.8, 1.7, 1.3, 0.6], moody: 0.7 },
+    Vein { block: HEMITE_ORE, deep: DEEP_HEMITE_ORE, count: 6.0, low: 3, high: 44, size: 8, lay: .Clump, rich: [1.3, 0.9, 1.0, 0.9] },
+    Vein { block: SUNSHARD_ORE, deep: DEEP_SUNSHARD_ORE, count: 1.25, low: 2, high: 18, size: 6, lay: .Clump },
+    Vein { block: QUARTZ_ORE, deep: DEEP_QUARTZ_ORE, count: 1.7, low: 14, high: 70, size: 10, lay: .Pipe, rich: [0.8, 0.8, 1.4, 1.4], moody: 0.4 },
+    Vein { block: SULFUR_ORE, deep: DEEP_SULFUR_ORE, count: 0.24, low: 9, high: 24, size: 5, lay: .Sheet, rich: [0.9, 0.6, 2.6, 0.4], moody: 0.3 },
+    Vein { block: AMBER_LOAM, count: 0.6, low: 40, high: 92, size: 6, lay: .Soil, rich: [0.35, 2.0, 0.0, 0.1] },
+    Vein { block: PAYDIRT, count: 0.55, low: 0, high: 0, size: 3, lay: .Bed },
+    Vein { block: DRIFTSTONE, count: 0.0, low: 0, high: 0, size: 0 },
+    Vein { block: OBSIDIAN, count: 0.25, low: 5, high: 14, size: 24, lay: .Lump, rich: [1.0, 0.7, 2.4, 0.7] },
+]
+
+/// What some biomes have more of than their kind of country, so that a rare biome is worth the walk.
+struct Bounty { biome: str, block: u32, much: f32 }
+
+const BOUNTIES: [Bounty; 21] = [
+    Bounty { biome: "verdigris canyons", block: COPPER_ORE, much: 3.0 },
+    Bounty { biome: "jade steps", block: COPPER_ORE, much: 1.6 },
+    Bounty { biome: "chalk leap", block: TIN_ORE, much: 2.4 },
+    Bounty { biome: "mint tundra", block: TIN_ORE, much: 1.5 },
+    Bounty { biome: "rustwood", block: IRON_ORE, much: 2.0 },
+    Bounty { biome: "lantern fen", block: IRON_ORE, much: 1.5 },
+    Bounty { biome: "tar sump", block: COALCLOT, much: 1.8 },
+    Bounty { biome: "hollow karst", block: LEAD_ORE, much: 2.6 },
+    Bounty { biome: "saltpan reach", block: LEAD_ORE, much: 1.6 },
+    Bounty { biome: "needle choir", block: SILVER_ORE, much: 3.0 },
+    Bounty { biome: "storm highlands", block: SILVER_ORE, much: 2.0 },
+    Bounty { biome: "saffron dunes", block: GOLD_ORE, much: 2.0 },
+    Bounty { biome: "painted tables", block: GOLD_ORE, much: 1.7 },
+    Bounty { biome: "plum heath", block: HEMITE_ORE, much: 1.6 },
+    Bounty { biome: "violet glasswaste", block: QUARTZ_ORE, much: 2.4 },
+    Bounty { biome: "the blue shelf", block: QUARTZ_ORE, much: 1.6 },
+    Bounty { biome: "sulfur stairs", block: SULFUR_ORE, much: 3.0 },
+    Bounty { biome: "cinder cones", block: SULFUR_ORE, much: 2.0 },
+    Bounty { biome: "cinder cones", block: OBSIDIAN, much: 2.5 },
+    Bounty { biome: "nightglass field", block: OBSIDIAN, much: 2.0 },
+    Bounty { biome: "palecap wood", block: AMBER_LOAM, much: 1.6 },
+]
+
+fn bounty(biome: u64, block: u32) -> f32 {
+    for b in BOUNTIES { if b.block == block && b.biome == BIOME_NAMES[biome] { return b.much } }
+    1.0
+}
+
+/// Rock that can hold ore: the deep kinds, and the beds that cliffs and hills of the biomes show.
+@inline fn bears_ore(b: u32) -> bool { deep_rock(b) || is_bedrock(b) || b == REEFROCK || b == TEALREEF }
+
+/// Dark rock, on which the dark picture of an ore sits.
+@inline fn dark_rock(b: u32) -> bool { b == NIGHTSHALE || b == MARROW || b == STORMSLATE }
+
+/// Rocks an ore can lie in. An ore cell keeps in its state bits which one it was laid into, counted from
+/// 1, and is drawn with that rock behind its flecks. Ore that a player puts down has none. At most 15.
+pub const HOSTS: [u32; 14] = [BONESTONE, NIGHTSHALE, MARROW, CUPSTONE, VERDIGRIS, CREAMSTONE, ROSESTONE, UMBERSTONE, CHALK, KARSTROCK, CHOIRSTONE, STORMSLATE, REEFROCK, TEALREEF]
+
+@inline pub fn host_of(b: u32) -> u32 {
+    if b == BONESTONE { return 1 }
+    for i in 1..14u64 { if HOSTS[i] == b { return i.to_u32() + 1 } }
+    0
+}
+
+/// A cell as others count and copy it: the rock an ore lies in is only for the eye.
+pub fn Registry.without_rock(r: Registry, c: u32) -> u32 { if c > ID && r.texs[r.blocks[(c & ID).to_u64()].side.to_u64()].paint is .Ore { c & ID } else { c } }
+
+/// Puts one block of a deposit where there is something to replace.
+@inline fn Vein.into(v: Vein, mut c: Vec<u32>, x: i32, y: i32, z: i32) {
+    if x < 0 || z < 0 || x > 15 || z > 15 || y < 1 || y >= CH { return }
+    let i = cell_at(x, y, z)
+    let b = c[i]
+    if v.lay is .Soil { if is_earth(b) { c[i] = v.block }; return }
+    if !bears_ore(b) { return }
+    c[i] = (if v.deep != 0 && dark_rock(b) { v.deep } else { v.block }) | (if v.block == OBSIDIAN || v.block == DRIFTSTONE { 0 } else { host_of(b) << STATE })
+}
+
+/// How far from its start a deposit can reach, sideways.
+fn Vein.reach(v: Vein) -> i32 {
+    match v.lay {
+        .Clump | .Soil => 1
+        .Winding => if v.size > 15 { 16 } else { v.size.to_i32() + 1 }
+        .Sheet => v.size.to_i32() + 1
+        .Pipe => 1 + v.size.to_i32() / 3
+        .Lump => 4
+        .Bed => v.size.to_i32() + 1
+    }
+}
+
+/// Lays one deposit whose middle or start is at x, y, z, counted from the chunk's corner.
+fn Vein.lie(v: Vein, mut c: Vec<u32>, r: u32, x: i32, y: i32, z: i32) {
+    let size = v.size.to_i32()
+    match v.lay {
+        .Soil => {
+            for i in 0..size {
+                let q = hash3(r, i, 0, 0)
+                let px = x + (q % 3).to_i32() - 1
+                let pz = z + ((q >> 8) % 3).to_i32() - 1
+                if px < 0 || pz < 0 || px > 15 || pz > 15 { continue }
+                let top = v.high
+                while top > v.low && !is_earth(c[cell_at(px, top, pz)]) { top -= 1 }
+                v.into(mut c, px, top - ((q >> 4) % 3).to_i32(), pz)
+            }
+        }
+        .Clump => {
+            for i in 0..size {
+                let q = hash3(r, i, 0, 0)
+                v.into(mut c, x + (q % 3).to_i32() - 1, y + ((q >> 4) % 3).to_i32() - 1, z + ((q >> 8) % 3).to_i32() - 1)
+            }
+        }
+        .Winding => {
+            let p = v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5)
+            let from = p
+            let d = bent(v3(0.0, 0.0, 0.0), r, 1.0, 0.45)
+            for i in 0..size {
+                let q = hash3(r, i, 1, 0)
+                v.into(mut c, fi(p.x), fi(p.y), fi(p.z))
+                // Thick in the middle, a thread at the ends.
+                if i > 1 && i < size - 2 {
+                    if q & 3 != 0 { v.into(mut c, fi(p.x) + (q >> 4 & 1).to_i32(), fi(p.y) + (q >> 5 & 1).to_i32(), fi(p.z)) }
+                    if q & 12 == 0 { v.into(mut c, fi(p.x), fi(p.y) - 1, fi(p.z) + (q >> 6 & 1).to_i32()) }
+                }
+                d = bent(d, q, 0.42, 0.4)
+                p = p.add(d)
+                if (p.x - from.x).abs() > 15.0 || (p.z - from.z).abs() > 15.0 { return }
+            }
+        }
+        .Sheet => {
+            let a = unit(r) * 0.9 - 0.45
+            let b = unit(r.wrapping_mul(31)) * 0.9 - 0.45
+            let far = size.to_f32() + 0.4
+            for j in -size..=size {
+                for i in -size..=size {
+                    let u = i.to_f32()
+                    let w = j.to_f32()
+                    let near = (u * u + w * w).sqrt() / far
+                    if near > 1.0 { continue }
+                    let q = hash3(r, i, 2, j)
+                    if unit(q) > 1.02 - near * 0.65 { continue }
+                    let top = y + (u * a + w * b).floor().to_i32()
+                    v.into(mut c, x + i, top, z + j)
+                    if near < 0.45 && q & 3 == 0 { v.into(mut c, x + i, top + 1, z + j) }
+                }
+            }
+        }
+        .Pipe => {
+            let a = unit(r) * 0.6 - 0.3
+            let b = unit(r.wrapping_mul(31)) * 0.6 - 0.3
+            for i in 0..size {
+                let px = x + (i.to_f32() * a).floor().to_i32()
+                let pz = z + (i.to_f32() * b).floor().to_i32()
+                let q = hash3(r, i, 3, 0)
+                v.into(mut c, px, y + i, pz)
+                if q & 1 == 0 { v.into(mut c, px + 1, y + i, pz) }
+                if q & 6 == 0 { v.into(mut c, px, y + i, pz + 1) }
+                if q & 24 == 0 { v.into(mut c, px - 1, y + i, pz) }
+            }
+        }
+        .Lump => {
+            // A ball of n blocks is about (n / 4.2) to the third wide; squares are enough here.
+            let most = if size < 6 { 1.3f32 } else if size < 16 { 3.0 } else if size < 28 { 4.4 } else { 7.0 }
+            for k in -2..=2i32 { for j in -2..=2i32 { for i in -2..=2i32 {
+                let q = hash3(r, i, k, j)
+                if (i * i + j * j + k * k).to_f32() + unit(q) * 1.6 < most { v.into(mut c, x + i, y + k, z + j) }
+            } } }
+        }
+        .Bed => {
+            for j in -size..=size {
+                for i in -size..=size {
+                    let px = x + i
+                    let pz = z + j
+                    if px < 0 || pz < 0 || px > 15 || pz > 15 || i * i + j * j > size * size + 1 { continue }
+                    let q = hash3(r, i, 4, j)
+                    if q % 100 > 62 { continue }
+                    for start in [SEA, LAKE_LEVEL] {
+                        let top = start
+                        while top > 2 && (c[cell_at(px, top, pz)] == (if start == SEA { ICHOR } else { LYMPH }) || (start == SEA && is_pool(c[cell_at(px, top, pz)]))) { top -= 1 }
+                        if top == start { continue }
+                        let at = cell_at(px, top, pz)
+                        if is_sand(c[at]) || c[at] == SILTCLAY || c[at] == RATTLESTONE || deep_rock(c[at]) { c[at] = v.block }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A unit direction turned a little, by the bits of q. Roots only, so every machine agrees.
+fn bent(d: V3, q: u32, much: f32, flat: f32) -> V3 {
+    let to = v3(d.x + (unit(q) * 2.0 - 1.0) * much, d.y + (unit(q.wrapping_mul(31)) * 2.0 - 1.0) * much * flat, d.z + (unit(q.wrapping_mul(997)) * 2.0 - 1.0) * much)
+    let n = (to.x * to.x + to.y * to.y + to.z * to.z).sqrt()
+    if n < 0.01 { v3(1.0, 0.0, 0.0) } else { to.mul(1.0 / n) }
+}
+
+/// Every deposit that starts in this chunk or in one of the eight around it.
+fn lay_veins(mut c: Vec<u32>, seed: u32, cx: i32, cz: i32, list: [Vein], salt: u32, added: bool) {
+    for nz in cz - 1..=cz + 1 {
+        for nx in cx - 1..=cx + 1 {
+            let land: Option<u64> = .None
+            for n in 0..list.len() {
+                let v = list[n]
+                if v.count <= 0.0 { continue }
+                let reach = v.reach()
+                let mine = nx == cx && nz == cz
+                let much = v.count
+                if v.moody > 0.0 { much *= clampf(1.0 + v.moody * 3.2 * noise3(seed ^ salt ^ (v.block * 7919), nx.to_f32() / 9.0, 0.5, nz.to_f32() / 9.0), 0.0, 2.6) }
+                let q = hash3(seed ^ salt ^ (n.to_u32() * 977), nx, 0, nz)
+                // Which biome this is costs more to ask than all the rest, so ask once.
+                let k: u64 = match land { .Some(k) => k, .None => biome_at(seed, nx * 16 + 8, nz * 16 + 8) }
+                land = .Some(k)
+                if v.lands >> k.to_u32() & 1 == 0 { much *= v.rich[country(k)] }
+                if !added { much *= bounty(k, v.block) }
+                let many = (much + unit(q)).to_i32()
+                for k in 0..many {
+                    let r = hash3(seed ^ salt ^ (n.to_u32() * 977), nx, k + 1, nz)
+                    let x = (nx - cx) * 16 + (r & 15).to_i32()
+                    let z = (nz - cz) * 16 + ((r >> 4) & 15).to_i32()
+                    if !mine && (x < -reach || z < -reach || x > 15 + reach || z > 15 + reach) { continue }
+                    v.lie(mut c, r, x, v.low + ((r >> 8) % ((v.high - v.low).to_u32() + 1)).to_i32(), z)
+                }
+            }
+        }
+    }
+}
+
+/// Which of the four numbers in `Vein.rich` holds here.
+fn country(biome: u64) -> u64 { match region_of(biome) { .Moor => 0, .Goldwood => 1, .Ash => 2, .Rime => 3 } }
+
+/// Everything in the ground of the overworld. Called by `generate`.
+fn ores(mut c: Vec<u32>, seed: u32, cx: i32, cz: i32) {
+    geodes(mut c, seed, cx, cz)
+    lay_veins(mut c, seed, cx, cz, LODES, 0x0e5, false)
+    by_ichor(mut c, seed, cx, cz)
+    studs(mut c, seed, cx, cz)
+}
+
+/// Hollow balls lined with crystal. Never where a lake or ichor could stand in them.
+fn geodes(mut c: Vec<u32>, seed: u32, cx: i32, cz: i32) {
+    for nz in cz - 1..=cz + 1 {
+        for nx in cx - 1..=cx + 1 {
+            let q = hash3(seed ^ 0x6e0d, nx, 7, nz)
+            if q % 100 >= 17 { continue }
+            let violet = q % 100 < 9
+            let x = (nx - cx) * 16 + (q >> 8 & 15).to_i32()
+            let z = (nz - cz) * 16 + (q >> 12 & 15).to_i32()
+            if x < -6 || z < -6 || x > 21 || z > 21 { continue }
+            let wide = 3.6 + unit(q.wrapping_mul(31)) * 1.9
+            let y = if violet { 16 + (q >> 16 & 7).to_i32() } else { 27 + (q >> 16 & 15).to_i32() }
+            let wx = cx * 16 + x
+            let wz = cz * 16 + z
+            if violet && noise3(seed ^ 0x1a4e, wx.to_f32() / 96.0, 0.5, wz.to_f32() / 96.0) > -0.05 { continue }
+            if height_at(seed, wx, wz) < y + 14 { continue }
+            let (wall, spray): (u32, u32) = if violet { (AMETHYST_CRYSTAL, AMETHYST_SPRAY) } else { (QUARTZ_CRYSTAL, QUARTZ_SPRAY) }
+            for pz in (if z > 6 { z - 6 } else { 0 })..=(if z < 9 { z + 6 } else { 15 }) {
+                for px in (if x > 6 { x - 6 } else { 0 })..=(if x < 9 { x + 6 } else { 15 }) {
+                    let flat = (px - x) * (px - x) + (pz - z) * (pz - z)
+                    let was = AIR
+                    for py in y - 6..=y + 6 {
+                        let far = (flat + (py - y) * (py - y)).to_f32().sqrt()
+                        if far > wide + 0.9 { was = AIR; continue }
+                        let i = cell_at(px, py, pz)
+                        let b = c[i]
+                        let h = hash3(q, cx * 16 + px, py, cz * 16 + pz)
+                        if !bears_ore(b) && b != LUMENMOSS && b != RATTLESTONE && b != GLOWCAP && b != GLIMROOT { was = AIR; continue }
+                        let to: u32 = if far > wide - 0.1 { GEODE_RIND } else if far > wide - 1.1 { if h % 100 < 80 { wall } else { GEODE_RIND } } else if was == wall && h % 100 < 55 { spray } else { AIR }
+                        // What grew in a cave beside it is not stone, and stays outside the shell.
+                        if (b == GLOWCAP || b == GLIMROOT) && far > wide - 1.1 { continue }
+                        c[i] = to
+                        was = to
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Obsidian on the floors and shores of deep ichor, and a yellow crust just above it.
+fn by_ichor(mut c: Vec<u32>, seed: u32, cx: i32, cz: i32) {
+    for z in 0..16i32 {
+        for x in 0..16i32 {
+            if c[cell_at(x, EMBER_LEVEL, z)] != ICHOR { continue }
+            let n = noise3(seed ^ 0x0b51, (cx * 16 + x).to_f32() / 7.0, 0.5, (cz * 16 + z).to_f32() / 7.0)
+            let y = EMBER_LEVEL
+            while y > 1 && c[cell_at(x, y, z)] == ICHOR { y -= 1 }
+            if n > 0.12 && deep_rock(c[cell_at(x, y, z)]) { c[cell_at(x, y, z)] = OBSIDIAN }
+            for side in 0..4i32 {
+                let i = if side == 0 { -1i32 } else if side == 1 { 1 } else { 0 }
+                let j = if side == 2 { -1i32 } else if side == 3 { 1 } else { 0 }
+                if x + i < 0 || x + i > 15 || z + j < 0 || z + j > 15 { continue }
+                for up in 0..5i32 {
+                    let at = cell_at(x + i, EMBER_LEVEL - 1 + up, z + j)
+                    if !deep_rock(c[at]) { continue }
+                    let q = hash3(seed ^ 0x5bf, cx * 16 + x + i, up, cz * 16 + z + j) % 100
+                    if up < 2 && n > 0.0 && q < 75 { c[at] = OBSIDIAN } else if up >= 2 && n < -0.15 && q < 16 { c[at] = DEEP_SULFUR_ORE | host_of(c[at]) << STATE }
+                }
+            }
+        }
+    }
+}
+
+/// Ore that a cave has laid bare: small patches on walls, floors and roofs, so that whoever walks
+/// caves finds more than whoever digs blind. Also driftstone, which rises and gathers under roofs.
+fn studs(mut c: Vec<u32>, seed: u32, cx: i32, cz: i32) {
+    for k in 0..140i32 {
+        let q = hash3(seed ^ 0x57ad, cx, k, cz)
+        let x = (q & 15).to_i32()
+        let z = (q >> 4 & 15).to_i32()
+        let y = 4 + ((q >> 8) % 66).to_i32()
+        if c[cell_at(x, y, z)] != AIR { continue }
+        let (dx, dy, dz): (i32, i32, i32) = match q >> 16 & 7 { 0 => (1, 0, 0), 1 => (-1, 0, 0), 2 => (0, 0, 1), 3 => (0, 0, -1), 4 => (0, -1, 0), _ => (0, 1, 0) }
+        let p = (x, y, z)
+        let hit = false
+        for _i in 0..9i32 {
+            p = (p.0 + dx, p.1 + dy, p.2 + dz)
+            if p.0 < 0 || p.0 > 15 || p.2 < 0 || p.2 > 15 || p.1 < 2 || p.1 > 90 { break }
+            let b = c[cell_at(p.0, p.1, p.2)]
+            if b == AIR { continue }
+            hit = bears_ore(b)
+            break
+        }
+        if !hit { continue }
+        let r = hash3(q, 5, 5, 5)
+        let u = r % 100
+        // Which ore depends on how deep the wall is.
+        let deep = p.1
+        let n: u64 = if dy == 1 && u < 62 { 15 } else if deep < 16 { if u < 22 { 8 } else if u < 40 { 7 } else if u < 76 { 9 } else if u < 84 { 10 } else { 4 } } else if deep < 34 { if u < 34 { 4 } else if u < 46 { 6 } else if u < 60 { 9 } else if u < 72 { 11 } else if u < 80 { 7 } else if u < 86 { 8 } else { 2 } } else if u < 40 { 2 } else if u < 58 { 3 } else if u < 74 { 4 } else if u < 82 { 11 } else { 0 }
+        let v = LODES[n]
+        let many: i32 = if n == 15 { 9 } else if n == 10 { 2 } else { 3 + (r >> 8 & 3).to_i32() }
+        // Along the face of the wall, never into it.
+        let at = p
+        for i in 0..many {
+            let h = hash3(r, i, 6, 0)
+            let a = (h % 3).to_i32() - 1
+            let b = (h >> 4 & 3).to_i32() % 3 - 1
+            let w = if dx != 0 { (at.0, p.1 + a, p.2 + b) } else if dy != 0 { (p.0 + a, at.1, p.2 + b) } else { (p.0 + a, p.1 + b, at.2) }
+            v.into(mut c, w.0, w.1, w.2)
+        }
+    }
+}

@@ -1,0 +1,264 @@
+/// `import`, `export`, `image` and `script`: commands that read or write files. They run here, as the
+/// person who typed them, and only ever send plain commands, so a server is never asked to open a file.
+namespace cli
+
+fn sorry(why: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("bcraft: $why"); 1 }
+fn nobody_home() -> str needs { std.sys.Env } { "no game is running at ${socket()}. Start one with: bcraft play" }
+
+/// `key=value` words after the first `from`, or the first word that isn't one of `keys`.
+fn settings(a: Vec<str>, from: u64, keys: str, mut bad: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for i in from..a.len() {
+        let e: u64 = a[i].find("=") ?? 0
+        let k = a[i][0..e].clone()
+        if e == 0 || !spaced(keys).contains(k) { bad = "${a[i]} is not an option${core.hint(k, spaced(keys))}. Options: ${std.text.join([q.clone() for q in spaced(keys)], "= ")}="; return out }
+        out.push((k, a[i][e + 1..a[i].len()].clone()))
+    }
+    out
+}
+fn setting(s: Vec<(str, str)>, key: str, usual: str) -> str { for (k, v) in s { if k == key { return v.clone() } }; usual.clone() }
+fn yes(s: str) -> bool { s == "yes" || s == "true" || s == "1" || s == "on" }
+
+/// Works out `~` and `^` once, so a player who walks on doesn't tear a building in half.
+fn spot_of(a: Vec<str>, i: u64, who: str, mut facing: str, mut why: str) -> Option<Spot> needs { std.sys.Host, std.os.Libc } {
+    if a.len() < i + 3 { why = "a place is three numbers: X Y Z"; return .None }
+    let q = "query spot ${a[i]} ${a[i + 1]} ${a[i + 2]}\n"
+    let r_ = send(as_who(q, who))
+    let .Some(r) = r_ else { why = nobody_home(); return .None }
+    if !r.starts_with("ok ") { why = r.trim().clone(); return .None }
+    let got: Option<Spot> = try {
+        let c = std.json.Cursor.new(r[3..r.len()])
+        facing = c.str_or("facing", "south")?
+        .Some(Spot { x: c.i64_or("x", 0)?, y: c.i64_or("y", 0)?, z: c.i64_or("z", 0)? })
+    } catch { std.json.Bad { .. } => .None }
+    if got is .None { why = "the game gave a strange answer" }
+    got
+}
+
+/// Sends building commands a few at a time, so the game keeps drawing in between. Returns how many failed
+/// and the first complaint.
+fn send_gently(lines: Vec<str>, who: str, mut first: str) -> Option<u64> needs { std.sys.Host, std.os.Libc } {
+    let bad: u64 = 0
+    let i: u64 = 0
+    while i < lines.len() {
+        let part = ""
+        let n: u64 = 0
+        while i < lines.len() && n < 400 { part.push(if who.len() > 0 { "as $who ${lines[i]}\n" } else { "${lines[i]}\n" }); i += 1; n += 1 }
+        let r = send(part)?
+        for l in r.lines() { if l.starts_with("error") { bad += 1; if first.len() == 0 { first = l.clone() } } }
+    }
+    .Some(bad)
+}
+
+/// What happened, for a person or a model: words, and whether it worked.
+pub struct Report { pub ok: bool, pub text: str }
+fn no(why: str) -> Report { Report { ok: false, text: why.clone() } }
+
+fn build_grid(g: Grid, at: Spot, who: str, what: str) -> Report needs { std.sys.Host, std.os.Libc } {
+    if at.y < 0 || at.y + g.h.to_i64() > 128 { return no("$what is ${g.h} high and does not fit between the bottom and top of the world from y ${at.y}") }
+    let lines = g.fills(at)
+    let first = ""
+    let r = send_gently(lines, who, mut first)
+    let .Some(bad) = r else { return no(nobody_home()) }
+    if bad > 0 { return no("$bad of ${lines.len()} commands failed: $first") }
+    let n: u64 = 0
+    for c in g.cells { if c != NOTHING { n += 1 } }
+    Report { ok: true, text: "$what: $n blocks in ${lines.len()} commands, from ${at.x} ${at.y} ${at.z} to ${at.x + g.w.to_i64() - 1} ${at.y + g.h.to_i64() - 1} ${at.z + g.l.to_i64() - 1}" }
+}
+
+/// Builds a schematic with its lowest north-west corner at a place.
+fn import_schem(raw: Vec<u8>, at: Spot, set: Vec<(str, str)>, own: Vec<(str, str)>, who: str) -> Report needs { std.sys.Host, std.os.Libc } {
+    let why = ""
+    let got = read_schem(raw, mut why)
+    let .Some(g) = got else { return no("I can't read that schematic: $why") }
+    let all_r = all_blocks()
+    let .Some(all) = all_r else { return no(nobody_home()) }
+    let turn = std.num.parse_u64(setting(set, "turn", "0")) ?? 1
+    if turn % 90 != 0 { return no("turn is 0, 90, 180 or 270") }
+    let air = yes(setting(set, "air", "no"))
+    let lost: Vec<str> = []
+    let names: Vec<str> = []
+    for n in g.names {
+        let known = true
+        names.push(if n.len() == 0 { "air" } else { translate(n, all, own, mut known) })
+        if !known { lost.push(n.clone()) }
+    }
+    // Names that become the same block share a number, so they join into one box.
+    let same: Vec<u32> = [(names.find_index({ q => q == n }) ?? 0).to_u32() for n in names]
+    g.names = names
+    for i in 0..g.cells.len() { let k = same[g.cells[i].to_u64()]; g.cells[i] = if !air && g.names[k.to_u64()] == "air" { NOTHING } else { k } }
+    let r = build_grid(g.turned(turn / 90), at, who, "schematic")
+    if r.ok && lost.len() > 0 { r.text.push(". Plain stone stands in for ${lost.len()} unknown: ${std.text.join([lost[k].clone() for k in 0..std.num.min(lost.len(), 8)], ", ")}. Give a map= file with lines like `their_name = our_name` to choose") }
+    r
+}
+
+/// Reads a box out of the world, a slab at a time.
+fn read_region(p: Spot, q: Spot, mut why: str) -> Option<Grid> needs { std.sys.Host, std.os.Libc } {
+    let x0 = std.num.min(p.x, q.x)
+    let y0 = std.num.min(p.y, q.y)
+    let z0 = std.num.min(p.z, q.z)
+    let w = (p.x - q.x).abs() + 1
+    let h = (p.y - q.y).abs() + 1
+    let l = (p.z - q.z).abs() + 1
+    if w > 1024 || l > 1024 || h > 128 || w * h * l > 4000000 { why = "that box is $w by $h by $l; the limit is 1024 a side and 4000000 blocks"; return .None }
+    let g = Grid { w: w.to_u64(), h: h.to_u64(), l: l.to_u64(), names: [], cells: Vec.filled<u32>((w * h * l).to_u64(), 0) }
+    let thick = std.num.max(std.num.min(262144 / (w * l), h), 1)
+    // A floor too large for one answer comes in strips.
+    let deep = std.num.max(std.num.min(262144 / w, l), 1)
+    let y: i64 = 0
+    while y < h {
+        let hh = std.num.min(thick, h - y)
+        let z: i64 = 0
+        while z < l {
+            let ll = std.num.min(if thick > 1 { l } else { deep }, l - z)
+            let line = "query region $x0 ${y0 + y} ${z0 + z} ${x0 + w - 1} ${y0 + y + hh - 1} ${z0 + z + ll - 1}\n"
+            let r_ = send(line)
+            let .Some(r) = r_ else { why = nobody_home(); return .None }
+            if !r.starts_with("ok ") { why = r.trim().clone(); return .None }
+            let ok = try { unpack(r[3..r.len()].clone(), mut g, y.to_u64(), z.to_u64(), hh.to_u64(), ll.to_u64())? } catch { std.json.Bad { .. } => false }
+            if !ok { why = "the game gave a strange answer"; return .None }
+            z += ll
+        }
+        y += hh
+    }
+    .Some(g)
+}
+
+fn unpack(json: str, mut g: Grid, y: u64, z: u64, h: u64, l: u64) -> bool fails { std.json.Bad } {
+    let c = std.json.Cursor.new(json)
+    let here: Vec<u32> = []
+    let pal = c.field("palette")?
+    while pal.next_elem()? is .Some(p) {
+        // A state such as a liquid's level has no name of its own abroad, so only the block travels.
+        let full = p.as_str()?
+        let k: u64 = full.find(":") ?? full.len()
+        let n = full[0..k].clone()
+        let at = g.names.find_index { q => q == n }
+        if at is .None { g.names.push(n) }
+        here.push((at ?? (g.names.len() - 1)).to_u32())
+    }
+    let i: u64 = 0
+    let runs = c.field("runs")?
+    while runs.next_elem()? is .Some(r) {
+        let n = r.index(0)?.as_u64()?
+        let k = r.index(1)?.as_u64()?
+        if k >= here.len() || i + n > g.w * h * l { return false }
+        for j in i..i + n { let q = j / g.w; g.cells[j % g.w + ((z + q % l) + (y + q / l) * g.l) * g.w] = here[k] }
+        i += n
+    }
+    i == g.w * h * l
+}
+
+fn export_schem(p: Spot, q: Spot, style: str, mut why: str) -> Option<Vec<u8>> needs { std.sys.Host, std.os.Libc } {
+    let got = read_region(p, q, mut why)
+    let .Some(g) = got else { return .None }
+    let names = [if style == "minecraft" { abroad(n) } else { "bloodcraft:$n" } for n in g.names]
+    // Two of ours can share one of theirs; a palette may hold a name only once.
+    let once: Vec<str> = []
+    let to: Vec<u32> = []
+    for n in names { let at = once.find_index { o => o == n }; if at is .None { once.push(n.clone()) }; to.push((at ?? (once.len() - 1)).to_u32()) }
+    g.names = once
+    for i in 0..g.cells.len() { g.cells[i] = to[g.cells[i].to_u64()] }
+    .Some(write_schem(g))
+}
+
+/// A picture as blocks: shrunk to `w` wide, each square the solid block of the nearest color.
+pub fn paint_grid(img: image.Image, all: Vec<BlockInfo>, w: u64, dither: bool, flat: bool) -> Grid {
+    let (iw, ih) = (img.w.to_u64(), img.h.to_u64())
+    let h = std.num.max((ih * w + iw / 2) / iw, 1)
+    let g = Grid { w, h: if flat { 1 } else { h }, l: if flat { h } else { 1 }, names: [b.name.clone() for b in all], cells: Vec.filled<u32>(w * h, NOTHING) }
+    // What rounding a color left over goes to the squares not painted yet.
+    let owed: Vec<i64> = Vec.filled<i64>((w + 2) * (h + 1) * 3, 0)
+    for y in 0..h { for x in 0..w {
+        let (x0, y0) = (x * iw / w, y * ih / h)
+        let (x1, y1) = (std.num.max((x + 1) * iw / w, x0 + 1), std.num.max((y + 1) * ih / h, y0 + 1))
+        let sum: [i64; 4] = [0; 4]
+        for py in y0..y1 { for px in x0..x1 {
+            let i = (px + py * iw) * 4
+            let a = img.pixels[i + 3].to_i64()
+            for k in 0..3u64 { sum[k] += img.pixels[i + k].to_i64() * a }
+            sum[3] += a
+        } }
+        // Mostly see-through squares stay empty.
+        if sum[3] < ((x1 - x0) * (y1 - y0)).to_i64() * 128 { continue }
+        let want: [i64; 3] = [0; 3]
+        let o = (x + 1 + y * (w + 2)) * 3
+        for k in 0..3u64 { want[k] = std.num.clamp(sum[k] / sum[3] + (if dither { owed[o + k] / 16 } else { 0 }), 0, 255) }
+        let c = (want[0] << 16 | want[1] << 8 | want[2]).to_u32()
+        let .Some(b) = by_color(all, c) else { continue }
+        g.cells[if flat { x + y * w } else { x + (h - 1 - y) * w }] = b.to_u32()
+        if !dither { continue }
+        let near = all[b].color
+        let got: [i64; 3] = [(near >> 16 & 255).to_i64(), (near >> 8 & 255).to_i64(), (near & 255).to_i64()]
+        for k in 0..3u64 {
+            let e = want[k] - got[k]
+            owed[o + 3 + k] += e * 7
+            if y + 1 < h { let d = o + (w + 2) * 3 + k; owed[d - 3] += e * 3; owed[d] += e * 5; owed[d + 3] += e }
+        }
+    } }
+    g
+}
+
+/// Stands a picture up with its bottom left corner at a place, readable from the side it faces.
+fn build_image(raw: Vec<u8>, at: Spot, side: str, set: Vec<(str, str)>, who: str) -> Report needs { std.sys.Host, std.os.Libc } {
+    let img_: Option<image.Image> = (try image.decode(raw, image.Caps { max_pixels: 40000000 })).ok()
+    let .Some(img) = img_ else { return no("I can't read that picture; PNG and JPEG work") }
+    let w = std.num.parse_u64(setting(set, "w", "${std.num.min(img.w.to_u64(), 64)}")) ?? 0
+    if w < 1 || w > 512 || img.w == 0 { return no("w is how many blocks wide, 1 to 512") }
+    let all_r = all_blocks()
+    let .Some(all) = all_r else { return no(nobody_home()) }
+    let flat = side == "up"
+    let g = paint_grid(img, all, w, yes(setting(set, "dither", "no")), flat)
+    if flat || side == "south" { return build_grid(g, at, who, "picture") }
+    // `turned` keeps the lowest corner at the same place, which is where the picture's other end is wanted.
+    let k: u64 = if side == "west" { 1 } else if side == "north" { 2 } else if side == "east" { 3 } else { return no("facing is north, south, east, west or up") }
+    let long = g.w.to_i64() - 1
+    let to = if side == "west" { at } else if side == "north" { Spot { x: at.x - long, y: at.y, z: at.z } } else { Spot { x: at.x, y: at.y, z: at.z - long } }
+    build_grid(g.turned(k), to, who, "picture")
+}
+
+/// `n=5 r=2.5`, for a script to start with.
+fn values_of(a: Vec<str>, mut bad: str) -> Vec<(str, f64)> {
+    let out: Vec<(str, f64)> = []
+    for w in a {
+        let k = w.split("=")
+        let n: Option<f64> = if k.len() == 2 { try std.num.parse_f64(k[1]) } else { .None }
+        if n is .Some(x) { out.push((k[0].clone(), x)) } else { bad = "$w is not NAME=NUMBER"; return out }
+    }
+    out
+}
+
+/// Runs a script to its end, sending commands in batches and stopping at the first that fails.
+fn play_script(source: str, given: Vec<(str, f64)>, who: str, dry: bool, live: bool, mut said: str) -> Report needs { std.sys.Host, std.os.Libc } {
+    let s = Script.new(source, given)
+    let batch = ""
+    let from: Vec<u64> = []
+    let sent: u64 = 0
+    loop {
+        let t = s.next()
+        if t is .Send(line, text) {
+            if dry { if live { out("$text\n") } else { said.push("$text\n") }; sent += 1; continue }
+            batch.push(if who.len() > 0 { "as $who $text\n" } else { "$text\n" })
+            from.push(line)
+            sent += 1
+            if sent > 1000000 { return no("line $line: a script may send a million commands") }
+            if from.len() < 400 { continue }
+        }
+        // Everything before a pause, a message or the end has to have happened by then.
+        if from.len() > 0 {
+            let r_ = send(batch)
+            let .Some(r) = r_ else { return no(nobody_home()) }
+            let k: u64 = 0
+            for l in r.lines() {
+                if l.starts_with("error") { return no("line ${if k < from.len() { from[k] } else { from[from.len() - 1] }}: ${l.clone()}") }
+                if l == "ok" || l.starts_with("ok ") { k += 1 }
+            }
+            batch = ""
+            from.clear()
+        }
+        if t is .Print(p) { if live { out("$p\n") } else { said.push("$p\n") } }
+        if t is .Wait(secs) { if !dry { std.sys.Clock.sleep(std.time.millis((secs * 1000.0).to_i64())) } }
+        if t is .Fail(line, why) { return no("line $line: $why") }
+        if t is .Done { return Report { ok: true, text: "$sent commands" } }
+    }
+}
