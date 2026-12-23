@@ -100,6 +100,10 @@ pub struct Vitals {
     pub top: f32 = 0.0
     pub left: f32 = 0.0
     pub right: f32 = 0.0
+    /// Where the belt is, for fingers.
+    pub places: Box = Box { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    /// How many of them stand side by side: eight, or four over four in the corner of a wide open screen.
+    pub abreast: u64 = 8
 }
 
 const LOW: f32 = 0.25
@@ -200,7 +204,7 @@ const PAD: f32 = 9.0
 const FOOT: f32 = 14.0
 /// Half a place, which is what armour, effects and a pinned recipe's rows are measured in.
 const HALF: f32 = (PLACE - PLACE_GAP) * 0.5
-const EIGHT: f32 = PLACE * 8.0 + PLACE_GAP * 7.0
+fn wide_as(n: u64) -> f32 { n.to_f32() * (PLACE + PLACE_GAP) - PLACE_GAP }
 
 /// What an effect looks like.
 const EFFECT_SIGNS: [str; 6] = ["drop", "cold", "flame", "stride", "plus", "spark"]
@@ -217,12 +221,16 @@ const EFFECT_SIGNS: [str; 6] = ["drop", "cold", "flame", "stride", "plus", "spar
     high: f32
     over: f32
     tall: f32
+    /// Places side by side.
+    cols: u64
     /// The pane around them.
     pane: Box
 }
 
 /// Where the `h`th half place begins.
 fn BeltGrid.at(k: BeltGrid, h: f32) -> f32 { (k.x + h * k.step * 0.5).round() }
+/// The corner of the `i`th place.
+fn BeltGrid.place(k: BeltGrid, i: u64) -> (f32, f32) { (k.x + (i % k.cols).to_f32() * k.step, k.belt + (i / k.cols).to_f32() * k.step) }
 
 /// Draws the instrument and answers the height of its top, which everything else stays above.
 pub fn Vitals.draw(mut q: Vitals, mut u: Ui, g: core.Game, labels: bool) -> f32 {
@@ -255,19 +263,23 @@ fn Vitals.pass(mut q: Vitals, g: core.Game, dt: f32) {
 fn Vitals.rack(q: Vitals, u: Ui, labels: bool) -> BeltGrid {
     let s = u.s
     let step = ((PLACE + PLACE_GAP) * s).round()
-    let x = ((u.w - EIGHT * s) * 0.5).round()
+    // Where thumbs reach only the corners, it stands in the looking one's.
+    let corner = u.open && !labels
+    let cols: u64 = if corner { 4 } else { 8 }
+    let lines = (8 / cols - 1).to_f32()
+    let x = (if !corner { (u.w - wide_as(8) * s) * 0.5 } else if u.mirror { (FOOT + PAD) * s } else { u.w - (wide_as(4) + FOOT + PAD) * s }).round()
     // With labels it stands under the satchel, which has these eight places itself.
-    let place = if labels { 0.0f32 } else { (PLACE * s).round() }
+    let place = if labels { 0.0f32 } else { (PLACE * s).round() + lines * step }
     let belt = (u.h - (FOOT + PAD) * s).round() - place
     let up = if labels || q.figures { std.f32.max(q.up, 1.0) } else { q.up }
     let high = ((13.0 + 5.0 * up) * s * q.tall).round()
-    let row = belt - (if labels { 0.0 } else { (PLACE_GAP * s * q.tall).round() }) - high
+    let row = belt - (if labels { 0.0 } else { (PLACE_GAP * s * q.tall).round() }) - high - lines * (high + (PLACE_GAP * s * q.tall).round())
     let some: f32 = 0.0
     for p in q.plates { if p.key < 8 { some = std.f32.max(some, p.room) } }
     let tall = (std.f32.max(4.5 * some, HALF * q.over) * s).round()
     let over = row - (PLACE_GAP * s * core.clampf(tall / (4.5 * s), 0.0, 1.0)).round() - tall
     let top = over - (PAD * s).round()
-    BeltGrid { x, step, half: step * 0.5, belt, row, high, over, tall, pane: Box { x: x - (PAD * s).round(), y: top, w: (EIGHT * s).round() + (PAD * s).round() * 2.0, h: belt + place + (PAD * s).round() - top } }
+    BeltGrid { x, step, half: step * 0.5, belt, row, high, over, tall, cols, pane: Box { x: x - (PAD * s).round(), y: top, w: (wide_as(cols) * s).round() + (PAD * s).round() * 2.0, h: belt + place + (PAD * s).round() - top } }
 }
 
 fn Vitals.paint(mut q: Vitals, mut u: Ui, g: core.Game, labels: bool) -> f32 {
@@ -277,11 +289,12 @@ fn Vitals.paint(mut q: Vitals, mut u: Ui, g: core.Game, labels: bool) -> f32 {
     // Creative, with the satchel open: nothing left to say.
     if labels && k.high < 1.0 && k.tall < 1.5 { q.top = p.y; q.left = p.x; q.right = p.x + p.w; return p.y }
     q.shell(mut u, p)
+    if !labels { q.places = Box { x: k.x - k.step + (PLACE * s).round(), y: k.belt, w: k.step * k.cols.to_f32(), h: (PLACE * s).round() + (8 / k.cols - 1).to_f32() * k.step }; q.abreast = k.cols }
     if !labels { q.belt(mut u, g, k) }
     // Each of the four is as wide as two places, and stands exactly over them.
     let at: f32 = 0.0
     for i in 0..q.cuts.len() { if !q.cuts[i].is.crown {
-        if q.tall > 0.05 { q.tube(mut u, i, Box { x: k.x + at * k.step * 2.0, y: k.row, w: k.step * 2.0 - (PLACE_GAP * s).round(), h: k.high }, labels) }
+        if q.tall > 0.05 { q.tube(mut u, i, Box { x: k.x + (at % (k.cols / 2).to_f32()) * k.step * 2.0, y: k.row + (at / (k.cols / 2).to_f32()).floor() * (k.high + (PLACE_GAP * s * q.tall).round()), w: k.step * 2.0 - (PLACE_GAP * s).round(), h: k.high }, labels) }
         at += 1.0
     } }
     q.upper(mut u, g, k, labels)
@@ -353,30 +366,33 @@ fn Vitals.belt(q: Vitals, mut u: Ui, g: core.Game, k: BeltGrid) {
     let z = (PLACE * s).round()
     let r = PLACE_CORNER * s
     for i in 0..8u64 {
-        let x = k.x + i.to_f32() * k.step
-        u.well(x, k.belt, z, z, r, g.p.bag[i].n > 0)
-        u.mark("belt ${i + 1}", x, k.belt, z, z)
+        let (x, y) = k.place(i)
+        u.well(x, y, z, z, r, g.p.bag[i].n > 0)
+        u.mark("belt ${i + 1}", x, y, z, z)
     }
-    let fx = (k.x + q.frame * k.step).round()
-    u.glow(fx, k.belt, z, z, 9.0 * s, u.look.ring, 0.40 + 0.30 * q.pop)
-    u.drop_of(fx, k.belt, z, z, r, u.look.drop)
-    u.chosen(fx, k.belt, z, z, r)
+    let (ax, ay) = k.place(core.clampf(q.frame, 0.0, 7.0).to_u64())
+    let (bx, by) = k.place(core.clampf(q.frame.ceil(), 0.0, 7.0).to_u64())
+    let on_way = q.frame - q.frame.floor()
+    let (fx, fy) = ((ax + (bx - ax) * on_way).round(), (ay + (by - ay) * on_way).round())
+    u.glow(fx, fy, z, z, 9.0 * s, u.look.ring, 0.40 + 0.30 * q.pop)
+    u.drop_of(fx, fy, z, z, r, u.look.drop)
+    u.chosen(fx, fy, z, z, r)
     for i in 0..8u64 {
         let st = g.p.bag[i]
         if st.n == 0 { continue }
         let on = i == q.held
-        let x = k.x + i.to_f32() * k.step
+        let (x, y) = k.place(i)
         let life = g.r.life(st.item)
         let worn = st.wear > 0 && life > 0
-        if g.r.brand(st.brand) is .Some(m) { u.leaf(x + 9.0 * s, k.belt + 3.5 * s, z - 18.0 * s, 2.6 * s, 1.3 * s, 1.3 * s, m.color, 0.95) }
-        u.icon(g.r, st.item, x + z * 0.5, k.belt + z * 0.5 - (if worn || st.n > 1 { 2.0 } else { 0.0 }) * s, (if on { 17.4 + q.pop * 3.6 } else { 16.6 }) * s)
+        if g.r.brand(st.brand) is .Some(m) { u.leaf(x + 9.0 * s, y + 3.5 * s, z - 18.0 * s, 2.6 * s, 1.3 * s, 1.3 * s, m.color, 0.95) }
+        u.icon(g.r, st.item, x + z * 0.5, y + z * 0.5 - (if worn || st.n > 1 { 2.0 } else { 0.0 }) * s, (if on { 17.4 + q.pop * 3.6 } else { 16.6 }) * s)
         if worn {
             let v = core.clampf(1.0 - st.wear.to_f32() / life.to_f32(), 0.04, 1.0)
-            let (bx, by, bw) = (x + 8.0 * s, k.belt + z - 8.6 * s, z - 16.0 * s)
+            let (bx, by, bw) = (x + 8.0 * s, y + z - 8.6 * s, z - 16.0 * s)
             u.leaf(bx - s, by - s, bw + 2.0 * s, 5.0 * s, 2.5 * s, 2.5 * s, SHADE, 0.85)
             u.leaf(bx, by, bw * v, 3.0 * s, 1.5 * s, 1.5 * s, blend(0xff4a4a, 0x8ff5c0, v), 1.0)
         }
-        if st.n > 1 { let t = "${st.n}"; u.inked(x + z - u.text_width(t, 9.2) - 5.0 * s, k.belt + z - 14.4 * s, t, 9.2, u.look.on, 1.0) }
+        if st.n > 1 { let t = "${st.n}"; u.inked(x + z - u.text_width(t, 9.2) - 5.0 * s, y + z - 14.4 * s, t, 9.2, u.look.on, 1.0) }
     }
 }
 
@@ -390,7 +406,8 @@ fn Vitals.upper(q: Vitals, mut u: Ui, g: core.Game, k: BeltGrid, labels: bool) {
     let from: f32 = 0.0
     let felt: f32 = 0.0
     for p in q.plates { if p.key < 8 { from = std.f32.max(from, 4.0 * p.room) } else { felt += p.room } }
-    let to = 16.0 - felt
+    let halves = (k.cols * 2).to_f32()
+    let to = std.f32.max(halves - felt, from)
     let n = to
     let name = ""
     let na: f32 = 0.0
@@ -411,7 +428,7 @@ fn Vitals.upper(q: Vitals, mut u: Ui, g: core.Game, k: BeltGrid, labels: bool) {
         let lasting = p.v < 3.2 && set_boon(g, e)
         let x = k.at(n)
         n += p.room
-        if p.room < 0.3 || open < 0.3 { continue }
+        if p.room < 0.3 || open < 0.3 || n > halves + 0.1 { continue }
         if p.here { u.mark("effect ${core.AILMENTS[e]}", x, k.over, wide, k.tall) }
         let part = if lasting { 1.0 } else { core.clampf(p.v / std.f32.max(p.whole, 0.1), 0.0, 1.0) }
         let c = core.EFFECT_COLORS[e]

@@ -1,4 +1,4 @@
-// A slow disk for one program, for tests: every flush waits SLOW_DISK milliseconds first, and every rename, removal and new folder a
+// A slow disk for one program, for tests: every flush waits SLOW_DISK milliseconds first, and every rename and removal a
 // fifteenth of that, as on a disk that is busy writing for others. It begins SLOW_DISK_FROM ms after the start. Programs it starts are not slowed.
 //   cc -shared -fPIC -o slow_disk.so tools/slow_disk.c && LD_PRELOAD=$PWD/slow_disk.so SLOW_DISK=1500 .build/bloodcraft ...
 #define _GNU_SOURCE
@@ -17,5 +17,5 @@ static void drag(const char *p, int64_t ms) { if (!ms || now() - born < from || 
 int fsync(int f) { REAL(fsync); drag("", ms); return r(f); }
 int fdatasync(int f) { REAL(fdatasync); drag("", ms); return r(f); }
 int rename(const char *a, const char *b) { REAL(rename); drag(b, ms / 15); return r(a, b); }
-int mkdir(const char *p, mode_t m) { REAL(mkdir); int x = r(p, m); if (!x) drag(p, ms / 15); return x; }    // one that is there already costs nothing
+int mkdir(const char *p, mode_t m) { REAL(mkdir); drag(p, ms / 15); return r(p, m); }
 int unlink(const char *p) { REAL(unlink); drag(p, ms / 15); return r(p); }

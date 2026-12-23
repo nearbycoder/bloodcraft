@@ -138,10 +138,15 @@ pub fn fair_scale(w: i32, h: i32, scale: f32) -> f32 {
 // ---- drawing less finely to keep up ----
 
 /// Watches how long frames take and moves the scale a step at a time: down soon, up late.
-@derive(Copy) pub struct Pacer { pub scale: f32 = 1.0, slow: f32 = 0.0, easy: f32 = 0.0, rest: f32 = 0.0 }
+@derive(Copy) pub struct Pacer {
+    pub scale: f32 = 1.0, slow: f32 = 0.0, easy: f32 = 0.0, rest: f32 = 0.0
+    /// Where only a try can tell whether there is room: seconds before the next, and how long this one is still watched.
+    wait: f32 = TRY_FIRST, watch: f32 = 0.0
+}
 
 /// `took` is the whole frame and `gpu` the graphics chip's part of it, both in seconds. With v-sync a frame
-/// always seems to take as long as it may, so only `gpu` can say there is room. 0 means it isn't known.
+/// always seems to take as long as it may, so only `gpu` can say there is room. 0 means it isn't known, as on
+/// every iPhone: then a finer picture is tried now and then, and less and less often while it doesn't work out.
 pub fn Pacer.step(mut p: Pacer, took: f32, gpu: f32, fps: u32, most: f32) -> f32 {
     p.scale = core.clampf(p.scale, 0.4, most)
     if fps == 0 { p = Pacer { scale: most }; return most }
@@ -154,15 +159,22 @@ pub fn Pacer.step(mut p: Pacer, took: f32, gpu: f32, fps: u32, most: f32) -> f32
     // Up only if the next size should still fit, taking the cost to grow with the pixels: else it would swing.
     let up = core.clampf(p.scale + PACE_STEP, 0.4, most)
     let late = cost > budget * (if gpu > 0.0 { 0.92 } else { 1.12 })
-    let room = up > p.scale && cost * (up / p.scale) * (up / p.scale) < budget * 0.82
+    let room = up > p.scale && (if gpu > 0.0 { cost * (up / p.scale) * (up / p.scale) < budget * 0.82 } else { took < budget * 1.06 })
     p.slow = if late { p.slow + took } else { std.f32.max(p.slow - took * 2.0, 0.0) }
     p.easy = if room { p.easy + took } else { 0.0 }
-    if p.slow > 0.4 { p.go(-PACE_STEP, most) } else if p.easy > 2.5 { p.go(PACE_STEP, most) }
+    if p.slow > 0.4 {
+        if p.watch > 0.0 { p.wait = std.f32.min(p.wait * 2.0, TRY_LAST) }
+        p.watch = 0.0
+        p.go(-PACE_STEP, most)
+    } else if p.easy > (if gpu > 0.0 { 2.5 } else { p.wait }) { p.watch = if gpu > 0.0 { 0.0 } else { 4.0 }; p.go(PACE_STEP, most) }
+    else if p.watch > 0.0 { p.watch -= took; if p.watch <= 0.0 { p.wait = TRY_FIRST } }
     p.scale
 }
 
 /// Every step makes the surfaces again, so they are few and large.
 const PACE_STEP: f32 = 0.1
+const TRY_FIRST: f32 = 5.0
+const TRY_LAST: f32 = 160.0
 
 fn Pacer.go(mut p: Pacer, by: f32, most: f32) {
     p.scale = core.clampf(((p.scale + by) * 20.0).round() / 20.0, 0.4, most)
@@ -282,8 +294,20 @@ pub fn Display.gap(d: Display) -> f32 {
     if n == 0 { 0.0 } else { 1.0 / n.to_f32() }
 }
 
+/// What the pacer aims for: never more than may be shown now, or it would draw ever coarser for nothing.
+pub fn Display.aim(d: Display) -> u32 {
+    let n = d.hold
+    let gap = d.gap()
+    if gap > 0.0 { let most = (1.0 / gap).round().to_u32(); if most < n { n = most } }
+    let hz = (d.real[4] + 50) / 100
+    if d.sync != 0 && hz >= 20 && hz.to_u32() < n { n = hz.to_u32() }
+    n
+}
+
 /// After a frame is shown: waits until the next one is due.
 pub fn Display.wait(mut d: Display) needs { Gl } {
+    // A screen that can change its rate shows even steps when it knows ours.
+    Gl.rate(d.limit.to_i32())
     let gap = (d.gap() * 1000000000.0).to_u64()
     let now = std.perf.now_ns()
     let due = d.beat + gap
@@ -300,6 +324,7 @@ pub fn Display.command(mut d: Display, a: Vec<str>, mut g: Gfx, root: str) -> st
         if a.len() > 2 && a[2] == "auto" {
             let .Some(n) = read_rate(if a.len() > 3 { a[3].clone() } else { "60" }, 20) else { return "error: display scale auto 20..1000" }
             d.hold = n
+            if d.limit > 0 && d.limit < n { d.limit = n }
         } else {
             let n = std.num.parse_f64(v.replace("%", "")) ?? 0.0
             if n < 40.0 || n > 200.0 { return "error: display scale 40..200, in percent, or auto [FPS]" }
@@ -319,7 +344,8 @@ pub fn Display.command(mut d: Display, a: Vec<str>, mut g: Gfx, root: str) -> st
     if a[1] == "limit" || a[1] == "away" {
         let least: u32 = if a[1] == "away" { 5 } else { 30 }
         let .Some(n) = read_rate(v, least) else { return "error: display ${a[1]} $least..1000, or off" }
-        if a[1] == "away" { d.away = n } else { d.limit = n }
+        // Who holds exactly what the limit allows means both: one choice is enough for 120.
+        if a[1] == "away" { d.away = n } else { if d.hold > 0 && d.hold == d.limit && n > 0 { d.hold = n }; d.limit = n }
         d.save(root)
         return "ok"
     }

@@ -11,8 +11,6 @@ goes back with Return, and tries a gate to a server that is down. Everything on 
 import hashlib, os, shutil, signal, struct, subprocess, sys, time, zlib
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-sys.path.insert(0, f"{ROOT}/tools")
-from play import patch
 CLASHES = "plugins" in sys.argv
 WALK = "walk" in sys.argv or CLASHES
 HOME, GAME, TOOL = f"{ROOT}/.build/{'clash' if CLASHES else 'stroll' if WALK else 'hop'}", f"{ROOT}/.build/bloodcraft", f"{ROOT}/.build/bcraft"
@@ -33,7 +31,7 @@ def start(who, *args):
 
 
 def ask(who, line):
-    r = subprocess.run([TOOL, *line.split()], env=env(who), capture_output=True, text=True, timeout=60)
+    r = subprocess.run([TOOL, *line.split()], env=env(who), capture_output=True, text=True, timeout=20)
     return (r.stdout + r.stderr).strip()
 
 
@@ -209,32 +207,6 @@ free w
 time
 until 20 see they are here
 """
-# Skins, and an hour of its own over there: the light in the ring is that world's, and nobody is anybody else
-# for even one frame, neither the walker nor the friend who stands waiting.
-PUT_ON = """
-wait 3
-tap /
-wait 0.2
-type skin wear {}
-tap enter
-wait 0.3
-tap escape
-"""
-DRESSED = PUT_ON.format("redcourt") + READY + """
-expect hour beyond = 76
-time dressed
-hold w
-wait 2.6
-free w
-until 20 see they are here
-wait 2
-expect looks = steady
-expect not looks = me:plain
-expect not looks = friend:plain
-expect looks = friend:
-time
-shot dressed
-"""
 AWAY = READY + """
 move 1309 0
 wait 3
@@ -248,16 +220,13 @@ until 10 see always trust this gate
 tap y
 time slow
 hold w
-until 10 covered
-wait 0.3
+wait 1
 shot smoke
 until 40 see they are here
 free w
 time
 shot slow
 """
-# The same with less motion asked for: what covers the picture has nothing in it that could rush past.
-STILL = PUT_ON.replace("skin wear {}", "prefer still on") + SLOW.replace("slow", "still").replace("smoke", "plain")
 REFUSED = READY + """
 until 20 see the door is shut
 time refused
@@ -369,15 +338,12 @@ def stroll():
         scout.kill()
     x, y, z = at[1]
 
-    def walk(who, script, during, held=False):
-        """With `held` the far server stands still from before they set out until `during` lets it go on."""
+    def walk(who, script, during):
         if ONLY and who not in ONLY:
             return
         p = join(who, P, script)
         place("s1", who)
         ask("s1", f"as {who} tp {x + 0.5} {y + 0.1} {z + 7.5}")
-        if held:
-            second.send_signal(signal.SIGSTOP)
         # Said again until they have seen it: a busy machine may still be loading when it fades.
         until(lambda: (ask("s1", "say everything is ready"), time.sleep(1.5), "see everything is ready" in log(who) or p.poll() is not None)[2], 60)
         try:
@@ -393,8 +359,6 @@ def stroll():
             print(log(who)[-1200:])
             lost.append(who)
         p.kill()
-        if held:
-            second.send_signal(signal.SIGCONT)
 
     def ready(wait):
         wait("ok until 40 beyond = ready")
@@ -412,21 +376,11 @@ def stroll():
         ask("s2", "say they are here")
 
     def slow(wait):
+        second.send_signal(signal.SIGSTOP)
         wait("smoke.png")
         time.sleep(3)
         second.send_signal(signal.SIGCONT)
         arrives("slow")
-
-    def still(wait):
-        wait("plain.png")
-        time.sleep(3)
-        second.send_signal(signal.SIGCONT)
-        arrives("still")
-        # To the left of the words, where the walls of the passage would be.
-        light = patch(f"{HOME}/still/shots/plain.png", 120, 240, 320, 480)
-        if max(light) - min(light) > 3:
-            print(f"FAIL: with reduced motion on, what lies between two worlds isn't plain: light {min(light)} to {max(light)}")
-            lost.append("still")
 
     def refused(wait):
         ready(wait)
@@ -464,20 +418,8 @@ def stroll():
         return 1 if lost else 0
     walk("over", OVER, ready)
     walk("timed", TIMED, lambda w: (ready(w), arrives("timed")))
-    if not ONLY or "dressed" in ONLY:
-        ask("s2", "rule day_length 7200")    # so that the hour stays put
-        ask("s2", "time 0.758")
-        friend = join("friend", P + 1, PUT_ON.format("saltwidow") + "wait 200")
-        place("s2", "friend")
-        x2, y2, z2 = at[2]
-        ask("s2", f"as friend tp {x2 + 2.5} {y2 + 0.1} {z2 + 7.5}")
-        walk("dressed", DRESSED, lambda w: (ready(w), arrives("dressed")))
-        friend.kill()
-        ask("s2", "rule day_length 600")
-        ask("s2", "time 0.3")
     walk("away", AWAY, leaves)
-    walk("slow", SLOW, slow, held=True)
-    walk("still", STILL, still, held=True)
+    walk("slow", SLOW, slow)
     walk("refused", REFUSED, refused)
     ask("s2", "invite everyone")
     walk("silent", SILENT, silent)

@@ -7,7 +7,7 @@ mkdir -p "$T/an odd \$place" "$T/home"; tar -C "$T/an odd \$place" -xzf .build/d
 new() { env -i HOME="$T/home" XDG_DATA_HOME="$T/my data" PATH=/usr/bin BLOODCRAFT_SOCKET="$T/s" "$@"; }
 only() { exec env -i HOME="$T/home" XDG_DATA_HOME="$T/my data" PATH=/usr/bin BLOODCRAFT_SOCKET="$T/s" "$@"; }    # for use with &: its number is the launcher's own
 D="$T/my data/bloodcraft"
-has() { for _ in $(seq 600); do new "$P/bcraft" "$1" 2>/dev/null | grep -q -- "$2" && return 0; sleep .1; done; return 1; }
+has() { for _ in $(seq 200); do new "$P/bcraft" "$1" 2>/dev/null | grep -q -- "$2" && return 0; sleep .1; done; return 1; }
 only "$P/Bloodcraft" --hidden 120 --solo --size 320,200 2> "$T/err" & g=$!
 for p in plugins/*; do n=$(basename "$p" .blood); has plugins "== $n v[0-9]*: running"; say $? "$n runs with no compiler"; done
 printf 'namespace mine\npub fn on_event(e: sdk.Event) needs { sdk.Game } { }\n' > "$D/plugins/mine.blood"

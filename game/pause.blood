@@ -63,7 +63,7 @@ pub fn Pause.new(card: Card) -> Pause { Pause { card: card.clone(), draft: card.
 pub fn Pause.settle_time(mut p: Pause) { p.card.time += p.spent.to_u64(); p.spent = 0.0 }
 
 /// The list on the left, what people need most first. A gap goes before `leave`.
-fn Pause.entries(p: Pause, c: core.Client, h: Hall) -> Vec<Entry> {
+fn Pause.entries(p: Pause, c: core.Client, h: Hall, phone: bool) -> Vec<Entry> {
     let _ = p
     let out: Vec<Entry> = [Entry { key: "resume", name: "Back to the world", tone: .Ember }]
     if p.back.len() > 0 { out.push(Entry { key: "return", name: "Return to ${tidy(p.back, 24)}" }) }
@@ -77,9 +77,20 @@ fn Pause.entries(p: Pause, c: core.Client, h: Hall) -> Vec<Entry> {
     out.push(Entry { key: "settings", name: "Settings" })
     out.push(Entry { key: "help", name: "How to play" })
     out.push(Entry { key: "leave", name: if h.live { "Save and leave" } else { "Leave" } })
-    out.push(Entry { key: "quit", name: if h.live { "Save and quit" } else { "Quit" } })
+    // A phone has its own way out of a game.
+    if !phone { out.push(Entry { key: "quit", name: if h.live { "Save and quit" } else { "Quit" } }) }
     let _ = c.joined
     out
+}
+
+fn Pause.choose(mut p: Pause, mut c: core.Client, key: str, open: bool) {
+    p.note = ""
+    p.begun = false
+    p.bans_t = 0.0
+    p.book = RuleBook {}
+    p.need = 0.0
+    p.guest = ""
+    if key == "return" { p.wish = .Return } else if key == "leave" { p.wish = .Leave } else if key == "quit" { p.wish = .Quit } else if key == "packs" { p.wish = .Packs } else if key == "plugconf" { p.asked = c.request("plugin settings"); p.wish = .Resume } else { p.page = if open { "" } else { key.clone() } }
 }
 
 /// What stands at the end of an entry's line, when there is something to know before opening it.
@@ -112,8 +123,9 @@ pub fn Pause.draw(mut p: Pause, mut u: Ui, mut d: Desk, mut c: core.Client, mut 
     let name = if p.abroad.len() > 0 { p.abroad.clone() } else if p.card.title.len() > 0 { p.card.title.clone() } else if h.live { "Your world" } else { "A friend's world" }
     let size: f32 = if u.width_in(.Display, name, 24.0) > lw { 15.0 } else { 24.0 }
     if !h.live { p.extra.keep_up(c.g.r) }
-    let all = p.entries(c, h)
+    let all = p.entries(c, h, u.phone)
     let gap: f32 = if small { 8.0 } else { 14.0 }
+    if u.phone { if p.page.len() == 0 { p.hand_list(mut u, mut d, mut c, h, all, name) } } else {
     // Rows close up before anything runs out of the window.
     let head = pad / s + size + 14.0 + 18.0 + 26.0 + 50.0
     let left = (u.h - edge * 2.0) / s - head - gap - pad / s + 6.0
@@ -137,22 +149,17 @@ pub fn Pause.draw(mut p: Pause, mut u: Ui, mut d: Desk, mut c: core.Client, mut 
         let hit = line_item(mut u, mut d, "pause/${e.key}", x, y, lw, row, entry_sign(e.key), e.name)
         let more = p.aside(e.key, c, h)
         if more.len() > 0 { u.text(x + lw - 10.0 * s - u.text_width(more, 8.5), y + row * 0.5 - 4.25 * s, more, 8.5, u.look.faint, 1.0) }
-        if hit {
-            p.note = ""
-            p.begun = false
-            p.bans_t = 0.0
-            p.book = RuleBook {}
-            p.need = 0.0
-            p.guest = ""
-            if e.key == "return" { p.wish = .Return } else if e.key == "leave" { p.wish = .Leave } else if e.key == "quit" { p.wish = .Quit } else if e.key == "packs" { p.wish = .Packs } else if e.key == "plugconf" { p.asked = c.request("plugin settings"); p.wish = .Resume } else { p.page = if open { "" } else { e.key.clone() } }
-        }
+        if hit { p.choose(mut c, e.key, open) }
         y += row
+    }
     }
     if p.asked != 0 { if c.answer_to(p.asked) is .Some(q) { p.asked = 0; p.note = sentence(q.text); p.sour = p.note.len() > 0 } }
     let busy = p.options.busy()
     if p.page.len() > 0 {
-        let bx = edge + lw + pad * 2.0 + (if small { 12.0 } else { 20.0 }) * s
-        let w = std.f32.min(760.0 * s, u.w - bx - edge)
+        // Where fingers rule there is one page at a time, as wide as there is room.
+        let room = std.f32.min(860.0 * s, u.w - edge * 2.0)
+        let bx = if u.phone { ((u.w - room) * 0.5).round() } else { edge + lw + pad * 2.0 + (if small { 12.0 } else { 20.0 }) * s }
+        let w = if u.phone { room } else { std.f32.min(760.0 * s, u.w - bx - edge) }
         let most = u.h - edge * 2.0
         // Pages with little to say take little room.
         let hh = if (p.page == "friends" || p.page == "players" || p.page == "gifts") && p.need > 0.0 { std.f32.min(most, (std.f32.max(p.need, 120.0) + 106.0) * s) } else { most }
@@ -160,7 +167,7 @@ pub fn Pause.draw(mut p: Pause, mut u: Ui, mut d: Desk, mut c: core.Client, mut 
         let side = (if small { 22.0 } else { 32.0 }) * s
         let r = Body { x: bx + side, y: edge + 78.0 * s, w: w - side * 2.0, h: hh - 100.0 * s, back: false }
         for e in all { if e.key == p.page { u.title(r.x, edge + 28.0 * s, e.name, 19.0) } }
-        if u.button(mut d, "pause/close", bx + w - side - 72.0 * s, edge + 22.0 * s, 72.0 * s, 32.0 * s, "Close", .Quiet) { p.page = "" }
+        if u.button(mut d, "pause/close", bx + w - side - 72.0 * s, edge + 22.0 * s, 72.0 * s, 32.0 * s, if u.phone { "Back" } else { "Close" }, if u.phone { .Plain } else { .Quiet }) { p.page = "" }
         if p.page == "friends" { p.friends(mut u, mut d, mut c, mut h, r, root) }
         if p.page == "players" { p.players(mut u, mut d, mut c, h, r) }
         if p.page == "rules" { p.rules(mut u, mut d, mut c, r) }
@@ -180,6 +187,44 @@ pub fn Pause.draw(mut p: Pause, mut u: Ui, mut d: Desk, mut c: core.Client, mut 
     else if p.claim.is_some() { p.claiming(mut u, mut d, mut c) }
     else if p.wishing.is_some() { p.make_plugin(mut u, mut d, mut c) }
     else if d.hits[KEY_ESC] == 1 && !busy { if p.page.len() > 0 { p.page = "" } else { p.wish = .Resume } }
+}
+
+/// The same list for fingers: in columns, each line as high as a fingertip is wide.
+fn Pause.hand_list(mut p: Pause, mut u: Ui, mut d: Desk, mut c: core.Client, h: Hall, all: Vec<Entry>, name: str) {
+    let s = u.s
+    let row = std.f32.max(46.0 * s, 46.0 * u.pt)
+    let pad = 20.0 * s
+    let w = std.f32.min(860.0 * s, u.w - 24.0 * s)
+    let cols: u64 = if w > 700.0 * s { 3 } else { 2 }
+    let n = all.len() - 1
+    let rows = (n + cols - 1) / cols
+    // In half a screen or a small window not every line has room, and the list moves under the finger.
+    let full = rows.to_f32() * row
+    let tall = std.f32.min(pad * 2.0 + 58.0 * s + full, u.h - 12.0 * s)
+    let room = tall - pad * 2.0 - 58.0 * s
+    let (x, y) = (((u.w - w) * 0.5).round(), std.f32.max((u.h - tall) * 0.5, 6.0 * s).round())
+    u.sheet(x, y, w, tall)
+    let cw = (w - pad * 2.0 + 8.0 * s) / cols.to_f32()
+    let ix = x + pad
+    let bw = (if cols == 3 { 200.0 } else { 150.0 }) * s
+    u.text_in(.Display, ix, y + pad, u.fit(name, 20.0, w - pad * 2.0 - bw - 12.0 * s), 20.0, 0.0, u.look.words, 1.0)
+    let goes = if p.still { "The world waits while you rest." } else { "The world goes on while you're here." }
+    let line = "${mode_name(c.g.p.mode is .Creative)}, day ${c.g.day + 1}. $goes"
+    let beside = w - pad * 2.0 - bw - 12.0 * s
+    u.text(ix, y + pad + 30.0 * s, if u.text_width(line, 9.0) <= beside { line } else { u.fit(goes, 9.0, beside) }, 9.0, if p.still { u.look.faint } else { u.look.accent }, 1.0)
+    if u.press(mut d, "pause/resume", x + w - pad - bw, y + pad - 2.0 * s, bw, 44.0 * s, Press { text: "Back to it", sign: "play", tone: .Ember, big: true }) { p.wish = .Resume }
+    let top = y + pad + 58.0 * s
+    let off = if full > room + 1.0 { u.scroll(mut d, "pause", x + 6.0 * s, top, w - 10.0 * s, room + pad - 6.0 * s, full + pad - 6.0 * s) } else { 0.0 }
+    for i in 0..n {
+        let e: view Entry = all[i + 1]
+        // Down the columns, as one reads a list.
+        let (cx, cy) = (ix + (i / rows).to_f32() * cw + 8.0 * s, top - off + (i % rows).to_f32() * row)
+        let hit = line_item(mut u, mut d, "pause/${e.key}", cx, cy, cw - 16.0 * s, row, entry_sign(e.key), e.name)
+        let more = p.aside(e.key, c, h)
+        if more.len() > 0 { u.text(cx + cw - 26.0 * s - u.text_width(more, 8.5), cy + row * 0.5 - 4.25 * s, more, 8.5, u.look.faint, 1.0) }
+        if hit { p.choose(mut c, e.key.clone(), false) }
+    }
+    if full > room + 1.0 { u.scroll_end(mut d) }
 }
 
 fn entry_sign(key: str) -> str {

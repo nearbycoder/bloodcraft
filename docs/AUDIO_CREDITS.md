@@ -2,7 +2,7 @@
 
 Every recording in `audio/` was made for this game on one computer, with two open models. No recording, sample or song by anyone else went in.
 
-They add 10.6 MB to the game: 9 pieces of music, 9.9 MB, and 79 effect files, 0.7 MB.
+They add 10.4 MB to the game: 9 pieces of music, 9.9 MB, and 37 effect files, 0.5 MB.
 
 | | Music | Effects |
 | --- | --- | --- |
@@ -39,22 +39,10 @@ Each run gives several, which are cut apart. The model made them four at a time,
 | `step_leaves` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 320, 3 of 4 | 2026-12-22 | single slow footsteps on dry leaves and grass, close dry recording, each one separate with silence between, no music, no voices |
 | `break_wood` | MOSS-SoundEffect 2.0, Apache-2.0 | 6 | 320, 4 of 4; 5660, 2 of 4 | 2026-12-22 | single wooden planks being snapped and splintered, close dry recording, each one separate with silence between, no music, no voices |
 | `fire` | MOSS-SoundEffect 2.0, Apache-2.0 | 1 | 440, 1 of 4 | 2026-12-22 | campfire crackling and popping steadily, close, continuous |
-| `break_stone` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 5500, 1 of 4 | 2026-12-23 | single hits of a rock being smashed into rubble, close dry recording, each one separate with silence between, no music, no voices |
 | `step_soil` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 440, 3 of 4 | 2026-12-22 | single slow footsteps on soft forest soil, close dry recording, each one separate with silence between, no music, no voices |
 | `step_wood` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 440, 4 of 4 | 2026-12-22 | single slow footsteps of boots on a wooden plank floor, close dry recording, each one separate with silence between, no music, no voices |
 | `rain` | MOSS-SoundEffect 2.0, Apache-2.0 | 1 | 440, 2 of 4 | 2026-12-22 | steady heavy rain falling on forest leaves, continuous, no thunder, no music |
 | `step_sand` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 5660, 3 of 4 | 2026-12-22 | single slow footsteps in dry sand, close dry recording, each one separate with silence between, no music, no voices |
-| `chest_open` | MOSS-SoundEffect 2.0, Apache-2.0 | 2 | 520, 3 of 4 | 2026-12-23 | single wooden treasure chest lid creaking open, close dry recording, each one separate with silence between, no music, no voices |
-| `break_soil` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 520, 1 of 4 | 2026-12-23 | single shovels of earth being dug out and thrown, close dry recording, each one separate with silence between, no music, no voices |
-| `door_close` | MOSS-SoundEffect 2.0, Apache-2.0 | 2 | 520, 2 of 4 | 2026-12-23 | single heavy wooden door closing with a thud, close dry recording, each one separate with silence between, no music, no voices |
-| `place_stone` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 5500, 3 of 4 | 2026-12-23 | single heavy stone blocks being set down onto stone, close dry recording, each one separate with silence between, no music, no voices |
-| `place_wood` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 5500, 4 of 4 | 2026-12-23 | single wooden planks being set down and knocked into place, close dry recording, each one separate with silence between, no music, no voices |
-| `step_snow` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 600, 4 of 4 | 2026-12-23 | single slow footsteps crunching in deep snow, close dry recording, each one separate with silence between, no music, no voices |
-| `break_leaves` | MOSS-SoundEffect 2.0, Apache-2.0 | 4 | 1960, 4 of 4 | 2026-12-23 | single handfuls of leafy branches being torn off a bush, close dry recording, each one separate with silence between, no music, no voices |
-| `tap_wood` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 600, 3 of 4 | 2026-12-23 | single chops of an axe into a tree trunk, close dry recording, each one separate with silence between, no music, no voices |
-| `chest_close` | MOSS-SoundEffect 2.0, Apache-2.0 | 3 | 600, 2 of 4 | 2026-12-23 | single wooden chest lid closing with a knock, close dry recording, each one separate with silence between, no music, no voices |
-| `place_soil` | MOSS-SoundEffect 2.0, Apache-2.0 | 5 | 1960, 1 of 4 | 2026-12-23 | single clods of damp earth being patted down firmly by hand, close dry recording, each one separate with silence between, no music, no voices |
-| `hit_heavy` | MOSS-SoundEffect 2.0, Apache-2.0 | 4 | 550, 4 of 4 | 2026-12-23 | single very heavy blows of a wooden club on a padded leather armour, close dry recording, each one separate with silence between, no music, no voices |
 
 ## Notices
 

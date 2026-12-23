@@ -176,13 +176,8 @@ Add `--scope user` before the name to have it in every project. For other client
 | `look_around` `query` `screenshot` | See the world: words, exact JSON, a picture. |
 | `run` `script` | Any command, or many with loops. |
 | `build` `write_text` `draw_picture` `import_schematic` `export_schematic` | Build. Files come from the game's `exchange/` folder and nowhere else. |
-| `find_flat` `read_region` `place_layout` `blueprint` | Build from drawn layers: find ground, read what stands, place many blocks at once, keep a design. |
-| `wait_built` `cancel` `undo` | A companion's blocks are laid at its own pace: wait for them, drop what is left, take back the last request. |
-| `crew` `deliver` `remember` | Who else is working, hand over a made thing, write a line into the world's notes. |
 | `plugin_guide` `list_plugins` `read_plugin` `write_plugin` `remove_plugin` | Make things that last, in your world or, as an admin, on the server you are playing on. |
 
 Resources hold the guides, the commands and every block, item, creature, recipe and machine. The prompts `build`, `creature`, `plugin` and `fix_plugin` appear as commands in clients that show them. With `--as NAME` everything is done as that companion or player.
-
-To ask an agent from inside the game instead (`/make`, `@ivo`), and to use one that is not Claude, see docs/AGENTS.md and docs/COMPANIONS.md.
 
 An agent with these tools can change anything in your world. Try it on a copy: `bcraft world backup`.

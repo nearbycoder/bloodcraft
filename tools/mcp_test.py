@@ -35,7 +35,7 @@ class Client:
 
     def raw(self, data): self.p.stdin.write(data); self.p.stdin.flush()
 
-    def line(self, wait=60.0):
+    def line(self, wait=30.0):
         """The next message, or None if nothing comes."""
         end = time.time() + wait
         while b'\n' not in self.rest:
@@ -98,12 +98,6 @@ CALLS = {
     'write_plugin': [({'name': 'mcptest', 'source': PLUGIN}, 'running'), ({'name': 'mcptest', 'source': PLUGIN.replace('e.is(', 'e.isnt('), 'from': 1}, 'did not build'), ({'name': 'mcptest', 'source': PLUGIN + '// more\n'}, 'read_plugin'), ({'name': 'mcptest', 'source': PLUGIN + '// more\n', 'from': 1}, 'version 2'), ({'name': 'mcpduo', 'source': PLUGIN.replace('mcptest', 'mcpduo'), 'file': 'main.blood'}, 'version 1'), ({'name': 'mcpduo', 'source': 'Mod { name: "Duo", version: "1.0.0" }', 'file': 'mod.blood', 'from': 1}, 'version 2'), ({'name': '../evil', 'source': PLUGIN}, 'lowercase')],
     'read_plugin': [({'name': 'mcptest'}, 'namespace mcptest'), ({'name': 'mcptest'}, 'from=2'), ({'name': 'mcpduo'}, '==== mod.blood'), ({'name': 'nothere'}, 'no plugin')],
     'list_plugins': [({}, 'mcptest'), ({}, 'on this computer')],
-    'place_layout': [({'x': 40, 'y': 100, 'z': 40, 'layers': '###\n#.#\n###\n*2\n\n ', 'key': '# bonebrick'}, '27 blocks'), ({'x': 0, 'y': 100, 'z': 0, 'layers': '#q', 'key': '# bonebrick'}, "doesn't say what"), ({'x': 0, 'y': 100, 'z': 0, 'layers': '#', 'key': '# nonsense_block'}, 'error')],
-    'read_region': [({'x1': 40, 'y1': 100, 'z1': 40, 'x2': 42, 'y2': 102, 'z2': 42}, 'bonebrick'), ({'x1': 0, 'y1': 0, 'z1': 0, 'x2': 200, 'y2': 9, 'z2': 9}, 'at most')],
-    'find_flat': [({'wide': 7, 'deep': 5}, 'ok')],
-    'blueprint': [({'action': 'list'}, 'nothing saved'), ({'action': 'save', 'name': 'ring', 'x': 40, 'y': 100, 'z': 40, 'x2': 42, 'y2': 102, 'z2': 42}, 'saved'), ({'action': 'place', 'name': 'ring', 'x': 50, 'y': 100, 'z': 40, 'turn': 1}, '27 blocks'), ({'action': 'place', 'name': '../x'}, 'lowercase')],
-    'deliver': [({'what': 'bonebrick', 'count': 3}, 'ok'), ({'what': 'bonebrick', 'where': 'at 44 100 44'}, 'stands at'), ({'what': 'no_such_thing'}, 'error')],
-    'undo': [({}, 'nothing of yours')], 'cancel': [({}, '--as NAME')], 'remember': [({'words': 'x'}, '--as NAME')], 'wait_built': [({}, '--as NAME')], 'crew': [({}, 'nobody')],
     'remove_plugin': [({'name': 'mcptest'}, 'is gone'), ({'name': 'mcptest'}, 'no plugin'), ({'name': 'mcpduo'}, 'is gone')],
     'query': [({'what': w}, '{') for w in ('player', 'players', 'world', 'creatures', 'machines', 'blocks', 'items', 'kinds', 'recipes', 'machine_kinds', 'commands')] + [({'what': 'creatures', 'reach': 12.5}, 'creatures'), ({'what': 'region', 'box': '0 60 0 3 61 3'}, 'palette'), ({'what': 'region'}, 'error'), ({'what': 'player', 'name': 'x\nsay smuggled'}, 'error')],
     'build': [({'shape': 'tower', 'at': '200 70 200', 'options': 'r=4 h=12'}, 'ok'), ({'shape': 'bridge', 'at': '200 90 230', 'to': '220 90 230'}, 'ok'), ({'shape': 'house', 'at': 'nowhere'}, 'error')],
@@ -182,7 +176,7 @@ def bad_input(listed):
     c = Client(NEW)
     def code(what, data, want, id=...):
         c.raw(data if isinstance(data, bytes) else (json.dumps(data) + '\n').encode())
-        r = c.line() or {}
+        r = c.line(5) or {}
         expect(f'{what} is refused with {want}', r.get('error', {}).get('code') == want, r)
         if id is not ...: expect(f'{what} keeps its id', r.get('id') == id, r)
     def req(id, method, params): return {'jsonrpc': '2.0', 'id': id, 'method': method, 'params': params}
@@ -307,7 +301,7 @@ def afar(_):
         says('the list says whose it is', f'127.0.0.1:{port}', False, 'list_plugins')
         r = c.call('query', {'what': 'blocks'}); expect('a long answer arrives whole', len(r.get('structuredContent', {}).get('blocks', [])) > 50, words(r)[-200:])
         r = c.call('run', {'commands': '\n'.join(f'set {i} 100 5 bonebrick' for i in range(300))}); expect('300 commands all arrive', words(r).count('ok 1') == 300, words(r)[-300:])
-        expect('and happened there', until(there, 'get 299 100 5', 'bonebrick'))
+        expect('and happened there', until(there, 'get 299 100 5', 'bonebrick', 2))
         r = c.call('screenshot'); expect('a picture is taken here', r['content'][0]['type'] == 'image' and list((base / 'ada').glob('shots/*.png')) and not list((base / 'srv').glob('shots/*.png')), words(r))
         subprocess.run([BCRAFT, 'role', 'ada', 'guest'], env=there, capture_output=True)
         says('a role taken away is gone at once', 'admin', True, 'remove_plugin', name='faraway')
@@ -325,7 +319,7 @@ def afar(_):
         for p in (here, guest, server):
             if p and p.poll() is None:
                 p.send_signal(2)
-                try: p.wait(60)
+                try: p.wait(10)
                 except subprocess.TimeoutExpired: p.kill(); expect('the games stop', False)
 
 

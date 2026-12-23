@@ -2,6 +2,7 @@
 // it prints through a pipe (never a file: the invite code is in there), and makes sure it dies with us.
 // What to run and what the lines mean is all in tunnel.blood.
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -9,14 +10,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <time.h>
-#include "port.h"
-#ifdef _WIN32
-#include "tunnel_win.h"
-#else
-#include <dirent.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+#include "port.h"
 
 typedef const uint8_t *B;
 static char *cstr(char *o, size_t cap, B p, size_t n) { if (n >= cap) n = cap - 1; memcpy(o, p, n); o[n] = 0; return o; }
@@ -148,4 +149,3 @@ int32_t hs_tube_visitor(int32_t door, int32_t h) {
 }
 int32_t hs_tube_trial(void) { return getenv("BLOODCRAFT_FAR_TRIAL") != NULL; }
 int32_t hs_tube_tty(void) { return isatty(2); }
-#endif
