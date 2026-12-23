@@ -1,11 +1,11 @@
 // Measuring help for `--bench`: how long this process has lived, what draws, and waiting for the GPU.
-#define GL_GLEXT_PROTOTYPES
+#define _GNU_SOURCE
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
 #include <stdint.h>
 #include <string.h>
 #include <time.h>
+#include "gl.h"
+#include "port.h"
 
 static uint64_t clock_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
 static uint64_t born; __attribute__((constructor)) static void birth(void) { born = clock_ns(); }

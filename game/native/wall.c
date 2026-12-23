@@ -1,11 +1,9 @@
 // Photographs for the menus: a few wide pictures in one array, and a small copy of the view.
-#define GL_GLEXT_PROTOTYPES
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gl.h"
 
 extern const int32_t hg_at_wall; // the list of units is in gfx.c
 

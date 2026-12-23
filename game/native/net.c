@@ -1,24 +1,21 @@
 // Sockets: the door others join through, dialling out, and calls on the local network.
 // Nothing here blocks the game. Everything crosses as numbers or (pointer, length) pairs.
 #define _GNU_SOURCE
-#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <ifaddrs.h>
-#include <net/if.h>
-#include <netdb.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netdb.h>
+#include <netinet/tcp.h>
+#endif
 #include "port.h"
 
 typedef const uint8_t *B;
@@ -78,6 +75,11 @@ uint64_t hn_dial(B h, size_t n, uint32_t port) {
 int32_t hn_dialled(uint64_t h) { struct call *c = (void *)h; if (!c) return -1; if (atomic_load(&c->state) != 1) return -2; int f = c->fd; free(c); return f; }
 void hn_hang(uint64_t h) { struct call *c = (void *)h; int was = 0; if (!c) return; if (!atomic_compare_exchange_strong(&c->state, &was, 2)) { if (c->fd >= 0) close(c->fd); free(c); } }
 int32_t hn_busy(void) { return atomic_load(&busy); }
+#ifdef _WIN32
+int32_t hn_open_now(void) { return port_open_now(); }
+#else
+int32_t hn_open_now(void) { return 0; }
+#endif
 
 // Bytes read, 0 for nothing yet, -1 once closed.
 int32_t hn_read(int32_t f, uint8_t *b, size_t n) { ssize_t r = recv(f, b, n, 0); return r > 0 ? (int32_t)r : r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1; }
@@ -131,5 +133,9 @@ int32_t hn_heard(int32_t f, uint8_t *b, size_t n, uint8_t *who, size_t wn, uint3
 int32_t hn_typed(uint8_t *b, size_t n) { struct pollfd p = {.fd = 0, .events = POLLIN}; if (poll(&p, 1, 0) <= 0) return 0; if (!(p.revents & (POLLIN | POLLHUP))) return p.revents ? -1 : 0; ssize_t r = read(0, b, n); return r > 0 ? (int32_t)r : r < 0 && errno == EAGAIN ? 0 : -1; }
 
 static volatile sig_atomic_t halt; static void on_quit(int s) { (void)s; halt = 1; }
+#ifdef _WIN32
+void hn_catch(void) { port_on_end(on_quit); }
+#else
 void hn_catch(void) { signal(SIGINT, on_quit); signal(SIGTERM, on_quit); }
+#endif
 int32_t hn_quit(void) { return halt; }

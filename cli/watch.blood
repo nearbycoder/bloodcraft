@@ -1,7 +1,8 @@
 /// `bcraft watch`: a connection the game keeps open and writes events to.
 namespace cli
 
-fn watch(only: Vec<str>, json: bool) -> u8 needs { std.sys.Host, std.os.Libc } {
+fn watch(only: Vec<str>, json: bool) -> u8 needs { std.sys.Host, std.os.Libc, Local } {
+    if on_windows() { return watch_local(only, json) }
     let code: u8 = try {
         let fd = std.os.unix_connect(socket())?
         let r = try follow(fd, only, json)
@@ -11,7 +12,7 @@ fn watch(only: Vec<str>, json: bool) -> u8 needs { std.sys.Host, std.os.Libc } {
     code
 }
 
-fn follow(fd: std.os.Fd, only: Vec<str>, json: bool) -> u8 needs { std.sys.Host, std.os.Libc } fails { std.os.Errno } {
+fn follow(fd: std.os.Fd, only: Vec<str>, json: bool) -> u8 needs { std.sys.Host, std.os.Libc, Local } fails { std.os.Errno } {
     std.os.write_all(fd, "watch\n")?
     std.os.shutdown_write(fd)?
     let b: Vec<u8> = Vec.zeroed_u8(65536)
@@ -19,22 +20,43 @@ fn follow(fd: std.os.Fd, only: Vec<str>, json: bool) -> u8 needs { std.sys.Host,
     loop {
         let n = fd.read(mut b)?
         if n == 0 { break }
-        let text = ""
-        for i in 0..n {
-            if b[i] != '\n' { line.push(b[i]); continue }
-            let l = std.text.from_utf8_lossy(line)
-            line.clear()
-            if l.starts_with("error") { return sorry(l) }
-            if l == "watching" { std.sys.Stdio.eprintln("Watching the game; Ctrl-C stops."); continue }
-            let w = l.split(" ")
-            if only.len() > 0 && !only.contains(w[0]) { continue }
-            text.push(if json { event_json(w) } else { l })
-            text.push("\n")
-        }
-        if text.len() > 0 && (try std.sys.Stdio.write_out(tame(text))).is_err() { return 0 }
+        if tell_events(b, n, mut line, only, json) is .Some(code) { return code }
     }
     std.sys.Stdio.eprintln("bcraft: the game ended")
     0
+}
+
+fn watch_local(only: Vec<str>, json: bool) -> u8 needs { std.sys.Host, Local } {
+    let k = Local.call(socket(), "watch\n")
+    if k < 0 { return sorry(nobody_home()) }
+    let b: Vec<u8> = Vec.zeroed_u8(65536)
+    let line: Vec<u8> = []
+    loop {
+        let n = Local.hear(k, mut b)
+        if n <= 0 { break }
+        if tell_events(b, n.to_u64(), mut line, only, json) is .Some(code) { Local.over(k); return code }
+    }
+    Local.over(k)
+    std.sys.Stdio.eprintln("bcraft: the game ended")
+    0
+}
+
+/// Prints the events in the first `n` bytes, and keeps a line that isn't whole for the next time. A code to stop with, or none.
+fn tell_events(b: Vec<u8>, n: u64, mut line: Vec<u8>, only: Vec<str>, json: bool) -> Option<u8> needs { std.sys.Host } {
+    let text = ""
+    for i in 0..n {
+        if b[i] != '\n' { line.push(b[i]); continue }
+        let l = std.text.from_utf8_lossy(line)
+        line.clear()
+        if l.starts_with("error") { return .Some(sorry(l)) }
+        if l == "watching" { std.sys.Stdio.eprintln("Watching the game; Ctrl-C stops."); continue }
+        let w = l.split(" ")
+        if only.len() > 0 && !only.contains(w[0]) { continue }
+        text.push(if json { event_json(w) } else { l })
+        text.push("\n")
+    }
+    if text.len() > 0 && (try std.sys.Stdio.write_out(tame(text))).is_err() { return .Some(0) }
+    .None
 }
 
 /// Events whose last word is free text keep it whole.

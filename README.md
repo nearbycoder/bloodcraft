@@ -10,7 +10,13 @@ A sandbox made of blocks, in a world that is alive. You dig, build, farm, fight 
 
 ## Play
 
-It runs on Linux. To build it you need [Blood](https://github.com/anomalyco/blood) 0.0.19, a C compiler, and SDL3 and OpenGL with their headers. Then, in a terminal, once:
+The easy way is a [download](https://github.com/nearbycoder/bloodcraft/releases), with nothing to build. Those for macOS and Windows begin with v0.2.0.
+
+- **macOS** 15 or newer, on a Mac with an Apple chip: open the `.dmg` and drag Bloodcraft to Applications.
+- **Windows**, 64-bit: run the `-setup.exe`, or unpack the `.zip` and start Bloodcraft in it.
+- **Linux**, 64-bit Intel, AMD or ARM: make the `.AppImage` executable and start it, or unpack the `.tar.gz` and start Bloodcraft in it.
+
+To build it yourself you need [Blood](https://github.com/anomalyco/blood) 0.0.19, a C compiler, and SDL3 and OpenGL with their headers. On Linux and macOS, in a terminal, once:
 
     git clone https://github.com/nearbycoder/bloodcraft
     cd bloodcraft
@@ -19,7 +25,7 @@ It runs on Linux. To build it you need [Blood](https://github.com/anomalyco/bloo
 It builds the game the first time, which takes some minutes, then opens it. That first time needs the internet, for two small libraries Blood keeps in its own cache. It never installs anything: if something is missing, it tells you what and stops. After that you can start it like any other program:
 
 - `tools/desktop` adds Bloodcraft to your application menu. `tools/desktop --remove` takes it out.
-- `tools/package` makes a folder and a `.tar.gz` that start with a double-click on another Linux computer, with nothing to build.
+- `tools/package` makes a folder and a `.tar.gz` that start with a double-click on another computer of the same kind, with nothing to build.
 
 Everything else happens in the menus.
 
@@ -79,7 +85,7 @@ When you run it from this folder, worlds, packs, plugins and pictures are beside
 
 ## Limits
 
-- It runs on Linux, and needs OpenGL 3.3 and SDL3. Nobody has tried it on macOS or Windows.
+- It needs OpenGL 3.3. Nobody has played the Mac or Windows version on a real computer yet: machines tried them on GitHub's, without a graphics card. Tell us how it goes on yours. The Windows one isn't signed, so Windows may say "Windows protected your PC": press *More info*, then *Run anyway*, if you got it from here and its sum matches `SHA256SUMS.txt`.
 - Invite codes meet through Tailscale's free relays, which are slow when busy and not promised to be up. Two homes far apart haven't been tried yet.
 - Players who join by address aren't on an encrypted connection. A password keeps strangers out, but don't reuse one that matters.
 - It is young. It saves by itself every minute and when you leave. See [docs/ISSUES.md](docs/ISSUES.md) for what we know is wrong.

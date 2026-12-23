@@ -1,15 +1,14 @@
 // The interface's share of the shim: the type atlas, clipping, the clipboard and game controllers.
-#define GL_GLEXT_PROTOTYPES
+#define _GNU_SOURCE
 #include <SDL3/SDL.h>
-#include <SDL3/SDL_opengl.h>
-#include <SDL3/SDL_opengl_glext.h>
 #include <fcntl.h>
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include <unistd.h>
+#include "gl.h"
+#include "port.h"
 
 extern const int32_t hg_at_type; // the list of units is in gfx.c
 

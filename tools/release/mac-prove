@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# mac-prove FILE.dmg OUT [signed]   Installs the app from its disk image the way a person does and opens it with a real window:
+#   dragged to Applications, marked as downloaded from the internet, opened through the system and not from a terminal.
+#   With `signed` it first asks the system whether it trusts the seal and Apple's stamp. For a computer nobody uses: it
+#   puts an app in /Applications and leaves it there. OUT gets pictures of the whole screen.
+set -u; f=$1; mkdir -p "$2"; out=$(cd "$2" && pwd); signed=${3:-}; bad=0; app=/Applications/Bloodcraft.app; t=$(mktemp -d)
+home="$HOME/Library/Application Support/Bloodcraft"
+say() { if [ "$1" = 0 ]; then echo "ok   $2"; else echo "FAIL $2"; bad=1; fi; }
+plain() { grep -vE '^(origin|Authority|TeamIdentifier)='; }    # what it says, without whose name is on it
+[ ! -e "$app" ] || { echo "$app is there already."; exit 1; }
+if [ -n "$signed" ]; then
+  codesign --verify --strict "$f"; say $? "the disk image is sealed"
+  xcrun stapler validate -q "$f"; say $? "and carries Apple's stamp"
+  spctl --status; spctl --assess --type open --context context:primary-signature --verbose=2 "$f" 2>&1 | plain; [ "${PIPESTATUS[0]}" = 0 ]; say $? "the system trusts the disk image"
+  xattr -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$f"
+fi
+hdiutil attach -quiet -readonly "$f"; say $? "the disk image opens"; disk=/Volumes/Bloodcraft
+open "$disk"; sleep 5; screencapture -x "$out/disk.png"; osascript -e 'tell application "Finder" to close every window' > /dev/null 2>&1
+cp -R "$disk/Bloodcraft.app" /Applications/; hdiutil detach -quiet "$disk" || { sleep 3; hdiutil detach -quiet -force "$disk"; }
+codesign --verify --strict --deep "$app"; say $? "the app is sealed, and everything in it"
+if [ -n "$signed" ]; then
+  xcrun stapler validate -q "$app"; say $? "the app carries Apple's stamp"
+  spctl --assess --type execute --verbose=2 "$app" 2>&1 | plain; [ "${PIPESTATUS[0]}" = 0 ]; say $? "the system trusts the app"
+  codesign --display --verbose=2 "$app/Contents/MacOS/bloodcraft" 2>&1 | grep -q 'flags=.*runtime'; say $? "the game runs under the hardened runtime"
+fi
+ask() { "$app/Contents/Resources/bcraft" "$@" 2>&1; }
+up() { local e=$((SECONDS + $1)); while [ $SECONDS -lt $e ]; do ask who | grep -q ^ok && return 0; sleep .5; done; return 1; }
+play() { open -a "$app" --args --world proof --creative --seed 7 --size 900,560 --gfx low --radius 3 --art 128; }    # a computer for hire has no graphics chip
+if [ -n "$signed" ]; then
+  # As a browser leaves it. The system asks once whether to open something from the internet, and says that Apple has looked at it.
+  xattr -r -w com.apple.quarantine "0081;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$app"; play & sleep 12; screencapture -x "$out/asked.png"
+  osascript -e 'tell application "System Events" to tell process "CoreServicesUIAgent" to click button "Open" of window 1' > /dev/null 2>&1
+  if ! up 40; then    # nobody may press buttons here: say yes the way the system writes it down
+    echo "     (the question couldn't be answered by a click)"; killall CoreServicesUIAgent 2>/dev/null; pkill -f "$app"
+    xattr -r -w com.apple.quarantine "00c1;$(printf %x "$(date +%s)");Safari;$(uuidgen)" "$app"; play &
+  fi
+  up 90; say $? "it opens, marked as downloaded from the internet"
+else play; say $? "the system opens it"; up 90; say $? "and the game answers"; fi
+for i in $(seq 60); do ask pos | grep -q ^ok && ask save | grep -q ^ok && break; sleep 1; done; ask time 0.3 > /dev/null; sleep 20; screencapture -x "$out/window.png"
+ps -axo pid=,ppid=,args= | grep "Bloodcraft[.]app" | cut -c1-150
+p=$(ps -axo pid=,ppid=,comm= | awk '$2 == 1 && /Bloodcraft[.]app.Contents.(MacOS|Resources.bin).bloodcraft$/ {print $1}'); [ "$(wc -w <<< "$p")" -eq 1 ]; say $? "what was opened is the game itself"
+ osascript -e 'tell application id "app.bloodcraft.game" to quit' > /dev/null 2>&1 || kill -TERM "$p"
+for i in $(seq 120); do kill -0 "$p" 2>/dev/null || break; sleep .5; done; ! kill -0 "$p" 2>/dev/null; say $? "it ends when the system asks it to"
+[ -s "$home/worlds/proof.blood-world" ]; say $? "its world is in Application Support"
+codesign --verify --strict --deep "$app"; say $? "and playing changed nothing in the app"
+[ $bad = 0 ] || { echo "--- the game said:"; tail -40 "$home/last-run.txt"; cp "$HOME"/Library/Logs/DiagnosticReports/*.ips "$out/" 2>/dev/null; }
+rm -rf "$t"; exit $bad

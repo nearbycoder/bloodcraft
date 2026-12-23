@@ -6,20 +6,19 @@
 // lets a crash, a trap or an endless loop be abandoned without touching the game's.
 #undef _FORTIFY_SOURCE // its longjmp check forbids leaving a stack, which is the point here
 #define _GNU_SOURCE
-#include <dlfcn.h>
-#include <errno.h>
 #include <fcntl.h>
-#include <pthread.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#ifndef _WIN32
+#include <dlfcn.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
-#include <time.h>
 #ifndef __APPLE__
 #include <link.h>
 #include <ucontext.h>
@@ -27,8 +26,11 @@
 #include <mach-o/getsect.h>
 #include <mach-o/loader.h>
 #endif
-#include <unistd.h>
+#endif
 #include "port.h"
+#ifdef _WIN32
+#include <shellapi.h>
+#endif
 
 typedef const uint8_t *B;
 static char *cstr(char *o, size_t cap, B p, size_t n) { if (n >= cap) n = cap - 1; memcpy(o, p, n); o[n] = 0; return o; }
@@ -38,8 +40,12 @@ enum { STACK = 1 << 20, OUT_MOST = 1 << 20, SLOTS = 256, NUMBERS = 64, MOST_MB =
 #define SLOW_NS 1000000000ll
 
 struct Plug {
-  void *dl; int32_t (*event)(B, size_t); const char *(*why)(void);
-  uint8_t *stack; sigjmp_buf host, self; int begun, slot, busy;
+  void *dl; int32_t (*event)(B, size_t); const char *(*why)(void); int slot, busy;
+#ifdef _WIN32
+  void *fiber, *home, *top; DWORD thread;
+#else
+  uint8_t *stack; sigjmp_buf host, self; int begun;
+#endif
   B ev; size_t ev_n; int32_t result;
   uint8_t *out; size_t out_n, out_cap; B ask; size_t ask_n; uint8_t *ans; size_t ans_n, ans_cap;
   uintptr_t lo, hi; int waits; // where its code lies, and how often it was let run on
@@ -48,6 +54,10 @@ static struct Plug *cur; // the plugin running this instant, if any
 static const uint32_t *cells; static size_t cells_n; static const int32_t *slots; static const char *names; static size_t names_n;
 static float stats[32]; static double mem[SLOTS][NUMBERS];
 
+#ifdef _WIN32
+enum { NO_PROGRAM = 1 << 20 }; // the number of a helper that could not be started
+#include "plug_win.h"
+#else
 // ---- the watch ----
 // A second thread looks at the clock, so an ordinary event costs no system call.
 static volatile sig_atomic_t inside; static volatile int64_t since; static volatile int lives; static volatile pthread_t runner; static volatile sig_atomic_t greedy;
@@ -75,16 +85,28 @@ static uintptr_t pc_of(void *u) {
   (void)u; return 0;
 #endif
 }
-static void on_sig(int s, siginfo_t *i, void *u) {
+static const int ours[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP, SIGABRT, SIGALRM};
+// abort() shuts every signal out before it raises its own. Left so, nothing could stop the next plugin.
+static void hear(sigset_t *m) { for (size_t i = 0; i < sizeof ours / sizeof *ours; i++) sigdelset(m, ours[i]); }
+// Out of a signal and back to the game. macOS counts a signal as being handled, on its stack, until the handler returns; jump
+// out, and the next one lands on whatever stack is in use, such as the one a plugin just ran out of. So there it returns, to here.
+#ifdef __APPLE__
+static _Alignas(16) uint8_t ledge[16384];
+static void back(void) { siglongjmp(cur->host, 1); }
+static void out_of_it(void *at) { ucontext_t *u = at; hear(&u->uc_sigmask); arm_thread_state64_set_pc_fptr(u->uc_mcontext->__ss, back); arm_thread_state64_set_sp(u->uc_mcontext->__ss, ledge + sizeof ledge); }
+#else
+static void out_of_it(void *at) { (void)at; sigset_t m; pthread_sigmask(SIG_BLOCK, NULL, &m); hear(&m); pthread_sigmask(SIG_SETMASK, &m, NULL); siglongjmp(cur->host, 1); }
+#endif
+static void on_sig(int s, siginfo_t *i, void *at) {
   (void)i;
   if (s == SIGALRM && inside && cur && pthread_equal(pthread_self(), runner)) {
     // Sent for the call before this one, which came back just in time.
     if (!greedy && now_ns() - since <= SLOW_NS) return;
     // Leaving in the middle of malloc would hold its lock for good and stop the game, so it runs on
     // until its own code does. The watch asks again every 20 ms.
-    uintptr_t pc = pc_of(u); if (pc && (pc < cur->lo || pc >= cur->hi) && cur->waits++ < 100) return;
+    uintptr_t pc = pc_of(at); if (pc && (pc < cur->lo || pc >= cur->hi) && cur->waits++ < 100) return;
   }
-  if (inside && cur && pthread_equal(pthread_self(), runner)) { inside = 0; cur->result = s != SIGALRM ? CRASHED : greedy ? GREEDY : SLOW; siglongjmp(cur->host, 1); }
+  if (inside && cur && pthread_equal(pthread_self(), runner)) { inside = 0; cur->result = s != SIGALRM ? CRASHED : greedy ? GREEDY : SLOW; out_of_it(at); return; }
   if (s == SIGALRM) return;
   signal(s, SIG_DFL); raise(s);
 }
@@ -94,7 +116,7 @@ static void guard(void) {
   if (done) return;
   done = 1;
   struct sigaction a = {0}; a.sa_sigaction = on_sig; a.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER | SA_RESTART;
-  int l[] = {SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGABRT, SIGALRM}; for (int i = 0; i < 6; i++) sigaction(l[i], &a, NULL);
+  for (size_t i = 0; i < sizeof ours / sizeof *ours; i++) sigaction(ours[i], &a, NULL);
   pthread_t t; sigset_t all, old; sigfillset(&all); pthread_sigmask(SIG_SETMASK, &all, &old); if (!pthread_create(&t, NULL, watch, NULL)) pthread_detach(t); pthread_sigmask(SIG_SETMASK, &old, NULL);
 }
 
@@ -116,6 +138,27 @@ static int32_t enter(struct Plug *p) {
   }
   inside = 0; cur = NULL; if (p->result == DONE || p->result == TRAPPED) p->busy = 0; return p->result;
 }
+#ifdef __APPLE__
+static void where_code(struct Plug *p) {
+  Dl_info d; unsigned long n = 0; if (!dladdr((void *)p->event, &d)) return;
+  uint8_t *at = getsectiondata((const struct mach_header_64 *)d.dli_fbase, "__TEXT", "__text", &n); if (at) { p->lo = (uintptr_t)at; p->hi = p->lo + n; }
+}
+#else
+static int find_code(struct dl_phdr_info *i, size_t n, void *to) {
+  struct Plug *p = to; uintptr_t lo = 0, hi = 0, at = (uintptr_t)p->event; (void)n;
+  for (int k = 0; k < i->dlpi_phnum; k++) if (i->dlpi_phdr[k].p_type == PT_LOAD) { uintptr_t s = i->dlpi_addr + i->dlpi_phdr[k].p_vaddr, e = s + i->dlpi_phdr[k].p_memsz; if (!lo || s < lo) lo = s; if (e > hi) hi = e; }
+  if (at < lo || at >= hi) return 0; p->lo = lo; p->hi = hi; return 1;
+}
+static void where_code(struct Plug *p) { dl_iterate_phdr(find_code, p); }
+#endif
+static int load(struct Plug *p, const char *path, void (**bind)(uint64_t), uint8_t *err, size_t en, uint32_t *el) {
+  dlerror(); void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL); *bind = h ? dlsym(h, "plugin_bind") : NULL; p->event = h ? dlsym(h, "plugin_event") : NULL;
+  uint8_t *st = *bind && p->event ? mmap(NULL, STACK + 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_NORESERVE, -1, 0) : MAP_FAILED;
+  if (st == MAP_FAILED) { const char *m = dlerror(); if (!m) m = "not a plugin"; size_t c = strlen(m); if (c > en) c = en; memcpy(err, m, c); *el = (uint32_t)c; if (h) dlclose(h); return 0; }
+  mprotect(st, 65536, PROT_NONE); p->dl = h; p->why = dlsym(h, "blood_last_trap_msg"); p->stack = st + 65536; where_code(p); return 1;
+}
+static void unload(struct Plug *p) { dlclose(p->dl); munmap(p->stack - 65536, STACK + 65536); }
+#endif
 
 // ---- what a plugin can call ----
 static B p_ask(B q, size_t n, size_t *an) {
@@ -153,30 +196,13 @@ static int32_t p_trait(int32_t id) { settle(); return id >= 0 && (size_t)id < tr
 static const void *table[] = {p_send, p_block, p_id, p_stat, p_load, p_store, p_ask, p_trait};
 
 // ---- what the game calls ----
-#ifdef __APPLE__
-static void where_code(struct Plug *p) {
-  Dl_info d; unsigned long n = 0; if (!dladdr((void *)p->event, &d)) return;
-  uint8_t *at = getsectiondata((const struct mach_header_64 *)d.dli_fbase, "__TEXT", "__text", &n); if (at) { p->lo = (uintptr_t)at; p->hi = p->lo + n; }
-}
-#else
-static int find_code(struct dl_phdr_info *i, size_t n, void *to) {
-  struct Plug *p = to; uintptr_t lo = 0, hi = 0, at = (uintptr_t)p->event; (void)n;
-  for (int k = 0; k < i->dlpi_phnum; k++) if (i->dlpi_phdr[k].p_type == PT_LOAD) { uintptr_t s = i->dlpi_addr + i->dlpi_phdr[k].p_vaddr, e = s + i->dlpi_phdr[k].p_memsz; if (!lo || s < lo) lo = s; if (e > hi) hi = e; }
-  if (at < lo || at >= hi) return 0; p->lo = lo; p->hi = hi; return 1;
-}
-static void where_code(struct Plug *p) { dl_iterate_phdr(find_code, p); }
-#endif
 uint64_t hp_open(B path, size_t n, uint32_t slot, uint8_t *err, size_t en, uint32_t *el) {
-  char b[4096]; guard(); dlerror(); void *h = dlopen(cstr(b, sizeof b, path, n), RTLD_NOW | RTLD_LOCAL); *el = 0;
-  void (*bind)(uint64_t) = h ? dlsym(h, "plugin_bind") : NULL; void *ev = h ? dlsym(h, "plugin_event") : NULL;
-  uint8_t *st = bind && ev && slot < SLOTS ? mmap(NULL, STACK + 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_NORESERVE, -1, 0) : MAP_FAILED;
-  if (st == MAP_FAILED) { const char *m = dlerror(); if (!m) m = "not a plugin"; size_t c = strlen(m); if (c > en) c = en; memcpy(err, m, c); *el = (uint32_t)c; if (h) dlclose(h); return 0; }
-  mprotect(st, 65536, PROT_NONE);
-  struct Plug *p = calloc(1, sizeof *p); p->dl = h; p->event = ev; p->why = dlsym(h, "blood_last_trap_msg"); p->stack = st + 65536; p->slot = (int)slot; where_code(p);
-  bind((uint64_t)table); lives++; return (uint64_t)p;
+  char b[4096]; void (*bind)(uint64_t); guard(); *el = 0; if (slot >= SLOTS) { static const char m[] = "not a plugin"; size_t c = sizeof m - 1 < en ? sizeof m - 1 : en; memcpy(err, m, c); *el = (uint32_t)c; return 0; }
+  struct Plug *p = calloc(1, sizeof *p); if (!load(p, cstr(b, sizeof b, path, n), &bind, err, en, el)) { free(p); return 0; }
+  p->slot = (int)slot; bind((uint64_t)table); lives++; return (uint64_t)p;
 }
 // Only for a plugin that is not in the middle of something. One that crashed is left where it lies.
-void hp_close(uint64_t h) { struct Plug *p = (void *)h; if (!p || p->busy) return; dlclose(p->dl); munmap(p->stack - 65536, STACK + 65536); free(p->out); free(p->ans); free(p); lives--; }
+void hp_close(uint64_t h) { struct Plug *p = (void *)h; if (!p || p->busy) return; unload(p); free(p->out); free(p->ans); free(p); lives--; }
 int32_t hp_busy(uint64_t h) { return h && ((struct Plug *)h)->busy; }
 void hp_view(const uint32_t *c, size_t cn, const int32_t *s, size_t sn, B nm, size_t nn, const float *st, size_t stn) {
   cells = sn >= 16384 ? c : NULL; cells_n = cn; slots = s; names = (const char *)nm; names_n = nn; for (size_t i = 0; i < 32; i++) stats[i] = i < stn ? st[i] : 0;
@@ -197,6 +223,9 @@ int32_t hp_drain(uint64_t h, uint8_t *o, size_t n) { struct Plug *p = (void *)h;
 int32_t hp_reason(uint64_t h, uint8_t *o, size_t n) { struct Plug *p = (void *)h; const char *m = p->why ? p->why() : NULL; size_t c = m ? strlen(m) : 0; if (c > n) c = n; if (c) memcpy(o, m, c); return (int32_t)c; }
 void hp_numbers(uint32_t slot, double *v, size_t n, int32_t put) { if (slot < SLOTS && n >= NUMBERS) { if (put) memcpy(mem[slot], v, sizeof mem[slot]); else memcpy(v, mem[slot], sizeof mem[slot]); } }
 
+int64_t hp_clock(void) { return (int64_t)time(NULL); }
+
+#ifndef _WIN32 // which has these in plug_win.h
 // A helper and all it starts are one group, so they can be stopped together. The game makes the group as well as the helper:
 // on a busy machine the helper may not have run at all yet when it is told to stop, and the signal would reach nobody.
 static pid_t grouped(pid_t p) { if (p > 0) setpgid(p, p); return p; }
@@ -240,8 +269,6 @@ int32_t hp_compiler(void) {
   for (const char *p = path; p && *p;) { size_t n = strcspn(p, ":"); snprintf(f, sizeof f, "%.*s/blood", (int)n, p); if (n && !access(f, X_OK)) return 1; p += n; if (*p) p++; }
   return 0;
 }
-int64_t hp_clock(void) { return (int64_t)time(NULL); }
-
 // -1 still running, otherwise the exit code
 int32_t hp_built(int32_t pid) { if (pid <= 0) return 253; int s; pid_t r = waitpid(pid, &s, WNOHANG); if (r == 0) return -1; return r < 0 ? 255 : WIFEXITED(s) ? WEXITSTATUS(s) : 254; }
 
@@ -260,3 +287,4 @@ void hp_stop(int32_t pid) { if (pid > 0 && kill(-pid, SIGTERM)) kill(pid, SIGTER
 // For one that was asked to stop and may not have listened. Only before `hp_built` has said that it ended: until then the
 // number can't belong to anybody else.
 void hp_end(int32_t pid) { if (pid > 0) { kill(-pid, SIGKILL); waitpid(pid, NULL, WNOHANG); } }
+#endif

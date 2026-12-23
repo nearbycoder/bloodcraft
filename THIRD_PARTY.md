@@ -6,8 +6,11 @@ Bloodcraft is under the [MIT License](LICENSE). Its world, creatures, textures, 
 | --- | --- | --- |
 | [Blood](https://github.com/anomalyco/blood), the language: its standard library and its `image` and `zip` packages are compiled into the game | fetched when building | MIT, with the [notices of its own parts](https://github.com/anomalyco/blood/blob/dev/THIRD-PARTY-NOTICES.md) |
 | [SDL3](https://www.libsdl.org): window, input and sound | your system's; a packaged copy brings one in `lib/` | zlib |
+| Microsoft's `vcruntime140.dll` | only in the downloads for Windows | Microsoft's terms for [files that may be passed on](https://learn.microsoft.com/visualstudio/releases/2022/redistribution); it is not under MIT |
+| [Inno Setup](https://jrsoftware.org/isinfo.php) by Jordan Russell | makes the installer for Windows, which contains a part of it | [its own licence](https://jrsoftware.org/files/is/license.txt), free for any use |
 | Letters made from [Commissioner](https://github.com/kosbarts/Commissioner) and [Grenze](https://github.com/Omnibus-Type/Grenze) | `game/native/type.c`, see [docs/TYPE.md](docs/TYPE.md) | SIL Open Font License 1.1, in [docs/OFL.txt](docs/OFL.txt). This part is not under MIT. |
 | [tailcat](https://github.com/tailscale/tailcat), the helper behind invite codes | a separate program, fetched only when you ask; a packaged copy may bring it | its own licence, kept beside it |
+| [AppImage runtime](https://github.com/AppImage/type2-runtime) | the first part of the `.AppImage` downloads, as released | MIT, with parts under other licences, see [tools/release/appimage-license.txt](tools/release/appimage-license.txt) |
 | Music made with the open model [ACE-Step 1.5](https://github.com/ace-step/ACE-Step-1.5) | `audio/`, see [docs/AUDIO_CREDITS.md](docs/AUDIO_CREDITS.md) | the model is MIT; no model is included |
 
 No texture pack is included. Those you add keep their makers' licences.
