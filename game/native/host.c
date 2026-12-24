@@ -158,9 +158,9 @@ static GLint loc(B n, size_t c) {
 }
 void hg_forget(void) { memset(locs, 0, sizeof locs); }
 void hg_use(uint32_t p) { es_refused("by the time another takes over"); cur = p = hg_there(p); glUseProgram(p); }
-void hg_vec(B n, size_t c, float x, float y, float z, float w) { if (c == 6 && !memcmp(n, "origin", 6)) glVertexAttrib4f(1, x, y, z, w); else glUniform4f(loc(n, c), x, y, z, w); }
-void hg_int(B n, size_t c, int32_t v) { glUniform1i(loc(n, c), v); }
-void hg_mat(B n, size_t c, const float *m, size_t k) { if (k >= 16) glUniformMatrix4fv(loc(n, c), 1, GL_FALSE, m); }
+void hg_vec(B n, size_t c, float x, float y, float z, float w) { if (c == 6 && !memcmp(n, "origin", 6)) glVertexAttrib4f(1, x, y, z, w); else if (cur) glUniform4f(loc(n, c), x, y, z, w); }
+void hg_int(B n, size_t c, int32_t v) { if (cur) glUniform1i(loc(n, c), v); }
+void hg_mat(B n, size_t c, const float *m, size_t k) { if (cur && k >= 16) glUniformMatrix4fv(loc(n, c), 1, GL_FALSE, m); }
 
 static void quads(size_t q) {
   if (!quad_ib) glGenBuffers(1, &quad_ib);

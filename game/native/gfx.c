@@ -69,7 +69,7 @@ void hg_into(int32_t c0, int32_t c1, int32_t d, int32_t layer) {
     if (c1 >= 0) glFramebufferTexture2D(GL_FRAMEBUFFER, bufs[1], GL_TEXTURE_2D, sf[c1].tex, 0);
     if (d >= 0) { if (sf[d].layers) glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, sf[d].tex, 0, layer); else glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, sf[d].tex, 0); }
     if (c0 < 0) { glDrawBuffer(GL_NONE); glReadBuffer(GL_NONE); } else glDrawBuffers(c1 >= 0 ? 2 : 1, bufs);
-    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER); if (st != GL_FRAMEBUFFER_COMPLETE) fprintf(stderr, "surface %d/%d/%d: framebuffer 0x%x\n", c0, c1, d, st);
+    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER); if (st != GL_FRAMEBUFFER_COMPLETE) es_note("surface %d/%d/%d: framebuffer 0x%x", c0, c1, d, st);
   }
   glBindFramebuffer(GL_FRAMEBUFFER, fbs[k].fb); glViewport(0, 0, sf[s].w, sf[s].h);
   if (bank && !whole) {
@@ -93,9 +93,11 @@ void hg_copy_depth(int32_t from, int32_t to) {
   hg_into(-1, -1, to, 0); GLint dst; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dst); hg_into(-1, -1, from, 0);
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)dst); glDepthMask(1); from = banked(from); to = banked(to); glBlitFramebuffer(0, 0, sf[from].w, sf[from].h, 0, 0, sf[to].w, sf[to].h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
 }
-// Copies one layer of an array of depths onto another.
+// Copies one layer of an array of depths onto another. Not to be used where hg_can_copy says no.
+int32_t hg_can_copy(void) { return es_copies(); }
 void hg_copy_layer(int32_t i, int32_t from, int32_t to) {
-  GLint src; hg_into(-1, -1, i, from); glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &src); hg_into(-1, -1, i, to); i = banked(i);
+  int at = banked(i); if (es_depths(sf[at].tex, from, to, sf[at].w, sf[at].h)) { hg_into(-1, -1, i, to); glDepthMask(1); glDisable(GL_SCISSOR_TEST); return; }
+  GLint src; hg_into(-1, -1, i, from); glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &src); hg_into(-1, -1, i, es_spoilt("blit") ? 0 : to); i = at;
   glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)src); glDepthMask(1); glDisable(GL_SCISSOR_TEST); glBlitFramebuffer(0, 0, sf[i].w, sf[i].h, 0, 0, sf[i].w, sf[i].h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
 }
 void hg_wipe(int32_t color, int32_t depth) { glDepthMask(1); glClearColor(0, 0, 0, 0); glClear((color ? GL_COLOR_BUFFER_BIT : 0) | (depth ? GL_DEPTH_BUFFER_BIT : 0)); }
@@ -135,7 +137,7 @@ extern void hg_horizon_side(int32_t k);
 void hg_bank(int32_t surfaces, int32_t volume) { bank = surfaces != 0; which = volume != 0; hg_horizon_side(volume); if (!bank) glDisable(GL_SCISSOR_TEST); }
 void hg_crop(float x0, float y0, float x1, float y1) { crop[0] = x0; crop[1] = y0; crop[2] = x1; crop[3] = y1; }
 // Leaves out what lies behind the plane `cut` in the block and body programs.
-void hg_cut(int32_t on) { es_switch(GL_CLIP_DISTANCE0, on); }
+void hg_cut(int32_t on) { if (on || !hg_es || !es_spoilt("cut")) es_switch(GL_CLIP_DISTANCE0, on); }
 // How many layers of each chunk's column in a volume may hold something else than open sky.
 static uint8_t deep[2][1024];
 int32_t hg_volume(int32_t unit, int32_t w, int32_t h) {

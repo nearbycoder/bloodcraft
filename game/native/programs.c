@@ -209,7 +209,7 @@ static char *whole(int fragment, const uint8_t *p, size_t n) {
   // The first line says the version, and what stands in for it depends on what draws.
   static const char first[] = "#version 330 core\n"; const size_t f = sizeof first - 1;
   while (n && (*p == ' ' || *p == '\n')) { p++; n--; }
-  int here = n >= f && !memcmp(p, first, f); const char *head = here ? es_head(fragment) : ""; size_t h = strlen(head); if (here) { p += f; n -= f; }
+  int here = n >= f && !memcmp(p, first, f); const char *head = here ? es_head(fragment, (const char *)p, n) : ""; size_t h = strlen(head); if (here) { p += f; n -= f; }
   char *t = malloc(h + n + 1); if (!t) abort(); memcpy(t, head, h); memcpy(t + h, p, n); t[h + n] = 0; return t;
 }
 static void shut(void) { if (side == 1) SDL_LockMutex(lock); }
@@ -223,7 +223,7 @@ static void close_up(Job *j, int ok) {
   if (hs_stamping()) { char b[96]; hs_stamp((const uint8_t *)b, (size_t)snprintf(b, sizeof b, "program %d after %.1f ms, %zu letters", hg_order(j->p), (double)(SDL_GetTicksNS() - j->begun) / 1e6, strlen(j->text[0]) + strlen(j->text[1]))); }
   for (int k = 0; k < 2; k++) { free(j->text[k]); j->text[k] = NULL; }
   if (ok) { clear(j); return; }
-  j->state = BAD; fprintf(stderr, "shader: %s\n", j->why); if (!wrong[0]) snprintf(wrong, sizeof wrong, "%s", j->why);
+  j->state = BAD; es_note("shader: %s", j->why); if (!wrong[0]) snprintf(wrong, sizeof wrong, "%s", j->why);
 }
 // 1 once it is there or never will be. `wait` stays until then.
 static int come(Job *j, int wait) {
