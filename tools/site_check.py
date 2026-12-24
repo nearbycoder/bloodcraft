@@ -186,6 +186,8 @@ def main():
             if re.search("/releases/(latest/)?download/", full) and full not in allowed:
                 bad(where, f"a download that isn't there yet: {full}")
             return
+        if u.path == "/play/" and tag == "a":
+            return    # the game itself: pages.yml puts it there and only then shows the links
         f = target(u.path)
         if not f.is_file():
             return bad(where, f"leads nowhere: {url}")

@@ -121,9 +121,12 @@
   if (row) row.classList.add("yours");
   const ready = row?.querySelector("a.act"), top = document.querySelector(".open .act");
   if (ready && top) { top.href = ready.href; top.textContent = `Download for ${row.querySelector("h3").textContent}` }
+  // Where there is nothing to download, the browser is the way in, once the game is there.
+  const here = document.querySelector(".here:not([hidden])");
+  if (!ready && here && top) { top.href = here.href; top.textContent = "Play in your browser"; here.hidden = true }
   const words = {
     windows: "The Windows version isn’t out yet. Linux is.", macos: "The Mac version isn’t out yet. Linux is.",
-    phone: "It isn’t out for iPhones yet. Send yourself the link: bloodcraft.app", linux: "The version for your ARM computer isn’t out yet.", android: "The Android version isn’t out yet. Send yourself the link: bloodcraft.app",
+    phone: here ? "There is no app for iPhones yet. The browser version is early and has not been tried on one." : "It isn’t out for iPhones yet. Send yourself the link: bloodcraft.app", linux: "The version for your ARM computer isn’t out yet.", android: "The Android version isn’t out yet. Send yourself the link: bloodcraft.app",
   };
   if (!ready && words[os]) for (const p of all("[data-yours]")) p.textContent = words[os];
 })();

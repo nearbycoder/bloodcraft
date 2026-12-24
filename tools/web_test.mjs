@@ -155,7 +155,7 @@ const PARTS = {
     const says = async (t, want, o, pre) => { const b = await open(o); if (pre) await b.before(pre); await b.go(site); await b.over(20000).catch(() => {}); const v = await b.js("document.getElementById('said').textContent").catch(e => e.message); see(t, want.test(v), v); await b.shot("without"); return b; };
     await (await says("no WebGL 2", /WebGL 2/, {}, "HTMLCanvasElement.prototype.getContext=()=>null")).close();
     await (await says("no WebAssembly", /too old/, {}, "delete globalThis.WebAssembly")).close();
-    const a = await open(); await a.go(site); await wait(300); await a.up(); const b = await a.tab(); await b.go(site); await b.over(15000).catch(() => {});
+    const a = await open(), on = site + (soft ? "?anyway=1" : ""); await a.go(on); await wait(300); await a.up(); const b = await a.tab(); await b.go(on); await b.over(15000).catch(() => {});
     const v = await b.js("document.getElementById('said').textContent"); see("a second tab", /another tab/.test(v), v); await a.close();
   },
 };

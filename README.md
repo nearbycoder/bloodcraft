@@ -10,7 +10,9 @@ A sandbox made of blocks, in a world that is alive. You dig, build, farm, fight 
 
 ## Play
 
-The easy way is a [download](https://github.com/nearbycoder/bloodcraft/releases), with nothing to build. Those for macOS and Windows begin with v0.2.0.
+To try it with nothing to install, open [bloodcraft.app/play](https://bloodcraft.app/play/) in your browser. That is an early version for one player, without plugins, companions or texture packs.
+
+For the whole game, get a [download](https://github.com/nearbycoder/bloodcraft/releases), with nothing to build. Those for macOS and Windows begin with v0.2.0.
 
 - **macOS** 15 or newer, on a Mac with an Apple chip: open the `.dmg` and drag Bloodcraft to Applications.
 - **Windows**, 64-bit: run the `-setup.exe`, or unpack the `.zip` and start Bloodcraft in it.

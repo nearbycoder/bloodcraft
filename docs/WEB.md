@@ -1,6 +1,6 @@
 # The game in a browser
 
-Not finished and not on the website yet. It is the whole game, not a second one: the same Blood and the same C, linked by Emscripten.
+It is at [bloodcraft.app/play](https://bloodcraft.app/play/), from the newest release that has it. It is the whole game, not a second one: the same Blood and the same C, linked by Emscripten.
 
 ```sh
 tools/web build        # the page, in .build/web/site/play; the first time it also fetches Emscripten (1.4 GB) and builds SDL
