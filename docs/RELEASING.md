@@ -11,6 +11,7 @@ The website follows by itself. When a release is published, changed or removed, 
 | `Bloodcraft-linux-x86_64.AppImage`, `Bloodcraft-linux-arm64.AppImage` | One file. Make it executable and open it. |
 | `Bloodcraft-linux-x86_64.tar.gz`, `Bloodcraft-linux-arm64.tar.gz` | The same as a folder. |
 | `Bloodcraft-macos-arm64.dmg` | A disk image. Drag the app to Applications. |
+| `Bloodcraft-web.zip` | The game as a page: the folder `play` of the website, see [WEB.md](WEB.md). Built on Linux; a release goes out without it if that fails. The website shows it only once the repository's variable `PLAY_IN_BROWSER` is `yes`. |
 | `Bloodcraft-windows-x86_64-setup.exe`, `Bloodcraft-windows-x86_64.zip` | An installer, and the same as a folder. |
 | `Bloodcraft-android-arm64.apk` | For phones, added by hand: see below. |
 | `Bloodcraft-server-linux-x86_64.tar.gz`, `Bloodcraft-server-linux-arm64.tar.gz` | The server alone, from `tools/package-server`: [SERVER.md](SERVER.md). |

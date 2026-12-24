@@ -56,7 +56,7 @@ def one(k, what, who, env, port):
 
 try:
     subprocess.run(["cc", "-shared", "-fPIC", "-O1", "-o", T + "/held_up.so", R + "/tools/held_up.c"], check=True)
-    port = random.randint(20000, 40000)
+    port = random.randint(20000, 32000)    # above that, any other program may be given it
     todo = [threading.Thread(target=one, args=(k, what, *c, port + k)) for k, (what, c) in enumerate(CASES.items())]
     for j in todo: j.start()
     for j in todo: j.join()

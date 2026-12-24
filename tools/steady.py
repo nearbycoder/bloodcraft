@@ -8,7 +8,7 @@ R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.makedirs(R + "/.build", exist_ok=True)
 T = tempfile.mkdtemp(prefix="steady.", dir=R + "/.build")
 GAME, CLI = os.environ.get("BLOODCRAFT_GAME", R + "/.build/bloodcraft"), R + "/.build/bcraft"
-PORT = random.randint(20000, 40000)
+PORT = random.randint(20000, 32000)    # above that, any other program may be given it
 bad, games = 0, {}
 born = time.time()
 

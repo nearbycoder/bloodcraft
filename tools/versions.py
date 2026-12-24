@@ -15,6 +15,7 @@ AT = f"https://github.com/{REPO}/releases"
 API = f"https://api.github.com/repos/{REPO}/releases?per_page=100"
 LIVE = "https://bloodcraft.app/versions/list.json"
 TAG = re.compile(r"v(\d{1,4})\.(\d{1,4})\.(\d{1,4})(?:-([0-9A-Za-z.]{1,20}))?")
+PAGE = "Bloodcraft-web.zip"    # the game in a browser, for pages.yml and nobody's download
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,99}")
 MARK = re.compile(r"(<!-- versions:(\w+) -->\n)(.*?)([ \t]*<!-- /versions -->)", re.S)
 SUMS = "SHA256SUMS.txt"
@@ -66,7 +67,7 @@ def clean(releases):
         if r.get("draft") is not False or not r.get("published_at") or not TAG.fullmatch(tag):
             continue
         files = [{"name": a["name"], "size": int(a["size"]), "sha256": m[1] if (m := re.fullmatch(r"sha256:([0-9a-f]{64})", a.get("digest") or "")) else ""}
-                 for a in r.get("assets", []) if a.get("state") == "uploaded" and NAME.fullmatch(a["name"])]
+                 for a in r.get("assets", []) if a.get("state") == "uploaded" and NAME.fullmatch(a["name"]) and a["name"] != PAGE]
         out[tag] = {"tag": tag, "date": datetime.date.fromisoformat(r["published_at"][:10]).isoformat(), "trial": bool(r.get("prerelease")) or "-" in tag, "files": sorted(files, key=lambda f: f["name"]), **parts(r.get("body"))}
     return sorted(out.values(), key=order, reverse=True)
 

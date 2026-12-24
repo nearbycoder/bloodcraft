@@ -32,7 +32,11 @@ int32_t hs_away(void) {
 // before counts afterwards.
 int32_t hs_rest(void) {
   uint64_t t = SDL_GetTicks(); SDL_Event e; hs_mute(1);
+#if WEB
+  while (away && !lost) { hw_wait_picture(); SDL_PumpEvents(); } // which another tab in front makes slow
+#else
   while (away) if (SDL_WaitEventTimeout(&e, 1000) && (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_TERMINATING)) { away = 0; e.type = SDL_EVENT_QUIT; SDL_PushEvent(&e); break; }
+#endif
   SDL_ResetKeyboard(); SDL_FlushEvents(SDL_EVENT_KEY_DOWN, SDL_EVENT_FINGER_CANCELED); hs_mute(theirs);
   // All that was drawn with is gone. Starting over is the one way to get back every piece of it.
   if (lost && hs_anew) hs_anew();
@@ -48,7 +52,7 @@ void hs_rate(int32_t fps) {
 }
 int32_t hs_tight(void) { return atomic_exchange(&tight, 0); } // whether the phone asked for memory back since last time
 // 2 has 6 GB or more, which in a phone means a chip to match. BLOODCRAFT_PHONE makes a computer say it is one.
-int32_t hs_phone(void) { const char *e = SDL_getenv("BLOODCRAFT_PHONE"); return e ? SDL_atoi(e) : !PHONE ? 0 : SDL_GetSystemRAM() >= 5500 ? 2 : 1; }
+int32_t hs_phone(void) { const char *e = SDL_getenv("BLOODCRAFT_PHONE"); return e ? SDL_atoi(e) : WEB ? 2 : !PHONE ? 0 : SDL_GetSystemRAM() >= 5500 ? 2 : 1; }
 // What a phone says about itself, a name and a value to a line. `memory` is in megabytes, `heat` from 0 cool to 6.
 int32_t (*hs_teller)(char *o, size_t n); // the lines only the system knows
 // How warm the phone says it is, from 0 cool over 3 severe to 6, or -1 where nobody knows. BLOODCRAFT_HEAT says it instead.

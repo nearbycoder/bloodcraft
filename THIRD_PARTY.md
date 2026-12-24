@@ -6,6 +6,7 @@ Bloodcraft is under the [MIT License](LICENSE). Its world, creatures, textures, 
 | --- | --- | --- |
 | [Blood](https://github.com/anomalyco/blood), the language: its standard library and its `image` and `zip` packages are compiled into the game | fetched when building | MIT, with the [notices of its own parts](https://github.com/anomalyco/blood/blob/dev/THIRD-PARTY-NOTICES.md) |
 | [SDL3](https://www.libsdl.org): window, input and sound | your system's; a packaged copy brings one in `lib/` | zlib |
+| [Emscripten](https://emscripten.org) with the C library [musl](https://musl.libc.org) and LLVM's compiler-rt | only in the version for browsers, compiled into it | MIT, and Apache 2.0 with LLVM's exception for compiler-rt; the texts are in its `licences.txt` |
 | Microsoft's `vcruntime140.dll` | only in the downloads for Windows | Microsoft's terms for [files that may be passed on](https://learn.microsoft.com/visualstudio/releases/2022/redistribution); it is not under MIT |
 | [Inno Setup](https://jrsoftware.org/isinfo.php) by Jordan Russell | makes the installer for Windows, which contains a part of it | [its own licence](https://jrsoftware.org/files/is/license.txt), free for any use |
 | Letters made from [Commissioner](https://github.com/kosbarts/Commissioner) and [Grenze](https://github.com/Omnibus-Type/Grenze) | `game/native/type.c`, see [docs/TYPE.md](docs/TYPE.md) | SIL Open Font License 1.1, in [docs/OFL.txt](docs/OFL.txt). This part is not under MIT. |

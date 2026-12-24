@@ -41,7 +41,12 @@ static void attach(int s, int layer, int level) {
 static GLuint array_of(int s, int k, int size, int layers, int levels) {
   GLuint t = 0; while (glGetError()) {}
   glGenTextures(1, &t); glActiveTexture(GL_TEXTURE0 + hg_at_paint); glBindTexture(GL_TEXTURE_2D_ARRAY, t);
+#ifdef __EMSCRIPTEN__
+  // A browser lets nobody draw into a smaller copy unless the texture's room is fixed; the processor would have to make them all.
+  glTexStorage3D(GL_TEXTURE_2D_ARRAY, levels, k ? GL_RGBA8 : GL_SRGB8_ALPHA8, size, size, layers);
+#else
   for (int l = 0; l < levels; l++) { int w = size >> l; glTexImage3D(GL_TEXTURE_2D_ARRAY, l, k ? GL_RGBA8 : GL_SRGB8_ALPHA8, w, w, layers, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL); }
+#endif
   GLfloat an = 0; glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &an); if (an > 16) an = 16;
   // Where the processor draws, looking along a surface costs a picture seconds: Mesa 23 took 26 s for one of 320x200.
   const char *who = (const char *)glGetString(GL_RENDERER); static const char *slow[] = {"llvmpipe", "softpipe", "SwiftShader", "Software", "Basic Render"};

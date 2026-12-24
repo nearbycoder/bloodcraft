@@ -86,4 +86,9 @@ int32_t hd_now(int32_t *o, size_t n) {
 int32_t hd_sync(int32_t how) { if (!SDL_GL_SetSwapInterval(how) && how == -1) SDL_GL_SetSwapInterval(1); int k = 0; SDL_GL_GetSwapInterval(&k); return k; }
 // What the desktop is set to: 1 light, 2 dark, 0 when it does not say.
 int32_t hd_theme(void) { SDL_SystemTheme t = SDL_GetSystemTheme(); return t == SDL_SYSTEM_THEME_LIGHT ? 1 : t == SDL_SYSTEM_THEME_DARK ? 2 : 0; }
+#if WEB
+double hw_not_before; // milliseconds, as SDL counts them: the next picture may not come sooner; see hw_wait_picture
+void hd_rest(uint64_t ns) { hw_not_before = (double)(SDL_GetTicksNS() + ns) / 1e6; }
+#else
 void hd_rest(uint64_t ns) { SDL_DelayPrecise(ns); }
+#endif

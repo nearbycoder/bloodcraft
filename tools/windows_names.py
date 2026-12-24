@@ -71,7 +71,7 @@ bad, jobs, begin = [], [], {"win_gl": "game"}; named = []    # win_gl: a call th
 with tempfile.TemporaryDirectory() as empty, concurrent.futures.ThreadPoolExecutor(6) as pool:
     for p in sorted(ROOT.glob("*/package.blood")):
         files, starts = package(p.read_text())
-        if not files or p.parent.name == "phone": continue    # that one is for phones alone
+        if not files or p.parent.name in ("phone", "web"): continue    # for phones alone, and for browsers
         for s in starts: begin[s] = p.parent.name
         jobs += [p.parent / f for f in files]
         for b in p.parent.rglob("*.blood"):

@@ -65,18 +65,25 @@ pub struct Book { pub lore: Vec<u32>, pub r: Vec<Registry> }
 
 /// The main thread's ends of the lines to the workers. A word on `calls` says that something was put on
 /// the board. `rush` is for edits, which have workers of their own and never queue behind the view.
-pub linear struct Crew { calls: std.sync.Sink<u8>, pub rush: std.sync.Sink<Chore>, pub made: std.sync.Channel<Made>, pub book: std.sync.Shared<std.sync.Mutex<Book>>, stores: Stores }
+pub linear struct Crew { calls: std.sync.Sink<u8>, pub rush: std.sync.Sink<Chore>, pub made: std.sync.Channel<Made>, pub book: std.sync.Shared<std.sync.Mutex<Book>>, stores: Stores,
+    /// The workers share no memory with this thread: see courier.blood.
+    pub by_mail: bool }
 
 pub fn blank_book() -> Book { Book { lore: [0, 0, 0], r: [Registry.standard(), Registry.standard(), Registry.standard()] } }
 
-pub fn Crew.new(calls: std.sync.Channel<u8>, rush: std.sync.Channel<Chore>, move made: std.sync.Channel<Made>, book: std.sync.Shared<std.sync.Mutex<Book>>, board: std.sync.Shared<std.sync.Mutex<Board>>, larder: std.sync.Shared<std.sync.Mutex<Larder>>) -> Crew {
-    Crew { calls: calls.sink(), rush: rush.sink(), made: move made, book: book.share(), stores: Stores.of(board, larder) }
+pub fn Crew.new(calls: std.sync.Channel<u8>, rush: std.sync.Channel<Chore>, move made: std.sync.Channel<Made>, book: std.sync.Shared<std.sync.Mutex<Book>>, board: std.sync.Shared<std.sync.Mutex<Board>>, larder: std.sync.Shared<std.sync.Mutex<Larder>>, by_mail: bool = false) -> Crew {
+    Crew { by_mail, calls: calls.sink(), rush: rush.sink(), made: move made, book: book.share(), stores: Stores.of(board, larder) }
 }
 
 /// Puts up what a frame thought of, and calls as many workers.
 fn Desk.post(mut d: Desk, w: Crew) {
     let n = w.stores.post(mut d.loaves, mut d.posts, mut d.spent)
-    for _i in 0..n { let _ = w.calls.send(1) }
+    if !w.by_mail { for _i in 0..n { let _ = w.calls.send(1) } }
+}
+
+/// Something that must not queue behind the view.
+fn Crew.hurry(w: Crew, move c: Chore) {
+    if w.by_mail { w.stores.board.with_mutex({ mut b => b.list.push(Waiting { rank: -1000000, chore: move c }) }) } else { let _ = w.rush.send(move c) }
 }
 
 /// A chore for the board. The smallest rank goes first: see `rank_at`.
@@ -86,7 +93,7 @@ fn Desk.give(mut d: Desk, rank: i32, move c: Chore) { d.posts.push(Waiting { ran
 pub fn Crew.dismiss(w: Crew) { w.calls.close(); w.rush.close() }
 
 pub fn Crew.close(move w: Crew) {
-    let Crew { calls, rush, made, book, stores } = move w
+    let Crew { calls, rush, made, book, stores, .. } = move w
     std.sync.Sink.release(move calls)
     std.sync.Sink.release(move rush)
     std.sync.Channel.release(move made)
@@ -470,7 +477,7 @@ fn Desk.hand_out_meshes(mut d: Desk, w: Crew, mut c: Client, radius: i32, until:
         if q.urgent { d.urgent += 1 }
         c.g.w.slots[i].dirty = false
         c.g.w.slots[i].urgent = false
-        if q.urgent { let _ = w.stores.post(mut d.loaves, mut hold, mut none); let _ = w.rush.send(move job) } else { d.give(n.d, move job) }
+        if q.urgent { let _ = w.stores.post(mut d.loaves, mut hold, mut none); w.hurry(move job) } else { d.give(n.d, move job) }
         if !q.urgent && std.perf.now_ns() > until { return }
     }
 }
@@ -513,6 +520,7 @@ fn World.ringed(w: World, cx: i32, cz: i32, px: i32, pz: i32, lead: (i32, i32), 
 
 /// Waits briefly for edits already handed out, so a broken block is gone in the same frame.
 pub fn Desk.wait_for_edits(mut d: Desk, w: Crew, mut c: Client, mut s: Server, until: u64) {
+    if w.by_mail { return } // the answer can only come between two frames
     while d.urgent > 0 {
         let now = std.perf.now_ns()
         if now >= until { return }
@@ -546,7 +554,7 @@ pub fn Desk.send_tract(mut d: Desk, w: Crew, c: Client, s: Server, x0: i32, z0: 
     d.publish(w, d.shelf, c.g)
     let job = Chore { shelf: d.shelf, lore: d.lore[d.shelf], era: d.era, ..c.tract_chore(s, x0, z0, step) }
     let n = job.changes.len()
-    if soon { let _ = w.rush.send(move job) } else { d.give(job.rank(c.heading(), c.beyond), move job) }
+    if soon { w.hurry(move job) } else { d.give(job.rank(c.heading(), c.beyond), move job) }
     n
 }
 

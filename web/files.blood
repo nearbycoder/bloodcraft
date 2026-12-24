@@ -1,0 +1,113 @@
+/// Files in a browser. Blood's own way to them counts on Linux's or a Mac's numbers for everything, and Emscripten's C library
+/// has others; so these few calls go through web/native/files.c, which every C file of the game shares.
+namespace web
+
+shareable extern service Disk {
+    /// -1 when it isn't there, else its kind (0 file, 1 folder) with length and time in `out`.
+    fn look(path: [u8], mut out: [i64]) -> i32 = "hw_look"
+    fn read(path: [u8], at: u64, mut into: [u8]) -> i64 = "hw_read"
+    fn write(path: [u8], bytes: [u8]) -> i32 = "hw_write"
+    fn list(path: [u8], mut into: [u8]) -> i64 = "hw_list"
+    fn remove(path: [u8]) -> i32 = "hw_remove"
+    fn rename(from: [u8], to: [u8]) -> i32 = "hw_rename"
+    fn folder(path: [u8]) -> i32 = "hw_folder"
+    /// `how`: 0 to read, 1 a new one that must not be there yet, 2 one to write from its start.
+    fn open(path: [u8], how: i32) -> i32 = "hw_open"
+    fn close(fd: i32) -> i32 = "hw_close"
+    fn put(fd: i32, bytes: [u8]) -> i64 = "hw_put"
+    fn get(fd: i32, at: u64, mut into: [u8]) -> i64 = "hw_get"
+}
+
+/// What C answers when it could not.
+fn sorry(code: i64, path: str) -> std.sys.IoError {
+    std.sys.io(if code == -1 { .NotFound } else if code == -2 { .Exists } else if code == -3 { .NotDir } else if code == -4 { .IsDir } else if code == -5 { .NotEmpty } else { .Denied }, path)
+}
+
+fn look_at(path: str) -> std.sys.Stat needs { Disk } fails { std.sys.IoError } {
+    let v: [i64; 3] = [0; 3]
+    let k = Disk.look(std.bytes.of_str(path), mut v)
+    if k < 0 { fail sorry(k.to_i64(), path) }
+    std.sys.Stat { kind: if k == 1 { .Dir } else { .File }, len: v[0].to_u64(), modified: std.time.Timestamp { ns: v[1] }, inode: v[2].to_u64() }
+}
+
+fn whole(path: str) -> Vec<u8> needs { Disk } fails { std.sys.IoError } {
+    let s = look_at(path)?
+    if s.kind is .Dir { fail std.sys.io(.IsDir, path) }
+    let b: Vec<u8> = Vec.zeroed_u8(s.len)
+    let n = if s.len == 0 { 0i64 } else { Disk.read(std.bytes.of_str(path), 0, mut b) }
+    if n < 0 { fail sorry(n, path) }
+    b.truncate(n.to_u64())
+    b
+}
+
+/// `to` answers 0, or below that why not.
+fn done(r: i32, path: str) fails { std.sys.IoError } { if r < 0 { fail sorry(r.to_i64(), path) } }
+
+fn sweep(path: str) needs { Disk } fails { std.sys.IoError } {
+    let s = look_at(path) catch { std.sys.IoError { .. } => return }
+    if s.kind is .Dir { for e in names_in(path)? { sweep("$path/${e.name}")? } }
+    done(Disk.remove(std.bytes.of_str(path)), path)?
+}
+
+fn names_in(dir: str) -> Vec<std.sys.DirEntry> needs { Disk } fails { std.sys.IoError } {
+    let b: Vec<u8> = Vec.zeroed_u8(1 << 16)
+    let n = Disk.list(std.bytes.of_str(dir), mut b)
+    if n > b.len().to_i64() { b = Vec.zeroed_u8(n.to_u64()); n = Disk.list(std.bytes.of_str(dir), mut b) }
+    if n < 0 { fail sorry(n, dir) }
+    let all: Vec<std.sys.DirEntry> = []
+    // A letter for its kind before each name.
+    for l in std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()]).split("\n") {
+        if l.len() > 1 { all.push(std.sys.DirEntry { name: l[1..l.len()].clone(), kind: if l.starts_with("d") { .Dir } else { .File }, hidden: l.starts_with("d.") || l.starts_with("f.") }) }
+    }
+    all.sort_by({ a, c => a.name.cmp(c.name) })
+    all
+}
+
+fn opened(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { Disk } fails { std.sys.IoError } {
+    let k: i32 = match how {
+        .Read | .ReadNonBlock | .ReadNonBlockNoFollow => 0
+        .CreateNew | .ReadWriteCreateNew => 1
+        .Truncate | .ReadWriteCreateTrunc => 2
+        _ => fail std.sys.io(.Denied, path)
+    }
+    let fd = Disk.open(std.bytes.of_str(path), k)
+    if fd < 0 { fail sorry(fd.to_i64(), path) }
+    std.os.from_raw(fd)
+}
+
+/// Whatever isn't named here is left to an empty disk, which says no.
+pub layer Files: std.sys.Fs needs { std.sys.Fs, Disk } {
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { whole(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { let b = whole(path)?; into.push_bytes(b) }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.text.from_utf8(whole(path)?)? }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { done(Disk.write(std.bytes.of_str(path), bytes), path)? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { names_in(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { look_at(path)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { look_at(path.display_safe())? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { (try look_at(path)).is_ok() }
+    fn remove(path: str) fails { std.sys.IoError } { done(Disk.remove(std.bytes.of_str(path)), path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { let p = path.display_safe(); done(Disk.remove(std.bytes.of_str(p)), p)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { sweep(path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { done(Disk.rename(std.bytes.of_str(from), std.bytes.of_str(to)), from)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { let (a, b) = (from.display_safe(), to.display_safe()); done(Disk.rename(std.bytes.of_str(a), std.bytes.of_str(b)), a)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { done(Disk.folder(std.bytes.of_str(path)), path)? }
+    fn create_dir_mode(path: str, _mode: u32) fails { std.sys.IoError } { done(Disk.folder(std.bytes.of_str(path)), path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { path.clone() }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { opened(path, how)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, _mode: u32) -> std.os.Fd fails { std.sys.IoError } { opened(path.display_safe(), how)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let n = if bytes.len == 0 { 0i64 } else { Disk.put(fd.borrow().raw_fd(), bytes) }
+        if n != bytes.len.to_i64() { fail std.sys.io(.Denied, "") }
+    }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let b: Vec<u8> = Vec.zeroed_u8(len)
+        let n = if len == 0 { 0i64 } else { Disk.get(fd.borrow().raw_fd(), at, mut b) }
+        if n < 0 { fail sorry(n, "") }
+        into.push_bytes(b.view_of()[0..n.to_u64()])
+        n.to_u64()
+    }
+    fn sync(_fd: std.os.Fd, _how: std.os.SyncMode) fails { std.sys.IoError } {}
+    fn sync_dir_os(_dir: std.path.OsPath) fails { std.sys.IoError } {}
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { let _ = Disk.close(std.os.into_raw(move fd)) }
+    ..
+}

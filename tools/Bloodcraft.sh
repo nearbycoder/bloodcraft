@@ -63,8 +63,8 @@ if [ "$(basename "$0")" = bcraft ]; then exec "$here/bin/bcraft" "$@"; fi
 log=$BLOODCRAFT_HOME/last-run.txt
 # A Mac watches the process it opened, so that one has to become the game. It has its own way to tell of a crash.
 if [ -n "$mac" ] && [ ! -t 2 ]; then exec "$here/bin/bloodcraft" "$@" 2> "$log"; fi
-# A server has nobody to show a message to, and whoever stops it means the game and not this script.
-case " $* " in *" --server "*) exec "$here/bin/bloodcraft" "$@";; esac
+# A server or a play (--script) has nobody to show a message to, and whoever stops it means the game and not this script.
+case " $* " in *" --server "*|*" --script "*) exec "$here/bin/bloodcraft" "$@";; esac
 if [ -t 2 ]; then exec "$here/bin/bloodcraft" "$@"; fi
 "$here/bin/bloodcraft" "$@" 2> "$log" & g=$!
 trap 'kill -TERM $g' TERM HUP INT    # logging out asks us; the game must hear it to save

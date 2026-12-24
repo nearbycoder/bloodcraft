@@ -11,6 +11,7 @@ An original voxel sandbox written in [Blood](https://github.com/anomalyco/blood)
 | `core/command.blood` | The command language. Console, CLI, MCP, plugins and companions all send these lines. |
 | `core/growth.blood`, `farm.blood` | Random ticks for anything that changes slowly (`random_tick`), and crops. |
 | `island/`, `site/live/` | The piece of a world on bloodcraft.app: the generator and mesher as they are, built for the browser, and the page's part in plain JavaScript. `site/live/land.wasm` is built from a *release* (`tools/island build v0.1.0`), because the page promises the land you get in the game you can download; it names that release. So changing the land here needs nothing. After a release: `tools/island build`, `tools/island check`, and `tools/island pictures` if it says a picture is missing. `tools/island try` shows it, `tools/island hands` uses it by mouse, finger and keys in a hidden Chrome. |
+| `web/` | The whole game in a browser: its start, files and workers there, and the page. See [WEB.md](WEB.md) |
 | `core/crops.blood` | Every crop after the first eight: one block each, stage in the state bits, four ways of growing. How to add one is at its top; `crops_a.blood` and `crops_b.blood` list them, `game/crops_*_art.blood` draw them, `tools/crop_sheet.sh` shows them. |
 | `core/orchard.blood`, `crops_b.blood` | Crops that aren't plain rows: fruit trees, plants on liquid and under roofs, and quirks (waits for a storm, opens at night, bites). `tools/orchard_sheet.sh OUT.png` draws every stage. |
 | `core/stride.blood`, `vehicles.blood` | Moving on foot, and driving. Both are predicted: the client replays the same functions. |
@@ -168,7 +169,8 @@ Gates and realm edges: a membrane `edge_of(realm)` blocks from each realm's midd
                                   --dry the drawing too, for a computer without one
     tools/x speed                 has it become slower? counts instructions, draw calls, bytes and allocations of fixed things
                                   against tests/speed.txt; part of every landing. `keep NAME` takes a new count as right
-    .build/bloodcraft --trial --hidden 100 --size W,H    the players' performance test (Settings, Display) with no window
+    .build/bloodcraft --trial --hidden 100 --size W,H    the players' performance test (Settings, Display) with no window.
+                                  Edition 1 got stuck in the ground instead of flying: compare only flights that say how many blocks were flown
     .build/bloodcraft --netbench  32 players and 200 creatures: server step and KB/s for each
     .build/bloodcraft --relaybench  8 to 64 players who share one relay: how late the server's word is by then
     tools/crowd.py 64 --roam apart --settle 32    a real server with that many bots (--roam fly, --creatures N, --works N, --world FILE,

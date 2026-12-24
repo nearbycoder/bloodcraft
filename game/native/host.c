@@ -12,6 +12,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "gl.h"
+#if WEB
+#include <emscripten.h>
+#endif
 #include "port.h"
 
 extern const int32_t hg_at_work; // the list of units is in gfx.c
@@ -61,7 +64,7 @@ int32_t hs_open(int32_t w, int32_t h, int32_t hidden) {
   if (hidden) SDL_SetHint(SDL_HINT_VIDEO_DRIVER, "offscreen");
 #endif
   SDL_SetAppMetadata("Bloodcraft", NULL, "bloodcraft");    // so the desktop finds the entry and icon of tools/desktop, and the volume mixer the name
-  if (!PHONE) SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0"); // the game brings its own: see letters.blood
+  if (!PHONE || WEB) SDL_SetHint(SDL_HINT_ENABLE_SCREEN_KEYBOARD, "0"); // the game brings its own: see letters.blood
   if (PHONE) hs_life();
   touch_begin(hidden);
   if (!SDL_Init(hidden ? SDL_INIT_VIDEO : SDL_INIT_VIDEO | SDL_INIT_AUDIO)) return no_window("SDL", hidden);
@@ -72,14 +75,14 @@ int32_t hs_open(int32_t w, int32_t h, int32_t hidden) {
 #ifdef _WIN32
   if (!hidden) large = fit(&w, &h);
 #endif
-  win = SDL_CreateWindow("Bloodcraft", w, h, large | SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | (SDL_getenv("BLOODCRAFT_COARSE") ? 0 : SDL_WINDOW_HIGH_PIXEL_DENSITY) | (PHONE ? SDL_WINDOW_FULLSCREEN : hidden ? SDL_WINDOW_HIDDEN : 0));
+  win = SDL_CreateWindow("Bloodcraft", w, h, large | SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | (SDL_getenv("BLOODCRAFT_COARSE") ? 0 : SDL_WINDOW_HIGH_PIXEL_DENSITY) | (WEB ? 0 : PHONE ? SDL_WINDOW_FULLSCREEN : hidden ? SDL_WINDOW_HIDDEN : 0));
   if (!win || !(ctx = SDL_GL_CreateContext(win))) return no_window("window", hidden);
   const char *lack = gl_ready(); if (lack) { SDL_SetError("this graphics driver has no %s, which OpenGL 3.3 promises", lack); return no_window("window", hidden); }
 #if !defined(__APPLE__) && !PHONE    // there the app has its own, assets/icon.icns
   if (!hidden) hs_icon(win);
 #endif
   es_begin(); SDL_GL_SetSwapInterval(hidden ? 0 : 1);
-  if (!PHONE) SDL_StartTextInput(win); // which would put the keyboard on a phone's screen
+  if (!PHONE || WEB) SDL_StartTextInput(win); // which would put the keyboard on a phone's screen
   if (!hidden) {
     // The color of dusk, from the first moment: programs and pictures take a while to get ready.
     glClearColor(0.11f, 0.05f, 0.08f, 1); glClear(GL_COLOR_BUFFER_BIT); SDL_GL_SwapWindow(win);
@@ -89,12 +92,24 @@ int32_t hs_open(int32_t w, int32_t h, int32_t hidden) {
   }
   return 1;
 }
+// A keyboard on a phone's screen sends what it corrects at once: a backspace for each letter, then the word. A key that comes
+// again before the picture is drawn, and letters after a backspace, wait for the next picture, or they would be lost or change places.
+static SDL_Event kept; static int keeps; static char kept_text[256];
+static int next_event(SDL_Event *e) { if (!keeps) return SDL_PollEvent(e); *e = kept; keeps = 0; return 1; }
+static int waits(const SDL_Event *e) {
+  int again = e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat && e->key.scancode < 512 && pressed[e->key.scancode] == 1;
+  if (!again && !(e->type == SDL_EVENT_TEXT_INPUT && pressed[SDL_SCANCODE_BACKSPACE])) return 0;
+  kept = *e; keeps = 1;
+  if (e->type == SDL_EVENT_TEXT_INPUT) { SDL_strlcpy(kept_text, e->text.text, sizeof kept_text); kept.text.text = kept_text; }    // SDL's own copy is gone by then
+  return 1;
+}
 // m: dx dy wheel x y held clicked width height quit
 int32_t hs_pump(uint8_t *keys, size_t kn, uint8_t *hits, size_t hn, float *m, size_t mn, uint8_t *text, size_t tn) {
   if (kn < 512 || hn < 512 || mn < 10) return -1;
   memset(pressed, 0, 512); wheel = 0; clicks = 0; typed_n = 0; touch_frame();
   SDL_Event e;
-  while (SDL_PollEvent(&e)) {
+  while (next_event(&e)) {
+    if (waits(&e)) break;
     pad_event(&e);
     if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) quit = 1; // it has one window anybody sees
     else if (e.type == SDL_EVENT_KEY_DOWN && e.key.scancode == SDL_SCANCODE_AC_BACK) pressed[SDL_SCANCODE_ESCAPE] = 1;    // a phone's own way back
@@ -104,6 +119,11 @@ int32_t hs_pump(uint8_t *keys, size_t kn, uint8_t *hits, size_t hn, float *m, si
     else if (e.type == SDL_EVENT_TEXT_INPUT) { size_t n = strlen(e.text.text); if (typed_n + n < sizeof typed) { memcpy(typed + typed_n, e.text.text, n); typed_n += n; } }
     else touch_event(&e);
   }
+#if WEB
+  // Escape gives the mouse back without the page hearing of the key.
+  static int had; int has = EM_ASM_INT({ return !!document.pointerLockElement; }); if (had && !has && SDL_GetWindowRelativeMouseMode(win)) pressed[SDL_SCANCODE_ESCAPE] = 1;
+  had = has;
+#endif
   int n; const bool *k = SDL_GetKeyboardState(&n);
   for (int i = 0; i < 512; i++) { keys[i] = i < n && k[i]; hits[i] = pressed[i]; }
   if (PHONE) { keys[SDL_SCANCODE_ESCAPE] |= keys[SDL_SCANCODE_AC_BACK]; hits[SDL_SCANCODE_ESCAPE] |= hits[SDL_SCANCODE_AC_BACK]; } // the way back on Android
@@ -115,13 +135,21 @@ int32_t hs_pump(uint8_t *keys, size_t kn, uint8_t *hits, size_t hn, float *m, si
 void hs_grab(int32_t on) { SDL_SetWindowRelativeMouseMode(win, on != 0); }
 void hs_cursor(int32_t on) { if (on) SDL_ShowCursor(); else SDL_HideCursor(); }
 void hs_swap(void) {
-  static int missed; if (SDL_GL_SwapWindow(win)) { missed = 0; return; }
+  static int missed; if (SDL_GL_SwapWindow(win)) { missed = 0;
+#if WEB
+    hw_wait_picture();
+#endif
+    return; }
   if (!missed++) fprintf(stderr, "bloodcraft: a picture didn't reach the screen: %s\n", SDL_GetError());
 }
 void hg_last(void); // in programs.c
 void hs_close(void) { hg_last(); SDL_Quit(); }
 // Time this thread has really worked, which a busy machine does not stretch.
+#if WEB
+uint64_t hs_worked_ns(void) { return SDL_GetTicksNS() - (uint64_t)(hw_waited * 1e6); }
+#else
 uint64_t hs_worked_ns(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec; }
+#endif
 // ---- which speakers ----
 static SDL_AudioDeviceID on; static const SDL_AudioSpec spec = {SDL_AUDIO_F32, 2, 44100};
 // Their names, one to a line.

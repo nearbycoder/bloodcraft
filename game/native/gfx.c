@@ -246,11 +246,31 @@ static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &
 int32_t hg_chip_clock(void) {
   static int is = -1; if (is >= 0) return is;
   const char *e = getenv("BLOODCRAFT_CLOCK"); is = hg_clocked();
-#if defined(__APPLE__) && !PHONE
+#if WEB
+  is = 1;
+#elif defined(__APPLE__) && !PHONE
   is = 0;
 #endif
   if (e) is = atoi(e) && es_timed(); return is;
 }
+#if WEB
+// Chrome has a clock for the chip, as an extension of its own. Without it nothing is measured, and frames that come late have to do.
+#include <emscripten.h>
+EM_JS(void, clock_begins, (void), {
+  const g = GLctx, c = Module.chip ??= { x: g.getExtension("EXT_disjoint_timer_query_webgl2"), live: [], now: null };
+  if (c.x && !c.now && c.live.length < 6) g.beginQuery(c.x.TIME_ELAPSED_EXT, c.now = g.createQuery());
+});
+EM_JS(void, clock_ends, (int era), { const c = Module.chip; if (!c || !c.now) return; GLctx.endQuery(c.x.TIME_ELAPSED_EXT); c.live.push([c.now, era]); c.now = null; });
+EM_JS(double, clock_says, (int era), {
+  const g = GLctx, c = Module.chip; if (!c || !c.live.length || !g.getQueryParameter(c.live[0][0], g.QUERY_RESULT_AVAILABLE)) return -1;
+  const [q, of] = c.live.shift(), v = g.getQueryParameter(q, g.QUERY_RESULT) / 1e6; g.deleteQuery(q); return of === era && !g.getParameter(c.x.GPU_DISJOINT_EXT) ? v : 0;
+});
+void hg_chip_start(int32_t ask) {
+  (void)ask; double v; while ((v = clock_says(era)) >= 0) if (v > 0) { took_ms[took_at++ % 9] = (float)v; if (took_n < 9) took_n++; }
+  clock_begins();
+}
+void hg_chip_end(void) { clock_ends(era); }
+#else
 enum { CHIPS = 6 };
 static GLuint cq[CHIPS][2]; static int c_era[CHIPS], c_at; static uint8_t c_live[CHIPS];
 void hg_chip_start(int32_t ask) {
@@ -272,6 +292,7 @@ void hg_chip_end(void) {
   // only briefly was the slower one, however long that took.
   double mid = now_ms(), mine = mid - t_from; glFinish(); double wait = now_ms() - mid; by_wait = (float)(wait + (mine * 0.33 < wait * 0.5 ? mine * 0.33 : wait * 0.5)); hand = 0;
 }
+#endif
 // Forgets what was measured: the picture has another size now.
 void hg_chip_anew(void) { took_n = took_at = 0; era++; by_wait = 0; }
 // Milliseconds: the middle one of the last nine frames, or the one frame timed by waiting, which is told once. 0 for not known.
@@ -281,4 +302,8 @@ float hg_chip(void) {
   float v[9]; memcpy(v, took_ms, sizeof(float) * (size_t)took_n); qsort(v, (size_t)took_n, sizeof *v, by); return v[took_n / 2];
 }
 // Milliseconds of work this thread has done, however busy the machine is with others.
+#if WEB
+double hg_worked(void) { return now_ms() - hw_waited; }
+#else
 double hg_worked(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6; }
+#endif

@@ -221,14 +221,18 @@ def serve(handler, **k):
     s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), handler); s.daemon_threads = True; s.__dict__.update(seen=[], **k); threading.Thread(target=s.serve_forever, daemon=True).start(); return s, f'http://127.0.0.1:{s.server_port}'
 
 
+# Long enough that the name of a test's folder, which is made up anew each time, never holds it by chance.
+TOKEN = 'k3y-that-only-the-model-hears'
+
+
 def models():
     def one(c):
-        what, how, check, limits = c; s, url = serve(Chat, how=how); s.other = url + '/elsewhere'; h = Home(); h.agent('add', 'local', 'model', url + '/v1', 'tiny'); h.agent('use', 'local'); h.agent('token', 'local', input='k3y\n')
+        what, how, check, limits = c; s, url = serve(Chat, how=how); s.other = url + '/elsewhere'; h = Home(); h.agent('add', 'local', 'model', url + '/v1', 'tiny'); h.agent('use', 'local'); h.agent('token', 'local', input=TOKEN + '\n')
         for k, v in limits: h.agent('limit', k, v)
         ev, t = h.job(); expect(what, check(ev, s), (ev[-3:], t)); s.shutdown()
-        everything = ''.join(p.read_text(errors='replace') for p in h.dir.rglob('*') if p.is_file() and p.suffix != '.token'); expect(what + ': the token is nowhere else', 'k3y' not in everything + json.dumps(ev)); h.close()
+        seen = [str(p) for p in h.dir.rglob('*') if p.is_file() and p.suffix != '.token' and TOKEN in p.read_text(errors='replace')] + ['what it said'] * (TOKEN in json.dumps(ev)); expect(what + ': the token is nowhere else', not seen, seen); h.close()
     cases = [
-        ('a chat API answers', 'good', lambda ev, s: said(ev) == 'Hello from the model.' and last(ev)[0] == 'done' and s.seen[0][0] == '/v1/chat/completions' and s.seen[0][1]['Authorization'] == 'Bearer k3y' and len(s.seen[0][2]['tools']) > 5, []),
+        ('a chat API answers', 'good', lambda ev, s: said(ev) == 'Hello from the model.' and last(ev)[0] == 'done' and s.seen[0][0] == '/v1/chat/completions' and s.seen[0][1]['Authorization'] == f'Bearer {TOKEN}' and len(s.seen[0][2]['tools']) > 5, []),
         ('made-up tools end it', 'unknown', lambda ev, s: last(ev)[0] == 'failed' and "don't exist" in last(ev)[1] and 'there is no tool called rm_rf' in json.dumps(s.seen[-1][2]), []),
         ('mangled arguments end it', 'mangled', lambda ev, s: last(ev)[0] == 'failed', []),
         ('steps run out', 'endless', lambda ev, s: 'all 3 steps' in last(ev)[1], [('steps', '3')]),

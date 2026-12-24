@@ -2,7 +2,13 @@
 // ES lacks a few calls and is stricter about others; those go through es.c, which passes them straight on on a computer.
 #pragma once
 #include <SDL3/SDL_platform_defines.h>
-#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
+#ifdef __EMSCRIPTEN__
+#define WEB 1 // a page in a browser: draws like a phone, with WebGL 2, and is held like a computer
+void hw_wait_picture(void); // until the browser wants the next one; in web/native/web.c
+#else
+#define WEB 0
+#endif
+#if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS) || WEB
 #define PHONE 1
 #ifdef SDL_PLATFORM_IOS
 #include <OpenGLES/ES3/gl.h>
@@ -54,6 +60,9 @@ static inline const char *gl_ready(void) { return 0; }
 #include <stdint.h>
 
 extern int hg_es; // 1 when what draws is OpenGL ES
+#if WEB
+extern double hw_waited; // milliseconds spent waiting for the browser, which are no work: see web/native/web.c
+#endif
 extern int es_tiles; // whether the chip draws in tiles, as phones and newer Macs do
 extern int es_two;  // whether a shader may answer two colors for one place, as glass does
 extern int es_firsts; // whether a draw may count its corners from another than the first

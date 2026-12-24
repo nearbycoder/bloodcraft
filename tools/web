@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Bloodcraft in a browser: the same game, built by Blood and Emscripten. See docs/WEB.md.
+
+  tools/web build         the game as a page, in .build/web/site/play (a few minutes the first time, for SDL and Emscripten)
+  tools/web try [PORT]    that page at http://127.0.0.1:8018/play/, for this computer only
+  tools/web check         plays it in a hidden Chrome and a hidden Firefox, whichever are here. SOFT=1 draws in software
+
+What it needs is fetched once, with its sum checked, into ~/.cache/bloodcraft-src/emsdk or where BLOODCRAFT_EMSDK says.
+"""
+import gzip, hashlib, http.server, json, os, re, shutil, struct, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+WORK = ROOT / ".build/web"
+OUT = WORK / "site/play"
+KEEP = Path(os.environ.get("BLOODCRAFT_EMSDK") or Path.home() / ".cache/bloodcraft-src/emsdk")
+# Emscripten as its makers built it. The sum was taken on 2026-12-24.
+EM = "7.0.5"
+EM_URL = "https://storage.googleapis.com/webassembly/emscripten-releases-builds/linux/0c579737e35d4ae5609d3984dbda51ac113f7dff/wasm-binaries.tar.xz"
+EM_SUM = "7f9040402eddaa48a673ba1d4268a83b3271222fe6534d7d579f8607e715ebd0"
+# The std of this Blood, with web/blood.patch: a clock, and no threads to wait for.
+BLOOD = "0.0.19"
+BLOOD_COMMIT = "2d107f137191b2c89b36998034017627a48fbf34"
+SDL = "3.4.22"  # as in tools/release/sdl
+SDL_SUM = "60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427"
+JOBS = os.environ.get("JOBS") or str(max(4, (os.cpu_count() or 8) // 2))
+
+
+def run(*a, **k):
+    r = subprocess.run([str(x) for x in a], **{"cwd": ROOT, **k})
+    if r.returncode:
+        sys.exit(f"{Path(str(a[0])).name} {a[1] if len(a) > 1 else ''} failed")
+    return r
+
+
+def fetch(url, sum_, to):
+    """A file from elsewhere, only if it is the one that was looked at."""
+    if not to.exists():
+        to.parent.mkdir(parents=True, exist_ok=True)
+        part = to.with_name(to.name + ".part")
+        run("curl", "-fsSL", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--max-time", "600", "-o", part, url)
+        part.rename(to)
+    with to.open("rb") as f:
+        got = hashlib.file_digest(f, "sha256").hexdigest()
+    if got != sum_:
+        to.unlink()
+        sys.exit(f"{url} is not the file it was: {got}")
+
+
+def emscripten():
+    at = KEEP / EM / "install"
+    if not (at / "bin/clang").exists():
+        fetch(EM_URL, EM_SUM, KEEP / "wasm-binaries.tar.xz")
+        (KEEP / EM).mkdir(exist_ok=True)
+        run("tar", "xf", KEEP / "wasm-binaries.tar.xz", "-C", KEEP / EM)
+    conf = KEEP / EM / "config.py"
+    conf.write_text(f"LLVM_ROOT = {str(at / 'bin')!r}\nBINARYEN_ROOT = {str(at)!r}\nNODE_JS = {shutil.which('node')!r}\nCACHE = {str(KEEP / EM / 'cache')!r}\n")
+    return at, {**os.environ, "EM_CONFIG": str(conf), "PATH": f"{at / 'emscripten'}:{Path.home()}/.blood/bin:{os.environ['PATH']}"}
+
+
+def sdl(em, env):
+    at = KEEP / f"sdl-{SDL}-{EM}"
+    if (at / "lib/libSDL3.a").exists():
+        return at
+    fetch(f"https://github.com/libsdl-org/SDL/releases/download/release-{SDL}/SDL3-{SDL}.tar.gz", SDL_SUM, KEEP / f"sdl-{SDL}.tar.gz")
+    src, out = KEEP / f"sdl-{SDL}-src", KEEP / f"sdl-{SDL}-out"
+    shutil.rmtree(src, ignore_errors=True)
+    src.mkdir()
+    run("tar", "xzf", KEEP / f"sdl-{SDL}.tar.gz", "-C", src, "--strip-components=1")
+    with (KEEP / "sdl.log").open("w") as log:
+        run(em / "emscripten/emcmake", "cmake", "-S", src, "-B", out, "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_INSTALL_PREFIX={at}", f"-DCMAKE_C_FLAGS=-ffile-prefix-map={src}=.",
+            "-DSDL_SHARED=OFF", "-DSDL_STATIC=ON", "-DSDL_TESTS=OFF", "-DSDL_TEST_LIBRARY=OFF", "-DSDL_EXAMPLES=OFF", "-DSDL_GPU=OFF", "-DSDL_RENDER=OFF", "-DSDL_CAMERA=OFF", env=env, stdout=log, stderr=log)
+        run("cmake", "--build", out, "-j", JOBS, env=env, stdout=log, stderr=log)
+        run("cmake", "--install", out, env=env, stdout=log, stderr=log)
+    return at
+
+
+def std(env):
+    """Where the patched std is. Building it takes about 15 seconds, once for each patch."""
+    patch = ROOT / "web/blood.patch"
+    at = KEEP / f"std-{BLOOD}-{hashlib.sha256(patch.read_bytes()).hexdigest()[:12]}"
+    if (at / "whole").exists():
+        return at / "store"
+    src = KEEP / f"blood-{BLOOD}"
+    shutil.rmtree(at, ignore_errors=True)
+    shutil.rmtree(src, ignore_errors=True)
+    run("git", "-c", "advice.detachedHead=false", "clone", "-q", "--depth", "1", "--branch", f"v{BLOOD}", "https://github.com/anomalyco/blood", src)
+    if subprocess.run(["git", "rev-parse", "HEAD"], cwd=src, capture_output=True, text=True).stdout.strip() != BLOOD_COMMIT:
+        sys.exit(f"Blood {BLOOD} is not the commit it was")
+    run("git", "apply", patch, cwd=src)
+    at.mkdir(parents=True)
+    run("blood", "build", "--std-store", at / "store", cwd=src, env=env)
+    (at / "whole").touch()
+    shutil.rmtree(src)
+    return at / "store"
+
+
+# Blood asks `cc` for each file, its own and ours, and `ld` for the whole. Its own are LLVM's text.
+CC = """#!/usr/bin/env bash
+if [ "$1" = --version ]; then "{em}/bin/clang" --version; echo "as {sum}"; exit; fi
+c=; ll=; for x in "$@"; do case $x in *.c) c=1;; *.ll) ll=$x;; esac; done
+if [ -z "$ll" ] && [ -z "$c" ]; then exec "{em}/bin/clang" "$@"; fi
+a=()
+if [ -n "$c" ]; then
+  for x in "$@"; do case $x in --target=*|--) ;; *) a+=("$x");; esac; done
+  exec "{em}/emscripten/emcc" -I"{sdl}/include" -Wno-unused-command-line-argument "${{a[@]}}"
+fi
+new=$(mktemp "{work}/XXXXXX.ll"); trap 'rm -f "$new"' EXIT; "{python}" "{tool}" fit "$ll" "$new" || exit 1
+for x in "$@"; do if [ "$x" = "$ll" ]; then a+=("$new"); else a+=("$x"); fi; done
+# This LLVM gives up on one or two files ("Cannot select: splat_vector") unless it leaves loops as they are.
+"{em}/bin/clang" -fno-crash-diagnostics "${{a[@]}}" 2> /dev/null || "{em}/bin/clang" -fno-vectorize -fno-slp-vectorize "${{a[@]}}"
+"""
+# Blood brings a small C library of its own for pages that have none. Here there is Emscripten's, so these are taken out of it,
+THEIRS = """malloc free calloc realloc posix_memalign memcpy memmove memset strlen memcmp memchr strcmp getenv __errno_location printf dprintf
+fflush putchar write dup2 snprintf strtoll strtoull strtod clock_gettime _exit getpid sched_yield fma fmaf fmod fmodf
+__multi3 __ashlti3 __lshrti3 __truncsfhf2 __extendhfsf2 __truncdfhf2 __extendhfdf2""".split()
+# and these keep to themselves: Blood asks them with other sizes of numbers than C does, and wants to hear that there is no such thing.
+OURS = """mmap mprotect munmap madvise dlsym sysconf sched_getaffinity pthread_create pthread_join pthread_detach pthread_attr_init pthread_attr_setstacksize
+pthread_attr_setguardsize pthread_attr_destroy pthread_mutex_init pthread_mutex_lock pthread_mutex_unlock pthread_mutex_destroy pread readlink getcwd""".split()
+
+
+def fit(a, b):
+    """Makes one of Blood's files ready to live beside Emscripten's C library."""
+    s = Path(a).read_text()
+    s = re.sub(r"@(" + "|".join(OURS) + r")\b", r"@blood_c_\1", s)
+    if "@__blood_wasm_alloc(" in s:
+        for n in THEIRS:
+            m = re.search(r"^define hidden ([^\n]*@" + n + r"\()([^\n]*)\) ([^\n]*)\{\n.*?^\}\n", s, re.M | re.S)
+            if not m:
+                sys.exit(f"Blood's own `{n}` isn't where it was; see THEIRS in tools/web")
+            s = s[:m.start()] + f"declare {m[1]}{re.sub(r' %[A-Za-z0-9_.]+', '', m[2])})\n" + s[m.end():]
+    # The page and its workers are linked from the same files, each with only what its own start leads to.
+    s = re.sub(r'"wasm-export-name"="hw_\w+"', "", s)
+
+    def unused(m):
+        kept = [x for x in re.findall(r"ptr @[\w.$\"]+", m[2]) if "@hw_" not in x]
+        return f"{m[1]}[{len(kept)} x ptr] [{', '.join(kept)}]" if kept else f"{m[1]}[0 x ptr] zeroinitializer"
+    s = re.sub(r"^(@llvm(?:\.compiler)?\.used = appending global )\[\d+ x ptr\] \[(.*?)\]", unused, s, flags=re.M)
+    Path(b).write_text(s)
+
+
+LD = """#!/usr/bin/env bash
+# Keeps what Blood would have linked, for Emscripten to do it. Blood gets an empty module, which it wants to see.
+: > "{work}/parts.txt"; out=; n=; for x in "$@"; do if [ -n "$n" ]; then out=$x; n=; fi; case $x in -o) n=1;; @*) cat "${{x#@}}" >> "{work}/parts.txt";; esac; done
+printf '\\0asm\\1\\0\\0\\0' > "$out"
+"""
+
+
+def script(name, text):
+    p = WORK / name
+    if not p.exists() or p.read_text() != text:
+        p.write_text(text)
+    p.chmod(0o755)
+    return p
+
+
+# Functions that are left and come back to where they were while the browser shows a picture: all that is then under way.
+WAITS = ["main", "__original_main", "hw_start", "hs_swap", "hs_rest", "hw_wait_picture", "blood$game_game*staffed*", "blood$game_game*run_*"]
+BOTH = ["-O2", "-sASYNCIFY", "-sALLOW_MEMORY_GROWTH", "-Wno-limited-postlink-optimizations"]
+PAGE = ["-sASYNCIFY_STACK_SIZE=1048576", "-sINITIAL_MEMORY=134217728", "-sMAXIMUM_MEMORY=2147483648", "-sSTACK_SIZE=16777216", "-sMIN_WEBGL_VERSION=2", "-sMAX_WEBGL_VERSION=2",
+        "-sFULL_ES3", "-sFORCE_FILESYSTEM", "-sENVIRONMENT=web", "-sEXPORTED_RUNTIME_METHODS=FS,ENV,HEAPU32"]
+HAND = ["--no-entry", "-sENVIRONMENT=worker", "-sINITIAL_MEMORY=33554432", "-sSTACK_SIZE=2097152", "-sFILESYSTEM=0", "-sEXPORTED_FUNCTIONS=_hw_hand", "-sEXPORTED_RUNTIME_METHODS=HEAPU32"]
+
+
+def link(name, waits, more, em, env):
+    (WORK / f"{name}.waits").write_text("\n".join(waits) + "\n")
+    names = ["--profiling-funcs"] if os.environ.get("NAMES") else []
+    r = subprocess.run([str(x) for x in [em / "emscripten/emcc", f"@{WORK}/parts.txt", "-o", OUT / f"{name}.js", *BOTH, *names, f"-sASYNCIFY_ONLY=@{WORK}/{name}.waits", *more]], cwd=ROOT, env=env, capture_output=True, text=True)
+    said = [x for x in (r.stdout + r.stderr).splitlines() if x.strip() and not (r.returncode == 0 and "Asyncify onlylist contained" in x)]
+    if said:
+        print("\n".join(x if len(x) < 400 else x[:150] + " ... " + x[-240:] for x in said[:40]))
+    if r.returncode or any("undefined symbol" in x for x in said):
+        sys.exit(f"{name} did not link")
+
+
+def pack():
+    """What the game reads from its folder, in one file."""
+    files = [p for d in ("audio/effects", "shaders", "skins") for p in sorted((ROOT / d).rglob("*")) if p.is_file() and "shaders/pictures" not in p.as_posix()]
+    files += [ROOT / "audio/effects.list", ROOT / "audio/music/music.list", ROOT / "assets/title.png"] # the picture behind the menu before there is a world
+    # The music is thirty times a megabyte: each piece comes when it is first played, and until then an empty file has its place.
+    songs = sorted((ROOT / "audio/music").glob("*.ogg"))
+    (OUT / "music").mkdir()
+    for p in songs:
+        shutil.copyfile(p, OUT / "music" / p.name)
+    head = json.dumps([[p.relative_to(ROOT).as_posix(), p.stat().st_size] for p in files] + [[p.relative_to(ROOT).as_posix(), 0] for p in songs]).encode()
+    (OUT / "game.pack").write_bytes(gzip.compress(struct.pack("<I", len(head)) + head + b"".join(p.read_bytes() for p in files), 9, mtime=0))
+
+
+def licences(em):
+    """Whose work is in here, and on what terms: without these it may not be passed on. One text beside the page."""
+    blood = Path(shutil.which("blood")).resolve().parent
+    parts = [("Bloodcraft", ROOT / "LICENSE"), ("What Bloodcraft uses from others", ROOT / "THIRD_PARTY.md"), ("The letters", ROOT / "docs/OFL.txt"), ("Music and sounds", ROOT / "docs/AUDIO_CREDITS.md"),
+             ("Blood", blood / "LICENSE"), ("Parts of Blood", blood / "THIRD-PARTY-NOTICES.md"), ("SDL", KEEP / f"sdl-{SDL}-src/LICENSE.txt"), ("Emscripten", em / "emscripten/LICENSE"),
+             ("musl, the C library in Emscripten", em / "emscripten/system/lib/libc/musl/COPYRIGHT"), ("compiler-rt, in Emscripten", em / "emscripten/system/lib/compiler-rt/LICENSE.TXT")]
+    (OUT / "licences.txt").write_text("\n\n".join(f"{'=' * 72}\n{n}\n{'=' * 72}\n\n{p.read_text().strip()}" for n, p in parts) + "\n")
+
+
+def build():
+    WORK.mkdir(parents=True, exist_ok=True)
+    em, env = emscripten()
+    at = sdl(em, env)
+    store = std(env)
+    cc, ld = script("cc", CC.format(em=em, sdl=at, work=WORK, python=sys.executable, tool=Path(__file__).resolve(), sum=hashlib.sha256(Path(__file__).read_bytes()).hexdigest()[:16])), script("ld", LD.format(work=WORK))
+    run("blood", "build", "web", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "--release", "-o", WORK / "game.wasm",
+        env={**env, "BLOOD_CC": str(cc), "BLOOD_WASM_LD": str(ld), "BLOOD_STD_STORE": str(store)})
+    shutil.rmtree(OUT, ignore_errors=True)
+    OUT.mkdir(parents=True)
+    with ThreadPoolExecutor() as pool:
+        for done in [pool.submit(link, "game", WAITS, [at / "lib/libSDL3.a", *PAGE], em, env), pool.submit(link, "hand", ["hw_hand"], HAND, em, env), pool.submit(pack)]:
+            done.result()
+    licences(em)
+    # What the page's bar counts by. A browser unzips what a server zipped before the page sees it, but not the pack.
+    (OUT / "sizes.json").write_text(json.dumps({n: (OUT / n).stat().st_size for n in ("game.wasm", "game.pack", "hand.wasm")}))
+    # A new version has new addresses, so a browser never mixes two of them.
+    made = sorted(p for p in OUT.rglob("*") if p.is_file())
+    page = sorted((ROOT / "web/page").iterdir())
+    v = hashlib.sha256(b"".join(p.read_bytes() for p in made + page)).hexdigest()[:10]
+    for p in page:
+        (OUT / p.name).write_bytes(p.read_bytes().replace(b"?v=0", f"?v={v}".encode()))
+    zipped = {p.name: len(gzip.compress(p.read_bytes(), 9)) for p in OUT.iterdir() if p.is_file() and p.name != "licences.txt"}
+    songs = [p.stat().st_size for p in (OUT / "music").iterdir()]
+    print("\n".join(f"{n:>10,}  {k}" for k, n in sorted(zipped.items(), key=lambda q: -q[1])) + f"\n{sum(zipped.values()):>10,}  bytes to fetch, zipped as a server sends them\n{sum(songs):>10,}  of music besides, in {len(songs)} pieces, each fetched when it is first played")
+
+
+class Page(http.server.SimpleHTTPRequestHandler):
+    """The site as it is, with the game in its place, zipped as GitHub Pages does it."""
+    zipped, sent = {}, 0
+    protocol_version = "HTTP/1.1"  # browsers don't ask whether something is still the same of anything older
+
+    def translate_path(self, path):
+        p = Path(super().translate_path(path))
+        if path.startswith("/play/"):
+            p = OUT / p.relative_to(ROOT / "site/play") if p != ROOT / "site/play" else OUT
+        return str(p)
+
+    def log_message(self, *a):
+        pass
+
+    def send_header(self, k, v):
+        if k == "Content-Length":
+            Page.sent += int(v)
+        super().send_header(k, v)
+
+    def do_GET(self):
+        if self.path == "/sent":  # how many bytes so far, for tools/web_test.mjs: browsers count each in their own way
+            b = str(Page.sent).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(b)))
+            self.end_headers()
+            return self.wfile.write(b)
+        p = Path(self.translate_path(self.path.split("?")[0]))
+        if p.is_dir():
+            p = p / "index.html"
+        if p.suffix not in (".wasm", ".js", ".html", ".css", ".svg") or not p.is_file() or "gzip" not in self.headers.get("Accept-Encoding", ""):
+            return super().do_GET()
+        key = (p, p.stat().st_mtime_ns)
+        if key not in self.zipped:
+            self.zipped[key] = gzip.compress(p.read_bytes(), 6)
+        b, tag = self.zipped[key], f'"{key[1]:x}"'
+        fresh = self.headers.get("If-None-Match") == tag
+        self.send_response(304 if fresh else 200)
+        for k, v in {"Content-Type": self.guess_type(str(p)), "Content-Encoding": "gzip", "Content-Length": "0" if fresh else str(len(b)), "ETag": tag, "Cache-Control": "no-cache", "Vary": "Accept-Encoding"}.items():
+            self.send_header(k, v)
+        self.end_headers()
+        if not fresh:
+            self.wfile.write(b)
+
+
+def show(port="8018"):
+    if not (OUT / "game.wasm").exists():
+        sys.exit("Build it first: tools/web build")
+    with http.server.ThreadingHTTPServer(("127.0.0.1", int(port)), lambda *a: Page(*a, directory=ROOT / "site")) as s:
+        print(f"http://127.0.0.1:{s.server_address[1]}/play/", flush=True)
+        s.serve_forever()
+
+
+def check(*parts):
+    """Each browser that is here goes through all of it, side by side."""
+    lanes = {"chrome": ["google-chrome-stable"], "firefox": ["firefox", "kwin_wayland", "dbus-run-session"]}
+    here = [b for b, needs in lanes.items() if all(shutil.which(n) for n in needs)]
+    for b in lanes:
+        if b not in here:
+            print(f"     {b}: not tried, it needs {' and '.join(lanes[b])}")
+    if not here:
+        return 1
+
+    def lane(b):
+        r = 0
+        for p in parts or (["starts", "without"] if os.environ.get("SOFT") else ["visits", "hands", "without"] + ["feel"] * (b == "chrome")):
+            try:
+                r |= subprocess.run(["node", ROOT / "tools/web_test.mjs", b, p], cwd=ROOT, timeout=650 if os.environ.get("SOFT") else 130).returncode
+            except subprocess.TimeoutExpired:
+                print(f"BAD  {b}, {p}: out of time")
+                r = 1
+        return r
+    with ThreadPoolExecutor(2) as pool:
+        return max(pool.map(lane, here))
+
+
+if __name__ == "__main__":
+    what = sys.argv[1] if len(sys.argv) > 1 else ""
+    does = {"build": build, "try": show, "check": check, "fit": fit}
+    if what not in does:
+        sys.exit(__doc__)
+    try:
+        sys.exit(does[what](*sys.argv[2:]))
+    except KeyboardInterrupt:
+        pass

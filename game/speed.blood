@@ -6,13 +6,17 @@ namespace game
 
 pub const TRIAL_SEED: u32 = 2026
 /// Goes up when what is done or how it is counted changes, so that old results aren't compared with new ones.
-const TRIAL_EDITION: u32 = 1
+const TRIAL_EDITION: u32 = 2
 
 /// What it does, one after the other, and for how many seconds.
 @derive(Copy, Eq) pub enum Stretch { Opening, Looking, Free, Small, Marks, Digging, Flying }
 const LEGS: [(Stretch, str, f32); 7] = [(.Opening, "Opening a world", 20.0), (.Looking, "Looking around", 10.0), (.Free, "As fast as it can", 3.5), (.Small, "The same, drawn half as wide", 2.5), (.Marks, "Asking the graphics chip", 2.0), (.Digging, "Digging", 9.0), (.Flying, "Flying", 20.0)]
 /// Seconds after a change of size or pace that say nothing.
 const SETTLE: f32 = 0.6
+/// How high it flies: over everything that can stand in a world, so nothing is ever in the way.
+const FLIGHT_Y: f32 = core.CH.to_f32() + 4.0
+/// Blocks a second it comes along at the least, if nothing holds it up.
+const FLIGHT_LEAST: f32 = 25.0
 
 pub struct SpeedTest {
     /// The world open now is the test's own.
@@ -42,6 +46,10 @@ pub struct SpeedTest {
     clocked: bool = true
     stopped: bool = false
     lifted: f32 = 0.0
+    /// Where the flight was a frame ago, how far it has come, and for how long it has flown.
+    spot: Option<core.V3> = .None
+    flew: f32 = 0.0
+    aloft: f32 = 0.0
     pub report: str = ""
     rows: Vec<SpeedRow> = []
     facts: Vec<str> = []
@@ -74,6 +82,9 @@ pub fn SpeedTest.begin(mut t: SpeedTest) {
     t.marks = []
     t.stopped = false
     t.lifted = 0.0
+    t.spot = .None
+    t.flew = 0.0
+    t.aloft = 0.0
     t.wish = .None
 }
 
@@ -117,10 +128,32 @@ pub fn SpeedTest.drive(mut t: SpeedTest, mut c: core.Client, mut input: core.Inp
             if !c.g.p.flying && t.lifted <= 0.0 { input.lift = true; t.lifted = 0.4 }
             input.fwd = 1.0
             input.sprint = true
-            input.jump = c.g.p.body.p.y < 122.0
+            input.jump = c.g.p.body.p.y < FLIGHT_Y - 1.0
         }
     }
 }
+
+/// Takes the player out of the hole just dug and up into the open sky, on both sides, and then counts how far the flight comes.
+pub fn SpeedTest.lift_off(mut t: SpeedTest, mut c: core.Client, mut s: core.Server, dt: f32) {
+    if !t.playing() || !(t.leg() is .Flying) || !c.joined || s.g.seats.len() == 0 { return }
+    let p = c.g.p.body.p
+    if t.spot is .Some(q) {
+        t.flew += core.v3(p.x - q.x, 0.0, p.z - q.z).len()
+        t.aloft += std.f32.min(dt, 0.1)    // a slow computer takes no longer steps than that
+        t.spot = .Some(p)
+        return
+    }
+    let up = core.v3(p.x, FLIGHT_Y, p.z)
+    c.g.p.body.put(up)
+    c.g.p.flying = true
+    s.g.seats[0].p.body.put(up)
+    s.g.seats[0].p.flying = true
+    t.spot = .Some(up)
+}
+
+/// Whether something stood in the way of the flight: whoever sees the same land all the time learns nothing about flying.
+fn SpeedTest.stuck(t: SpeedTest) -> bool { t.aloft > 2.0 && t.flew < t.aloft * FLIGHT_LEAST }
+fn SpeedTest.way_flown(t: SpeedTest) -> str { "${t.flew.round().to_i32()} blocks in ${t.aloft.round().to_i32()} s" }
 
 /// Counts the turn that just ended and goes on to the next leg when it is time. `ready` says the ground nearby is drawn, `full` that
 /// everything in range is. True on the frame the test is over.
@@ -167,6 +200,13 @@ fn fps_of(v: Vec<Turn>) -> f32 { let ns: u64 = 0; for t in v { ns += t.ns }; if 
 fn rate_words(f: f32) -> str { if f < 9.95 { "${(f * 10.0).round() / 10.0}" } else { "${f.round().to_i32()}" } }
 fn secs_words(ns: u64) -> str { if ns == 0 { "never" } else { "${ns / 1000000000}.${ns / 10000000 % 100 / 10}${ns / 10000000 % 10} s" } }
 
+/// What the page says below its table.
+fn SpeedTest.verdict(t: SpeedTest) -> str {
+    let held = if t.stuck() { "Something was in the way of the flight: it came only ${t.way_flown()}, so its line says little." } else { "" }
+    let b = t.brake()
+    if held.len() > 0 && b.len() > 0 { "$b $held" } else { "$b$held" }
+}
+
 /// What the legs say about what holds the speed back. A pace that was asked for and kept is no brake.
 fn SpeedTest.brake(t: SpeedTest) -> str {
     let (free, small) = (fps_of(t.turns[2]), fps_of(t.turns[3]))
@@ -192,7 +232,7 @@ fn SpeedTest.kept(t: SpeedTest) -> bool {
     if n == 0 { return false }
     let seen: u32 = 0
     for i in 0..LEGS.len() {
-        if !(LEGS[i].0 is .Looking | .Digging | .Flying) || t.turns[i].len() < 3 { continue }
+        if !(LEGS[i].0 is .Looking | .Digging | .Flying) || LEGS[i].0 is .Flying && t.stuck() || t.turns[i].len() < 3 { continue }
         if fps_of(t.turns[i]) < n.to_f32() * 0.96 { return false }
         seen += 1
     }
@@ -227,7 +267,8 @@ pub fn SpeedTest.sum_up(mut t: SpeedTest, about: Vec<str>, hz: f32, goal: Goal) 
         out.push("  of that ${std.text.join(["${LAP_WORDS[k].clone()} ${ms1(n)}" for (n, k) in parts if n >= 50000], ", ")}")
         out.push("  sent: ${sent_words(v)}")
         out.push("  the worst one: ${w.cause()}")
-        if !(leg is .Free | .Small) { t.rows.push(SpeedRow { name: name.clone(), fps: rate_words(fps_of(v)), usual: ms1(part_of(mut all, 500)), slow: ms1(part_of(mut all, 990)), worst: ms1(w.ns) }) }
+        if leg is .Flying { out.push("  flown: ${t.way_flown()}${if t.stuck() { ". Something was in the way, so this says little about flying" } else { "" }}") }
+        if !(leg is .Free | .Small) { t.rows.push(SpeedRow { name: if leg is .Flying && t.stuck() { "Flying, held up" } else { name.clone() }, fps: rate_words(fps_of(v)), usual: ms1(part_of(mut all, 500)), slow: ms1(part_of(mut all, 990)), worst: ms1(w.ns) }) }
     }
     for (when, v) in t.marks {
         let parts: Vec<str> = []

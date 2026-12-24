@@ -22,7 +22,15 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifndef __APPLE__
+#ifdef __EMSCRIPTEN__
+// A browser: one thread, no other programs and no sockets. What would need them is not built there (docs/WEB.md).
+static inline int port_peer(int f, pid_t *pid, uid_t *uid) { (void)f; (void)pid; (void)uid; return -1; }
+static inline void port_quiet(int f) { (void)f; }
+static inline ssize_t port_self(char *b, size_t n) { (void)b; (void)n; return -1; }
+static inline void port_tie(pid_t us) { (void)us; }
+static inline uint32_t port_rtt(int f) { (void)f; return 0; }
+static inline void port_close_from(int a) { (void)a; }
+#elif !defined(__APPLE__)
 #include <sys/prctl.h>
 #include <netinet/tcp.h>
 // Who is at the other end of a local socket. 0 when that is known.

@@ -126,6 +126,8 @@ static void body(void) { struct Plug *p = cur; for (;;) { int32_t v = p->event(p
 // Begins `body` on the plugin's own stack, and never comes back here.
 #if defined(__APPLE__) || defined(__ANDROID__) // neither has makecontext
 static void set_off(struct Plug *p) { __asm__ volatile("mov sp, %0\n mov x29, xzr\n mov x30, xzr\n br %1" : : "r"(p->stack + STACK), "r"(body)); __builtin_unreachable(); }
+#elif defined(__EMSCRIPTEN__)
+static void set_off(struct Plug *p) { (void)p; abort(); } // no plugin gets this far there
 #else
 static void set_off(struct Plug *p) { static _Thread_local ucontext_t at; getcontext(&at); at.uc_stack.ss_sp = p->stack; at.uc_stack.ss_size = STACK; at.uc_link = NULL; makecontext(&at, body, 0); setcontext(&at); }
 #endif
@@ -143,6 +145,8 @@ static void where_code(struct Plug *p) {
   Dl_info d; unsigned long n = 0; if (!dladdr((void *)p->event, &d)) return;
   uint8_t *at = getsectiondata((const struct mach_header_64 *)d.dli_fbase, "__TEXT", "__text", &n); if (at) { p->lo = (uintptr_t)at; p->hi = p->lo + n; }
 }
+#elif defined(__EMSCRIPTEN__)
+static void where_code(struct Plug *p) { (void)p; }
 #else
 static int find_code(struct dl_phdr_info *i, size_t n, void *to) {
   struct Plug *p = to; uintptr_t lo = 0, hi = 0, at = (uintptr_t)p->event; (void)n;
@@ -152,6 +156,9 @@ static int find_code(struct dl_phdr_info *i, size_t n, void *to) {
 static void where_code(struct Plug *p) { dl_iterate_phdr(find_code, p); }
 #endif
 static int load(struct Plug *p, const char *path, void (**bind)(uint64_t), uint8_t *err, size_t en, uint32_t *el) {
+#ifdef __EMSCRIPTEN__
+  static const char why[] = "plugins don't run in a browser"; (void)path; *bind = NULL; *el = (uint32_t)(sizeof why - 1 < en ? sizeof why - 1 : en); memcpy(err, why, *el); if (!*bind) return 0;
+#endif
   dlerror(); void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL); *bind = h ? dlsym(h, "plugin_bind") : NULL; p->event = h ? dlsym(h, "plugin_event") : NULL;
   uint8_t *st = *bind && p->event ? mmap(NULL, STACK + 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_NORESERVE, -1, 0) : MAP_FAILED;
   if (st == MAP_FAILED) { const char *m = dlerror(); if (!m) m = "not a plugin"; size_t c = strlen(m); if (c > en) c = en; memcpy(err, m, c); *el = (uint32_t)c; if (h) dlclose(h); return 0; }

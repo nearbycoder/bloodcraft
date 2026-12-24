@@ -79,7 +79,7 @@ int32_t ha_start(B dir, size_t dn, B args, size_t an, B env, size_t en, B log, s
 #endif
   if (p == 0) {
     if (group) setpgid(0, 0);
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
     port_tie(me);
 #else
     prctl(PR_SET_PDEATHSIG, SIGTERM); if (getppid() != me) _exit(125);
