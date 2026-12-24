@@ -98,6 +98,8 @@ On pages, always:
 
 Among things in a satchel or a chest A takes or puts all, X half or one, and Y sends a stack across; held while you step over places, A shares out and X leaves one in each. A twice gathers all of a kind. The right stick moves a pointer freely, the triggers scroll, View throws one out, the left stick pressed sorts, and the right stick pressed looks a thing up. On the map the left stick moves the pointer, the right stick the land, and the triggers zoom; X marks a place and Y goes back to you. With the mason wand in hand the pad and the buttons do what the wand's own hints say.
 
+A controller that goes away while you play with it pauses a world of your own. On a phone or tablet it takes the place of the buttons on the screen for as long as it is connected; fingers still work on every page ([TOUCH.md](TOUCH.md#with-a-controller)).
+
 Choosing a text field brings up a keyboard on the screen: A types, X erases, Y is a space, the left stick pressed a capital, LT the other signs, and Menu is done. It has Latin letters only; for other scripts, use a keyboard.
 
 ## Rails and trains

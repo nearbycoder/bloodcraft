@@ -78,6 +78,12 @@ public class Play extends SDLActivity {
         super.onPause();
     }
 
+    /** Offers a text to the other apps, as a message or a note. The game calls it when somebody presses Share. */
+    public static void share(String text) {
+        Intent i = new Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, text);
+        getContext().startActivity(Intent.createChooser(i, null).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+    }
+
     /** Called by the game when the phone took back everything it draws with. The worlds are saved by then. */
     public static void anew() {
         again(getContext());
@@ -85,6 +91,6 @@ public class Play extends SDLActivity {
     }
     private static void again(Context c) {
         Intent i = c.getPackageManager().getLaunchIntentForPackage(c.getPackageName());
-        if (i != null) c.startActivity(Intent.makeRestartActivityTask(i.getComponent()));
+        if (i != null) c.startActivity(Intent.makeRestartActivityTask(i.getComponent()).putExtra("options", trial));
     }
 }

@@ -12,9 +12,21 @@ The website follows by itself. When a release is published, changed or removed, 
 | `Bloodcraft-linux-x86_64.tar.gz`, `Bloodcraft-linux-arm64.tar.gz` | The same as a folder. |
 | `Bloodcraft-macos-arm64.dmg` | A disk image. Drag the app to Applications. |
 | `Bloodcraft-windows-x86_64-setup.exe`, `Bloodcraft-windows-x86_64.zip` | An installer, and the same as a folder. |
+| `Bloodcraft-android-arm64.apk` | For phones, added by hand: see below. |
 | `Bloodcraft-server-linux-x86_64.tar.gz`, `Bloodcraft-server-linux-arm64.tar.gz` | The server alone, from `tools/package-server`: [SERVER.md](SERVER.md). |
 
 `ci.yml` does everything except signing, and needs no secrets. A pull request or a push to `main` gets its short run: the packages, the server and the tests on Linux for Intel and AMD, and nothing at all when only words or the website changed. macOS, Windows and ARM come with a release's tag, before anything is signed, or when somebody asks: `gh workflow run ci.yml --ref BRANCH`. Ask only for a reason; those machines are slow and shared with everyone. What it makes can be fetched from the run for a week; its Mac app is sealed for nobody in particular, so a Mac asks its owner to allow it.
+
+## The app for Android
+
+Every release has one, or the front page says "Not yet". The key that signs it is on one computer only and never on GitHub, so this is done by hand once the draft is there and before it is published. The same run has built the app and played it on two emulated phones. If that went wrong the run is red, but the draft for computers is made all the same.
+
+    gh run download RUN -n android-to-sign -D apk                  # RUN: the number of the release's run
+    APKSIGNER=.../apksigner.jar tools/phone/sign apk/Bloodcraft-android-arm64.apk Bloodcraft-android-arm64.apk KEYS
+    gh release download TAG -p SHA256SUMS.txt && sha256sum Bloodcraft-android-arm64.apk >> SHA256SUMS.txt
+    gh release upload TAG Bloodcraft-android-arm64.apk SHA256SUMS.txt --clobber
+
+Take `Bloodcraft-android-arm64.apk` and not `trying.apk`, which anybody with a cable can look into. `sign` ends with an error if a file inside changed. The certificate must be the one in [PHONES.md](PHONES.md), or nobody can update. The number by which Android tells newer from older comes from the tag (`tools/phone/number`), so each release's tag has to be higher than the last one's.
 
 ## How they are made
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# try-android APK OUT [SERVE]   Plays the app on the phone adb sees: it starts, makes a world, goes to the back and returns, and
+# try-android APK OUT [SERVE [NEWER]]   Plays the app, the trying.apk of `apk`, on the phone adb sees: it starts, makes a world, goes to the back and returns, and
 #   the screen is folded and unfolded under it. With SERVE, the folder
-#   `apk` puts beside the app, it joins a server on the same phone too. OUT gets the pictures and what the game said.
+#   `apk` puts beside the app, it joins a server on the same phone too. NEWER, the app for players, is then installed over it. OUT gets the pictures and what the game said.
 # Every call gives up in the end, so a phone that hangs still leaves its pictures.
 set -u; apk=$1; out=$2; mkdir -p "$out"; tool=$ANDROID_HOME/platform-tools/adb; id=app.bloodcraft.game; bad=0
 adb() { timeout "${LONG:-60}" "$tool" "$@"; }
@@ -14,7 +14,9 @@ same() { [ -n "$pid" ] && [ "$(adb shell pidof $id | tr -d '\r')" = "$pid" ]; } 
 # phones are slow, so a picture may take its time, but it says how much: what never comes is stuck, not slow.
 snap() { case $(adb get-serialno) in emulator-*) adb emu screenrecord screenshot "$(cd "$out" && pwd)/$1.png" > /dev/null;; *) adb exec-out screencap -p > "$out/$1.png";; esac; [ "$(wc -c < "$out/$1.png")" -gt ${2:-60000} ]; }
 shot() { local from=$SECONDS; until snap "$@"; do [ $((SECONDS - from)) -lt 40 ] || { say 1 "the picture '$1' shows something"; return; }; sleep 2; done; say 0 "the picture '$1' shows something$([ $((SECONDS - from)) -lt 3 ] || echo ", $((SECONDS - from)) s late")"; }
-start() { adb logcat -c; adb shell am force-stop $id; adb shell "am start -W -n $id/app.bloodcraft.Play -e options '$1'" | grep -E "Status|TotalTime"; sleep 1; pid=$(adb shell pidof $id | tr -d '\r'); }
+# What was said is kept before it is wiped, with Android's own word on how the app ended.
+runs=0; keep() { runs=$((runs + 1)); log > "$out/run-$runs.log"; adb shell dumpsys activity exit-info $id > "$out/exits.txt"; }
+start() { keep; adb logcat -c; adb shell am force-stop $id; adb shell "am start -W -n $id/app.bloodcraft.Play -e options '$1'" | grep -E "Status|TotalTime"; sleep 1; pid=$(adb shell pidof $id | tr -d '\r'); }
 LONG=300 adb install -r --abi arm64-v8a "$apk"; say $? "it installs"; adb shell pm path $id | grep -q package || exit 1
 adb shell settings put global window_animation_scale 0 > /dev/null; adb shell settings put global enable_freeform_support 1 > /dev/null; adb shell settings put secure immersive_mode_confirmations confirmed > /dev/null; adb shell settings put global hide_error_dialogs 1 > /dev/null # of other apps
 # These phones have no graphics chip, so the picture is drawn as coarsely as the game allows. A phone in the hand (HERE=1)
@@ -22,7 +24,7 @@ adb shell settings put global window_animation_scale 0 > /dev/null; adb shell se
 if [ -z "${HERE:-}" ]; then adb shell "run-as $id sh -c 'mkdir -p files; echo preset low > files/gfx.txt; echo scale 0.4 >> files/gfx.txt; echo hold off > files/display; echo limit 30 >> files/display; cat files/gfx.txt files/display'"; fi
 # Once a minute, what keeps the build machine and the phone busy.
 (while sleep 40; do date -u +%T; top -H -b -n1 | sed -n '3p;8,15p'; adb shell top -H -b -n1 -m 8 | tail -8; log | grep -E "paint:|trial:" | tail -2; done > "$out/busy.txt" 2>&1) & watcher=$!; trap "kill $watcher" EXIT
-start "--menu"; until_said "drawing with" 60; say $? "it starts and gets something to draw with"; until_said "trial: in the menu" 240; say $? "the menu shows"; sleep 15; same; say $? "and is still there a while later"; shot menu; log > "$out/menu.log"
+start "--menu"; until_said "drawing with" 60; say $? "it starts and gets something to draw with"; until_said "trial: in the menu" 240; say $? "the menu shows"; sleep 15; same; say $? "and is still there a while later"; until_said "looked at in" 120 && ! log | grep "painting:" | grep -q WRONG; say $? "it paints right, the way it does everywhere"; shot menu; log > "$out/menu.log"
 alive || exit 1
 start "--world attic --seed 7 --creative --art 128 --radius 4"; until_said "trial: own world" 240; say $? "a world opens"; sleep 45; same; say $? "and goes on"; shot world
 # It opened with the page one gets by pressing Back, so that goes back into the world; then a thumb drags on the left, to walk.
@@ -30,8 +32,19 @@ adb shell input keyevent KEYCODE_BACK; sleep 12; same; say $? "Back leads into t
 adb shell input swipe 200 420 200 260 4000; sleep 8; same; say $? "a thumb on the left does no harm"; shot walked
 adb shell input keyevent KEYCODE_HOME; sleep 4; same; say $? "it lives on in the back"; adb shell "am start -n $id/app.bloodcraft.Play" > /dev/null; sleep 12; same; say $? "and comes back"; shot back
 adb shell run-as $id find files -maxdepth 3 > "$out/files.txt"; grep -q attic "$out/files.txt"; say $? "the world was kept on the way"
+# A made-up controller comes and goes while playing. Then something that only has arrow keys, which isn't one.
+if [ -z "${HERE:-}" ] && [ -x "$(dirname "$0")/made-pad" ]; then
+  adb shell input keyevent KEYCODE_BACK; sleep 6; adb shell input tap 600 250; until_said "played by touch" 20; say $? "it is played by touch"; log > "$out/touch.log"
+  pipe=$(mktemp -u); mkfifo "$pipe"; LONG=400 adb shell uinput - < "$pipe" > "$out/uinput.txt" 2>&1 & exec 7> "$pipe"; pad() { "$(dirname "$0")/made-pad" "$@" >&7; }
+  adb logcat -c; pad plug; sleep 6; adb shell dumpsys input | grep -A12 "Made up controller" | head -30 > "$out/input.txt"; grep -q . "$out/input.txt"; say $? "Android sees a controller"; pad stick 0 -1; sleep 4; pad stick 0 0
+  until_said "played by a controller" 20; say $? "the game hears it"; same; say $? "and goes on when one is plugged in"; ! log | grep -qE "onDestroy|onStop\(\)"; say $? "without its screen being made anew"; sleep 3; shot pad-playing
+  pad press start; sleep 6; shot pad-menu; pad press b; sleep 6; shot pad-back; pad press y; sleep 5; pad press b; sleep 5; same; say $? "its buttons do no harm"; shot pad-again
+  adb logcat -c; exec 7>&-; sleep 6; ! adb shell dumpsys input | grep -q "Made up controller"; say $? "the controller is gone again"; same; say $? "and the game goes on"; ! log | grep -qE "onDestroy|onStop\(\)"; say $? "with the same screen"; shot pad-gone
+  LONG=60 adb shell uinput - < "$pipe" >> "$out/uinput.txt" 2>&1 & exec 7> "$pipe"; adb shell input tap 600 250; sleep 2; adb logcat -c; pad plug-reader; sleep 4; pad swipe-reader; sleep 4; ! log | grep -q "played by a controller"; say $? "a fingerprint reader with arrow keys is no controller"; same; say $? "and does no harm"; exec 7>&-; rm -f "$pipe"
+  adb shell input tap 600 250; sleep 2; shot pad-none; adb shell input keyevent KEYCODE_BACK; sleep 5
+fi
 # Black bars beside the game: Android's way with an app that wants to be sideways on a large screen.
-filled() { local w d; w=$(log | grep -o "Window size: .*" | tail -1 | tr -dc '0-9x'); d=$(log | grep -o "Device size: .*" | tail -1 | tr -dc '0-9x'); [ $((${w/x/*} * 10)) -gt $((${d/x/*} * 8)) ]; say $? "it fills the screen ($w of $d)"; }
+filled() { local w d; until_said "Window size:" 20; w=$(log | grep -o "Window size: .*" | tail -1 | tr -dc '0-9x'); d=$(log | grep -o "Device size: .*" | tail -1 | tr -dc '0-9x'); [ $((${w/x/*} * 10)) -gt $((${d/x/*} * 8)) ]; say $? "it fills the screen ($w of $d)"; }
 # The cover and the inner screen of a phone that folds, by size and density, both halved. Back leaves the pause page first:
 # folded while playing, it must go on playing, and the pictures show whether it did.
 adb shell input keyevent KEYCODE_BACK; sleep 8; same; say $? "it goes on playing"; filled; shot playing
@@ -67,6 +80,8 @@ adb shell "am start -n $id/app.bloodcraft.Play --windowingMode 1" > /dev/null; s
 bars() { adb logcat -c; adb shell cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.$1; sleep 5
   if log | grep -q "onDestroy()"; then for _ in $(seq 90); do log | grep -q "trial: in the menu" && break; sleep 1; done; sleep 3; alive && log | grep -q "trial: in the menu"; say $? "it starts itself again when Android makes the screen anew ($1)"; else echo "untried: the screen made anew ($1), as Android didn't"; fi; }
 bars gestural; shot anew; bars threebutton; grep -q attic <(adb shell run-as $id find files -maxdepth 3); say $? "and the world is still there"
+# The speed test, up to the page with what it found.
+start "--trial --art 128"; until_said "trial: a speed test, over" 240; say $? "the speed test comes to its end"; sleep 6; same; say $? "and the game goes on"; shot speed
 # A server on the same phone, run by the shell, and the app joins it.
 if [ -d "${3:-}" ]; then
   adb shell am force-stop $id # its own world is open to others and holds a port
@@ -78,6 +93,13 @@ if [ -d "${3:-}" ]; then
   # Under Android 14's translator this helper may fall over as it ends. It was well until then, and is no part of the app.
   log | grep -q "Fatal signal.*(serve)" && echo "note: the server for this try fell over when it was stopped"
 fi
+# The app for players takes no options and says little, so the pictures show it. Only an emulated phone lets anyone look into its folder.
+if [ -e "${4:-}" ]; then
+  adb shell am force-stop $id; LONG=300 adb install -r --abi arm64-v8a "$4"; say $? "the app for players installs over it"; adb shell dumpsys package $id | grep -E "versionCode|versionName|flags=" | head -3
+  adb logcat -c; adb shell monkey -p $id -c android.intent.category.LAUNCHER 1 > /dev/null 2>&1; for _ in $(seq 20); do alive && break; sleep 1; done; until_said "drawing with" 90; say $? "it starts from its icon"; pid=$(adb shell pidof $id | tr -d '\r'); sleep 60; same; say $? "and is still there a while later"; shot updated
+  ! log | grep -q "trial:"; say $? "and shows nothing meant for testers"
+  adb root > /dev/null; sleep 5; adb wait-for-device; adb shell ls -R /data/data/$id/files > "$out/files-updated.txt"; grep -q attic "$out/files-updated.txt"; say $? "and the world came through the update"
+fi
 adb shell dumpsys meminfo $id > "$out/memory.txt"; grep -E "TOTAL (PSS|RSS)|TOTAL:" "$out/memory.txt"
-log > "$out/world.log"; ! grep -hiE "refused:|shader:|link:|framebuffer|panic|trap|fatal signal|phone:|reach the screen" "$out"/*.log | grep -v "Fatal signal.*(serve)" | sort | uniq -c | head -20 | grep .; say $? "no complaints"
+keep; ! grep -E "reason=.*(CRASH|ANR|SIGNALED|LOW_MEMORY)" "$out/exits.txt"; say $? "it never fell over"; log > "$out/world.log"; ! grep -hiE "refused:|shader:|link:|framebuffer|panic|trap|fatal signal|phone:|reach the screen" "$out"/*.log | grep -vE "Fatal signal.*\(serve\)|phone: .*, Android [0-9]" | sort | uniq -c | head -20 | grep .; say $? "no complaints"
 exit $bad

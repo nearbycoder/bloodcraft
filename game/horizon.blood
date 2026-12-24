@@ -562,7 +562,7 @@ const VAST_VS: str = """
     layout(location=0) in vec4 a; layout(location=1) in vec4 b;
     // a: the corner from the eye (x, z), blocks to a cell, place. b: where the coarser shape takes over, how much of it at least, from the eye to the player.
     uniform mat4 vp; uniform vec4 mid; uniform vec4 cut; CUT_OUT uniform highp usampler2DArray tracts; uniform sampler2D covered;
-    out vec3 from; out float ground; out vec2 rise; out vec3 top_c; out vec3 side_c; out vec4 sea_c; out vec2 glows;
+    out vec3 from; out vec2 ground; out vec2 rise; out vec3 top_c; out vec3 side_c; out vec4 sea_c; out vec2 glows;
     uvec4 tone(uint id) { int i = min(int(id), 4224); return texelFetch(tracts, ivec3(ivec2(i % 65, i / 65) + ivec2(int(mid.z) & 1, (int(mid.z) >> 1) & 1) * 65, int(mid.z) >> 2), 0); }
     vec3 rgb(uint c) { vec3 v = vec3(float((c >> 16) & 255u), float((c >> 8) & 255u), float(c & 255u)) / 255.0; return v * v; }
     float cover(vec2 w) { ivec2 c = ivec2(floor(w / 16.0)) + ivec2(far_home.xz) / 16; ivec2 d = abs(c - ivec2(mid.xy)); return max(d.x, d.y) > 61 ? 0.0 : texelFetch(covered, c & 127, 0).r; }
@@ -572,7 +572,7 @@ const VAST_VS: str = """
         bool roof = a.w < 0.0; float way = roof ? -1.0 : 1.0; int slot = int(abs(a.w)) - 1; uvec4 q = texelFetch(tracts, ivec3(c + ivec2(slot & 1, (slot >> 1) & 1) * 65, slot >> 2), 0);
         vec2 p = a.xy + vec2(c) * a.z, w = p + eye.xz;
         float m = max(clamp((length(p - b.zw) / b.x - 0.74) / 0.22, 0.0, 1.0), b.y);
-        ground = mix(float(q.x & 65535u), float(q.x >> 16), m) / 256.0; float y = roof ? ground : max(ground, SEA_AT);
+        float h = mix(float(q.x & 65535u), float(q.x >> 16), m) / 256.0, y = roof ? h : max(h, SEA_AT);
         // Under chunks made of blocks it dips, and well inside them it is out of the way altogether.
         float c1 = min(min(cover(w + vec2(-1, -1)), cover(w + vec2(1, -1))), min(cover(w + vec2(-1, 1)), cover(w + vec2(1, 1))));
         if (c1 > 0.0) {
@@ -586,6 +586,8 @@ const VAST_VS: str = """
         from = vec3(p.x, y - eye.y, p.y); gl_Position = vp * vec4(from, 1.0); CUT_AT(dot(cut.xyz, from) + cut.w);
         rise = (vec2(float(q.z >> 24), float(q.w >> 24)) - 128.0) / 16.0 * way;
         uvec4 t = tone(q.y & 65535u), s = tone(q.y >> 16), l = tone(q.z & 65535u), k = tone(q.w & 65535u); float leaf = float((q.z >> 16) & 255u) / 255.0;
+        // A pool above the sea: clear liquid two blocks deep, over the bed that `side` tells of. The shore runs halfway to the next corner.
+        bool pool = ((t.x >> 24) & 1u) == 1u; if (pool) { k = t; t = s; } ground = vec2(h, pool ? 1.875 : -1.875);
         top_c = mix(rgb(t.x), rgb(l.x), leaf); side_c = mix(rgb(s.y), rgb(l.y), leaf); sea_c = vec4(rgb(k.x), float((k.x >> 24) & 1u)); glows = vec2(float(t.y >> 24) / 15.0, roof ? -1.0 : leaf);
     }
     """
@@ -593,7 +595,7 @@ const VAST_VS: str = """
 const VAST_FS: str = """
     //drawn float16a deep24
     #define SEA_AT (den.w > 0.5 ? den_sea.w + 0.875 : SEA_TOP)
-    in vec3 from; in float ground; in vec2 rise; in vec3 top_c; in vec3 side_c; in vec4 sea_c; in vec2 glows; out vec4 o;
+    in vec3 from; in vec2 ground; in vec2 rise; in vec3 top_c; in vec3 side_c; in vec4 sea_c; in vec2 glows; out vec4 o;
     vec3 lit_by(vec3 n, float shade) {
         if (den.w > 0.5) return den_fill.rgb * (0.62 + 0.20 * n.y + 0.10 * n.x + 0.06 * n.z) * 0.86 + den_sea.rgb * (0.5 - 0.5 * n.y) * exp(-max(from.y + eye.y - den_sea.w, 0.0) / 26.0) + den_lamp.rgb * 0.012;
         return ambient(n) + vec3(0.9, 1.0, 1.4) * clock.w + vec3(0.0050, 0.0042, 0.0062) + key.rgb * max(dot(n, sun.xyz), 0.0) * shade;
@@ -620,13 +622,14 @@ const VAST_FS: str = """
         float px = max(length(dFdx(world.xz)), length(dFdy(world.xz))), crown = texture(noise, (world.xz + far_home.xz) / 170.0).g - 0.34;
         c *= 1.0 + max(glows.y, 0.0) * crown * 1.5 * smoothstep(14.0, 4.0, px);
         vec3 col = c * l + c * glows.x * 2.0;
-        float deep_w = roof ? 0.0 : SEA_AT - ground;
+        float deep_w = roof ? 0.0 : max(SEA_AT - ground.x, ground.y), wall = ground.y > SEA_AT - ground.x ? upright : 0.0;
         if (deep_w > 0.3) {
             // The same light as in liquid_shader.blood, without what only shows up close.
             vec2 s = ripple(world.xz); vec3 n = normalize(vec3(s.x, 1.0, s.y)), tone = sea_c.rgb, pure = tone / max(max(tone.r, max(tone.g, tone.b)), 0.02); float thick = mix(1.0, 0.28, sea_c.a);
             vec3 T = exp(-deep_w / max(v.y, 0.03) * 0.42 * thick * (1.22 - pure)), body = (tone * (up * 0.55 + 0.055) + tone * tone * (0.10 + 0.25 * lum(up))) * mix(vec3(1.0), up * 0.35 + 0.04, sea_c.a);
             float fr = 0.03 + 0.97 * pow(clamp(1.0 - dot(v, n), 0.0, 1.0), 5.0); vec3 k = reflect(-v, n); k.y = abs(k.y);
-            c = tone; col = mix(top_c * up, body, 1.0 - T); col = mix(col, sky(k) + key.rgb * sunny * pow(max(dot(normalize(reflect(-v, normalize(n * vec3(1.0, 1.4, 1.0)))), sun.xyz), 0.0), 420.0) * 26.0, fr);
+            // The sea is level; a pool on a slope lies on the tops of its steps alone.
+            vec3 dry = col; c = tone; col = mix(top_c * up, body, 1.0 - T); col = mix(col, sky(k) + key.rgb * sunny * pow(max(dot(normalize(reflect(-v, normalize(n * vec3(1.0, 1.4, 1.0)))), sun.xyz), 0.0), 420.0) * 26.0, fr); col = mix(col, dry, wall);
         }
     #ifdef HAS_LIGHT
         col = shade(col, c, vec3(0, 1, 0), world);
