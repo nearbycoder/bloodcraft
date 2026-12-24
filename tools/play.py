@@ -273,6 +273,8 @@ def run_file(path, extra):
     if "--port" not in extra and "--join" not in extra and "--menu" not in extra:
         args.append("--solo")
     more = dict(w.split("=", 1) for l in lines if l.startswith("# env:") for w in l[6:].split())
+    if "--shown" in extra:  # everything as players have it, window and all, but on a screen that isn't there
+        more |= {"SDL_VIDEODRIVER": "offscreen", "SDL_AUDIODRIVER": "dummy", "DISPLAY": "", "WAYLAND_DISPLAY": ""}
     p = subprocess.Popen(args + extra, env={**os.environ, **more, "BLOODCRAFT_HOME": home, "BLOODCRAFT_SOCKET": f"/tmp/bcqa-{os.getpid()}.sock"},
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", preexec_fn=with_us)
     # A shader that doesn't compile leaves something undrawn, and the script would never notice.

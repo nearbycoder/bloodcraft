@@ -116,7 +116,9 @@ void hg_zeros(void) { static int done; if (!done) { static const float none[1024
 // Called for each new program (programs.c), so nobody has to set which unit a texture is on.
 void hg_wire_up(uint32_t p) {
 #define X(name, unit, sampler) {sampler, unit},
-  static const struct { const char *n; int u; } at[] = {UNITS(X)};
+  // The far land borrows two units right before it draws (horizon.c). Until then both of its pictures would be on unit 0, and a
+  // program with two kinds of picture on one unit can't be drawn with.
+  const struct { const char *n; int u; } at[] = {UNITS(X) {"tracts", hg_at_paint}, {"covered", hg_at_work}};
 #undef X
   GLint was; glGetIntegerv(GL_CURRENT_PROGRAM, &was); glUseProgram(p);
   for (size_t i = 0; i < sizeof at / sizeof *at; i++) if (at[i].n[0]) { GLint l = glGetUniformLocation(p, at[i].n); if (l >= 0) glUniform1i(l, at[i].u); }
@@ -197,7 +199,9 @@ int32_t hg_clocked(void) {
   glGetQueryObjectui64v(q[0], GL_QUERY_RESULT, &a); glGetQueryObjectui64v(q[1], GL_QUERY_RESULT, &b); return ok = a && b > a;
 }
 void hg_arena_turn(void); // in arena.c
+void hg_part_over(int32_t k); // in firsts.c
 void hg_mark(int32_t k) {
+  if (hg_tally.watch) hg_part_over(k);
   if (!k && !bank) hg_arena_turn();
   if (timing == 2 && !bank) { mark_waiting(k); return; }
   if (bank || !timing || !es_timed() || k < 0 || k >= MARKS) return;

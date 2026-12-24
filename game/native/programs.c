@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define GL_PLAIN // our threads draw too, and that is nobody's to count
 #include "gl.h"
 #if defined(__APPLE__) && !PHONE
 #include <OpenGL/OpenGL.h>
@@ -18,6 +19,7 @@
 #define GL_COMPLETION_STATUS_KHR 0x91B1
 #endif
 void hg_wire_up(uint32_t p); void hg_zeros(void); // in gfx.c
+void hg_rehearsed(GLuint p); void hg_asked(GLuint p, int no); int hg_order(GLuint p); // in firsts.c
 int hs_stamping(void); void hs_stamp(const uint8_t *s, size_t sn); // in slow.c
 
 enum { MOST = 256, LATER = 1 << 24 }; // from LATER on: nobody asked for it yet
@@ -75,29 +77,92 @@ static int judge(Job *j) {
   return ok;
 }
 static Job *next(void) { Job *b = NULL; for (int i = 0; i < MOST; i++) if (job[i].state == WAITS && (!b || job[i].no < b->no)) b = &job[i]; return b; }
-// Apple's driver answers that a program is made and does most of the work when it first draws. So it draws here first: one
-// dot nobody sees, with nothing bound but zeros where the shared values go. Not on Linux, where making is all there is to do
-// and Mesa 26.2 fell over once in forty starts while two threads drew at once.
-static int rehearsing;
-static void set_stage(void) {
-  static const float none[1024]; GLuint va, fb, t, b; glGenVertexArrays(1, &va); glBindVertexArray(va);
-  glGenBuffers(1, &b); glBindBuffer(GL_UNIFORM_BUFFER, b); glBufferData(GL_UNIFORM_BUFFER, sizeof none, none, GL_STATIC_DRAW); glBindBufferBase(GL_UNIFORM_BUFFER, 0, b);
-  glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
-  glGenFramebuffers(1, &fb); glBindFramebuffer(GL_FRAMEBUFFER, fb); glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t, 0);
-  glBindTexture(GL_TEXTURE_2D, 0); glViewport(0, 0, 1, 1);
+// Apple's driver answers that a program is made and does most of the work when it first draws: once more for each kind of picture
+// it draws into, each way of mixing and each layout of corners. So it draws here first, out of sight, with what it will really be
+// drawn with. Shaders say what that is: a line `//corners 3f3f4f` in the vertex part, numbers and kind of each part of a corner
+// (`each`: a new one for each piece), and `//drawn float16a deep24 mix302,303` in the fragment part, one for each way it is used,
+// in the words firsts.c writes. BLOODCRAFT_PROGRAMS=rehearse BLOODCRAFT_START=1 names the ones nobody told (`x rehearse`).
+// Not on Linux, where making is all there is to do and Mesa 26.2 fell over once in forty starts while two threads drew at once.
+static int rehearsing; // 2: as it was done before, always into one plain picture, to compare
+enum { ONTO = 12 };
+typedef struct { GLuint lent[16], zeros; struct { char what[64]; GLuint fb; } onto[ONTO]; int n; } Stage;
+static void set_stage(Stage *s) {
+  static const float none[1024]; glGenBuffers(1, &s->zeros); glBindBuffer(GL_UNIFORM_BUFFER, s->zeros); glBufferData(GL_UNIFORM_BUFFER, sizeof none, none, GL_STATIC_DRAW);
+  glBindBufferBase(GL_UNIFORM_BUFFER, 0, s->zeros); glViewport(0, 0, 1, 1);
 }
-static void rehearse(GLuint p) {
-  glUseProgram(p); glDrawArrays(GL_TRIANGLES, 0, 3); GLenum e = glGetError();
-  if (e && hs_stamping()) { char b[64]; hs_stamp((const uint8_t *)b, (size_t)snprintf(b, sizeof b, "REFUSED 0x%x rehearsing %u", e, p)); }
+// Pictures of one dot to draw into, as `what` says. Kept, for there are few kinds.
+static void set_onto(Stage *s, const char *what) {
+  static const struct { const char *name; GLenum in; } sort[] = {{"float16a", GL_RGBA16F}, {"float32a", GL_RGBA32F}, {"float32", GL_R32F}, {"float16", GL_R16F}, {"float11", GL_R11F_G11F_B10F}, {"byte8a", GL_RGBA8}, {"srgb8a", GL_SRGB8_ALPHA8}, {"deep24", GL_DEPTH_COMPONENT24}};
+  for (int i = 0; i < s->n; i++) if (!strcmp(s->onto[i].what, what)) { glBindFramebuffer(GL_FRAMEBUFFER, s->onto[i].fb); return; }
+  GLuint fb, t; glGenFramebuffers(1, &fb); glBindFramebuffer(GL_FRAMEBUFFER, fb); glActiveTexture(GL_TEXTURE0);
+  if (s->n < ONTO) { SDL_strlcpy(s->onto[s->n].what, what, sizeof s->onto[0].what); s->onto[s->n++].fb = fb; }
+  static const GLenum bufs[2] = {GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1}; int colors = 0; char w[16];
+  for (const char *c = what; sscanf(c, " %15s", w) == 1; c += strspn(c, " ") + strlen(w)) for (size_t i = 0; i < sizeof sort / sizeof *sort; i++) if (!strcmp(w, sort[i].name)) {
+    int deep = sort[i].in == GL_DEPTH_COMPONENT24; if (!deep && colors == 2) break;
+    glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t); glTexImage2D(GL_TEXTURE_2D, 0, es_float((GLint)sort[i].in), 1, 1, 0, deep ? GL_DEPTH_COMPONENT : GL_RGBA, GL_FLOAT, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glFramebufferTexture2D(GL_FRAMEBUFFER, deep ? GL_DEPTH_ATTACHMENT : bufs[colors++], GL_TEXTURE_2D, t, 0);
+  }
+  glBindTexture(GL_TEXTURE_2D, 0); if (colors) glDrawBuffers(colors, bufs); else { glDrawBuffer(GL_NONE); glReadBuffer(GL_NONE); }
+}
+static void set_corners(Stage *s, const char *what) {
+  GLsizei sum = 0; int each = 0; const char *c = what; glBindBuffer(GL_ARRAY_BUFFER, s->zeros);
+  for (; *c >= '1' && *c <= '4'; c += 2) sum += (*c - '0') * 4;
+  each = !strncmp(c, " each", 5); GLuint i = 0; uintptr_t at = 0;
+  for (c = what; *c >= '1' && *c <= '4'; c += 2, i++) {
+    GLint n = *c - '0'; glEnableVertexAttribArray(i); glVertexAttribDivisor(i, (GLuint)each);
+    if (c[1] == 'u') glVertexAttribIPointer(i, n, GL_UNSIGNED_INT, sum, (const void *)at); else glVertexAttribPointer(i, n, GL_FLOAT, GL_FALSE, sum, (const void *)at);
+    at += (uintptr_t)n * 4;
+  }
+}
+// A picture of one dot for each one the program reads, of the kind it reads. With nothing there Apple's driver complains, and may
+// make another program than it needs later.
+static void lend(GLuint p, GLuint *lent) {
+  static const struct { GLenum kind, at, in, f, k; } sort[] = {
+    {GL_SAMPLER_2D, GL_TEXTURE_2D, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE}, {GL_SAMPLER_3D, GL_TEXTURE_3D, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE},
+    {GL_SAMPLER_2D_ARRAY, GL_TEXTURE_2D_ARRAY, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE}, {GL_SAMPLER_2D_ARRAY_SHADOW, GL_TEXTURE_2D_ARRAY, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT},
+    {GL_UNSIGNED_INT_SAMPLER_2D, GL_TEXTURE_2D, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT}, {GL_UNSIGNED_INT_SAMPLER_2D_ARRAY, GL_TEXTURE_2D_ARRAY, GL_RGBA32UI, GL_RGBA_INTEGER, GL_UNSIGNED_INT},
+#if !PHONE
+    {GL_SAMPLER_BUFFER, GL_TEXTURE_BUFFER, GL_RGBA32F, 0, 0},
+#endif
+  };
+  enum { SORTS = sizeof sort / sizeof *sort }; static const uint32_t dot[4]; GLint n = 0; glGetProgramiv(p, GL_ACTIVE_UNIFORMS, &n);
+  for (GLint i = 0; i < n; i++) {
+    char name[64]; GLint many = 0, unit = 0, l; GLenum kind = 0; glGetActiveUniform(p, (GLuint)i, sizeof name, NULL, &many, &kind, name);
+    int k = 0; while (k < SORTS && sort[k].kind != kind) k++; if (k == SORTS || (l = glGetUniformLocation(p, name)) < 0) continue;
+    glGetUniformiv(p, l, &unit); glActiveTexture(GL_TEXTURE0 + (GLenum)unit); GLenum at = sort[k].at;
+    if (lent[k]) { glBindTexture(at, lent[k]); continue; }
+    glGenTextures(1, &lent[k]); glBindTexture(at, lent[k]);
+#if !PHONE
+    if (at == GL_TEXTURE_BUFFER) { GLuint b; glGenBuffers(1, &b); glBindBuffer(at, b); glBufferData(at, sizeof dot, dot, GL_STATIC_DRAW); glTexBuffer(at, GL_RGBA32F, b); continue; }
+#endif
+    if (at == GL_TEXTURE_2D) glTexImage2D(at, 0, (GLint)sort[k].in, 1, 1, 0, sort[k].f, sort[k].k, dot); else glTexImage3D(at, 0, (GLint)sort[k].in, 1, 1, 1, 0, sort[k].f, sort[k].k, dot);
+    glTexParameteri(at, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(at, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    if (kind == GL_SAMPLER_2D_ARRAY_SHADOW) glTexParameteri(at, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+  }
+}
+static void rehearse(Stage *s, const Job *j) {
+  const char *corners = rehearsing == 1 ? strstr(j->text[0], "//corners ") : NULL, *drawn = rehearsing == 1 ? strstr(j->text[1], "//drawn ") : NULL; GLuint va;
+  glGenVertexArrays(1, &va); glBindVertexArray(va); if (corners) set_corners(s, corners + 10);
+  glUseProgram(j->p); lend(j->p, s->lent);
+  do {
+    char line[96] = "byte8a"; if (drawn) sscanf(drawn + 8, "%95[^\n]", line);
+    char *mix = strstr(line, " mix"), *less = strstr(line, " noalpha"); unsigned from = 0, to = 0; if (mix) { sscanf(mix, " mix%x,%x", &from, &to); *mix = 0; } if (less) *less = 0;
+    set_onto(s, line); if (mix) glEnable(GL_BLEND); else glDisable(GL_BLEND); glBlendFunc(mix ? from : GL_ONE, mix ? to : GL_ZERO); // glass's way of mixing may not be left on where two pictures are drawn into
+    glColorMask(1, 1, 1, less == NULL); if (strstr(line, "srgb")) glEnable(GL_FRAMEBUFFER_SRGB); else glDisable(GL_FRAMEBUFFER_SRGB);
+    if (hs_stamping()) hg_rehearsed(j->p);
+    glDrawArrays(GL_TRIANGLES, 0, 3); GLenum e = glGetError();
+    if (e && hs_stamping()) { char b[160]; hs_stamp((const uint8_t *)b, (size_t)snprintf(b, sizeof b, "REFUSED 0x%x rehearsing %d: %s", e, hg_order(j->p), line)); }
+  } while (drawn && (drawn = strstr(drawn + 8, "//drawn ")));
+  glBindVertexArray(0); glDeleteVertexArrays(1, &va);
 }
 static int SDLCALL worker(void *mine) {
-  Hand *h = mine; int able = take_up(h->room); if (able && rehearsing) set_stage();
+  Hand *h = mine; Stage stage = {0}; int able = take_up(h->room); if (able && rehearsing) set_stage(&stage);
   SDL_LockMutex(lock);
   while (able && !stop) {
     Job *j = next();
     if (!j) { if (!SDL_WaitConditionTimeout(news, lock, 4000) && !next()) break; continue; }
     j->state = AWAY; SDL_UnlockMutex(lock);
-    set_out(j); int ok = judge(j); if (ok && rehearsing) rehearse(j->p); glUseProgram(0); glFinish(); // the other context must find it whole
+    set_out(j); int ok = judge(j); if (ok && rehearsing) rehearse(&stage, j); glUseProgram(0); glFinish(); // the other context must find it whole
     SDL_LockMutex(lock); j->ok = ok; j->state = BACK; SDL_BroadcastCondition(news);
   }
   h->left = able ? 1 : 2; SDL_BroadcastCondition(news); SDL_UnlockMutex(lock); if (able) lay_down(); return 0;
@@ -124,6 +189,7 @@ static void hire(void) {
 // How this driver is best asked: 1 on threads of ours, 2 many at once and it says when each is done, 0 one after another.
 // Mesa offers the second, but whoever asks it anything waits for all that was begun before: for seconds, on a first start.
 static void choose(void) {
+  hg_tally.watch = hs_stamping();
   const char *e = SDL_getenv("BLOODCRAFT_PROGRAMS"); lock = SDL_CreateMutex(); news = SDL_CreateCondition();
 #if defined(__APPLE__) && !PHONE
   side = rehearsing = 1;
@@ -132,8 +198,10 @@ static void choose(void) {
   side = !PHONE && who && strstr(who, "Mesa") ? 1 : SDL_GL_ExtensionSupported("GL_KHR_parallel_shader_compile") || SDL_GL_ExtensionSupported("GL_ARB_parallel_shader_compile") ? 2 : 0;
 #endif
   if (e && !strcmp(e, "rehearse")) side = rehearsing = 1;
+  else if (e && !strcmp(e, "plain")) { side = 1; rehearsing = 2; }
   else if (e) side = !strcmp(e, "thread") ? 1 : !strcmp(e, "one") ? 0 : !strcmp(e, "driver") ? 2 : side;
   int n = SDL_GetNumLogicalCPUCores() / 3; most_hands = n < 1 ? 1 : n > HANDS ? HANDS : n;
+  if (e && !strcmp(e, "rehearse")) most_hands = 1; // Mesa, see above
 }
 
 // ---- the main thread's side ----
@@ -152,7 +220,7 @@ static void clear(Job *j) { shut(); j->state = NONE; unshut(); open--; }
 static void close_up(Job *j, int ok) {
   if (j->gone) { for (int k = 0; k < 2; k++) { free(j->text[k]); j->text[k] = NULL; } glDeleteProgram(j->p); clear(j); return; }
   made++;
-  if (hs_stamping()) { char b[96]; hs_stamp((const uint8_t *)b, (size_t)snprintf(b, sizeof b, "program %u after %.1f ms, %zu letters", j->p, (double)(SDL_GetTicksNS() - j->begun) / 1e6, strlen(j->text[0]) + strlen(j->text[1]))); }
+  if (hs_stamping()) { char b[96]; hs_stamp((const uint8_t *)b, (size_t)snprintf(b, sizeof b, "program %d after %.1f ms, %zu letters", hg_order(j->p), (double)(SDL_GetTicksNS() - j->begun) / 1e6, strlen(j->text[0]) + strlen(j->text[1]))); }
   for (int k = 0; k < 2; k++) { free(j->text[k]); j->text[k] = NULL; }
   if (ok) { clear(j); return; }
   j->state = BAD; fprintf(stderr, "shader: %s\n", j->why); if (!wrong[0]) snprintf(wrong, sizeof wrong, "%s", j->why);
@@ -177,7 +245,7 @@ uint32_t hg_program(const uint8_t *v, size_t vn, const uint8_t *f, size_t fn) {
   hg_zeros(); if (open == MOST) all_in();
   int i = 0; while (i < MOST && job[i].state) i++; if (i == MOST) return 0;
   Job *j = &job[i]; char *a = whole(0, v, vn), *b = whole(1, f, fn); open++;
-  shut(); memset(j, 0, sizeof *j); j->p = glCreateProgram(); j->text[0] = a; j->text[1] = b; j->no = no++; j->begun = SDL_GetTicksNS(); j->state = WAITS; unshut();
+  shut(); memset(j, 0, sizeof *j); j->p = glCreateProgram(); j->text[0] = a; j->text[1] = b; j->no = no++; hg_asked(j->p, j->no); j->begun = SDL_GetTicksNS(); j->state = WAITS; unshut();
   if (side == 1) { hire(); SDL_LockMutex(lock); SDL_BroadcastCondition(news); SDL_UnlockMutex(lock); }
   return j->p;
 }
@@ -208,7 +276,7 @@ uint32_t hg_there(uint32_t p) {
   Job *j = find(p); if (!j) return p;
   if (j->state != BAD) {
     Uint64 t = SDL_GetTicksNS(); come(j, 1); t = SDL_GetTicksNS() - t; stalls++; stalled += t;
-    if (hs_stamping()) { char b[80]; int l = snprintf(b, sizeof b, "WAITED %.1f ms for program %u", t / 1e6, p); hs_stamp((const uint8_t *)b, (size_t)l); }
+    if (hs_stamping()) { char b[80]; int l = snprintf(b, sizeof b, "WAITED %.1f ms for program %d", t / 1e6, hg_order(p)); hs_stamp((const uint8_t *)b, (size_t)l); }
   }
   return find(p) ? 0 : p;
 }

@@ -65,7 +65,7 @@ void hg_horizon_draw(const float *d, size_t n) {
   // A roof is seen from below, where its faces turn the other way.
   int turned = 0; for (size_t i = 3; i < n; i += 8) turned |= d[i] < 0;
   turned = turned && glIsEnabled(GL_CULL_FACE); if (turned) glDisable(GL_CULL_FACE);
-  glDrawElementsInstanced(GL_TRIANGLES, hz.count, GL_UNSIGNED_SHORT, 0, (GLsizei)(n / 8)); if (turned) glEnable(GL_CULL_FACE);
+  WATCHED(glDrawElementsInstanced(GL_TRIANGLES, hz.count, GL_UNSIGNED_SHORT, 0, (GLsizei)(n / 8))); if (turned) glEnable(GL_CULL_FACE);
 }
 // Faces of what stands on the land, two numbers each (core/relic.blood), from the face `at` on. With `room` for that many
 // faces everything there was is forgotten first.

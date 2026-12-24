@@ -169,7 +169,7 @@ static void lookup(const int32_t *p, size_t n) {
   for (int k = 0; k < pages; k++) if (run[k].many) {
     glBindVertexArray(page[k].va); hg_quads(longest); glDisableVertexAttribArray(1);
     glActiveTexture(GL_TEXTURE0 + hg_at_paint); glBindTexture(GL_TEXTURE_BUFFER, page[k].view);
-    if (!hg_tally.dry) glMultiDrawElementsBaseVertex(GL_TRIANGLES, run[k].n, GL_UNSIGNED_INT, run[k].zero, (GLsizei)run[k].many, run[k].base); hg_tally.draws++; hg_tally.pieces += run[k].many; run[k].many = 0; tally.calls++;
+    WATCHED(glMultiDrawElementsBaseVertex(GL_TRIANGLES, run[k].n, GL_UNSIGNED_INT, run[k].zero, (GLsizei)run[k].many, run[k].base)); hg_tally.draws++; hg_tally.pieces += run[k].many; run[k].many = 0; tally.calls++;
   }
 #endif
 }
@@ -197,7 +197,7 @@ static void by_orders(const int32_t *p, size_t n) {
   for (int k = 0; k < pages; k++) if (many[k]) {
     glBindVertexArray(page[k].va); hg_quads(longest); glBindBuffer(GL_ARRAY_BUFFER, places);
     glEnableVertexAttribArray(1); glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 16, 0); glVertexAttribDivisor(1, 1);
-    if (!hg_tally.dry) draw(GL_TRIANGLES, GL_UNSIGNED_INT, (const void *)((uintptr_t)(from[k] - many[k]) * 20), (GLsizei)many[k], 0); tally.calls++; hg_tally.draws++; hg_tally.pieces += many[k];
+    WATCHED(draw(GL_TRIANGLES, GL_UNSIGNED_INT, (const void *)((uintptr_t)(from[k] - many[k]) * 20), (GLsizei)many[k], 0)); tally.calls++; hg_tally.draws++; hg_tally.pieces += many[k];
   }
 }
 // Draws pieces of the buffers. Each is five numbers: first quad, how many, and the origin's x, z and w. The origin reaches the

@@ -85,8 +85,8 @@ static void pair(GLint in, GLenum *f, GLenum *k, int empty) {
   case GL_RG16F: *f = GL_RG; *k = GL_FLOAT; return;
   }
 }
-void es_image2(GLenum t, GLint l, GLint in, GLsizei w, GLsizei h, GLint b, GLenum f, GLenum k, const void *d) { if (hg_es) pair(in, &f, &k, !d); glTexImage2D(t, l, in, w, h, b, f, k, d); }
-void es_image3(GLenum t, GLint l, GLint in, GLsizei w, GLsizei h, GLsizei z, GLint b, GLenum f, GLenum k, const void *d) { if (hg_es) pair(in, &f, &k, !d); glTexImage3D(t, l, in, w, h, z, b, f, k, d); }
+void es_image2(GLenum t, GLint l, GLint in, GLsizei w, GLsizei h, GLint b, GLenum f, GLenum k, const void *d) { if (hg_es) pair(in, &f, &k, !d); TIMED(glTexImage2D(t, l, in, w, h, b, f, k, d), "room for a picture", (int64_t)w * h); }
+void es_image3(GLenum t, GLint l, GLint in, GLsizei w, GLsizei h, GLsizei z, GLint b, GLenum f, GLenum k, const void *d) { if (hg_es) pair(in, &f, &k, !d); TIMED(glTexImage3D(t, l, in, w, h, z, b, f, k, d), "room for pictures", (int64_t)w * h * z); }
 
 // ES turns light into sRGB whenever the picture drawn into is one, and only some cards can be told not to.
 static int lacks(GLenum what) { return hg_es && ((what == GL_FRAMEBUFFER_SRGB && !srgb_off) || (what == GL_CLIP_DISTANCE0 && !cuts)); }

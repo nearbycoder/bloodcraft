@@ -98,16 +98,19 @@ int es_timed(void); // whether the card can say how long it took
 // What goes to the graphics chip, counted for `--bench` and the performance test: calls that draw, the pieces in them, bytes for
 // its buffers and for its pictures. Each step costs an addition. A call through a pointer of its own adds itself: see arena.c.
 // `dry` leaves the drawing itself out, for measuring the rest where a processor would have to draw.
-typedef struct { uint64_t draws, pieces, bytes, dots; int dry; } Tally;
+typedef struct { uint64_t draws, pieces, bytes, dots; int dry, watch; } Tally; // watch: see firsts.c
 extern Tally hg_tally;
-#if !defined(ES_ITSELF) && !defined(GL_ASK)
-static inline void tally_elements(GLenum m, GLsizei n, GLenum t, const void *p) { hg_tally.draws++; hg_tally.pieces++; if (!hg_tally.dry) glDrawElements(m, n, t, p); }
-static inline void tally_from(GLenum m, GLsizei n, GLenum t, const void *p, GLint b) { hg_tally.draws++; hg_tally.pieces++; if (!hg_tally.dry) glDrawElementsBaseVertex(m, n, t, p, b); }
-static inline void tally_arrays(GLenum m, GLint a, GLsizei n) { hg_tally.draws++; hg_tally.pieces++; if (!hg_tally.dry) glDrawArrays(m, a, n); }
-static inline void tally_many(GLenum m, GLint a, GLsizei n, GLsizei k) { hg_tally.draws++; hg_tally.pieces++; if (!hg_tally.dry) glDrawArraysInstanced(m, a, n, k); }
-static inline void tally_data(GLenum t, GLsizeiptr n, const void *d, GLenum u) { if (d) hg_tally.bytes += (uint64_t)n; glBufferData(t, n, d, u); }
-static inline void tally_part(GLenum t, GLintptr at, GLsizeiptr n, const void *d) { hg_tally.bytes += (uint64_t)n; glBufferSubData(t, at, n, d); }
-static inline void tally_dots(GLenum t, GLint l, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d, GLenum f, GLenum k, const void *p) { hg_tally.dots += (uint64_t)w * (uint64_t)h * (uint64_t)d; glTexSubImage3D(t, l, x, y, z, w, h, d, f, k, p); }
+void hg_draw_begins(void); void hg_draw_ends(void); void hg_call_begins(void); void hg_call_ends(const char *what, int64_t much); // in firsts.c
+#define WATCHED(draw) do { if (hg_tally.dry) break; if (hg_tally.watch) hg_draw_begins(); draw; if (hg_tally.watch) hg_draw_ends(); } while (0)
+#define TIMED(call, what, much) do { if (hg_tally.watch) hg_call_begins(); call; if (hg_tally.watch) hg_call_ends(what, (int64_t)(much)); } while (0)
+#if !defined(ES_ITSELF) && !defined(GL_ASK) && !defined(GL_PLAIN)
+static inline void tally_elements(GLenum m, GLsizei n, GLenum t, const void *p) { hg_tally.draws++; hg_tally.pieces++; WATCHED(glDrawElements(m, n, t, p)); }
+static inline void tally_from(GLenum m, GLsizei n, GLenum t, const void *p, GLint b) { hg_tally.draws++; hg_tally.pieces++; WATCHED(glDrawElementsBaseVertex(m, n, t, p, b)); }
+static inline void tally_arrays(GLenum m, GLint a, GLsizei n) { hg_tally.draws++; hg_tally.pieces++; WATCHED(glDrawArrays(m, a, n)); }
+static inline void tally_many(GLenum m, GLint a, GLsizei n, GLsizei k) { hg_tally.draws++; hg_tally.pieces++; WATCHED(glDrawArraysInstanced(m, a, n, k)); }
+static inline void tally_data(GLenum t, GLsizeiptr n, const void *d, GLenum u) { if (d) hg_tally.bytes += (uint64_t)n; TIMED(glBufferData(t, n, d, u), "room for a buffer", n); }
+static inline void tally_part(GLenum t, GLintptr at, GLsizeiptr n, const void *d) { hg_tally.bytes += (uint64_t)n; TIMED(glBufferSubData(t, at, n, d), "filling a buffer", n); }
+static inline void tally_dots(GLenum t, GLint l, GLint x, GLint y, GLint z, GLsizei w, GLsizei h, GLsizei d, GLenum f, GLenum k, const void *p) { hg_tally.dots += (uint64_t)w * (uint64_t)h * (uint64_t)d; TIMED(glTexSubImage3D(t, l, x, y, z, w, h, d, f, k, p), "filling a picture", (int64_t)w * h * d); }
 #undef glDrawElements
 #undef glDrawElementsBaseVertex
 #undef glDrawArrays
