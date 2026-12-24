@@ -59,6 +59,14 @@ int32_t hs_facts(uint8_t *o, size_t n) {
   if (hs_teller) at += (size_t)hs_teller(b + at, n - at);
   return (int32_t)at;
 }
+// All of that with what was found out about the drawing: what to send when something looks wrong. No names and no places are in it.
+extern const char *es_notes(void);
+int32_t hs_report(uint8_t *o, size_t n) {
+  int32_t at = hs_facts(o, n); GLint a = 0, b = 0, c = 0; glGetIntegerv(GL_MAX_ARRAY_TEXTURE_LAYERS, &a); glGetIntegerv(GL_MAX_COLOR_ATTACHMENTS, &b); glGetIntegerv(GL_MAX_DRAW_BUFFERS, &c); int w = SDL_snprintf((char *)o + at, n - (size_t)at, "layers %d, colors at once %d of %d\n%s", a, c, b, es_notes());
+  return at + w < (int32_t)n ? at + w : (int32_t)n - 1;
+}
+void (*hs_sharer)(const char *text); // the page a phone has for giving something to another app
+int32_t hs_share(const uint8_t *d, size_t n) { if (hs_sharer && n) { char *s = SDL_strndup((const char *)d, n); if (s) hs_sharer(s); SDL_free(s); } return hs_sharer != NULL; }
 void hs_buzz(float strength, int32_t ms) {
   if (hs_buzzer) { hs_buzzer(ms, strength); return; }
   static SDL_Haptic *h; static int asked;

@@ -22,8 +22,9 @@ SUMS = "SHA256SUMS.txt"
 SYSTEMS = [("Bloodcraft-macos-arm64", "Mac", "Apple silicon"), ("Bloodcraft-macos-x86_64", "Mac", "Intel"),
            ("Bloodcraft-windows-x86_64", "Windows", "Intel and AMD, 64-bit"), ("Bloodcraft-windows-arm64", "Windows on ARM", "ARM, 64-bit"),
            ("Bloodcraft-linux-x86_64", "Linux", "Intel and AMD, 64-bit"), ("Bloodcraft-linux-arm64", "Linux on ARM", "ARM, 64-bit"),
+           ("Bloodcraft-android-arm64", "Android", "ARM, 64-bit"),
            ("Bloodcraft-server-linux-x86_64", "Server for Linux", "Intel and AMD, 64-bit"), ("Bloodcraft-server-linux-arm64", "Server for Linux on ARM", "ARM, 64-bit")]
-KINDS = [(".dmg", "Disk image"), ("-setup.exe", "Installer"), (".AppImage", "AppImage"), (".zip", ".zip"), (".tar.gz", ".tar.gz")]
+KINDS = [(".dmg", "Disk image"), ("-setup.exe", "Installer"), (".AppImage", "AppImage"), (".apk", "App"), (".zip", ".zip"), (".tar.gz", ".tar.gz")]
 USUAL = ["Mac", "Windows", "Linux", "Linux on ARM"]
 
 
@@ -201,7 +202,7 @@ def inside(v, faults, level):
     out.append("</div>")
     sums = [f for f in v["files"] if f["sha256"] and f["name"] != SUMS]
     if sums:
-        whole = f'<p>All of them in one file: <a href="{AT}/download/{tag}/{SUMS}">{SUMS}</a></p>' if any(f["name"] == SUMS for f in v["files"]) else ""
+        whole = f'<p>In a file to check with: <a href="{AT}/download/{tag}/{SUMS}">{SUMS}</a></p>' if any(f["name"] == SUMS for f in v["files"]) else ""
         out.append('<details class="sums"><summary>Check a download with SHA-256</summary>\n<ul>\n' + "\n".join(f'<li><span>{f["name"]}</span> <code>{f["sha256"]}</code></li>' for f in sums) + f"\n</ul>\n{whole}</details>")
     return "\n".join(out)
 

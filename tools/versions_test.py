@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """versions_test.py [DIR]  tries tools/versions.py with a made-up list: twelve versions, a trial, a draft that nobody may
 see, and notes that mean harm. With DIR it also writes that page there, to be looked at. It asks no network."""
-import copy, sys
+import copy, subprocess, sys
 from html.parser import HTMLParser
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import versions as V
 
-FILES = ["Bloodcraft-linux-arm64.AppImage", "Bloodcraft-linux-arm64.tar.gz", "Bloodcraft-linux-x86_64.AppImage", "Bloodcraft-linux-x86_64.tar.gz", "Bloodcraft-macos-arm64.dmg",
+FILES = ["Bloodcraft-android-arm64.apk", "Bloodcraft-linux-arm64.AppImage", "Bloodcraft-linux-arm64.tar.gz", "Bloodcraft-linux-x86_64.AppImage", "Bloodcraft-linux-x86_64.tar.gz", "Bloodcraft-macos-arm64.dmg",
          "Bloodcraft-server-linux-arm64.tar.gz", "Bloodcraft-server-linux-x86_64.tar.gz", "Bloodcraft-windows-x86_64-setup.exe", "Bloodcraft-windows-x86_64.zip"]
 NOTES = """Version {n} is made up. It has *everything* a young game needs, and a [guide](https://github.com/nearbycoder/bloodcraft/blob/main/docs/SERVER.md).
 
@@ -122,6 +122,10 @@ def main():
         V.kept = real
     only = V.page(V.clean([release("v0.2.0-rc.1", "01-01", prerelease=True)]), {}, shell)
     is_('class="newest"' not in only and 'id="v0.2.0-rc.1"' in only, "a trial alone is never the newest")
+    # Android installs only what counts higher, so its numbers have to rise the way the versions do.
+    made = ["0.2.0", "0.2.1-alpha.2", "0.2.1-beta.1", "0.2.1-beta.12", "0.2.1-rc.1", "0.2.1-rc.10", "0.2.1", "0.2.2-rc.1", "0.2.10", "0.3.0-beta.1", "0.3.0", "0.10.0", "1.0.0"]
+    number = [int(subprocess.run([Path(__file__).with_name("phone") / "number", v], capture_output=True, text=True, check=True).stdout) for v in made]
+    is_(sorted(made, key=lambda v: V.order({"tag": "v" + v})) == made and sorted(set(number)) == number and number[-1] < 2_100_000_000, "Android's numbers rise with the versions")
     print(f"{len(bad)} wrong" if bad else "all right")
     return bool(bad)
 

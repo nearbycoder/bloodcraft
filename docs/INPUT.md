@@ -12,6 +12,7 @@ The game never asks which button is down. It asks for a deed by name, and `game/
 | `sh.set.walk(keys)` | (to the right, ahead), each from -1 to 1 |
 | `sh.set.gaze(keys)` | (yaw, pitch) in radians a stick or a finger turned the view by; the mouse stays in `m` |
 | `sh.set.deeds.device` | `.Keys`, `.Pad` or `.Touch`: the one used last |
+| `sh.set.deeds.sticks` | a controller with two sticks is connected, so fingers have no buttons on the screen |
 | `sh.set.cap("jump")` | what to press for it on that device, for `u.keycap`, `u.hints` and `u.hint`; empty when there is no such button |
 
 A deed is a row of `BINDS` in `game/prefs.blood`, which has a key a player can change, or a name in `DEEDS` in `game/input.blood`. A new row in either is a new deed; nothing else needs to know.

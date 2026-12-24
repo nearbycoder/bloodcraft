@@ -64,7 +64,7 @@ A unit is a pixel at 1280x720; multiply by `u.s`. Sizes of text are the height o
 
 ## Fingers
 
-Rows of controls stand `u.line(34.0)` apart: the number itself for a mouse, and never less than a fingertip on a phone or tablet. `u.phone` says whether this is one, and decides how a page is laid out; `u.touched` says whether fingers were used last, and decides words only.
+Rows of controls stand `u.line(34.0)` apart: the number itself for a mouse, and never less than a fingertip on a phone or tablet. `u.phone` says whether this is one, and decides how a page is laid out; `u.touched` says whether fingers were used last, and decides words only. `u.thumbs` says whether the walking stick and its buttons are over the world, for what has to keep clear of them while playing; with a controller connected they never are.
 The kit's controls feel fingers by themselves. A page that tests the pointer itself says what can be hit with `u.catch`; see [TOUCH.md](TOUCH.md).
 
 ## Movement

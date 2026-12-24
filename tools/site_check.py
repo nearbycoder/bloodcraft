@@ -25,12 +25,13 @@ def bad(where, what):
 
 # Downloads: the newest version says what exists, and the pages carry it, so that they work without a script.
 # Files for one kind of computer stand together, best first: the first that is ready is the button, the rest are links.
-KINDS = {"AppImage": "AppImage", "gz": "as a .tar.gz", "dmg": "disk image", "exe": "installer", "zip": "as a .zip"}
+KINDS = {"AppImage": "AppImage", "gz": "as a .tar.gz", "dmg": "disk image", "exe": "installer", "zip": "as a .zip", "apk": "app"}
 STEPS = {
     "AppImage": "<li>Download it.</li>\n<li>Allow it to run: in your file manager, under Properties, or with <code>chmod +x {a}</code>.</li>\n<li>Double-click it.</li>",
     "gz": "<li>Unpack it anywhere: <code>tar xf {a}</code></li>\n<li>Start it: <code>{dir}/Bloodcraft</code></li>",
     "dmg": "<li>Open it and drag Bloodcraft to Applications.</li>\n<li>Start it from there. The Mac asks once whether you want to.</li>",
     "exe": "<li>Run it. It needs no administrator.</li>\n<li>The game isn’t signed on Windows, so you may see “Windows protected your PC”. If you downloaded it here, press <em>More info</em>, then <em>Run anyway</em>.</li>\n<li>Start Bloodcraft from the Start menu.</li>",
+    "apk": "<li>Open it on the phone, and allow your browser to install apps when Android asks.</li>\n<li>Play Protect may say it doesn’t know the maker. If you downloaded it here, install it anyway.</li>\n<li>It has only been tried on emulated phones so far. Join friends by address or on the same network; invite codes don’t work there yet.</li>",
     "zip": "<li>Unpack it anywhere.</li>\n<li>Start <code>Bloodcraft.exe</code>.</li>",
 }
 
@@ -71,7 +72,7 @@ def steps(d):
             if (g["os"], kind(g)) in seen:
                 continue
             seen.add((g["os"], kind(g)))
-            name = {"linux": "Linux", "macos": "macOS", "windows": "Windows"}[g["os"]]
+            name = {"linux": "Linux", "macos": "macOS", "windows": "Windows", "android": "Android"}[g["os"]]
             out.append(f"<h3>First steps on {name}</h3>\n<ol>\n" + STEPS[kind(g)].format(a=g["asset"], dir=g["asset"].removesuffix(".tar.gz")) + "\n</ol>")
     return "\n".join(out) + "\n"
 

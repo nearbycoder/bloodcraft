@@ -22,7 +22,8 @@ int32_t hd_shelve(int32_t at, int32_t w, int32_t h, const uint8_t *px, size_t n)
   glPixelStorei(GL_UNPACK_ALIGNMENT, 4); glTexSubImage3D(GL_TEXTURE_2D_ARRAY, 0, 0, 0, at, W, H, 1, GL_RGBA, GL_UNSIGNED_BYTE, px); glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
   glActiveTexture(GL_TEXTURE0); return 1;
 }
-static void onto(GLuint t, int layer) { glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb[1]); glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, t, 0, layer); }
+// Upside down onto a layer: the interface counts from the top.
+static void onto(GLuint t, int layer, int x, int y, int w, int h, int tw, int th, GLenum how) { glActiveTexture(GL_TEXTURE0 + hg_at_work); es_blit(x, y, x + w, y + h, t, 0, layer, tw, th, 1, GL_RGBA8, how); }
 // Copies the finished view, before the interface is drawn on it: layer 0 all of it, layer 1 its middle, each pixel
 // four times as large. With `at` of 0 or more the whole view also goes on the shelf there.
 void hd_peek(int32_t at) {
@@ -39,12 +40,12 @@ void hd_peek(int32_t at) {
     glBindFramebuffer(GL_READ_FRAMEBUFFER, from); glBlitFramebuffer(x, y, x + cw, y + ch, 0, 0, hw, hh, GL_COLOR_BUFFER_BIT, GL_LINEAR);
     src = fb[0]; x = y = 0; cw = hw; ch = hh;
   }
-  onto(live, 0); glBindFramebuffer(GL_READ_FRAMEBUFFER, src); glBlitFramebuffer(x, y, x + cw, y + ch, 0, LH, LW, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, src); onto(live, 0, x, y, cw, ch, LW, LH, GL_LINEAR);
   if (at >= 0 && at < PICS) {
-    array(&shelf, hg_at_shelf, W, H, PICS, 4); glBindTexture(GL_TEXTURE_2D_ARRAY, shelf); onto(shelf, at);
-    glBlitFramebuffer(x, y, x + cw, y + ch, 0, H, W, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR); glActiveTexture(GL_TEXTURE0 + hg_at_shelf); glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
+    array(&shelf, hg_at_shelf, W, H, PICS, 4); glBindTexture(GL_TEXTURE_2D_ARRAY, shelf); onto(shelf, at, x, y, cw, ch, W, H, GL_LINEAR);
+    glActiveTexture(GL_TEXTURE0 + hg_at_shelf); glGenerateMipmap(GL_TEXTURE_2D_ARRAY);
   }
   int zw = LW / 4 < w ? LW / 4 : w, zh = zw * LH / LW, zx = (w - zw) / 2, zy = (h - zh) / 2;
-  onto(live, 1); glBindFramebuffer(GL_READ_FRAMEBUFFER, from); glBlitFramebuffer(zx, zy, zx + zw, zy + zh, 0, LH, LW, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, from); onto(live, 1, zx, zy, zw, zh, LW, LH, GL_NEAREST);
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)draw); glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)read); glActiveTexture(GL_TEXTURE0); if (cut) glEnable(GL_SCISSOR_TEST);
 }
