@@ -10,6 +10,7 @@
 extern void (*hs_anew)(void); // in game/native/life.c, as is all of hs_
 void hs_hush(int32_t on);
 extern int32_t (*hs_teller)(char *o, size_t n);
+extern int32_t (*hs_warmth)(void);
 extern void (*hs_rater)(void *window, int32_t fps);
 extern void (*hs_sharer)(const char *text);
 #ifdef __ANDROID__
@@ -68,24 +69,28 @@ static void rate(void *window, int32_t fps) {
   if (!asked) { asked = 1; void *lib = dlopen("libandroid.so", RTLD_NOW); if (lib) set = (int32_t (*)(void *, float, int8_t))dlsym(lib, "ANativeWindow_setFrameRate"); }
   if (set) set(window, fps > 0 ? (float)fps : 120.0f, 0);
 }
+// How warm it is can be asked since Android 11.
+static int32_t warmth(void) {
+  static int (*state)(void *); static void *heat; static int asked;
+  if (!asked) { asked = 1; void *lib = dlopen("libandroid.so", RTLD_NOW); void *(*get)(void) = lib ? (void *(*)(void))dlsym(lib, "AThermal_acquireManager") : NULL; state = lib ? (int (*)(void *))dlsym(lib, "AThermal_getCurrentThermalStatus") : NULL; if (get && state) heat = get(); }
+  return heat ? state(heat) : -1;
+}
 static int32_t tell(char *o, size_t n) {
   char who[PROP_VALUE_MAX] = "", what[PROP_VALUE_MAX] = "", sys[PROP_VALUE_MAX] = "", chip[PROP_VALUE_MAX] = ""; long kb = 0; char l[160];
   __system_property_get("ro.product.manufacturer", who); __system_property_get("ro.product.model", what); __system_property_get("ro.build.version.release", sys); __system_property_get("ro.soc.model", chip);
-  // How warm it is can be asked since Android 11.
-  static int (*state)(void *); static void *heat; static int asked;
-  if (!asked) { asked = 1; void *lib = dlopen("libandroid.so", RTLD_NOW); void *(*get)(void) = lib ? (void *(*)(void))dlsym(lib, "AThermal_acquireManager") : NULL; state = lib ? (int (*)(void *))dlsym(lib, "AThermal_getCurrentThermalStatus") : NULL; if (get && state) heat = get(); }
   FILE *f = fopen("/proc/self/status", "r"); while (f && fgets(l, sizeof l, f)) if (sscanf(l, "VmRSS: %ld", &kb) == 1) break;
   if (f) fclose(f);
-  return SDL_snprintf(o, n, "phone %s %s, Android %s, %s, pages of %d KB\nmemory %ld\nheat %d\n", who, what, sys, chip, getpagesize() / 1024, kb / 1024, heat ? state(heat) : -1);
+  return SDL_snprintf(o, n, "phone %s %s, Android %s, %s, pages of %d KB\nmemory %ld\nheat %d\n", who, what, sys, chip, getpagesize() / 1024, kb / 1024, warmth());
 }
 #else
 #include <mach/mach.h>
 #include <sys/sysctl.h>
 int32_t (*hy_heat)(void); // in ios/main.m
+static int32_t warmth(void) { return hy_heat ? hy_heat() : -1; }
 static int32_t tell(char *o, size_t n) {
   char what[64] = "", sys[64] = ""; size_t a = sizeof what, b = sizeof sys; sysctlbyname("hw.machine", what, &a, NULL, 0); sysctlbyname("kern.osproductversion", sys, &b, NULL, 0);
   task_vm_info_data_t v; mach_msg_type_number_t c = TASK_VM_INFO_COUNT; long mb = task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&v, &c) ? 0 : (long)(v.phys_footprint >> 20);
-  return SDL_snprintf(o, n, "phone %s, iOS %s\nmemory %ld\nheat %d\n", what, sys, mb, hy_heat ? hy_heat() : -1);
+  return SDL_snprintf(o, n, "phone %s, iOS %s\nmemory %ld\nheat %d\n", what, sys, mb, warmth());
 }
 static void meet_java(void) {}
 static void anew(void) {} // iOS keeps what an app draws with
@@ -120,7 +125,7 @@ int32_t hy_ready(void) {
   char *home = SDL_GetPrefPath("bloodcraft.app", "Bloodcraft"); const char *base = SDL_GetBasePath();
 #endif
   if (!home || chdir(home)) { SDL_Log("phone: no folder to keep things in: %s", SDL_GetError()); return 0; }
-  hear(); meet_java(); hs_anew = anew; hs_teller = tell; hs_rater = rate;
+  hear(); meet_java(); hs_anew = anew; hs_teller = tell; hs_warmth = warmth; hs_rater = rate;
 #ifdef __ANDROID__
   hs_sharer = share;
 #endif

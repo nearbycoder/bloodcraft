@@ -235,6 +235,8 @@ static int come(Job *j, int wait) {
     if (s == BACK) { close_up(j, j->ok); return 1; }
     if (!wait) return 0;
   }
+  // A phone that turns to another app takes the context away, and every question then gets no for an answer. It is asked again later.
+  if (PHONE && !SDL_GL_GetCurrentContext()) return 0;
   if (j->state == WAITS) { if (!wait) return 0; shut(); j->state = AWAY; unshut(); set_out(j); }
   else if (!wait) { GLint done = 0; glGetProgramiv(j->p, GL_COMPLETION_STATUS_KHR, &done); if (!done) return 0; }
   close_up(j, judge(j)); return 1;
@@ -252,6 +254,7 @@ uint32_t hg_program(const uint8_t *v, size_t vn, const uint8_t *f, size_t fn) {
 // A frame's share of the work, about `ms` of it. Answers how many are still to come.
 int32_t hg_brew(float ms, int32_t all) {
   if (!open) return 0;
+  if (PHONE && !SDL_GL_GetCurrentContext()) return open;
   Uint64 t0 = SDL_GetTicksNS(), most = (Uint64)(ms * 1e6f); int left = 0;
   if (side == 1) hire(); // it may have left in the meantime
   else for (Job *j; SDL_GetTicksNS() - t0 < most && (j = next()) && (all || j->no < LATER);) {
