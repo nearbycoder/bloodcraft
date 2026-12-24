@@ -27,6 +27,8 @@ One step a line, `#` for comments. A first line like `# options: --creative` add
 
 ## Adding one
 
+A play has no window, and what the game does only with one is not in it. `# options: --shown` plays it the way players have it, with a window on a screen that isn't there: see `window.play`.
+
 When you add a screen, a key or a thing to do, add a short `.play` file for it in `tests/play/`. For plays that must react, `tools/play.py` is also a Python module: `Game("name")` starts a game with `--script -`, `do("walk 10 4; dig 10 32 5")` plays steps and waits, `scan()` and `near()` look at the blocks around.
 
 A line `# pack NAME block/grass_block_top 90 180 60` puts a picture of that color in a tiny texture pack for the play to wear.
