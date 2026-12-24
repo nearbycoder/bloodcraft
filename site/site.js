@@ -116,14 +116,14 @@
   // Which computer is this?
   const ua = navigator.userAgent, plat = navigator.userAgentData?.platform || navigator.platform || "";
   const phone = /Android|iPhone|iPad|Mobile/.test(ua) || (/Mac/.test(plat) && navigator.maxTouchPoints > 1);
-  const os = phone ? "phone" : /Win/.test(plat) ? "windows" : /Mac/.test(plat) ? "macos" : /Linux|X11|CrOS/.test(plat + ua) ? "linux" : "";
-  const arm = /aarch64|arm64|armv8/i.test(plat + ua), row = document.querySelector(`[data-os="${os}"][data-cpu="${os === "macos" || arm ? "arm64" : "x86_64"}"]`);
+  const os = /Android/.test(ua) ? "android" : phone ? "phone" : /Win/.test(plat) ? "windows" : /Mac/.test(plat) ? "macos" : /Linux|X11|CrOS/.test(plat + ua) ? "linux" : "";
+  const arm = /aarch64|arm64|armv8/i.test(plat + ua), row = document.querySelector(`[data-os="${os}"][data-cpu="${os === "macos" || os === "android" || arm ? "arm64" : "x86_64"}"]`);
   if (row) row.classList.add("yours");
   const ready = row?.querySelector("a.act"), top = document.querySelector(".open .act");
   if (ready && top) { top.href = ready.href; top.textContent = `Download for ${row.querySelector("h3").textContent}` }
   const words = {
     windows: "The Windows version isn’t out yet. Linux is.", macos: "The Mac version isn’t out yet. Linux is.",
-    phone: "It runs on computers. Send yourself the link: bloodcraft.app", linux: "The version for your ARM computer isn’t out yet.",
+    phone: "It isn’t out for iPhones yet. Send yourself the link: bloodcraft.app", linux: "The version for your ARM computer isn’t out yet.", android: "The Android version isn’t out yet. Send yourself the link: bloodcraft.app",
   };
   if (!ready && words[os]) for (const p of all("[data-yours]")) p.textContent = words[os];
 })();

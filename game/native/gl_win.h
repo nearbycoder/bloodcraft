@@ -13,7 +13,7 @@
 #define GL_CALLS(X) \
   X(glActiveTexture) X(glAttachShader) X(glBeginQuery) X(glBindBuffer) X(glBindBufferBase) X(glBindFramebuffer) X(glBindSampler) X(glBindVertexArray) \
   X(glBlendColor) X(glBlendFuncSeparate) X(glBlitFramebuffer) X(glBufferData) X(glBufferSubData) X(glCheckFramebufferStatus) X(glClientWaitSync) X(glCompileShader) \
-  X(glCopyBufferSubData) X(glCreateProgram) X(glCreateShader) X(glDeleteBuffers) X(glDeleteFramebuffers) X(glDeleteProgram) X(glDeleteShader) X(glDeleteSync) X(glDeleteVertexArrays) \
+  X(glCopyBufferSubData) X(glCopyTexSubImage3D) X(glCreateProgram) X(glCreateShader) X(glDeleteBuffers) X(glDeleteFramebuffers) X(glDeleteProgram) X(glDeleteShader) X(glDeleteSync) X(glDeleteVertexArrays) \
   X(glDetachShader) X(glDisableVertexAttribArray) X(glDrawArraysInstanced) X(glDrawElementsInstanced) X(glDrawBuffers) X(glDrawElementsBaseVertex) X(glEnableVertexAttribArray) X(glEndQuery) X(glFenceSync) \
   X(glFramebufferTexture2D) X(glFramebufferTextureLayer) X(glGenBuffers) X(glGenFramebuffers) X(glGenQueries) X(glGenSamplers) X(glGenVertexArrays) \
   X(glGenerateMipmap) X(glGetActiveUniform) X(glGetFramebufferAttachmentParameteriv) X(glGetProgramInfoLog) X(glGetProgramiv) X(glGetQueryObjectiv) X(glGetQueryObjectui64v) X(glGetQueryObjectuiv) X(glGetShaderInfoLog) X(glGetShaderiv) \
@@ -43,6 +43,7 @@ const char *gl_ready(void);
 #define glClientWaitSync win_glClientWaitSync
 #define glCompileShader win_glCompileShader
 #define glCopyBufferSubData win_glCopyBufferSubData
+#define glCopyTexSubImage3D win_glCopyTexSubImage3D
 #define glCreateProgram win_glCreateProgram
 #define glCreateShader win_glCreateShader
 #define glDeleteBuffers win_glDeleteBuffers

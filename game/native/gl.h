@@ -58,10 +58,12 @@ extern int es_tiles; // whether the chip draws in tiles, as phones and newer Mac
 extern int es_two;  // whether a shader may answer two colors for one place, as glass does
 extern int es_firsts; // whether a draw may count its corners from another than the first
 GLint es_float(GLint in); // the format to ask for when a picture of whole floats is drawn into
+void es_note(const char *what, ...); // to the log and to the report a player can copy
+const char *es_notes(void);
 void es_begin(void); // once the context is there
 int es_level(void); // the version times ten, 33 for 3.3; never more than BLOODCRAFT_GL says, to try what a Mac (41) draws with
 // The text a shader starts with, in place of its first line.
-const char *es_head(int fragment);
+const char *es_head(int fragment, const char *text, size_t n);
 
 void es_image2(GLenum t, GLint l, GLint in, GLsizei w, GLsizei h, GLint b, GLenum f, GLenum k, const void *d);
 void es_image3(GLenum t, GLint l, GLint in, GLsizei w, GLsizei h, GLsizei z, GLint b, GLenum f, GLenum k, const void *d);
@@ -73,6 +75,13 @@ void es_stamp(GLuint q);
 void es_answer(GLuint q, uint64_t *o);
 void es_refused(const char *where); // says what went wrong, in a build for trying
 int es_timed(void); // whether the card can say how long it took
+// Pictures onto layers of an array. A plain blit there goes wrong on some phones, see es.c.
+int es_spoilt(const char *what);
+extern int es_way;
+int es_copies(void); // whether a layer of depths can be copied onto another
+void es_blit(int x0, int y0, int x1, int y1, GLuint to, int level, int layer, int w, int h, int upside_down, GLint in, GLenum how);
+void es_layers(GLuint from, GLuint to, int n, int level, int w, GLint in);
+int es_depths(GLuint t, int from, int to, int w, int h);
 #ifndef ES_ITSELF
 #undef glTexImage2D
 #undef glTexImage3D

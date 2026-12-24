@@ -11,6 +11,7 @@ extern void (*hs_anew)(void); // in game/native/life.c, as is all of hs_
 void hs_hush(int32_t on);
 extern int32_t (*hs_teller)(char *o, size_t n);
 extern void (*hs_rater)(void *window, int32_t fps);
+extern void (*hs_sharer)(const char *text);
 #ifdef __ANDROID__
 #include <android/log.h>
 #include <dlfcn.h>
@@ -54,6 +55,12 @@ static void meet_java(void) {
 static void anew(void) {
   JNIEnv *e = SDL_GetAndroidJNIEnv(); jobject a = SDL_GetAndroidActivity(); if (!e || !a) return;
   jclass c = (*e)->GetObjectClass(e, a); jmethodID m = c ? (*e)->GetStaticMethodID(e, c, "anew", "()V") : NULL; if (m) (*e)->CallStaticVoidMethod(e, c, m);
+}
+static void share(const char *text) {
+  JNIEnv *e = SDL_GetAndroidJNIEnv(); jobject a = SDL_GetAndroidActivity(); if (!e || !a) return;
+  jclass c = (*e)->GetObjectClass(e, a); jmethodID m = c ? (*e)->GetStaticMethodID(e, c, "share", "(Ljava/lang/String;)V") : NULL; jstring t = m ? (*e)->NewStringUTF(e, text) : NULL;
+  if (t) (*e)->CallStaticVoidMethod(e, c, m, t);
+  if ((*e)->ExceptionCheck(e)) (*e)->ExceptionClear(e);
 }
 // Since Android 11.
 static void rate(void *window, int32_t fps) {
@@ -114,8 +121,14 @@ int32_t hy_ready(void) {
 #endif
   if (!home || chdir(home)) { SDL_Log("phone: no folder to keep things in: %s", SDL_GetError()); return 0; }
   hear(); meet_java(); hs_anew = anew; hs_teller = tell; hs_rater = rate;
+#ifdef __ANDROID__
+  hs_sharer = share;
+#endif
   SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight"); SDL_SetHint(SDL_HINT_ANDROID_TRAP_BACK_BUTTON, "1");
   SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "2"); // a swipe in from the edge is part of the game; two of them leave it
+  // Android calls everything with a few arrow keys a controller: a keyboard, a remote, a fingerprint reader one can swipe on.
+  // Those are keys. A controller has a stick or a cross of its own.
+  SDL_SetHint(SDL_HINT_TV_REMOTE_AS_JOYSTICK, "0");
   // A folder of its own for what is only needed while the game runs.
   mkdir("tmp", 0700); char tmp[1024]; snprintf(tmp, sizeof tmp, "%s/tmp", home);
   setenv("HOME", home, 1); setenv("BLOODCRAFT_HOME", ".", 0); setenv("TMPDIR", tmp, 1); setenv("XDG_RUNTIME_DIR", tmp, 1);

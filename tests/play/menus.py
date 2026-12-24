@@ -2,8 +2,9 @@
 """Goes through every menu by hand: real clicks, keys and typing, with no window.
 
     HANDS=pad tests/play/menus.py [...]        the same by controller alone: whatever a mouse reaches has to be reached by the pad
+    HANDS=padphone tests/play/menus.py [...]   the same on a phone or tablet with a controller connected
     HANDS=touch tests/play/menus.py [...]      by fingers alone, on a computer with a touchscreen; HANDS=phone on a tablet, which writes with its own keyboard
-    tests/play/menus.py [solo|friends|doors|rounds|named|asked|searches|strangers|plugins|gifts|seeds|keys|keen|wear|display|looks|pictures|sound|tunes|comfort|look|look4k ...]   all of them side by side, or only some
+    tests/play/menus.py [solo|friends|doors|rounds|named|asked|searches|strangers|plugins|gifts|seeds|keys|keen|wear|display|looks|pictures|sound|tunes|comfort|look|look4k|cover|inner|long|cover-inside ...]   all of them side by side, or only some
 
 Pictures land in .build/play/menu-*/shots. Exits 1 if anything didn't happen.
 """
@@ -18,9 +19,9 @@ HERE = f"127.{40 + os.getpid() % 200}.{1 + os.getpid() // 200 % 250}.7"
 SECRET = "plum-Orchard 41"
 HANDS = os.environ.get("HANDS", "")
 bad = []
-PAD = os.environ.get("HANDS") == "pad"
-PHONE = os.environ.get("HANDS") == "phone"
-TOUCH = PHONE or os.environ.get("HANDS") == "touch"
+PAD = HANDS in ("pad", "padphone")
+PHONE = HANDS in ("phone", "padphone")
+TOUCH = HANDS in ("phone", "touch")
 
 
 def by_pad(step):
@@ -63,9 +64,11 @@ def by_touch(step, at):
 class Menu(Game):
     """A game that opened on its main menu, driven the way a person would."""
     open = []
+    # How dense a phone's screen is, and what its edges take.
+    glass = "1"
 
     def __init__(self, name, **k):
-        super().__init__(f"menu-{name}{os.environ.get('TAG', '')}", "--bind", HERE, *(["--touch", "1"] if PHONE else []), menu=True, **k)
+        super().__init__(f"menu-{name}{os.environ.get('TAG', '')}", "--bind", HERE, *(["--touch", self.glass] if PHONE else []), menu=True, **k)
         self.finger = []
         Menu.open.append(self)
         self.sees("Settings", 20)
@@ -144,8 +147,8 @@ class Menu(Game):
             # On a phone or tablet a page of the pause menu has the screen to itself, and the others are behind Back. What a
             # low screen has no room for comes by scrolling.
             if PHONE and not self.words(t):
-                if t in ("Players", "Character", "World rules", "How to play", "Settings", "Friends", "Plugins", "Save and leave", "Save and quit", "Leave"):
-                    super().do("poke Back; wait 0.2")
+                if t in ("Players", "Character", "World rules", "How to play", "Settings", "Friends", "Plugins", "Texture packs", "Save and leave", "Save and quit", "Leave"):
+                    super().do("on Back; button a; wait 0.2" if PAD else "poke Back; wait 0.2")
                 elif not t.startswith("#"):
                     self.find(t)
             # A line to write in is left by going to another one; choosing that would open its keyboard.
@@ -205,7 +208,7 @@ class Menu(Game):
         self.hides(goes)
         self.shot(shot)
         self.clear()
-        if HANDS == "pad":
+        if PAD:
             # The cross stands inside the box, so a controller wipes the words instead.
             Game.do(self, f"on {word}; button a; until 3 see #key q; button x 3; button menu; wait 0.2")
         else:
@@ -252,7 +255,7 @@ class Menu(Game):
         if not self.fresh_menu:
             self.press("New world")
         self.fresh_menu = False
-        self.sees("You start here")
+        self.sees("Make it and play" if PHONE else "You start here")
         self.write("#name", name)
         if creative:
             self.press("Creative")
@@ -283,7 +286,7 @@ def solo():
         g.sees("Survival, day 1")
         g.shot("pause")
         g.clear()
-        for page, words in [("Players", "owner, hosting, you"), ("Character", "Ready-made" if PHONE else "Worlds use it"), ("World rules", "Difficulty"), ("How to play", "Break something" if TOUCH else "Dig and strike"), ("Settings", "How far a swipe turns" if TOUCH else "Mouse speed"), ("Friends", "Who can play")]:
+        for page, words in [("Players", "owner, hosting, you"), ("Character", "Ready-made" if PHONE else "Worlds use it"), ("World rules", "Difficulty"), ("How to play", "Break something" if TOUCH else "Dig and strike"), ("Settings", "How far a swipe turns" if PHONE or TOUCH else "Mouse speed"), ("Friends", "Who can play")]:
             g.press(page)
             if page != "World rules":
                 g.sees(words)
@@ -624,7 +627,8 @@ def named():
             h.do("button a" if HANDS else "tap enter")
         else:
             h.press("Use this name")
-        h.sees("Friends can join now")
+        # On a low screen a controller's page stays where its focus is, further down than the news.
+        h.sees("join with this address" if PAD and PHONE else "Friends can join now")
         h.check(host in h.cmd("who"), "one press takes it, and the world knows it at once")
         h.check(f"name {host}\n" in h.file("settings"), "and it is kept")
         # Joining: the other one writes a name instead, and gets it wrong first.
@@ -641,12 +645,12 @@ def named():
             g.sees("Write a name first")
             g.shot("name-empty")
             g.clear()
-        if HANDS == "pad":
+        if PAD:
             # Reaching the line brings the keyboard, which then stands where the line was.
             Game.do(g, "on #text; wait 0.5")
         g.write("#text", "Mara Vale")
         # Done on a keyboard on the screen answers the question by itself.
-        if HANDS == "pad":
+        if PAD:
             Game.do(g, "button menu; wait 0.2")
         elif HANDS != "touch":
             g.sees("Others will see maravale")
@@ -662,7 +666,7 @@ def named():
         g.hides("What should others")
         h.check(h.do("until 15 who = maravale"), "and is asked no more")
         # It can be changed where the Character is. A phone has no agent to describe one to, and so not this page of it.
-        if HANDS != "phone":
+        if not PHONE:
             h.do("tap escape; wait 0.2")
             h.press("Character")
             h.sees("What others call you")
@@ -1356,17 +1360,30 @@ def tunes():
         g.sees("Which music")
 
 
+def held(size, glass, tag, part=None):
+    """Every screen on one phone's glass, by controller or by fingers: nothing may lie over anything, and all of it is in reach."""
+    Menu.glass = glass
+    Menu.w, Menu.h = map(int, size.split(","))
+    (part or look_menus)(size, tag)
+
+
 def look(size, tag):
     """Every screen at one size, for people to look at."""
+    look_menus(size, tag)
+    look_inside(size, tag)
+
+
+def look_menus(size, tag):
+    """What there is before a world is made or opened."""
     with Menu(f"look-{tag}", size=size) as g:
         g.do("wait 1")
         g.shot("home")
-        for page in ["Servers", "Companion", "Plugins", "Texture packs", "Settings", "Character"]:
+        for page in ["Servers", *([] if PHONE else ["Companion"]), "Plugins", "Texture packs", "Settings", "Character"]:
             g.press(page)
             g.shot(page.split()[0].lower())
             g.clear()
             if page == "Settings":
-                for t in ["Comfort", "Display", "Picture", "Shaders", "Sound", "Keys"]:
+                for t in ["Comfort", "Display", "Picture", "Shaders", "Sound", "Keys", *(["Touch", "Controller"] if PHONE else [])]:
                     g.press(t)
                     g.shot(t.lower())
                     g.clear()
@@ -1381,6 +1398,11 @@ def look(size, tag):
                 g.shot("servers")
                 g.clear()
             g.press("Done" if page == "Texture packs" else "Back")
+
+
+def look_inside(size, tag):
+    """The same, from making a world on."""
+    with Menu(f"inside-{tag}", size=size) as g:
         g.new_world("Red Hollow", seed="9", shared=True)
         g.shot("new")
         g.clear()
@@ -1504,7 +1526,7 @@ for f in (press_last, words, at, slide, row_press, play_row, do_ask, memory):
     setattr(Menu, f.__name__, f)
 Menu.w, Menu.h = 1280, 720
 
-PARTS = {"solo": solo, "friends": friends, "doors": doors, "rounds": rounds, "named": named, "asked": asked, "searches": searches, "plugins": plugins, "gifts": gifts, "seeds": seeds, "sown": sown, "keys": keys, "keen": keen, "strangers": strangers, "wear": wear, "display": display, "looks": looks, "figure": figure, "pictures": pictures, "pictures-light": lambda: pictures("light"), "sound": sound, "tunes": tunes, "comfort": comfort, "look": lambda: look("1280,720", "720"), "look4k": lambda: (setattr(Menu, "w", 3840), setattr(Menu, "h", 2160), look("3840,2160", "4k"))}
+PARTS = {"solo": solo, "friends": friends, "doors": doors, "rounds": rounds, "named": named, "asked": asked, "searches": searches, "plugins": plugins, "gifts": gifts, "seeds": seeds, "sown": sown, "keys": keys, "keen": keen, "strangers": strangers, "wear": wear, "display": display, "looks": looks, "figure": figure, "pictures": pictures, "pictures-light": lambda: pictures("light"), "sound": sound, "tunes": tunes, "comfort": comfort, "cover": lambda: held("1972,1248", "2.625", "cover"), "cover-inside": lambda: held("1972,1248", "2.625", "cover", look_inside), "inner": lambda: held("2448,1848", "2.625", "inner"), "inner-inside": lambda: held("2448,1848", "2.625", "inner", look_inside), "long": lambda: held("2340,1080", "2.75,80,0,0,0", "long"), "long-inside": lambda: held("2340,1080", "2.75,80,0,0,0", "long", look_inside), "look": lambda: look("1280,720", "720"), "look4k": lambda: (setattr(Menu, "w", 3840), setattr(Menu, "h", 2160), look("3840,2160", "4k"))}
 
 if __name__ == "__main__":
     todo = sys.argv[1:] or ["solo", "friends", "doors", "rounds", "named", "asked", "searches", "strangers", "plugins", "gifts", "seeds", "sown", "keys", "keen", "wear", "display", "looks", "figure", "pictures", "sound", "tunes", "comfort"]

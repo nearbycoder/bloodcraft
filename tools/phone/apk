@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# apk [OUT]   Builds Bloodcraft-android-arm64.apk in OUT (dist unless you say otherwise), without Gradle: the phone
+# apk [OUT]   Builds Bloodcraft-android-arm64.apk and trying.apk in OUT (dist unless you say otherwise), without Gradle: the phone
 #   package as a library, SDL with its own Java, and one screen. It wants ANDROID_HOME with a platform and build tools,
 #   an NDK whose Clang is 20 or newer (ANDROID_NDK_HOME), Java, CMake, and Blood on the path.
+#   trying.apk is the same app, but takes the game's options from adb and shows what try-android and testers want to see.
 #   The key it signs with is ANDROID_KEYSTORE (with ANDROID_KEYSTORE_PASS), or one made on the spot. An app signed by
 #   another key can't be updated in place, so one made on the spot is for trying things only.
 set -euo pipefail; cd "$(dirname "$0")/../.."; here=$PWD; out=${1:-dist}; mkdir -p "$out"; out=$(cd "$out" && pwd)
 work=${PHONE_WORK:-$here/.build/phone/apk}; mkdir -p "$work"; ndk=${ANDROID_NDK_HOME:?where the NDK is}; bin=$(echo "$ndk"/toolchains/llvm/prebuilt/*/bin)
 tools=$(ls -d "$ANDROID_HOME"/build-tools/3[5-9]* | sort -V | tail -1); jar=$(ls "$ANDROID_HOME"/platforms/android-3[6-9]*/android.jar | sort -V | tail -1); echo "$tools, $jar"
-version=${BLOODCRAFT_VERSION:-0.0.0}; version=${version#v}; IFS=. read -r a b c <<< "${version%%-*}"; code=$((a * 10000 + b * 100 + c + 1))
+version=${BLOODCRAFT_VERSION:-0.0.0}; version=${version#v}; code=$(tools/phone/number "$version")
 
 # ---- SDL ----
 sdl=3.4.22 sum=60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427 # as in tools/release/sdl
@@ -54,13 +55,15 @@ find "$work/classes" -name '*.class' > "$work/classes.txt"; "$tools/d8" --releas
 res=$work/res; rm -rf "$res"; cp -r phone/android/res "$res"
 for s in mdpi:48 hdpi:64 xhdpi:128 xxhdpi:128 xxxhdpi:256; do mkdir -p "$res/mipmap-${s%:*}"; cp "assets/icon/${s#*:}.png" "$res/mipmap-${s%:*}/icon.png"; done
 "$tools/aapt2" compile --dir "$res" -o "$work/res.zip"
-debug=(--debug-mode); [ -z "${ANDROID_KEYSTORE:-}" ] || debug=()
-"$tools/aapt2" link -o "$work/bare.apk" -I "$jar" --manifest phone/android/AndroidManifest.xml --version-code "$code" --version-name "$version" ${debug[@]+"${debug[@]}"} "$work/res.zip"
-(cd "$work/app"; zip -q -r -0 "$work/bare.apk" lib assets; zip -q "$work/bare.apk" classes.dex)
-rm -f "$work/even.apk"; "$tools/zipalign" -P 16 -f 4 "$work/bare.apk" "$work/even.apk"
 key=${ANDROID_KEYSTORE:-$work/try.keystore}; pass=${ANDROID_KEYSTORE_PASS:-android}
 [ -e "$key" ] || keytool -genkeypair -keystore "$key" -storepass "$pass" -keypass "$pass" -alias key -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Trying Bloodcraft" > /dev/null 2>&1
-apk=$out/Bloodcraft-android-arm64.apk; "$tools/apksigner" sign --ks "$key" --ks-pass "pass:$pass" --out "$apk" "$work/even.apk"; rm -f "$apk.idsig"
-"$tools/apksigner" verify --min-sdk-version 28 "$apk"; "$tools/zipalign" -c -P 16 4 "$apk"
+# The one for trying counts as older, so the other can be installed over it.
+pack() { # OUT NUMBER [--debug-mode]
+  "$tools/aapt2" link -o "$work/bare.apk" -I "$jar" --manifest phone/android/AndroidManifest.xml --version-code "$2" --version-name "$version" "${@:3}" "$work/res.zip"
+  (cd "$work/app"; zip -q -r -0 "$work/bare.apk" lib assets; zip -q "$work/bare.apk" classes.dex); rm -f "$work/even.apk"; "$tools/zipalign" -P 16 -f 4 "$work/bare.apk" "$work/even.apk"
+  "$tools/apksigner" sign --ks "$key" --ks-pass "pass:$pass" --out "$1" "$work/even.apk"; rm -f "$1.idsig"; "$tools/apksigner" verify --min-sdk-version 28 "$1"; "$tools/zipalign" -c -P 16 4 "$1"
+}
+apk=$out/Bloodcraft-android-arm64.apk; pack "$out/trying.apk" $((code - 1)) --debug-mode; pack "$apk" "$code"
+if "$tools/aapt2" dump badging "$apk" | tee "$work/badging.txt" | grep -x application-debuggable; then echo "the app for players can be looked into"; exit 1; fi; head -1 "$work/badging.txt"
 if unzip -p "$apk" lib/arm64-v8a/libmain.so | grep -aoE '/(home|Users)/[A-Za-z0-9_.-]+' | grep -qvx '/home/linuxbrew'; then echo "the app holds the path of a home folder"; exit 1; fi
 ls -l "$apk" "$work"/app/lib/arm64-v8a

@@ -1,6 +1,6 @@
 # Touch
 
-Bloodcraft is played with fingers on phones and tablets, and on a computer whose screen can be touched. Fingers, keys, mouse and controller all work at any time; the screen shows the buttons of whichever was used last.
+Bloodcraft is played with fingers on phones and tablets, and on a computer whose screen can be touched. Fingers, keys, mouse and controller all work at any time, and pages name the buttons of whichever was used last. While a controller is connected the buttons for fingers are not on the screen at all: see [With a controller](#with-a-controller).
 
 ## Playing
 
@@ -28,6 +28,16 @@ On a phone or tablet a line to write in brings up the system's own keyboard, and
 The button with the little keyboard opens the line for talking, and beside it *Companions*.
 
 In the satchel, tap a stack and then a place, or drag it there. Three buttons say what a tap does: *Take all*, *Take half*, or *To belt* (*Send over* beside an open chest). With a stack in hand they are *Put all*, *Put one* and *Drop*.
+
+## With a controller
+
+As soon as a controller with two sticks is connected, and from the start when it was there already, the walking stick and all round buttons leave the screen. The belt, the goal and the map take the places they have on a computer, and what is named to press is the controller's. No tap brings the buttons for fingers back.
+
+Fingers go on working on every page: menus, the satchel, chests and the map, and a tap on a line to write in brings up the phone's own keyboard. The cross in the corner comes with the first tap. In the world a slide turns the view and a finger does nothing else, so a hand that holds the screen breaks nothing.
+
+When the controller is switched off, falls asleep or goes out of reach while it is being played with, nothing it held stays held and the buttons for fingers are back at once. A world of your own waits on the pause screen until you go on; a world others are in goes on without waiting, as it does whenever you pause.
+
+A remote or another thing with buttons and no sticks can be used on pages, but it takes no buttons off the screen. All this is the same on a computer with a touchscreen; keyboard and mouse work as they always do.
 
 ## Screens
 
@@ -57,8 +67,8 @@ A computer can stand in for a phone, without a window only:
     .build/bloodcraft --shot page.png --size 2448,1848 --touch 2.625          pixels to a point
     tools/play.py FILE --size 2340,1080 --touch 2.75,80,0,0,0                 and what the edges take: left, top, right, bottom
 
-A page is laid out for `u.phone`, which stays the same as long as the game runs, so nothing jumps when a mouse and a finger take turns on one computer. What only words and buttons depend on goes by `u.touched`: whether fingers were used last. Sentences that name a key or a mouse button go through `u.told_as`.
+A page is laid out for `u.phone`, which stays the same as long as the game runs, so nothing jumps when a controller and a finger take turns. What only words and buttons depend on goes by `u.touched`: whether fingers were used last. What lies over the world while playing goes by `u.thumbs`, which is never set while a controller is connected. Sentences that name a key or a mouse button go through `u.told_as`.
 
-`HANDS=touch tests/play/menus.py` goes through every menu by fingers alone on a computer's touchscreen, `HANDS=phone` on a phone with its own keyboard.
+`HANDS=touch tests/play/menus.py` goes through every menu by fingers alone on a computer's touchscreen, `HANDS=phone` on a phone with its own keyboard, and `HANDS=padphone` by controller alone on a phone. Its parts `cover`, `inner` and `long` take a picture of every page on a folded, an unfolded and a long phone.
 
 The steps for fingers in a play are at the top of [script_touch.blood](../game/script_touch.blood). `expect big` fails when something on the page is too small for a fingertip.
