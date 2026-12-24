@@ -29,6 +29,7 @@ A controller works by Bluetooth or USB and can come and go while you play. Its b
 - Something looks wrong on a phone? Options, Display has a report at the end to copy or share: the phone, its chip and what the check found, with no names and no worlds in it.
 - Sent to the back, the game saves, stops drawing and falls silent (`game/native/life.c`). A world you host stops with it, and guests lose touch until you return.
 - A first start chooses for itself: with 6 GB of memory or more 60 frames a second and a view of 10 chunks, else 30 and 5. The picture is drawn as finely as that leaves time for. All of it can be changed under Options.
+- From what Android calls severe heat on, the game does with less by itself: 60 pictures a second at most, and if two minutes of that don't help, a coarser picture as well. It says so once, and gives everything back step by step when the phone has cooled. What you chose under Options stays as it is. `BLOODCRAFT_HEAT=3` makes a computer say it is that hot.
 - The window may change size at any time, as when a phone is unfolded.
 
 ## What a phone can't do

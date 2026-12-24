@@ -161,14 +161,15 @@ pub fn least_at(px: f32) -> f32 { core.clampf((640000.0 / std.f32.max(px, 1.0)).
 fn Display.top(d: Display) -> u32 {
     let hz = (d.real[4] + 50) / 100
     let n: u32 = if hz >= 20 { hz.to_u32() } else { 60 }
-    if d.limit > 0 && d.limit < n { d.limit } else { n }
+    let most = d.most()
+    if most > 0 && most < n { most } else { n }
 }
 
 /// How finely to draw the next frame. `took`, `gpu` and `own`, all in seconds, are the last frame as a whole, the graphics chip's
 /// part and the main thread's own work. `asked` is what the player chose for when nothing is automatic.
 pub fn Display.fine(mut d: Display, took: f32, gpu: f32, own: f32, w: i32, h: i32, asked: f32) -> f32 {
-    if d.hold == 0 { return d.pace.step(took, 0.0, 0, fair_scale(w, h, asked)) }
-    let most = fair_scale(w, h, 1.0)
+    if d.hold == 0 { return d.pace.step(took, 0.0, 0, std.f32.min(fair_scale(w, h, asked), d.ease.cap)) }
+    let most = std.f32.min(fair_scale(w, h, 1.0), d.ease.cap)
     let px = w.to_f32() * h.to_f32()
     // A window of another size: as many pixels as before is a good start.
     if d.beats.px > 0.0 && (px / d.beats.px - 1.0).abs() > 0.02 { d.pace.go(twentieths(d.pace.scale * (d.beats.px / px).sqrt()), most, 0.5); d.pace.cost = 0.0 }
@@ -217,6 +218,73 @@ fn Display.turn_to(mut d: Display, part: u32, at: f32, most: f32) {
     d.pace.go(if part > 1 { std.f32.max(fits, d.pace.least) } else { std.f32.min(std.f32.max(fits, sharp), at) }, most, 1.0)
     d.pace.cost = 0.0
 }
+
+// ---- a hot phone ----
+
+/// From what the system calls severe on, a phone gets hot enough to hurt, and slows everything down soon after.
+const HEAT_SEVERE: i32 = 3
+const HEAT_COOL: i32 = 1
+/// Pictures a second are given up first: half of 120 costs half as much, and 60 still moves well.
+pub const EASE_RATE: u32 = 60
+const EASE_LAST: u32 = 4
+
+/// What is done without until a phone has cooled: one step at a time, and one at a time back.
+@derive(Copy) pub struct Ease {
+    /// 0 for nothing, 1 for the rate, more for the size as well.
+    pub step: u32 = 0
+    /// The finest it may be drawn.
+    pub cap: f32 = 9.0
+    /// Seconds until the next step down (a handheld needed 90 to come out of severe), seconds it has been cool, how long that must last, and seconds since the last time.
+    hot: f32 = 0.0, calm: f32 = 0.0, wait: f32 = 60.0, since: f32 = 9999.0
+    /// Seconds since it was said, which happens once, and below 0 before that.
+    pub said: f32 = -1.0
+}
+
+/// Takes note of how warm the phone is, once a frame. True when it does with more or less than before.
+pub fn Display.warm(mut d: Display, heat: i32, took: f32) -> bool {
+    let e = d.ease
+    let was = e.step
+    // Time in the back counts as cooling, but not all at once.
+    let dt = std.f32.min(took, 1.0)
+    if e.said >= 0.0 && e.said < 99.0 { e.said += dt }
+    if e.step == 0 && e.since < 9999.0 { e.since += dt }
+    if heat >= HEAT_SEVERE {
+        e.calm = 0.0
+        e.hot -= dt
+        if e.step == 0 || (e.hot <= 0.0 && e.step < EASE_LAST) {
+            // Hot again soon after: it needs longer than it was given.
+            if e.step == 0 { e.wait = if e.since < 900.0 { std.f32.min(e.wait * 2.0, 480.0) } else { 60.0 } }
+            // Where 60 is all there is anyway, only the size is left to give.
+            e.step = if e.step == 0 && d.top() <= EASE_RATE { 2 } else { e.step + 1 }
+            if e.step > 1 { e.cap = std.f32.max(d.pace.scale * 0.8, std.f32.min(d.pace.least, 0.4)) }
+            e.hot = 120.0
+            if e.said < 0.0 { e.said = 0.0 }
+        }
+    } else if e.step > 0 {
+        e.calm = if heat <= HEAT_COOL { e.calm + dt } else { 0.0 }
+        if e.calm >= e.wait {
+            e.calm = 0.0
+            e.step -= 1
+            if e.step == 1 && d.limited_low() { e.step = 0 }
+            e.cap = if e.step > 1 { e.cap / 0.8 } else { 9.0 }
+            if e.step == 0 { e.since = 0.0; e.hot = 0.0 }
+        }
+    }
+    d.ease = e
+    e.step != was
+}
+
+/// Whether the player's own limit or the screen already asks for no more than an eased phone gives.
+fn Display.limited_low(d: Display) -> bool {
+    let hz = (d.real[4] + 50) / 100
+    (d.limit > 0 && d.limit <= EASE_RATE) || (hz >= 20 && hz.to_u32() <= EASE_RATE)
+}
+
+/// The same for the log.
+pub fn Display.eased_line(d: Display) -> str { if d.ease.step == 0 { "cool again: as the player set it" } else { "the phone is hot: easing, step ${d.ease.step}, at most ${d.most()} pictures a second${if d.ease.step > 1 { " at ${(d.ease.cap * 100.0).round().to_i32()}%" } else { "" }}" } }
+
+/// What is said about it on the screen.
+pub fn Display.eased(d: Display) -> str { if d.ease.step > 1 { "This device is hot, so it draws less finely until it has cooled" } else { "This device is hot, so it shows $EASE_RATE pictures a second until it has cooled" } }
 
 // ---- the first picture ----
 
@@ -276,7 +344,7 @@ pub fn Display.set_out(mut d: Display, power: f32, preset: str, kept: str) {
 
 /// What to write down for next time, once nothing has changed for a while.
 pub fn Display.learned(mut d: Display, took: f32, was: f32, preset: str) -> Option<str> {
-    if d.hold != HOLD_SCREEN || !d.front() || d.pace.scale != was { d.beats.calm = 0.0; return .None }
+    if d.hold != HOLD_SCREEN || d.ease.step > 0 || !d.front() || d.pace.scale != was { d.beats.calm = 0.0; return .None }
     let before = d.beats.calm
     d.beats.calm += std.f32.min(took, 0.1)
     if before < 15.0 && d.beats.calm >= 15.0 { .Some("${d.beats.px.round().to_i32()} ${d.pace.scale} ${d.beats.part} $preset\n") } else { .None }
