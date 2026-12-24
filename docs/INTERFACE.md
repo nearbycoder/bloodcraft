@@ -86,6 +86,7 @@ Pressing something that is off answers with `.No`, so nothing is ever silently d
 | `game/glass.blood` | Colors and shapes: `pane`, `well`, `drop_of`, `lit`, `chosen`, `etch`, `rule`, `wash`, `heading`, `strong`, `para` |
 | `game/widgets.blood` | `button`, `row`, `toggle`, `tick`, `slider`, `choice`, `tabs`, `field`, `secret`, `scroll`, `tooltip`, `confirm`, `prompt` |
 | `game/parts.blood` | `press` (icons, busy, not now), `slot`, `count`, `tube`, `keycap`, `hints`, `search`, `menu` with `hang`, `nothing`, `notice`, `spin` |
+| `game/aside.blood` | A word that belongs to no page (the phone is hot): `Aside.show` finds it a place clear of controls and words, or waits |
 | `game/glyphs.blood` | The buttons of a controller, in three styles: `glyph`, `in_hand`, `pad_foot` |
 | `game/letters.blood` | The keyboard on the screen |
 | `game/telling.blood` | `told_as`: sentences that name a key, for whoever reads them |
