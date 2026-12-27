@@ -28,6 +28,8 @@ static void let(int set, const char *path, uint64_t what) {
   if (!fstat(a.parent_fd, &s) && !S_ISDIR(s.st_mode)) a.allowed_access &= FILES;
   syscall(SYS_landlock_add_rule, set, LANDLOCK_RULE_PATH_BENEATH, &a, 0); close(a.parent_fd);
 }
+// Only what is there can be let in, and the compiler wants its cache: on a computer that is new to Blood, make it first.
+static void make_in(const char *home, const char *sub) { char p[4096]; if (snprintf(p, sizeof p, "%s%s", home, sub) < (int)sizeof p) mkdir(p, 0700); }
 static void let_in(int set, const char *home, const char *sub, uint64_t what) { char p[4096]; if (snprintf(p, sizeof p, "%s%s", home, sub) < (int)sizeof p) let(set, p, what); }
 // The compiler may stand anywhere, such as beside a server somebody unpacked at home. Its own files may be read, and nothing else beside them.
 static void let_compiler(int set) {
@@ -65,7 +67,7 @@ int hp_confine(const char *home) {
   for (unsigned i = 0; i < sizeof look / sizeof *look; i++) let(set, look[i], LOOK);
   const char *dev[] = {"/dev/null", "/dev/zero", "/dev/urandom", "/dev/random"};
   for (unsigned i = 0; i < 4; i++) let(set, dev[i], FILES);
-  if (home && *home) { let_in(set, home, "/.blood", LOOK); let_in(set, home, "/.cache/blood", all); }
+  if (home && *home) { make_in(home, "/.cache"); make_in(home, "/.cache/blood"); let_in(set, home, "/.blood", LOOK); let_in(set, home, "/.cache/blood", all); }
   let_compiler(set);
   let(set, ".", all); setenv("TMPDIR", ".", 1);
   long bad = syscall(SYS_landlock_restrict_self, set, 0); close(set); return !bad;

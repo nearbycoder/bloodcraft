@@ -15,13 +15,14 @@ sleep 200 & V=$!
 # The compiler itself may stand anywhere, also where a build may otherwise not look.
 cat > "$T/tool/blood" <<X
 #!/bin/bash
-cat "$T/player.id" > got; echo x > "$T/plugins/more.blood"; (exec 3<>/dev/tcp/127.0.0.1/$(cat "$T/port")); cat /proc/$V/environ > env; kill -TERM $V; echo done > ran
+echo x > "$T/home/.cache/blood/kept"; cat "$T/player.id" > got; echo x > "$T/plugins/more.blood"; (exec 3<>/dev/tcp/127.0.0.1/$(cat "$T/port")); cat /proc/$V/environ > env; kill -TERM $V; echo done > ran
 X
 chmod +x "$T/tool/blood"; ln -s "$T/tool/blood" "$T/home/.blood/bin/blood"
 printf 'namespace p\npub fn on_event(e: sdk.Event) needs { sdk.Game } { }\n' > "$T/plugins/p.blood"
 HOME=$T/home BLOODCRAFT_HOME=$T BLOODCRAFT_SOCKET=$T/g.sock "${GAME:-$R/.build/bloodcraft}" --solo --fresh --hidden 110 --size 320,200 > "$T/log" 2>&1 & G=$!
 D=$T/.build/plugins/p; for i in $(seq 1200); do [ -e "$D/ran" ] && break; sleep .05; done
 [ -e "$D/ran" ] && ok "a build may write in its own folder" || { no "the build never ran"; cat "$T/log"; }
+[ -s "$T/home/.cache/blood/kept" ] && ok "a build has the compiler's cache, also in a home that never saw Blood" || no "a build can't use the compiler's cache in a new home"
 [ -s "$D/got" ] && no "a build read the player's secret" || ok "a build can't read the player's secret"
 [ -e "$T/plugins/more.blood" ] && no "a build wrote a plugin" || ok "a build can't write outside its folder"
 [ -s "$D/env" ] && no "a build read another program's environment" || ok "a build can't read another program's environment"
