@@ -9,7 +9,7 @@ namespace core
 fn skip_track(mut r: std.bytes.Reader) -> Option<()> { if r.u8()? & 1 != 0 { let _ = r.take(20)? }; .Some(()) }
 
 fn put_motion(mut b: Vec<u8>, m: Motion) {
-    put_v(mut b, m.body.p)
+    put_place(mut b, m.body)
     put_v(mut b, m.body.v)
     put_f(mut b, m.yaw)
     put_f(mut b, m.spin)
@@ -21,7 +21,7 @@ fn put_motion(mut b: Vec<u8>, m: Motion) {
 /// `body` gives the size, which is the craft's and never sent.
 fn get_motion(mut r: std.bytes.Reader, body: Body) -> Option<Motion> {
     let m = Motion { body }
-    m.body.p = get_v(mut r)?
+    get_place(mut r, mut m.body)?
     // Nothing drives this fast, and a wild speed would take a driver's replay a very long time.
     let v = get_v(mut r)?
     m.body.v = v3(clampf(v.x, -200.0, 200.0), clampf(v.y, -200.0, 200.0), clampf(v.z, -200.0, 200.0))
@@ -195,6 +195,7 @@ fn Server.put_bags(mut s: Server, mut b: Vec<u8>, k: u64) -> bool {
 pub struct Wake {
     /// The driven vehicle a step ago, and what is left of its last correction.
     before: V3 = V3 {}
+    rest: Crumb = Crumb {}
     yaw: f32 = 0.0
     slip: V3 = V3 {}
     slip_yaw: f32 = 0.0
@@ -202,6 +203,7 @@ pub struct Wake {
     was: Vec<Train> = []
     /// Where the player was last drawn.
     seen: V3 = V3 {}
+    seen_rest: Crumb = Crumb {}
 }
 
 /// The vehicle this player drives.
@@ -298,9 +300,12 @@ fn Client.take_ride(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
         if c.g.fleet.list[i].craft != craft || c.g.fleet.list[i].hull.len() == 0 && c.g.fleet.crafts[craft.to_u64()].drive is .Ship { return .None }
         if c.g.fleet.list[i].train != 0 { c.leave_train(i) }
         c.g.fleet.list[i].m = m
-    } else if q.seat < 0 && c.g.fleet.find(q.on) is .Some(i) { c.g.p.body.p = c.g.fleet.list[i].m.body.p.add(q.rel) }
+    } else if q.seat < 0 && c.g.fleet.find(q.on) is .Some(i) { c.g.p.body.put(c.g.fleet.list[i].m.body.p.add(q.rel)) }
     .Some(())
 }
+
+/// A correction from here on is felt, in blocks.
+pub const TUG: f32 = 0.5
 
 /// Spreads a correction over the next few frames. `was`, `rode` and `drove` are from before it.
 fn Client.settle_ride(mut c: Client, was: V3, rode: Perch, drove: Motion) {
@@ -322,6 +327,7 @@ fn Client.settle_ride(mut c: Client, was: V3, rode: Perch, drove: Motion) {
     if now.on == 0 || now.seat < 0 {
         let off = if now.on == 0 { was.sub(c.g.p.body.p) } else { rode.rel.sub(now.rel) }
         if off.len() > c.jolt { c.jolt = off.len() }
+        if off.len() > TUG { c.pulls += 1 }
         c.before = c.before.sub(off)
         c.slip = if off.len() > 4.0 { V3 {} } else { c.slip.add(off) }
         return
@@ -355,17 +361,19 @@ fn Client.glide(mut c: Client, dt: f32) {
         let t = clampf(c.g.fleet.list[i].age, 0.0, 0.25)
         let v = c.g.fleet.list[i].m.body.v
         let to = c.g.fleet.list[i].goal.add(v.mul(t))
-        let on = c.g.fleet.list[i].show.add(v.mul(if c.g.fleet.list[i].age < 0.25 { dt } else { 0.0 }))
-        let off = to.sub(on)
-        c.g.fleet.list[i].show = if off.len() > 12.0 { to } else { on.add(off.mul(k)) }
+        let on = v.mul(if c.g.fleet.list[i].age < 0.25 { dt } else { 0.0 })
+        let off = c.g.fleet.list[i].goal.sub(c.g.fleet.list[i].show).add(v.mul(t)).sub(on)
+        let (p, rest) = if off.len() > 12.0 { (to, Crumb {}) } else { carry(c.g.fleet.list[i].show, c.g.fleet.list[i].show_rest, on.add(off.mul(k))) }
+        c.g.fleet.list[i].stand(p, rest)
         let turn = turn_to(c.g.fleet.list[i].show_yaw, c.g.fleet.list[i].goal_yaw) * k
         c.g.fleet.list[i].show_yaw += turn
-        c.g.fleet.list[i].m.body.p = c.g.fleet.list[i].show
+        c.g.fleet.list[i].m.body.p = p
+        c.g.fleet.list[i].m.body.crumb = rest
         c.g.fleet.list[i].m.yaw = c.g.fleet.list[i].show_yaw
         if c.g.p.perch.on == c.g.fleet.list[i].id && c.g.p.perch.seat > 0 { c.g.p.yaw += turn }
     }
     c.glide_trains(dt)
-    if c.g.p.perch.on != 0 && mine.is_none() { c.g.p.body.p = c.aboard(c.g.p.perch, c.g.p.perch.rel) }
+    if c.g.p.perch.on != 0 && mine.is_none() { let (p, rest) = c.aboard(c.g.p.perch, c.g.p.perch.rel); c.g.p.body.p = p; c.g.p.body.crumb = rest }
     let fade = (-dt * 12.0).exp()
     c.wake.slip = c.wake.slip.mul(fade)
     c.wake.slip_yaw *= fade
@@ -389,10 +397,14 @@ pub fn Game.leaning(g: Game, q: Perch) -> (V3, V3) {
 }
 
 /// Where someone aboard is drawn, following the vehicle as it is drawn.
-fn Client.aboard(c: Client, q: Perch, rel: V3) -> V3 {
-    let .Some(i) = c.g.fleet.find(q.on) else { return c.g.p.body.p }
-    if q.seat < 0 { c.g.fleet.list[i].show.add(rel) } else { c.g.seat_place(i, c.g.fleet.list[i].show, c.g.fleet.list[i].show_yaw, q.seat) }
+fn Client.aboard(c: Client, q: Perch, rel: V3) -> (V3, Crumb) {
+    let .Some(i) = c.g.fleet.find(q.on) else { return (c.g.p.body.p, c.g.p.body.crumb) }
+    let off = if q.seat < 0 { rel } else { c.g.seat_place(i, V3 {}, c.g.fleet.list[i].show_yaw, q.seat) }
+    carry(c.g.fleet.list[i].show, c.g.fleet.list[i].show_rest, off)
 }
+
+/// Puts the player's body where they are drawn: see `view_at`. Whoever calls it puts it back.
+pub fn Client.stand_in(mut c: Client, part: f32) { let p = c.view_at(part); c.g.p.body.p = p; c.g.p.body.crumb = c.wake.seen_rest }
 
 /// Where to draw the player, given how far the clock is into the next step (0 to 1). Puts the driven
 /// vehicle and everyone riding anything in their places too.
@@ -403,14 +415,18 @@ pub fn Client.view_at(mut c: Client, part: f32) -> V3 {
         c.show_train(k, part, false)
         c.g.p.yaw += turn_to(was, c.g.fleet.list[i].show_yaw)
     } else {
-        c.g.fleet.list[i].show = c.wake.before.add(c.g.fleet.list[i].m.body.p.sub(c.wake.before).mul(part)).add(c.wake.slip)
+        let by = apart(c.g.fleet.list[i].m.body.p, c.g.fleet.list[i].m.body.crumb, c.wake.before).sub(v3(c.wake.rest.x, 0.0, c.wake.rest.z))
+        let (p, rest) = carry(c.wake.before, c.wake.rest, by.mul(part).add(c.wake.slip))
+        c.g.fleet.list[i].stand(p, rest)
         c.g.fleet.list[i].show_yaw = c.wake.yaw + turn_to(c.wake.yaw, c.g.fleet.list[i].m.yaw) * part + c.wake.slip_yaw
     } }
-    for i in 0..c.others.len() { if c.others[i].perch.on != 0 && c.g.fleet.find(c.others[i].perch.on).is_some() { c.others[i].p = c.aboard(c.others[i].perch, c.others[i].rel) }; let (f, u) = c.g.leaning(c.others[i].perch); c.others[i].fore = f; c.others[i].over = u }
+    for i in 0..c.others.len() { if c.others[i].perch.on != 0 && c.g.fleet.find(c.others[i].perch.on).is_some() { let (p, rest) = c.aboard(c.others[i].perch, c.others[i].rel); c.others[i].p = p; c.others[i].crumb = rest }; let (f, u) = c.g.leaning(c.others[i].perch); c.others[i].fore = f; c.others[i].over = u }
     let q = c.g.p.perch
-    let at = if q.on == 0 { c.before.add(c.g.p.body.p.sub(c.before).mul(part)) } else if q.seat < 0 { c.aboard(q, c.before.add(q.rel.sub(c.before).mul(part))) } else { c.aboard(q, V3 {}) }
-    c.wake.seen = at.add(c.slip)
-    c.wake.seen
+    let (at, left) = if q.on == 0 { carry(c.before, c.before_rest, apart(c.g.p.body.p, c.g.p.body.crumb, c.before).sub(v3(c.before_rest.x, 0.0, c.before_rest.z)).mul(part)) } else if q.seat < 0 { c.aboard(q, c.before.add(q.rel.sub(c.before).mul(part))) } else { c.aboard(q, V3 {}) }
+    let (p, rest) = carry(at, left, c.slip)
+    c.wake.seen = p
+    c.wake.seen_rest = rest
+    p
 }
 
 /// Walks a machine's legs: a foot too far from where it should stand lifts, while its opposite pair

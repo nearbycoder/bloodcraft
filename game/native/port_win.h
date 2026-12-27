@@ -56,6 +56,7 @@ int port_sleep(const struct timespec *t);
 #define clock_gettime port_clock
 #define nanosleep(t, left) port_sleep(t)
 #define gmtime_r(at, o) (gmtime_s(o, at) ? NULL : (o))
+#define localtime_r(at, o) (localtime_s(o, at) ? NULL : (o))
 #define usleep(us) port_sleep(&(struct timespec){(us) / 1000000, (long)((us) % 1000000) * 1000})
 
 // ---- files ----
@@ -72,10 +73,10 @@ ssize_t port_write(int f, const void *b, size_t n);
 int port_close(int f);
 int port_fsync(int f);
 int port_unlink(const char *p);
-// What a file is, never what a link leads to. The mode says 0600 when only this user, Windows and its administrators may
+// What a file is. `lstat` says it of a link itself, `stat` of what the link leads to. The mode says 0600 when only this user, Windows and its administrators may
 // open it, else 0644. It belongs to `getuid()`, also when one of those two made it for them.
-struct port_stat { int st_mode; int64_t st_size; unsigned st_uid; };
-int port_fstat(int f, struct port_stat *s); int port_lstat(const char *p, struct port_stat *s);
+struct port_stat { int st_mode; int64_t st_size, st_changed; unsigned st_uid; }; // no st_mtime: that name may be a macro
+int port_fstat(int f, struct port_stat *s); int port_stat(const char *p, struct port_stat *s); int port_lstat(const char *p, struct port_stat *s);
 #define stat port_stat
 #define fstat port_fstat
 #define lstat port_lstat
@@ -162,6 +163,7 @@ int port_getaddrinfo(const char *host, const char *port, const struct addrinfo *
 #define port_quiet(f) ((void)(f))
 // Who is at the other end of a local socket. Their number is `getuid()` if it is the user who runs this, and another if not.
 int port_peer(int f, pid_t *pid, uid_t *uid);
+uint32_t port_rtt(int f); // microseconds, 0 when Windows can't tell
 #define getuid() 1u
 #define geteuid() 1u
 #define getpid() ((int)GetCurrentProcessId())
@@ -197,7 +199,7 @@ long port_resident_mb(void);
 // Calls `f` when the console asks us to stop: Ctrl+C, closing its window, logging off. Those last two end the program as
 // soon as we answer, so the answer waits until the game has saved and gone, for as long as Windows allows.
 void port_on_end(void (*f)(int));
-int port_open_now(void); // of the numbers handed out here
+int port_sockets(void); // open now
 // Starts a program without a window in a job of its own, so that ending the job ends all it started, and so does our own
 // end, however it comes. `v` is its arguments. `env` replaces the environment, or with `add` comes on top of ours,
 // where a name without `=` is taken away. It reads the file `in`, or nothing. What it

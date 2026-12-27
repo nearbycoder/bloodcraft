@@ -52,6 +52,8 @@ static int fault(DWORD e) {
   case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: errno = ENOENT; break;
   case ERROR_FILE_EXISTS: case ERROR_ALREADY_EXISTS: errno = EEXIST; break;
   case ERROR_ACCESS_DENIED: case ERROR_SHARING_VIOLATION: errno = EACCES; break;
+  case ERROR_DISK_FULL: case ERROR_HANDLE_DISK_FULL: errno = ENOSPC; break;
+  case ERROR_WRITE_PROTECT: errno = EROFS; break;
   case WSAEWOULDBLOCK: errno = EAGAIN; break;
   case WSAEINTR: errno = EINTR; break;
   case WSAECONNREFUSED: errno = ECONNREFUSED; break;
@@ -72,7 +74,7 @@ static int keep_h(int kind, HANDLE h, SOCKET s) {
   if (kind == SOCKETS) closesocket(s); else CloseHandle(h);
   errno = EMFILE; return -1;
 }
-int port_open_now(void) { int n = 0; AcquireSRWLockShared(&gate); for (int f = FIRST; f < MOST; f++) n += tab[f].kind != FREE; ReleaseSRWLockShared(&gate); return n; }
+int port_sockets(void) { int n = 0; AcquireSRWLockShared(&gate); for (int f = FIRST; f < MOST; f++) n += tab[f].kind == SOCKETS; ReleaseSRWLockShared(&gate); return n; }
 static SOCKET sock(int f) { return f >= FIRST && f < MOST && tab[f].kind == SOCKETS ? tab[f].s : INVALID_SOCKET; }
 static HANDLE file(int f) { return f >= FIRST && f < MOST && (tab[f].kind == FILES || tab[f].kind == PIPES) ? tab[f].h : INVALID_HANDLE_VALUE; }
 
@@ -131,11 +133,18 @@ static int look(HANDLE h, struct port_stat *s) {
   }
   s->st_mode = (link ? t.ReparseTag == 0x80000023 /* a local socket */ ? 0140000 : 0120000 : t.FileAttributes & FILE_ATTRIBUTE_DIRECTORY ? 0040000 : 0100000) | (only ? 0600 : 0644);
   s->st_uid = owner && trusted(owner) ? getuid() : 0; if (GetFileSizeEx(h, &n)) s->st_size = n.QuadPart; else s->st_size = 0;
+  FILETIME w; s->st_changed = GetFileTime(h, NULL, NULL, &w) ? (int64_t)(((uint64_t)w.dwHighDateTime << 32 | w.dwLowDateTime) / 10000000) - 11644473600 : 0;
   LocalFree(d); return 0;
 }
 int port_lstat(const char *p, struct port_stat *s) {
   wchar_t w[4200]; if (!port_wide(p, w, 4200)) { errno = ENOENT; return -1; }
   HANDLE h = CreateFileW(w, READ_CONTROL | FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL); if (h == INVALID_HANDLE_VALUE) return fault(GetLastError());
+  int r = look(h, s); CloseHandle(h); return r;
+}
+int port_stat(const char *p, struct port_stat *s) {
+  wchar_t w[4200]; if (!port_wide(p, w, 4200)) { errno = ENOENT; return -1; }
+  HANDLE h = CreateFileW(w, READ_CONTROL | FILE_READ_ATTRIBUTES, 7, NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+  if (h == INVALID_HANDLE_VALUE) { DWORD e = GetLastError(); return e == ERROR_CANT_ACCESS_FILE ? port_lstat(p, s) : fault(e); } // the Store's programs are links that only starting them follows
   int r = look(h, s); CloseHandle(h); return r;
 }
 int port_fstat(int f, struct port_stat *s) { HANDLE h = file(f); if (h == INVALID_HANDLE_VALUE) { errno = EBADF; return -1; } return look(h, s); }
@@ -262,6 +271,7 @@ int port_getsockname(int f, struct sockaddr *a, socklen_t *n) { return getsockna
 int port_getpeername(int f, struct sockaddr *a, socklen_t *n) { return getpeername(sock(f), a, n) ? bad() : 0; }
 int port_setsockopt(int f, int level, int what, const void *v, socklen_t n) {
   if (level == SOL_SOCKET && what == SO_SNDTIMEO) { const struct timeval *t = v; tab[f].wait = t->tv_sec * 1000 + t->tv_usec / 1000; return 0; }
+  if (level == SOL_SOCKET && what == SO_RCVTIMEO) { const struct timeval *t = v; DWORD ms = (DWORD)(t->tv_sec * 1000 + t->tv_usec / 1000); return setsockopt(sock(f), level, what, (char *)&ms, sizeof ms) ? bad() : 0; }
   if (level == SOL_SOCKET && what == SO_REUSEPORT) return 0;
   if (level == IPPROTO_TCP && what == TCP_NOTSENT_LOWAT) { int room = 131072; return setsockopt(sock(f), SOL_SOCKET, SO_SNDBUF, (char *)&room, sizeof room) ? bad() : 0; }
   // For a door it would let another program take the port over, and a port just left is free without it.
@@ -290,6 +300,12 @@ int port_poll(struct port_pollfd *p, int n, int ms) {
 int port_peer(int f, pid_t *pid, uid_t *uid) {
   ULONG p = 0; DWORD k = 0; if (WSAIoctl(sock(f), _WSAIOR(IOC_VENDOR, 256), NULL, 0, &p, sizeof p, &k, NULL, NULL)) return -1; // SIO_AF_UNIX_GETPEERPID
   HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, p); *pid = (int)p; *uid = h && us(h) ? getuid() : 0; if (h) CloseHandle(h); return 0;
+}
+
+uint32_t port_rtt(int f) {
+  // SIO_TCP_INFO and the start of its answer, which older headers don't have.
+  struct { DWORD state, piece; uint64_t ms; DWORD stamps, rtt; char more[128]; } i = {0}; DWORD v = 0, k = 0;
+  return WSAIoctl(sock(f), _WSAIORW(IOC_VENDOR, 39), &v, sizeof v, &i, sizeof i, &k, NULL, NULL) ? 0 : i.rtt;
 }
 
 int getifaddrs(struct ifaddrs **o) {

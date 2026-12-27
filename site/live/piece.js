@@ -59,7 +59,16 @@ export function open(box, fail) {
 
   // ---- Pictures: a sheet is fetched when something first wears one of its pictures.
   let table, list; const sheets = new Map();
-  const sheet = s => { if (!sheets.has(s)) sheets.set(s, fetch(`/live/sheet-${s}.webp`).then(r => r.blob()).then(b => createImageBitmap(b, { colorSpaceConversion: "none", premultiplyAlpha: "none" })).catch(() => new Promise((ok, no) => { const i = new Image(); i.onload = () => ok(i); i.onerror = no; i.src = `/live/sheet-${s}.webp` }))); return sheets.get(s) };
+  const image = s => new Promise((ok, no) => { const i = new Image(); i.onload = () => i.decode().then(() => ok(i), () => ok(i)); i.onerror = () => no(new Error(`sheet ${s} did not load`)); i.src = `/live/sheet-${s}.webp` });
+  // A bitmap spares the page the unpacking, but where the browser has no memory for it, it reaches the card empty and nobody says so. The first one is read back; if nothing came, the sheets are plain pictures.
+  let bitmaps;
+  function reaches(img) {
+    const t = gl.createTexture(), d = new Uint8Array(img.width * 32); gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, t); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    const f = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, f); gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+    if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) === gl.FRAMEBUFFER_COMPLETE) gl.readPixels(0, 0, img.width, 8, gl.RGBA, gl.UNSIGNED_BYTE, d);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.deleteFramebuffer(f); gl.deleteTexture(t); return d.some(x => x);
+  }
+  const sheet = s => { if (!sheets.has(s)) sheets.set(s, fetch(`/live/sheet-${s}.webp`).then(r => r.blob()).then(b => createImageBitmap(b, { colorSpaceConversion: "none", premultiplyAlpha: "none" })).then(b => (bitmaps ??= reaches(b)) ? b : image(s)).catch(() => image(s))); return sheets.get(s) };
   sheet(0);
   // Every land has its pictures in two stacks of its own, colors and reliefs, just large enough.
   function shelves(l, n) {
@@ -81,7 +90,7 @@ export function open(box, fail) {
   }
   function lay_out(l, img, wants) {
     if (l.gone || gl.isContextLost()) return;
-    const t = gl.createTexture(), q = check(P.lay); gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, t); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    const t = gl.createTexture(), q = check(P.lay); gl.activeTexture(gl.TEXTURE3); gl.bindTexture(gl.TEXTURE_2D, t); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false); gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, img);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST); gl.useProgram(q.p); gl.uniform1i(u(q, "sheet"), 3); gl.uniform1f(u(q, "px"), list.px); gl.bindFramebuffer(gl.FRAMEBUFFER, layFb); gl.bindVertexArray(lay); gl.viewport(0, 0, list.px, list.px); gl.disable(gl.DEPTH_TEST); gl.disable(gl.BLEND); gl.disable(gl.CULL_FACE);
     for (const [tile, layer] of wants) {
       if (layer >= l.room) continue; gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, l.looks[0], 0, layer); gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, l.looks[1], 0, layer); gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
@@ -101,7 +110,8 @@ export function open(box, fail) {
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, index); gl.bindVertexArray(null);
   }
   const drop = l => { l.gone = true; l.looks.forEach(t => gl.deleteTexture(t)); for (const c of l.parts.values()) { gl.deleteVertexArray(c.vao); gl.deleteBuffer(c.buf) } };
-  const broken = () => { worker.terminate(); fail("the land could not grow") };
+  let over = false, proven = false;
+  const broken = (why = "the land could not grow") => { if (over) return; over = true; land = next = null; worker.terminate(); fail(why) };
   worker.onerror = e => { console.error(e.message, e.filename, e.lineno); broken() };
   worker.onmessage = ({ data: m }) => {
     if (m.broken) { console.error(m.broken); return broken() }
@@ -115,9 +125,16 @@ export function open(box, fail) {
     }
     if (m.whole) box.dataset.ms = Math.round(m.ms);
   };
+  // Some browsers say yes to everything and draw nothing. So the first land is drawn once unseen, and a strip down its middle is read back: it has to hold some land.
+  function shows(l) {
+    if (!canvas.clientWidth || !canvas.clientHeight) return true; const old = land; land = l; l.grow = 1; again.cast = true; paint(.4); land = old; again.cast = true; proven = true;
+    const h = canvas.height, d = new Uint8Array(16 * h * 4); gl.readPixels((canvas.width >> 1) - 8, 0, 16, h, gl.RGBA, gl.UNSIGNED_BYTE, d);
+    let n = 0; for (let i = 0; i < d.length; i += 4) n += d[i + 3] > 8 && d[i] + d[i + 1] + d[i + 2] > 12; return n > 16 * h * .005;
+  }
   // The new land waits for its pictures, then takes the place of the old one.
   async function arrive() {
-    const l = next; await hang(l, l.wants.splice(0)); if (l !== next) return;
+    const l = next;
+    try { await hang(l, l.wants.splice(0)); if (l !== next) return; if (!proven && !shows(l)) return broken("this browser draws nothing") } catch (e) { if (land) throw e; console.error(e); return broken() }
     if (land && !still.matches) { const old = land, g = old.grow; await run(280, t => { old.grow = g * (1 - t) }); if (l !== next) return }
     if (land) drop(land); land = l; next = null; land.grow = still.matches ? 1 : 0; again.cast = true; box.classList.add("here"); box.dataset.first = Math.round(performance.now() - started);
     if (!cam.held) { cam.yaw = l.face - (still.matches ? 0 : .6); cam.zoom = 1; cam.to = null } const from = cam.yaw; if (!still.matches) await run(1500, t => { l.grow = t; if (!hands.size) cam.yaw = from + .6 * (1 - (1 - t) ** 3) }); l.grow = 1; again.cast = true; draw(); box.dataset.done = l.name;
@@ -281,7 +298,7 @@ export function open(box, fail) {
   // The blocks in hand, drawn as small cubes from the first sheet.
   async function furnish() {
     const img = await sheet(0); for (const [k, [id]] of HAND.entries()) if (k) {
-      const c = belt.children[k].firstChild.getContext("2d"), b = table.blocks[table.ids[id]], tile = p => { const t = table.pics[p]; return [t % list.across * list.px, (t / list.across | 0) * list.px] };
+      const c = belt.children[k].firstChild.getContext("2d", { willReadFrequently: true }), b = table.blocks[table.ids[id]], tile = p => { const t = table.pics[p]; return [t % list.across * list.px, (t / list.across | 0) * list.px] };
       for (const [p, m, shade] of [[b.top, [.62, .31, -.62, .31, 48, 6], 0], [b.side, [.62, .31, 0, .70, 8, 26], .16], [b.side, [.62, -.31, 0, .70, 48, 46], .38]]) { c.setTransform(...m.map((x, i) => i < 4 ? x : x)); if (id === "clearglass") c.globalAlpha = .55; c.drawImage(img, ...tile(p), list.px, list.px, 0, 0, 64.6, 64.6); c.globalAlpha = 1; c.fillStyle = `rgb(20 4 10 / ${id === "emberlamp" ? shade / 2 : shade})`; c.fillRect(0, 0, 64.6, 64.6) }
     }
   }
@@ -297,7 +314,7 @@ export function open(box, fail) {
     how.replaceChildren(shut, el("p", { className: "lw-t" }, "This is a real place"), el("p", {}, "Start Bloodcraft, make a new world and type this as its seed. You wake up right here, with all the land around it."), el("p", { className: "lw-of" }, table ? `As Bloodcraft ${table.version.replace("v", "")} makes it.` : ""), el("div", { className: "lw-seed" }, el("output", {}, name), c), el("a", { href: box.dataset.get || "/#download" }, "Get Bloodcraft")); how.hidden = false; shut.focus() };
   how.addEventListener("keydown", e => { if (e.key === "Escape") { how.hidden = true; play.focus() } });
   canvas.addEventListener("webglcontextlost", e => e.preventDefault());
-  canvas.addEventListener("webglcontextrestored", () => { build(); land = null; const n = name; name = ""; visit(n) });
+  canvas.addEventListener("webglcontextrestored", () => { if (over) return; build(); land = null; const n = name; name = ""; visit(n) });
 
   visit(new URLSearchParams(location.search).get("world") || box.dataset.world || NAMES[0]);
   box.lw = { cam, day, draw, reach: (x, y) => reach(x, y), get land() { return land }, get spot() { return spot } };

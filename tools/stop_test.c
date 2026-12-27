@@ -1,5 +1,6 @@
 // Stops builds the moment they start and counts the ones that go on. Run by tools/walls.sh.
 #include "../game/native/plug.c"
+size_t ha_path(char *to, size_t room) { const char *p = getenv("PATH"); int k = snprintf(to, room, "%s", p ? p : ""); return k > 0 ? (size_t)k : 0; }
 static void swallow(int s) { (void)s; }
 int main(int n, char **v) {
   if (n < 2) return 2;

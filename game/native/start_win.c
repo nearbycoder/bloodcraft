@@ -104,13 +104,14 @@ static void last_words(const wchar_t *log, wchar_t *o, size_t n) {
   CloseHandle(h); while (k && (b[k - 1] == '\n' || b[k - 1] == '\r')) k--; b[k] = 0; char *p = b + k; for (int lines = 0; p > b; p--) if (p[-1] == '\n' && ++lines == 4) break;
   if (!MultiByteToWideChar(CP_UTF8, 0, p, -1, o, (int)n)) o[0] = 0;
 }
+// Whoever plays a script sits nowhere near a message, and would never see it end.
 static void second_copy(void) {
   W log, me; join(log, home, L"last-run.txt"); SECURITY_ATTRIBUTES pass = {sizeof pass, NULL, TRUE}; HANDLE out = CreateFileW(log, GENERIC_WRITE, 7, &pass, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL); if (out == INVALID_HANDLE_VALUE) return;
   STARTUPINFOW s = {.cb = sizeof s, .dwFlags = STARTF_USESTDHANDLES, .hStdOutput = out, .hStdError = out}; PROCESS_INFORMATION p; DWORD code = 1; GetModuleFileNameW(NULL, me, 2048);
   wchar_t *line = _wcsdup(GetCommandLineW()); _wputenv_s(L"BLOODCRAFT_SECOND", L"1"); int ok = CreateProcessW(me, line, NULL, NULL, TRUE, 0, NULL, NULL, &s, &p); _wputenv_s(L"BLOODCRAFT_SECOND", L""); free(line); CloseHandle(out);
   if (!ok) return; // then this copy is the game
   AllowSetForegroundWindow(p.dwProcessId); WaitForSingleObject(p.hProcess, INFINITE); GetExitCodeProcess(p.hProcess, &code);
-  if (code) { static wchar_t said[4100], m[8300]; last_words(log, said, 4100); swprintf(m, 8300, L"Bloodcraft stopped unexpectedly.\n\n%ls\n\nThe full message is in %ls.", said, log); alert(m); }
+  if (code && !asked_for("--script")) { static wchar_t said[4100], m[8300]; last_words(log, said, 4100); swprintf(m, 8300, L"Bloodcraft stopped unexpectedly.\n\n%ls\n\nThe full message is in %ls.", said, log); alert(m); }
   ExitProcess(code);
 }
 __attribute__((constructor)) static void start(void) {

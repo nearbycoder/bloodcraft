@@ -12,12 +12,12 @@
 #define FAR
 #define GL_CALLS(X) \
   X(glActiveTexture) X(glAttachShader) X(glBeginQuery) X(glBindBuffer) X(glBindBufferBase) X(glBindFramebuffer) X(glBindSampler) X(glBindVertexArray) \
-  X(glBlendColor) X(glBlendFuncSeparate) X(glBlitFramebuffer) X(glBufferData) X(glBufferSubData) X(glCheckFramebufferStatus) X(glCompileShader) \
-  X(glCopyBufferSubData) X(glCreateProgram) X(glCreateShader) X(glDeleteBuffers) X(glDeleteFramebuffers) X(glDeleteProgram) X(glDeleteVertexArrays) \
-  X(glDisableVertexAttribArray) X(glDrawArraysInstanced) X(glDrawBuffers) X(glDrawElementsBaseVertex) X(glEnableVertexAttribArray) X(glEndQuery) \
+  X(glBlendColor) X(glBlendFuncSeparate) X(glBlitFramebuffer) X(glBufferData) X(glBufferSubData) X(glCheckFramebufferStatus) X(glClientWaitSync) X(glCompileShader) \
+  X(glCopyBufferSubData) X(glCopyTexSubImage3D) X(glCreateProgram) X(glCreateShader) X(glDeleteBuffers) X(glDeleteFramebuffers) X(glDeleteProgram) X(glDeleteShader) X(glDeleteSync) X(glDeleteVertexArrays) \
+  X(glDetachShader) X(glDisableVertexAttribArray) X(glDrawArraysInstanced) X(glDrawElementsInstanced) X(glDrawBuffers) X(glDrawElementsBaseVertex) X(glEnableVertexAttribArray) X(glEndQuery) X(glFenceSync) \
   X(glFramebufferTexture2D) X(glFramebufferTextureLayer) X(glGenBuffers) X(glGenFramebuffers) X(glGenQueries) X(glGenSamplers) X(glGenVertexArrays) \
-  X(glGenerateMipmap) X(glGetProgramInfoLog) X(glGetProgramiv) X(glGetQueryObjectiv) X(glGetQueryObjectui64v) X(glGetQueryObjectuiv) X(glGetShaderInfoLog) X(glGetShaderiv) \
-  X(glGetUniformBlockIndex) X(glGetUniformLocation) X(glIsProgram) X(glLinkProgram) X(glMapBuffer) X(glMapBufferRange) X(glQueryCounter) X(glSamplerParameteri) \
+  X(glGenerateMipmap) X(glGetActiveUniform) X(glGetFramebufferAttachmentParameteriv) X(glGetProgramInfoLog) X(glGetProgramiv) X(glGetQueryObjectiv) X(glGetQueryObjectui64v) X(glGetQueryObjectuiv) X(glGetShaderInfoLog) X(glGetShaderiv) \
+  X(glGetUniformBlockIndex) X(glGetUniformLocation) X(glGetUniformiv) X(glGetVertexAttribiv) X(glIsProgram) X(glLinkProgram) X(glMapBuffer) X(glMapBufferRange) X(glMultiDrawElementsBaseVertex) X(glQueryCounter) X(glSamplerParameteri) \
   X(glShaderSource) X(glTexBuffer) X(glTexImage3D) X(glTexSubImage3D) X(glUniform1i) X(glUniform3i) X(glUniform4f) X(glUniformBlockBinding) \
   X(glUniformMatrix4fv) X(glUnmapBuffer) X(glUseProgram) X(glValidateProgram) X(glVertexAttrib4f) X(glVertexAttribDivisor) X(glVertexAttribIPointer) X(glVertexAttribPointer)
 #define X(f) extern __typeof__(&f) win_##f;
@@ -40,20 +40,27 @@ const char *gl_ready(void);
 #define glBufferData win_glBufferData
 #define glBufferSubData win_glBufferSubData
 #define glCheckFramebufferStatus win_glCheckFramebufferStatus
+#define glClientWaitSync win_glClientWaitSync
 #define glCompileShader win_glCompileShader
 #define glCopyBufferSubData win_glCopyBufferSubData
+#define glCopyTexSubImage3D win_glCopyTexSubImage3D
 #define glCreateProgram win_glCreateProgram
 #define glCreateShader win_glCreateShader
 #define glDeleteBuffers win_glDeleteBuffers
 #define glDeleteFramebuffers win_glDeleteFramebuffers
 #define glDeleteProgram win_glDeleteProgram
+#define glDeleteShader win_glDeleteShader
+#define glDeleteSync win_glDeleteSync
+#define glDetachShader win_glDetachShader
 #define glDeleteVertexArrays win_glDeleteVertexArrays
 #define glDisableVertexAttribArray win_glDisableVertexAttribArray
 #define glDrawArraysInstanced win_glDrawArraysInstanced
+#define glDrawElementsInstanced win_glDrawElementsInstanced
 #define glDrawBuffers win_glDrawBuffers
 #define glDrawElementsBaseVertex win_glDrawElementsBaseVertex
 #define glEnableVertexAttribArray win_glEnableVertexAttribArray
 #define glEndQuery win_glEndQuery
+#define glFenceSync win_glFenceSync
 #define glFramebufferTexture2D win_glFramebufferTexture2D
 #define glFramebufferTextureLayer win_glFramebufferTextureLayer
 #define glGenBuffers win_glGenBuffers
@@ -62,6 +69,8 @@ const char *gl_ready(void);
 #define glGenSamplers win_glGenSamplers
 #define glGenVertexArrays win_glGenVertexArrays
 #define glGenerateMipmap win_glGenerateMipmap
+#define glGetActiveUniform win_glGetActiveUniform
+#define glGetFramebufferAttachmentParameteriv win_glGetFramebufferAttachmentParameteriv
 #define glGetProgramInfoLog win_glGetProgramInfoLog
 #define glGetProgramiv win_glGetProgramiv
 #define glGetQueryObjectiv win_glGetQueryObjectiv
@@ -71,10 +80,13 @@ const char *gl_ready(void);
 #define glGetShaderiv win_glGetShaderiv
 #define glGetUniformBlockIndex win_glGetUniformBlockIndex
 #define glGetUniformLocation win_glGetUniformLocation
+#define glGetUniformiv win_glGetUniformiv
+#define glGetVertexAttribiv win_glGetVertexAttribiv
 #define glIsProgram win_glIsProgram
 #define glLinkProgram win_glLinkProgram
 #define glMapBuffer win_glMapBuffer
 #define glMapBufferRange win_glMapBufferRange
+#define glMultiDrawElementsBaseVertex win_glMultiDrawElementsBaseVertex
 #define glQueryCounter win_glQueryCounter
 #define glSamplerParameteri win_glSamplerParameteri
 #define glShaderSource win_glShaderSource

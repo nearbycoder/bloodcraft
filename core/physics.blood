@@ -9,19 +9,26 @@ pub fn stops(b: Block) -> bool { b.shape is .Cube | .Rig || b.dim }
 pub fn collides(w: World, r: Registry, p: V3, half: f32, tall: f32) -> bool { top_in(w, r, p, half, tall) > -999.0 }
 
 /// The highest top among everything solid a body at `p` would overlap; under -999 when it is clear.
-pub fn top_in(w: World, r: Registry, p: V3, half: f32, tall: f32) -> f32 {
-    let lo = v3(p.x - half, p.y, p.z - half)
-    let hi = v3(p.x + half, p.y + tall, p.z + half)
+pub fn top_in(w: World, r: Registry, p: V3, half: f32, tall: f32) -> f32 { top_near(w, r, p, Crumb {}, half, tall) }
+
+/// `top_in` for a body that keeps what rounding took from its place. It counts from the cell the body
+/// is in, so touching a wall means the same everywhere.
+fn top_near(w: World, r: Registry, p: V3, crumb: Crumb, half: f32, tall: f32) -> f32 {
+    let (fx, fz) = (p.x.floor(), p.z.floor())
+    let (bx, bz) = (fx.to_i32(), fz.to_i32())
+    let (px, pz) = (p.x - fx + crumb.x, p.z - fz + crumb.z)
+    let lo = v3(px - half, p.y, pz - half)
+    let hi = v3(px + half, p.y + tall, pz + half)
     let best: f32 = -1000.0
     let y0 = lo.y.floor().to_i32()
     // One cell lower too: fences reach above their own.
     for y in (y0 - 1)..=hi.y.floor().to_i32() {
         for z in lo.z.floor().to_i32()..=hi.z.floor().to_i32() {
             for x in lo.x.floor().to_i32()..=hi.x.floor().to_i32() {
-                let c = w.cell(x, y, z)
+                let c = w.cell(bx + x, y, bz + z)
                 let s = r.blocks[(c & ID).to_u64()].shape
                 if s is .Cube | .Rig { if y >= y0 && y.to_f32() + 1.0 > best { best = y.to_f32() + 1.0 } }
-                else if s is .Model { best = best.max(model_top(w, r, c, x, y, z, lo, hi)) }
+                else if s is .Model { let by = v3(x.to_f32(), 0.0, z.to_f32()); best = best.max(model_top(w, r, c, bx + x, y, bz + z, lo.sub(by), hi.sub(by))) }
             }
         }
     }
@@ -41,25 +48,24 @@ pub fn step_body(w: World, r: Registry, mut b: Body, dt: f32, gravity: f32, clim
     for _i in 0..n {
         let q = b.p
         q.y += b.v.y * h
-        if collides(w, r, q, b.half, b.tall) {
+        if top_near(w, r, q, b.crumb, b.half, b.tall) > -999.0 {
             if b.v.y < 0.0 { b.grounded = true; b.p.y = snap_down(w, r, b, q) }
             b.v.y = 0.0
         } else { b.p.y = q.y }
         for axis in 0..2u32 {
-            let t = b.p
-            if axis == 0 { t.x += b.v.x * h } else { t.z += b.v.z * h }
-            let wall = top_in(w, r, t, b.half, b.tall)
-            if wall < -999.0 { b.p = t; continue }
+            let (t, crumb) = carry(b.p, b.crumb, if axis == 0 { v3(b.v.x * h, 0.0, 0.0) } else { v3(0.0, 0.0, b.v.z * h) })
+            let wall = top_near(w, r, t, crumb, b.half, b.tall)
+            if wall < -999.0 { b.p = t; b.crumb = crumb; continue }
             // Low enough to walk up without a jump.
             let rise = wall + 0.001 - b.p.y
             if (was || b.grounded) && rise > 0.0 && rise < STEP_UP && b.tall > 0.5 {
                 t.y += rise
-                if !collides(w, r, t, b.half, b.tall) { b.p = t; b.grounded = true; continue }
+                if top_near(w, r, t, crumb, b.half, b.tall) <= -999.0 { b.p = t; b.crumb = crumb; b.grounded = true; continue }
                 t.y -= rise
             }
             let up = t
             up.y += 1.02
-            if climb && (was || b.grounded) && !collides(w, r, up, b.half, b.tall) { b.v.y = 7.6 }
+            if climb && (was || b.grounded) && top_near(w, r, up, crumb, b.half, b.tall) <= -999.0 { b.v.y = 7.6 }
             b.bumped = true
             if axis == 0 { b.v.x = 0.0 } else { b.v.z = 0.0 }
         }
@@ -68,9 +74,9 @@ pub fn step_body(w: World, r: Registry, mut b: Body, dt: f32, gravity: f32, clim
 
 /// Stands a falling body on whatever it was about to sink into.
 fn snap_down(w: World, r: Registry, b: Body, q: V3) -> f32 {
-    let y = top_in(w, r, q, b.half, b.tall) + 0.001
+    let y = top_near(w, r, q, b.crumb, b.half, b.tall) + 0.001
     let s = v3(b.p.x, y, b.p.z)
-    if y <= b.p.y + 0.01 && !collides(w, r, s, b.half, b.tall) { y } else { b.p.y }
+    if y <= b.p.y + 0.01 && top_near(w, r, s, b.crumb, b.half, b.tall) <= -999.0 { y } else { b.p.y }
 }
 
 @derive(Copy) pub struct Hit { pub x: i32, pub y: i32, pub z: i32, pub nx: i32, pub ny: i32, pub nz: i32, pub d: f32 }

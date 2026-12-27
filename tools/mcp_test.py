@@ -103,6 +103,7 @@ CALLS = {
     'find_flat': [({'wide': 7, 'deep': 5}, 'ok')],
     'blueprint': [({'action': 'list'}, 'nothing saved'), ({'action': 'save', 'name': 'ring', 'x': 40, 'y': 100, 'z': 40, 'x2': 42, 'y2': 102, 'z2': 42}, 'saved'), ({'action': 'place', 'name': 'ring', 'x': 50, 'y': 100, 'z': 40, 'turn': 1}, '27 blocks'), ({'action': 'place', 'name': '../x'}, 'lowercase')],
     'deliver': [({'what': 'bonebrick', 'count': 3}, 'ok'), ({'what': 'bonebrick', 'where': 'at 44 100 44'}, 'stands at'), ({'what': 'no_such_thing'}, 'error')],
+    'change_box': [({'action': 'move', 'x1': 0, 'y1': 100, 'z1': 0, 'x2': 1, 'y2': 100, 'z2': 1, 'x': 3}, '--as NAME')],
     'undo': [({}, 'nothing of yours')], 'cancel': [({}, '--as NAME')], 'remember': [({'words': 'x'}, '--as NAME')], 'wait_built': [({}, '--as NAME')], 'crew': [({}, 'nobody')],
     'remove_plugin': [({'name': 'mcptest'}, 'is gone'), ({'name': 'mcptest'}, 'no plugin'), ({'name': 'mcpduo'}, 'is gone')],
     'query': [({'what': w}, '{') for w in ('player', 'players', 'world', 'creatures', 'machines', 'blocks', 'items', 'kinds', 'recipes', 'machine_kinds', 'commands')] + [({'what': 'creatures', 'reach': 12.5}, 'creatures'), ({'what': 'region', 'box': '0 60 0 3 61 3'}, 'palette'), ({'what': 'region'}, 'error'), ({'what': 'player', 'name': 'x\nsay smuggled'}, 'error')],
@@ -288,7 +289,7 @@ def afar(_):
         # Bea comes in by the menu, as most people do, with a hand on the mouse instead of an option.
         (base / 'bea.play').write_text('\n'.join(['until 60 see Settings', 'on Servers', 'click left', 'wait 0.3', 'on Add a server', 'click left', 'wait 0.3', 'on 192.168.1.20', 'click left', 'hold ctrl', 'tap a', 'free ctrl',
                                                  'wait 0.1', f'type 127.0.0.1:{port}', 'wait 0.1', 'on Save and join', 'click left', 'wait 160']) + '\n')
-        guest, bea = start(base / 'bea', '--menu', '--script', str(base / 'bea.play'), '--hidden', '170', '--size', '1280,720')
+        guest, bea = start(base / 'bea', '--menu', '--name', 'bea', '--script', str(base / 'bea.play'), '--hidden', '170', '--size', '1280,720')
         here, mine = start(base / 'ada', '--join', f'127.0.0.1:{port}', '--name', 'ada', '--hidden', '170', '--size', '320,200')
         if not expect('ada gets in', until(there, 'who', 'ada'), (base / 'ada/log').read_text()): return
         # Under load the window opens well after the server has let her in.

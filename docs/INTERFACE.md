@@ -62,6 +62,11 @@ A unit is a pixel at 1280x720; multiply by `u.s`. Sizes of text are the height o
 | Inside a pane, between groups, between things | 28, 24, 8 |
 | Corners: pane, big button, control, slot | 16, 14, 11, 11 |
 
+## Fingers
+
+Rows of controls stand `u.line(34.0)` apart: the number itself for a mouse, and never less than a fingertip on a phone or tablet. `u.phone` says whether this is one, and decides how a page is laid out; `u.touched` says whether fingers were used last, and decides words only. `u.thumbs` says whether the walking stick and its buttons are over the world, for what has to keep clear of them while playing; with a controller connected they never are.
+The kit's controls feel fingers by themselves. A page that tests the pointer itself says what can be hit with `u.catch`; see [TOUCH.md](TOUCH.md).
+
 ## Movement
 
 `d.glide(id, from, to, secs)` moves a value and can turn back at any moment; `d.enter(id)` runs from 0 to 1 when something appears.
@@ -81,6 +86,7 @@ Pressing something that is off answers with `.No`, so nothing is ever silently d
 | `game/glass.blood` | Colors and shapes: `pane`, `well`, `drop_of`, `lit`, `chosen`, `etch`, `rule`, `wash`, `heading`, `strong`, `para` |
 | `game/widgets.blood` | `button`, `row`, `toggle`, `tick`, `slider`, `choice`, `tabs`, `field`, `secret`, `scroll`, `tooltip`, `confirm`, `prompt` |
 | `game/parts.blood` | `press` (icons, busy, not now), `slot`, `count`, `tube`, `keycap`, `hints`, `search`, `menu` with `hang`, `nothing`, `notice`, `spin` |
+| `game/aside.blood` | A word that belongs to no page (the phone is hot): `Aside.show` finds it a place clear of controls and words, or waits |
 | `game/glyphs.blood` | The buttons of a controller, in three styles: `glyph`, `in_hand`, `pad_foot` |
 | `game/letters.blood` | The keyboard on the screen |
 | `game/telling.blood` | `told_as`: sentences that name a key, for whoever reads them |

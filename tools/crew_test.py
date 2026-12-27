@@ -4,7 +4,10 @@
     tools/crew_test.py [here] [abroad] [own]     `here` plays at the host's own keyboard, the others from another client against `--server`"""
 import concurrent.futures, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
 from pathlib import Path
+os.environ['BLOODCRAFT_ONLY_PATH'] = '1'    # never the real agent of whoever runs this: it is signed in and costs money
 ROOT = Path(__file__).resolve().parent.parent
+# With BLOODCRAFT_SERVER=PROGRAM the server is that one, such as .build/bloodcraft-server.
+WHICH = [str(ROOT / os.environ['BLOODCRAFT_SERVER']), '--mode', 'creative', '--agent', 'on'] if 'BLOODCRAFT_SERVER' in os.environ else [str(ROOT / '.build/bloodcraft'), '--server', '--fresh', '--creative']
 sys.path.insert(0, str(ROOT / 'tools')); sys.dont_write_bytecode = True
 from play import Game
 bad, good, lock = [], 0, threading.Lock()
@@ -34,6 +37,10 @@ def fakes(name):
     return {'PATH': f'{d}:/usr/bin:/bin', 'FAKE': 'good', 'FAKE_LOG': str(d / 'log')}
 
 
+# Someone who has no agent, not even in a home of theirs.
+NOBODY = {'PATH': '/usr/bin:/bin', 'HOME': str(ROOT / '.build/play/nobody')}
+
+
 def say(g, line): g.do('tap /', 'type ' + line, 'tap enter', 'tap escape') if not line.startswith(('@', 'make ', '/make ')) else g.do('tap /', 'type ' + line, 'tap enter')
 heard = lambda g: g.cmd('heard')
 count = lambda g, box, block: g.cmd(f'region {box}').count(block)
@@ -56,7 +63,11 @@ def here():
         say(g, 'make something slow'); until(lambda: 'building' in g.cmd('companion maker') or 'planning' in g.cmd('companion maker'), 60); say(g, 'make stop')
         expect('stop is quick', until(lambda: 'maker stopped.' in heard(g), 6), heard(g)); expect('and nothing is left running', until(lambda: not os.popen("pgrep -f 'crew-here/.agents'").read().strip(), 60), os.popen("pgrep -af 'crew-here/.agents'").read())
         say(g, '@ivo follow me'); expect('a plain order needs no agent', until(lambda: 'ivo: Right behind you.' in heard(g), 60), heard(g))
+        g.cmd('fill ~-2 ~ ~-6 ~2 ~2 ~-6 bonebrick'); thought = len(Path(fakes_log).read_text()); say(g, '@ivo move this wall 2 to the right')
+        expect('a wall moves on a word', until(lambda: 'ivo: Moved.' in heard(g), 60), heard(g)); say(g, '/make remove this wall'); expect('and is gone on another', until(lambda: 'bonebrick' not in g.cmd('region ~-4 ~ ~-6 ~4 ~2 ~-6'), 60), g.cmd('region ~-4 ~ ~-6 ~4 ~2 ~-6'))
+        expect('without asking anyone', len(Path(fakes_log).read_text()) == thought)
         say(g, '@ivo look around'); expect('a companion answers in chat', until(lambda: 'ivo: I looked around.' in heard(g), 60), heard(g))
+        expect('its program is ready for the next request', until(lambda: os.popen("pgrep -f 'crew-here/.agents/ivo.ahead'").read().strip(), 20))
         # Counted before it is said: a quick agent has started by the time the keys are typed.
         ran = lambda: [json.loads(l) for l in Path(fakes_log).read_text().splitlines()]; n = len(ran())
         say(g, '@ivo,sana look around'); expect('two at once', until(lambda: 'sana: I looked around.' in heard(g) and len(ran()) >= n + 2, 60), heard(g)); g.do('shot two')
@@ -68,6 +79,7 @@ def here():
         log = until(lambda: (Path(g.home) / 'worlds/home.made.log').exists() and (Path(g.home) / 'worlds/home.made.log').read_text(), 60) or ''; expect('it is written down who made what', 'through maker: asked: a frost sword' in log, log)
         expect('nothing said aloud was an error', 'error' not in heard(g).lower(), heard(g))
     finally: g.quit()
+    expect('and none outlives the game', until(lambda: not os.popen("pgrep -f 'crew-here/.agents'").read().strip(), 10), os.popen("pgrep -af 'crew-here/.agents'").read())
 
 
 
@@ -76,7 +88,7 @@ class Server:
     def __init__(self, name, port, env=None):
         self.home = ROOT / f'.build/play/{name}'; shutil.rmtree(self.home, ignore_errors=True); (self.home / 'plugins').mkdir(parents=True); self.sock = f'/tmp/bcqa-{os.getpid()}-{name}.sock'
         for d in ('sdk', 'docs'): (self.home / d).symlink_to(ROOT / d)
-        self.p = subprocess.Popen([ROOT / '.build/bloodcraft', '--server', '--fresh', '--creative', '--bind', '127.0.0.1', '--port', str(port)], cwd=ROOT, stdout=open(self.home / 'log', 'ab'), stderr=subprocess.STDOUT, env={**os.environ, 'BLOODCRAFT_HOME': str(self.home), 'BLOODCRAFT_SOCKET': self.sock, **(env or {})})
+        self.p = subprocess.Popen([*WHICH, '--bind', '127.0.0.1', '--port', str(port)], cwd=ROOT, stdout=open(self.home / 'log', 'ab'), stderr=subprocess.STDOUT, env={**os.environ, 'BLOODCRAFT_HOME': str(self.home), 'BLOODCRAFT_SOCKET': self.sock, **(env or {})})
         if not until(lambda: self.cmd('who').startswith('ok'), 40): raise SystemExit(f'the server never answered ({self.cmd("who")}): ' + (self.home / 'log').read_text())
     def cmd(self, line):
         s = socket.socket(socket.AF_UNIX); s.settimeout(60)
@@ -92,7 +104,7 @@ class Abroad:
         """`hers`: ada has an agent. `its`: the server has one."""
         with socket.socket() as q: q.bind(('127.0.0.1', 0)); port = q.getsockname()[1]
         self.pool = concurrent.futures.ThreadPoolExecutor(4); self.name, self.srv, self.at = name, Server(f'crew-{name}', port, fakes(f'{name}-srv') if its else {'PATH': '/usr/bin:/bin'}), {}
-        def join(n): self.at[n] = Game(f'{name}-{n}', '--join', f'127.0.0.1:{port}', '--name', n, '--hidden', '290', size='480,270', env=fakes(f'{name}-{n}') if hers else {'PATH': '/usr/bin:/bin'})
+        def join(n): self.at[n] = Game(f'{name}-{n}', '--join', f'127.0.0.1:{port}', '--name', n, '--hidden', '290', size='480,270', env=fakes(f'{name}-{n}') if hers else NOBODY)
         try:
             # A game dies with the thread that started it (`with_us` in play.py), so these live until `close`.
             list(self.pool.map(join, ('ada', *who)))
@@ -149,14 +161,14 @@ def own():
     """The server's own agent, for admins who have none: only when its owner allows it, and only up to a sum."""
     a = Abroad('own', hers=False, its=True)
     try:
-        srv, ada = a.srv, a.at['ada']
+        srv, ada = a.srv, a.at['ada']; srv.cmd('rule serveragent off')
         say(ada, '/make a house in front of me'); expect('without an agent it says how to get one', until(lambda: 'Nobody is set up to think for you' in heard(ada), 60), heard(ada))
         expect('an admin can\'t allow it', 'error' in ada.cmd('rule serveragent on') and 'off' in srv.cmd('rule serveragent'), srv.cmd('rule serveragent'))
         srv.cmd('rule serveragent on'); until(lambda: 'on' in ada.cmd('here rule serveragent'), 60); say(ada, '/make a house in front of me')
         expect('the server\'s agent builds it', until(lambda: 'Done.' in heard(ada) and 'A house, right there.' in heard(ada), 50), srv.cmd('companion') + heard(ada))
         srv.cmd('role ada guest'); say(ada, '/make a house'); expect('a guest may not', until(lambda: 'only admins can' in heard(ada), 60), heard(ada)); srv.cmd('role ada admin')
         paid = srv.home / '.agents/spent.json'; expect('what it cost is written down', until(lambda: paid.exists() and '0.01' in paid.read_text(), 60), paid.exists() and paid.read_text()); expect('where only its owner can read it', paid.exists() and paid.stat().st_mode & 0o77 == 0)
-        subprocess.run([ROOT / '.build/bcraft', 'agent', 'limit', 'day', '1'], env={**os.environ, 'BLOODCRAFT_HOME': str(srv.home)}, capture_output=True)
+        subprocess.run([ROOT / '.build/bcraft', 'agent', 'limit', 'day', '1'], env={**os.environ, 'PATH': f"{ROOT / '.build/play/own-srv-bin'}:/usr/bin:/bin", 'BLOODCRAFT_HOME': str(srv.home)}, capture_output=True)    # with the server's own fake, never an agent of this computer
         say(ada, '/make something slow'); expect('a slow job begins', until(lambda: 'maker' in srv.cmd('companion') and 'something slow' in srv.cmd('companion'), 60), srv.cmd('companion') + heard(ada))
         say(ada, '/make a lamp'); expect('and the day\'s limit counts what is running', until(lambda: 'allows for today' in heard(ada), 60), heard(ada))
         srv.cmd('rule serveragent off'); expect('switching it off stops it', until(lambda: not os.popen("pgrep -f 'crew-own/.agents'").read().strip(), 60), os.popen("pgrep -af 'crew-own/.agents'").read())

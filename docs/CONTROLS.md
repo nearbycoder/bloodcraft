@@ -8,7 +8,7 @@ This is the one list of keys. `tools/keys.py` compares it with the code on every
 | --- | --- |
 | `w` `a` `s` `d` | walk |
 | `space` | jump, swim up, climb; twice quickly in a creative world to fly |
-| `shift` | sprint |
+| `shift` | sprint; kept down while flying in a creative world, it gathers speed up to what Settings, Play, Top speed when flying says, 250 blocks a second to begin with. Let go and you stop at once |
 | `ctrl` | crouch, slide, sink, fly down; held while placing, it builds against machines instead of opening them |
 | left mouse | dig, strike |
 | right mouse | place, eat, use, open |
@@ -35,9 +35,11 @@ This is the one list of keys. `tools/keys.py` compares it with the code on every
 | `f2` | save a picture in `shots/` |
 | `f6` | next shader |
 | `f4` | look at the pictures you saved |
-| `f3` | frame rate, place and world details |
+| `f3` | frame rate, the slowest frame of the last seconds, place and world details |
 | `f1` | hide the interface |
 | `tab` | who is here, while held |
+
+With fingers it is all different: [TOUCH.md](TOUCH.md).
 
 ## In boxes and lists
 
@@ -49,6 +51,7 @@ This is the one list of keys. `tools/keys.py` compares it with the code on every
 | `r` | in the satchel: how to make what is under the pointer |
 | `/` `tab` | in the satchel: search the recipes; `backspace` goes back |
 | `e` `j` `m` `f4` `escape` | close what that key opened |
+| left mouse | on the map: drag to move it; click bare land, or a mark, to go there at once, in a creative world or as an operator |
 | arrows, `=` `-` | on the map: move, and closer or wider; `delete` removes the mark you picked |
 | `enter` | send, or accept; in the satchel: make what is chosen |
 | `pageup` `pagedown` | in the console: older and newer lines; `up` and `down` bring back what you sent |
@@ -94,6 +97,8 @@ On pages, always:
 | right stick | scroll |
 
 Among things in a satchel or a chest A takes or puts all, X half or one, and Y sends a stack across; held while you step over places, A shares out and X leaves one in each. A twice gathers all of a kind. The right stick moves a pointer freely, the triggers scroll, View throws one out, the left stick pressed sorts, and the right stick pressed looks a thing up. On the map the left stick moves the pointer, the right stick the land, and the triggers zoom; X marks a place and Y goes back to you. With the mason wand in hand the pad and the buttons do what the wand's own hints say.
+
+A controller that goes away while you play with it pauses a world of your own. On a phone or tablet it takes the place of the buttons on the screen for as long as it is connected; fingers still work on every page ([TOUCH.md](TOUCH.md#with-a-controller)).
 
 Choosing a text field brings up a keyboard on the screen: A types, X erases, Y is a space, the left stick pressed a capital, LT the other signs, and Menu is done. It has Latin letters only; for other scripts, use a keyboard.
 

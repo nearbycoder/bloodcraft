@@ -15,7 +15,8 @@ pub struct MapBook {
     pub tones: Vec<Hue>
     flood: Flood
     todo: Map<u64, u32>
-    turn_at: u64 = 0
+    trail: Trail
+    sweep: Sweep
     root: str = ""
     /// The folder this world's map is kept in; empty keeps nothing.
     pub world: str = ""
@@ -52,6 +53,8 @@ pub struct MapBook {
     pub hold: bool = false
     last_x: f32 = 0.0
     last_y: f32 = 0.0
+    /// A spot on bare land that was clicked, to go there.
+    spot: Option<(f32, f32)> = .None
     /// A waypoint asked for by a right click, until the server has it.
     wait_name: str = ""
     pub press: bool = false
@@ -71,7 +74,7 @@ pub struct MapBook {
 
 /// `world` names the folder this world's tiles are kept in; empty keeps nothing.
 pub fn MapBook.new(root: str, world: str) -> MapBook needs { std.sys.Fs } {
-    let b = MapBook { tiles: Tiles.new(), tones: [], cost: [], flood: Flood {}, todo: Map.new(), v: [], places: [], desk: Desk.new(), lots: Map.new(), root: root.clone(), world: world.clone() }
+    let b = MapBook { tiles: Tiles.new(), tones: [], cost: [], flood: Flood {}, todo: Map.new(), sweep: Sweep.new(), trail: Trail.new(), v: [], places: [], desk: Desk.new(), lots: Map.new(), root: root.clone(), world: world.clone() }
     let cfg: str = (try std.sys.Fs.read_text("$root/map.cfg")).ok() ?? ""
     for l in cfg.lines() {
         let a = core.words(l)
@@ -109,7 +112,7 @@ pub fn MapBook.command(mut b: MapBook, a: Vec<str>) -> str needs { std.sys.Fs } 
     if a[1] == "close" { b.want = .Some(.Play); return "ok" }
     if a[1] == "stats" {
         let c = b.cost.clone()
-        return "ok ${part_of(mut c, 500) / 1000} us a frame, 95 in 100 under ${part_of(mut c, 950) / 1000} us, ${b.tiles.at.len()} tiles held, ${b.tiles.disk.len()} on disk, ${b.todo.len()} chunks waiting, ${b.places.len()} places found"
+        return "ok ${part_of(mut c, 500) / 1000} us a frame, 95 in 100 under ${part_of(mut c, 950) / 1000} us, ${b.tiles.at.len()} tiles held, ${b.tiles.disk.len()} on disk, ${b.todo.len()} chunks waiting, ${b.trail.todo.len()} passed in flight, ${b.trail.bare.len()} dark nearby, ${b.places.len()} places found"
     }
     if a[1] == "tone" && a.len() == 4 {
         let (x, z) = (std.num.parse_f64(a[2]) ?? 0.0, std.num.parse_f64(a[3]) ?? 0.0)
@@ -144,7 +147,8 @@ pub fn MapBook.tick(mut b: MapBook, mut c: core.Client, dt: f32) needs { std.sys
     let news = std.mem.take(mut c.g.w.changed)
     if c.g.rule_on("map") {
         if b.tones.len() != c.g.r.blocks.len() { b.tones = tones_of(c.g.r) }
-        for k in news { b.todo.insert(k, 0) }
+        for k in news { b.todo.insert(k, 0); b.sweep.hear(k) }
+        b.sweep.stand(c.g.p.body.p.x.floor().to_i32() >> 4, c.g.p.body.p.z.floor().to_i32() >> 4)
         b.sink(c, dt)
         let busy = b.scan_some(c.g.w, from + BUDGET)
         b.look_t -= dt
@@ -173,11 +177,13 @@ fn MapBook.turn_page(mut b: MapBook) needs { std.sys.Fs } {
     b.left = .Some(std.mem.replace(mut b.tiles, Tiles.new()))
     b.tiles.shift = move kept
     b.todo = Map.new()
+    b.trail = Trail.new()
     b.lots = Map.new()
     b.places.clear()
     b.tones.clear()
     b.flood = Flood {}
-    b.turn_at = 0
+    b.sweep.at = 0
+    b.sweep.rest = false
     b.picked = 0
     b.naming = .None
     b.wait_name = ""
@@ -194,19 +200,22 @@ pub fn MapBook.finish(mut b: MapBook, mut c: core.Client) needs { std.sys.Fs, Ma
     // The frontier waits for neighbours that never come, so stop when only it is left.
 }
 
-/// True if it painted anything.
+/// Draws chunks that are there, the nearest first. True if it painted anything.
 fn MapBook.scan_some(mut b: MapBook, w: core.World, until: u64) -> bool needs { std.sys.Fs } {
     let some = false
     let looked: u32 = 0
-    while b.todo.len() > 0 && looked < 48 && std.perf.now_ns() < until {
+    // Few a frame, however quick they are: each is sent to the graphics card. More when a lot of new land waits.
+    let left: u32 = if b.todo.len() > 1024 { 8 } else { 2 }
+    while looked < 48 && left > 0 && std.perf.now_ns() < until {
         looked += 1
-        if b.turn_at >= b.todo.len() { b.turn_at = 0 }
-        let k = b.todo.keys_view()[b.turn_at]
+        let .Some(k) = b.sweep.next(b.todo) else { break }
         let (cx, cz) = core.key_chunk(k)
-        if !w.has(cx, cz) { let _ = b.todo.remove(k); continue }
-        if !w.has(cx - 1, cz) || !w.has(cx, cz - 1) { b.turn_at += 1; continue }
+        if !w.has(cx, cz) { let _ = b.todo.remove(k); b.sweep.did = true; continue }
+        if !w.has(cx - 1, cz) || !w.has(cx, cz - 1) { continue }
+        b.sweep.did = true
         b.tiles.scan(w, b.tones, cx, cz)
         let _ = b.todo.remove(k)
+        left -= 1
         some = true
     }
     some
@@ -285,14 +294,13 @@ fn MapBook.arrow(mut b: MapBook, x: f32, y: f32, r: f32, turn: f32, c: u32) {
 }
 
 /// Lays the page and every tile the lens can see into the stream.
-fn MapBook.land(mut b: MapBook, l: Lens, w: f32, h: f32) needs { std.sys.Fs } {
-    let far = l.k < 0.55 && l.layer == SURFACE
-    let layer = if far { FAR } else { l.layer }
-    let shift: i32 = if far { 10 } else { 7 }
-    let span: i32 = if far { SIDE * 8 } else { SIDE }
+fn MapBook.land(mut b: MapBook, l: Lens, all: [f32; 4]) needs { std.sys.Fs } {
+    let layer = if l.layer != SURFACE || l.k >= 0.55 { l.layer } else if l.k >= 0.07 { FAR } else { WIDEST }
+    let span = span_of(layer)
+    let shift: i32 = if layer == WIDEST { 13 } else if layer == FAR { 10 } else { 7 }
     let lo = (100000000.0f32, 100000000.0f32)
     let hi = (-100000000.0f32, -100000000.0f32)
-    let box: [f32; 4] = if l.r > 0.0 { [l.cx - l.r, l.cy - l.r, l.cx + l.r, l.cy + l.r] } else { [0.0, 0.0, w, h] }
+    let box: [f32; 4] = if l.r > 0.0 { [l.cx - l.r, l.cy - l.r, l.cx + l.r, l.cy + l.r] } else { all }
     for (sx, sy) in [(box[0], box[1]), (box[2], box[1]), (box[2], box[3]), (box[0], box[3])] {
         let (x, z) = l.back(sx, sy)
         lo = (if x < lo.0 { x } else { lo.0 }, if z < lo.1 { z } else { lo.1 })
@@ -328,12 +336,16 @@ fn MapBook.crowd(mut b: MapBook, c: core.Client, l: Lens, s: f32) {
     }
 }
 
+/// Begins what draws maps, before anybody looks at one.
+pub fn MapBook.ready_up(mut b: MapBook) needs { Gl } { if b.prog == 0 { b.prog = Gl.program(MAP_VS, MAP_FS) } }
+
 fn MapBook.show(mut b: MapBook, u: Ui, l: Lens, rim: f32) needs { Gl, Mapper } {
-    if b.prog == 0 { b.prog = Gl.program(MAP_VS, MAP_FS) }
+    b.ready_up()
+    if Gl.ready(b.prog) == 0 { b.v.clear(); return }
     Gl.state(4)
     Gl.use_program(b.prog)
-    Gl.vec("size", u.w, u.h, 0.0, 0.0)
-    Gl.vec("disc", l.cx, u.h - l.cy, l.r, rim)
+    Gl.vec("size", u.fw, u.fh, u.ox, u.oy)
+    Gl.vec("disc", l.cx + u.ox, u.fh - u.oy - l.cy, l.r, rim)
     Mapper.draw(b.v)
     b.v.clear()
 }
@@ -348,7 +360,7 @@ pub fn MapBook.small_lens(b: MapBook, u: Ui, c: core.Client) -> Lens {
 fn MapBook.minimap(mut b: MapBook, mut u: Ui, c: core.Client, private: bool) needs { Gl, Mapper, std.sys.Fs } {
     let s = u.s
     let l = b.small_lens(u, c)
-    b.land(l, u.w, u.h)
+    b.land(l, [0.0, 0.0, u.w, u.h])
     b.crowd(c, l, s)
     b.arrow(l.cx, l.cy, 10.5 * s, c.g.p.yaw - l.turn, 0xfff2dc)
     let rim = l.r + 4.0 * s
@@ -376,7 +388,7 @@ fn MapBook.minimap(mut b: MapBook, mut u: Ui, c: core.Client, private: bool) nee
     u.text(nx - u.text_width("N", 7.5) * 0.5, ny - 3.8 * s, "N", 7.5, u.look.lack, 1.0)
     if private { return }
     let p = c.g.p.body.p
-    u.inked_mid(l.cx, l.cy + l.r + 11.0 * s, "${p.x.floor().to_i32()} ${p.y.floor().to_i32()} ${p.z.floor().to_i32()}", 8.4, CAP, 1.0)
+    u.inked_mid(l.cx, l.cy + l.r + 11.0 * s, "${core.root_x(p.x.floor().to_i32())}   ${p.y.floor().to_i32()}   ${p.z.floor().to_i32()}", 8.4, CAP, 1.0)
 }
 
 /// Draws whatever of the map belongs on this screen. Call it after the scene and before the HUD.
@@ -387,9 +399,11 @@ pub fn MapBook.draw(mut b: MapBook, mut u: Ui, mut c: core.Client, mut f: Face, 
     b.page = blend(PAGE_DARK, PAGE_LIGHT, u.look.light)
     if c.joined {
         let allowed = c.g.rule_on("map")
-        if f.screen is .Play | .Console {
+        // Where fingers talk, the way out is in that corner.
+        if f.screen is .Play || f.screen is .Console && !u.touched {
             if b.beacons { labels(mut u, c, vp) }
-            f.strip = b.compass
+            // On a phone the round map says which way north is, and the strip would lie where fingers and cards want to be.
+            f.strip = b.compass && !(u.thumbs && b.mini && allowed)
             f.mini = b.mini && allowed
             if f.strip { compass(mut u, c) }
             if f.mini { b.minimap(mut u, c, f.private) }

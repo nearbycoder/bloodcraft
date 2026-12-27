@@ -460,7 +460,8 @@ def main(part):
     for p in ("assay", "foundry.blood"): os.symlink(f"{ROOT}/plugins/{p}", f"{HOME}/s/plugins/{p}")
     for d in ("sdk", "docs"): os.symlink(f"{ROOT}/{d}", f"{HOME}/s/{d}")
     start("s", "--server", "--seed", "41", "--world", "assay", "--fresh", "--bind", "127.0.0.1", "--port", str(PORT))
-    until(lambda: "assay v1: running" in ask("s", "plugins"), "the plugin is built and runs", 90)
+    # The other plugin too: they start in any order, and a machine has no worth before whoever brings it runs.
+    until(lambda: all(f"{p} v1: running" in ask("s", "plugins") for p in ("assay", "foundry")), "the plugin is built and runs", 90)
     if "running" not in (r := ask("s", "plugins")): print("     ", r[:400])
     r = ask("s", "assay check")
     check(r.startswith("ok"), f"no way gains: {r[:200]}")

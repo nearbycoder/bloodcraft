@@ -1,0 +1,154 @@
+/// The map before the land itself is there. The crew works out what 256 blocks each way look like from above
+/// in a moment (core/plate.blood). Everything a player comes near is shown from that at once, the nearest
+/// first, and drawn again from the real thing when it is there. Its pixels are marked, to tell them apart.
+namespace game
+
+/// Set in the number of a pixel's block where it was only worked out.
+const ROUGH: u16 = 0x8000
+/// Plates kept: a disc of the map lies on nine at most, and a flier is soon on the next ones.
+const PLATES: u64 = 12
+/// How soon the crew makes one: after the few chunks right around somebody who just arrived.
+const PLATE_RANK: i32 = 9
+
+/// Goes through chunks on a list from where the player is outward, then through those farther off, a few at a time.
+pub struct Sweep {
+    /// Every place within sixteen chunks, by distance.
+    off: Vec<(i32, i32)> = []
+    at: u64 = 0
+    turn: u64 = 0
+    x: i32 = 0x7fffffff
+    z: i32 = 0
+    /// A whole round found nothing to do, and nothing came since.
+    rest: bool = false
+    did: bool = false
+}
+
+pub fn Sweep.new() -> Sweep {
+    let all: Vec<(i32, i32, i32)> = []
+    for z in -16..=16i32 { for x in -16..=16i32 { if x * x + z * z <= 256 { all.push((x * x + z * z, x, z)) } } }
+    all.sort()
+    Sweep { off: [(q.1, q.2) for q in all] }
+}
+
+/// Where the player is. Somewhere else it begins again.
+fn Sweep.stand(mut s: Sweep, x: i32, z: i32) { if s.x == x && s.z == z { return }; s.x = x; s.z = z; s.at = 0; s.rest = false }
+
+/// Something came onto the list: back to it, if that was past already.
+fn Sweep.hear(mut s: Sweep, k: u64) {
+    s.rest = false
+    let (cx, cz) = core.key_chunk(k)
+    let (x, z) = ((cx - s.x).to_i64(), (cz - s.z).to_i64())
+    let d = x * x + z * z
+    while s.at > 0 { let (a, b) = s.off[s.at - 1]; if (a * a + b * b).to_i64() < d { break }; s.at -= 1 }
+}
+
+/// The next one to look at. Say `did` when something came of it.
+fn Sweep.next(mut s: Sweep, list: Map<u64, u32>) -> Option<u64> {
+    if s.rest || list.len() == 0 { return .None }
+    while s.at < s.off.len() {
+        let (x, z) = s.off[s.at]
+        s.at += 1
+        let k = core.chunk_key(s.x + x, s.z + z)
+        if list.contains(k) { return .Some(k) }
+    }
+    if s.turn >= list.len() {
+        s.turn = 0
+        s.at = 0
+        s.rest = !s.did
+        s.did = false
+        return .None
+    }
+    let k = list.keys_view()[s.turn]
+    s.turn += 1
+    .Some(k)
+}
+
+/// Colors one chunk in from the plate it lies on.
+fn Tiles.rough(mut t: Tiles, q: Vec<u32>, tones: Vec<Hue>, cx: i32, cz: i32) needs { std.sys.Fs } {
+    if q.len() < (core.PLATE * core.PLATE).to_u64() { return }
+    let .Some(i) = t.get(tile_key(SURFACE, cx >> 3, cz >> 3), true) else { return }
+    let px = std.mem.take(mut t.list[i].px)
+    let ids = std.mem.take(mut t.list[i].ids)
+    let last: u32 = 255
+    let tint = Hue {}
+    for z in 0..16u64 {
+        let from = ((cz & 15).to_u64() * 16 + z) * 256 + (cx & 15).to_u64() * 16
+        let to = ((cz & 7).to_u64() * 16 + z) * 128 + (cx & 7).to_u64() * 16
+        for x in 0..16u64 {
+            let w = q[from + x]
+            let c = tones[(w & core.ID).to_u64()]
+            let light = ((w >> 16) & 255).to_f32() / 128.0
+            if w >> 24 != 255 {
+                if w >> 24 != last { last = w >> 24; tint = wash(last.to_u64()) }
+                c.r = core.mix(c.r, tint.r, 0.10)
+                c.g = core.mix(c.g, tint.g, 0.10)
+                c.b = core.mix(c.b, tint.b, 0.10)
+            }
+            let o = (to + x) * 4
+            px[o] = to_px(c.r * light)
+            px[o + 1] = to_px(c.g * light)
+            px[o + 2] = to_px(c.b * light)
+            px[o + 3] = 255
+            ids[to + x] = c.id.to_u16() | ROUGH
+        }
+    }
+    t.list[i].px = move px
+    t.list[i].ids = move ids
+    t.spoil(i, (cx & 7) * 16, (cz & 7) * 16, 16, 16)
+}
+
+/// The plate a chunk lies on.
+@inline fn plate_of(cx: i32, cz: i32) -> u64 { core.chunk_key(cx >> 4, cz >> 4) }
+
+/// Draws what the player came near and is still dark, until the time is up.
+fn MapBook.draft(mut b: MapBook, c: core.Client, s: core.Server, mut d: core.Desk, w: core.Crew, until: u64) needs { std.sys.Fs } {
+    let come = std.mem.take(mut d.charts)
+    for m in move come {
+        if b.trail.plates.len() >= PLATES {
+            let worst: u64 = 0
+            let most: i64 = -1
+            for k in b.trail.plates.keys() { let (x, z) = core.key_chunk(k); let (x, z) = ((x * 16 + 8 - b.trail.x).to_i64(), (z * 16 + 8 - b.trail.z).to_i64()); if x * x + z * z > most { most = x * x + z * z; worst = k } }
+            let _ = b.trail.plates.remove(worst)
+        }
+        let k = core.chunk_key(m.cx >> 8, m.cz >> 8)
+        let _ = b.trail.asked.remove(k)
+        b.trail.plates.insert(k, std.mem.take(mut m.tract))
+        b.trail.sweep.rest = false
+    }
+    // Whatever was asked for when the world changed never comes.
+    if d.charting == 0 && b.trail.asked.len() > 0 { b.trail.asked = Map.new(); b.trail.sweep.rest = false }
+    let looked: u32 = 0
+    while looked < 64 && std.perf.now_ns() < until {
+        looked += 1
+        let .Some(k) = b.trail.sweep.next(b.trail.bare) else { break }
+        let (cx, cz) = core.key_chunk(k)
+        // On its way from the disk.
+        let .Some(seen) = b.tiles.drawn(cx, cz) else { b.trail.sweep.did = true; continue }
+        if seen > 0 { let _ = b.trail.bare.remove(k); b.trail.sweep.did = true; continue }
+        let p = plate_of(cx, cz)
+        if b.trail.plates.get_view(p) is .Some(q) {
+            b.tiles.rough(q, b.tones, cx, cz)
+            let _ = b.trail.bare.remove(k)
+            b.trail.sweep.did = true
+            continue
+        }
+        if b.trail.asked.contains(p) || d.charting >= 6 { continue }
+        b.trail.asked.insert(p, 0)
+        d.send_plate(w, c, s, (cx >> 4) * 256, (cz >> 4) * 256, PLATE_RANK)
+    }
+}
+
+/// How many chunks within `n` blocks of the way from one place to another are still dark, for tests.
+fn MapBook.dark_along(mut b: MapBook, from: core.V3, to: core.V3, n: f32) -> i32 needs { std.sys.Fs } {
+    let (ax, bx) = if from.x < to.x { (from.x - n, to.x + n) } else { (to.x - n, from.x + n) }
+    let (az, bz) = if from.z < to.z { (from.z - n, to.z + n) } else { (to.z - n, from.z + n) }
+    let dark: i32 = 0
+    let v = core.v3(to.x - from.x, 0.0, to.z - from.z)
+    for cz in (az.floor().to_i32() >> 4)..=(bz.floor().to_i32() >> 4) { for cx in (ax.floor().to_i32() >> 4)..=(bx.floor().to_i32() >> 4) {
+        let p = core.v3((cx * 16 + 8).to_f32() - from.x, 0.0, (cz * 16 + 8).to_f32() - from.z)
+        let k = core.clampf((p.x * v.x + p.z * v.z) / (v.x * v.x + v.z * v.z + 0.001), 0.0, 1.0)
+        if p.sub(v.mul(k)).len() > n { continue }
+        if !(b.tiles.drawn(cx, cz) is .Some(q) && q > 0) { dark += 1 }
+    } }
+    dark
+}

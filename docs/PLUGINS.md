@@ -1,6 +1,6 @@
 # Writing a plugin
 
-Save a file in `plugins/` and it is live within a second, in the game you are playing. Save again and the new version takes over, keeping what it remembered. A compile error leaves the old one running; `/plugins` shows the message. The Plugins page (main menu, or Escape in a world of your own) shows what each adds and what is wrong with it, and turns one off for every world on this computer; those are listed in `plugins/.off`. Its description is `about` in `mod.blood`, or the `///` lines at the top of the file.
+Save a file in `plugins/` and it is live within a second, in the game you are playing. Save again and the new version takes over, keeping what it remembered. A compile error leaves the old one running; `/plugins` shows the message. The Plugins page (main menu, or Escape in a world of your own) shows what each adds and what is wrong with it, and turns one off for every world on this computer; those are listed in `plugins/.hidden`. Its description is `about` in `mod.blood`, or the `///` lines at the top of the file.
 
     namespace springs                       // the same as the file name
 
@@ -38,7 +38,7 @@ A plugin that lacks something waits. In this guide an example that starts with `
 
 `on_event` gets everything that happens. `e.is("name")` tests it; `e.arg(n)`, `e.int(n)` and `e.num(n)` read its arguments; `e.rest(n)` is all the text from the nth on.
 
-`load` · `unload` · `tick SECONDS` (20 a second) · `break|place BLOCK X Y Z PLAYER` · `touch BLOCK X Y Z PLAYER ITEM` (any right click on a block) · `use ITEM PLAYER` · `eat ITEM PLAYER` · `make ITEM N PLAYER` (or `N X Y Z` from a forge) · `hurt PLAYER AMOUNT WHY` · `strike PLAYER CREATURE ITEM` · `shoot ITEM PLAYER` · `land SHOT X Y Z PLAYER` · `open BLOCK X Y Z PLAYER` · `press BUTTON X Y Z PLAYER` · `gate_open|gate_close X Y Z` · `gate_join X Y Z PLAYER` (named like another gate) · `kill KIND X Y Z PLAYER` (`-` when nobody did it) · `harvest CROP X Y Z PLAYER` · `grown SAPLING X Y Z` · `unseal X Y Z PLAYER` · `goal KEY PLAYER` · `death PLAYER WHY` · `join|leave PLAYER` · `chat PLAYER TEXT` · `dawn|dusk DAY` · `reply TAG ANSWER` · `timer TAG` · `call FROM METHOD ARGS` · `plugin NAME live|gone` · `command NAME PLAYER ARGS` · `key NAME PLAYER` · `screen NAME PLAYER ACT ID VALUE` · `config NAME VALUE` · `defined` (some definition changed, by whichever plugin) · `signal BLOCK X Y Z LEVEL`
+`load` · `unload` · `tick SECONDS` (20 a second) · `break|place BLOCK X Y Z PLAYER` · `touch BLOCK X Y Z PLAYER ITEM` (any right click on a block) · `use ITEM PLAYER` · `eat ITEM PLAYER` · `make ITEM N PLAYER` (or `N X Y Z` from a forge) · `hurt PLAYER AMOUNT WHY` · `strike PLAYER CREATURE ITEM` · `shoot ITEM PLAYER` · `land SHOT X Y Z PLAYER` · `open BLOCK X Y Z PLAYER` · `press BUTTON X Y Z PLAYER` · `gate_open|gate_close X Y Z` · `gate_join X Y Z PLAYER` (named like another gate) · `kill KIND X Y Z PLAYER` (`-` when nobody did it) · `harvest CROP X Y Z PLAYER` · `grown SAPLING X Y Z` · `unseal X Y Z PLAYER` · `goal KEY PLAYER` · `death PLAYER WHY` · `leap PLAYER FROMX FROMZ X Y Z` (a place chosen on the map) · `join|leave PLAYER` (both, when somebody changes their name while playing) · `chat PLAYER TEXT` · `dawn|dusk DAY` · `reply TAG ANSWER` · `timer TAG` · `call FROM METHOD ARGS` · `plugin NAME live|gone` · `command NAME PLAYER ARGS` · `key NAME PLAYER` · `screen NAME PLAYER ACT ID VALUE` · `config NAME VALUE` · `defined` (some definition changed, by whichever plugin) · `signal BLOCK X Y Z LEVEL`
 
 ## Before it happens
 
@@ -338,7 +338,7 @@ Each answers `false` when something in it doesn't exist. `sdk.strew("starbell", 
         if e.is("dusk") && sdk.setting_on("storms") { sdk.run("say The wind picks up.") }
     }
 
-An option is a name, what it takes (`1..12`, `a|b|c` or `text`), its usual value, and what it does. An admin sets it with `/plugin settings`, a screen for every plugin; with `plugin config tides height 6`; or by hand in `config/tides.conf`, which is read again as soon as it is saved. `sdk.setting(name)` is always a value the option takes, and `config NAME VALUE` tells you when one changed.
+An option is a name, what it takes (`1..12`, `a|b|c` or `text`), its usual value, and what it does. An admin sets it with `/plugin settings`, a screen for every plugin; with `plugin config tides height 6`; or by hand in `config/tides.conf`, which is read again as soon as it is saved. `sdk.setting(name)` is always a value the option takes, and `config NAME VALUE` tells you when one changed. One that changed before your plugin was running is told right after `load`.
 
 ## Remembering
 
@@ -351,6 +351,14 @@ There are no globals: a plugin starts afresh at every event, which is why it can
     let n = sdk.kept_num(sdk.of_player("ada"), "gold", 0.0)
 
 `sdk.of_creature(id)` lasts until the world closes. A value is any text up to a megabyte. `sdk.kept_keys(owner)` lists yours, and `sdk.kept_by("foundry", owner, key)` reads another plugin's.
+
+### Places in the underworld
+
+The underworld's middle is at x = 155,648. Until version 0.2.0 it was at 32,768, where the surface now reaches. So a plugin written before then that has such a number in its code must add 122,880 to it: a place counts as below from x = 139,264 on.
+
+What it kept is moved for you when an older world is opened: everything kept on a block, and every value or key that holds a whole place, three numbers in a row such as `32775 64 -2`. An `x` kept alone stays as it was, since nothing says that it is one.
+
+People go on seeing and typing the old numbers. What you `tell` with a whole place in it is shown that way by itself, and a command somebody types below reaches you with the true ones. Only an x you show alone needs 122,880 taken off.
 
 For things looked at every tick, `sdk.store(i, number)` and `sdk.load(i)` are 64 numbers that cost nothing to read.
 
@@ -484,7 +492,7 @@ Give your plugin a chapter in everyone's journal (J), and it teaches itself:
 
 Recipes show in the satchel once a player has held one of their ingredients. Add `forge` to a recipe to have it made there, and `secs=` for how long it takes. If your code hands an item out in its own way, `defsource moon_key Ask the tide keeper at low tide` tells players so when they look the item up. `audit` lists items nobody can reach and recipes that make something from nothing; run it when you have added items. `audit moon_key` shows the way to one.
 
-`defrule tides on on|off whether the sea comes in` adds a setting to the world. Read it with `sdk.get("rule tides")`.
+`defrule tides on on|off whether the sea comes in` adds a setting to the world. Read it with `sdk.get("rule tides")`. The world's own are changed the same way: `rule flight_speed 100` slows every flier, `rule map_travel off` lets nobody go to a place by choosing it on the map.
 
 ## Signals
 

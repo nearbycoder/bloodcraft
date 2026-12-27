@@ -124,7 +124,7 @@ pub fn Line.leave(mut l: Line, mut c: core.Client, mut hall: Hall) needs { Net }
     Refused(core.Refusal)
 }
 
-pub struct Join { pub place: Place, pub state: Joining = .Dialling, c: core.Client, l: Line, call: u64 = 0, t: f32 = 0.0, peek: bool = false, root: str = "", fresh: bool = false }
+pub struct Join { pub place: Place, pub state: Joining = .Dialling, c: core.Client, l: Line, call: u64 = 0, t: f32 = 0.0, peek: bool = false, root: str = "", fresh: bool = false, polled: u64 = 0, held: bool = false, knocks: u32 = 0 }
 
 /// Starts joining a world on another machine. Returns at once.
 pub fn Join.start(place: Place, me: Me, password: str) -> Join needs { Net } {
@@ -162,8 +162,28 @@ pub fn Join.greeting(j: Join) -> core.Greeting { j.c.greeting.clone() }
 /// The reason in words, once refused.
 pub fn Join.why(j: Join) -> str { j.c.ended.clone() }
 
+/// How long to wait at an open door behind which nobody has said a word: the game there may be busy with its first picture.
+const DUMB_SECS: f32 = 30.0
+/// Without a sign of life from somebody who has greeted us.
+const MUTE_SECS: f32 = 10.0
+/// And with signs of life, from somebody who never comes to the door: as long as their game may say it is still there.
+const BUSY_SECS: f32 = 300.0
+/// Held up this long ourselves, a server may have taken us for a stranger who only holds a place (it waits six seconds).
+const HELD_NS: u64 = 4000000000
+
+/// Whether there is nothing more to wait for.
+fn Join.in_vain(j: Join) -> bool {
+    if j.c.greeting.most > 0 { return j.l.quiet > MUTE_SECS || j.t > BUSY_SECS }
+    // Not one byte may be a server that is held up.
+    j.t > (if j.l.got == 0 { DUMB_SECS } else if j.l.way.live() { 25.0 } else { MUTE_SECS })
+}
+
+/// Whether they are there and only have no time for us yet.
+pub fn Join.patient(j: Join) -> bool { j.state is .Knocking && j.t > 5.0 }
+
 /// Does a little more of the work. Call it once a frame.
 pub fn Join.poll(mut j: Join, dt: f32) -> Joining needs { Net } {
+    j.see_gap()
     j.t += dt
     if j.place is .Code(_) && !(j.state is .Refused(_)) {
         // Asked before the connection is, because a tunnel says why before it hangs up.
@@ -184,10 +204,15 @@ pub fn Join.poll(mut j: Join, dt: f32) -> Joining needs { Net } {
             if f < 0 { return j.refuse(.Unreachable) }
             j.l.wrap(f)
             j.t = 0.0
+            j.l.quiet = 0.0
             j.state = .Knocking
         }
-        // Not one byte may be a server that is held up, and is worth another knock.
-        .Knocking => { j.tend(); if j.c.joined { j.remember(); j.t = 0.0; j.state = .Settling } else if j.t > (if j.l.way.live() && j.c.greeting.most == 0 { 25.0 } else { 10.0 }) { return j.refuse(if j.c.greeting.most > 0 { .LostTouch } else if j.l.got == 0 { .Unreachable } else { .WrongVersion }) } }
+        .Knocking => {
+            j.l.quiet += dt
+            j.tend()
+            if j.c.joined { j.remember(); j.t = 0.0; j.state = .Settling }
+            else if j.in_vain() { return j.refuse(if j.c.greeting.most > 0 { .LostTouch } else if j.l.got == 0 { .Unreachable } else { .WrongVersion }) }
+        }
         .Settling => {
             j.c.step(core.Input {})
             let _ = j.c.stream(3, 4)
@@ -202,7 +227,29 @@ pub fn Join.poll(mut j: Join, dt: f32) -> Joining needs { Net } {
 
 fn Join.tend(mut j: Join) needs { Net } { j.l.send(mut j.c); j.l.pull(mut j.c); j.l.send(mut j.c) }
 
+/// Notes whether this game stood still while they waited for us.
+fn Join.see_gap(mut j: Join) {
+    let now = std.perf.now_ns()
+    if j.polled > 0 && now - j.polled > HELD_NS && (j.state is .Dialling | .Knocking) { j.held = true }
+    j.polled = now
+}
+
+/// Whoever was sent away because this game itself stood still, as over the first picture of a world, knocks once more.
+fn Join.knock_again(mut j: Join) needs { Net } {
+    j.held = false
+    j.knocks += 1
+    j.c.knock_anew()
+    if j.l.wire >= 0 { Net.close(j.l.wire); j.l.wire = -1 }
+    j.l.veil.clear()
+    j.l.got = 0
+    // With an invite code, the next `poll` finds the tunnel still open.
+    j.state = .Finding
+    if j.place.clone() is .At(host, port) { j.found(host, port) }
+}
+
 fn Join.refuse(mut j: Join, why: core.Refusal) -> Joining needs { Net } {
+    j.see_gap()
+    if why == .LostTouch && j.held && !j.c.joined && j.knocks < 5 { j.knock_again(); return j.state }
     j.c.refuse(why, "")
     j.cancel()
     j.state = .Refused(why)

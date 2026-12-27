@@ -1,4 +1,4 @@
-// Two small threads that wait so the main loop doesn't have to. One writes what must last to a disk that may be busy for
+// Small threads that wait so the main loop doesn't have to. One writes what must last to a disk that may be busy for
 // seconds. The other keeps a line alive while the main loop is held up all the same. Neither touches the game.
 #define _GNU_SOURCE
 #include <errno.h>
@@ -22,16 +22,17 @@ static int thread(void *(*f)(void *)) {
 // ---- lines ----
 // Two bytes of 255 mean "still here" (core/veil.blood). They may only go between two whole sealed records, so a line takes
 // part once the main loop says that everything it had was sent (hn_rest), and stops as soon as it sends again. Nobody is
-// vouched for longer than PATIENCE: a program that hangs for good should be missed.
-enum { LINES = 1024, HUSHED = 1000, PATIENCE = 30000 };
+// vouched for longer than `patience`: a program that hangs for good should be missed. The first picture of a world is another
+// matter: a machine without a graphics chip may sit in its driver for minutes over it, so until then there is more.
+enum { LINES = 1024, HUSHED = 1000, PATIENCE = 30000, AT_FIRST = 300000 };
 static struct { int on, owe; int64_t at; } line[LINES];
-static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER; static int keeper; static int64_t seen;
+static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER; static int keeper; static int64_t seen, patience = PATIENCE;
 static const uint8_t beat[2] = {255, 255};
 static void *keep_lines(void *x) {
   (void)x;
   for (;;) {
     struct timespec t = {0, 250000000}; nanosleep(&t, NULL); int64_t n = now_ms(); pthread_mutex_lock(&gate);
-    if (n - seen < PATIENCE) for (int f = 0; f < LINES; f++) {
+    if (n - seen < patience) for (int f = 0; f < LINES; f++) {
       if (!line[f].on || n - line[f].at < HUSHED) continue;
       ssize_t r = send(f, beat, 2, MSG_NOSIGNAL | MSG_DONTWAIT); line[f].at = n;
       if (r > 0) line[f].owe = 2 - (int)r; else if (r < 0 && errno != EAGAIN && errno != EINTR) line[f].on = 0;
@@ -49,6 +50,7 @@ int line_take(int f) {
   int ok = !line[f].owe; pthread_mutex_unlock(&gate); return ok;
 }
 void line_gone(int f) { if (f < 0 || f >= LINES) return; pthread_mutex_lock(&gate); line[f].on = line[f].owe = 0; line[f].at = 0; pthread_mutex_unlock(&gate); }
+void hn_first(int32_t on) { pthread_mutex_lock(&gate); patience = on ? AT_FIRST : PATIENCE; pthread_mutex_unlock(&gate); }
 void hn_rest(int32_t f) {
   if (f < 0 || f >= LINES) return;
   pthread_mutex_lock(&gate); seen = now_ms(); if (!line[f].at) line[f].at = seen; if (!line[f].owe) line[f].on = 1;
@@ -72,13 +74,25 @@ enum { TO_FLUSH = O_RDWR };
 enum { TO_FLUSH = O_RDONLY };
 static int flush_dir(const char *p) { char d[4096]; snprintf(d, sizeof d, "%s", p); char *s = strrchr(d, '/'); if (s == d) s++; if (s) *s = 0; int f = open(s ? d : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC); if (f < 0) return 0; int r = fsync(f); close(f); return !r; }
 #endif
+// Why the last write failed: 1 no room, 2 not allowed there, 3 something else.
+static _Atomic int why;
+static int fail(int e) { why = e == ENOSPC || e == EFBIG
+#ifdef EDQUOT
+  || e == EDQUOT
+#endif
+  ? 1 : e == EACCES || e == EPERM || e == EROFS ? 2 : 3; return 0; }
+int32_t hs_disk_why(void) { return why; }
 static int put(struct job *j) {
   if (!j->data) { int f = open(j->path, TO_FLUSH | O_CLOEXEC); if (f < 0) return errno == ENOENT; fsync(f); close(f); return flush_dir(j->path); }
   // Written beside the old one and then swapped in, so a crash can't leave half a file.
   char t[4096]; if (snprintf(t, sizeof t, "%s.new", j->path) >= (int)sizeof t) return 0;
-  int f = open(t, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644); if (f < 0) return 0;
-  size_t g = 0; while (g < j->n) { ssize_t r = write(f, j->data + g, j->n - g); if (r < 0 && errno == EINTR) continue; if (r <= 0) break; g += (size_t)r; }
-  int ok = g == j->n && !fsync(f); ok = !close(f) && ok; ok = ok && !rename(t, j->path); if (!ok) unlink(t); else flush_dir(j->path); return ok;
+  int f = open(t, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644), e = 0; if (f < 0) return fail(errno);
+  size_t g = 0; while (g < j->n) { ssize_t r = write(f, j->data + g, j->n - g); if (r < 0 && errno == EINTR) continue; if (r <= 0) { e = r ? errno : ENOSPC; break; } g += (size_t)r; }
+  if (!e && fsync(f)) e = errno;
+  if (close(f) && !e) e = errno;
+  if (!e && rename(t, j->path)) e = errno;
+  if (e) { unlink(t); return fail(e); }
+  flush_dir(j->path); return 1;
 }
 static void drop(struct job *j) { free(j->path); free(j->data); free(j); }
 static void *work(void *x) {
@@ -115,3 +129,16 @@ int32_t hs_disk_kept(int64_t id, int32_t wait) {
   pthread_mutex_lock(&desk); while (wait && done < id) pthread_cond_wait(&less, &desk);
   int r = done < id ? -1 : 1; for (int i = 0; i < 16; i++) if (failed[i] == id) r = 0; pthread_mutex_unlock(&desk); return r;
 }
+
+// ---- folders ----
+// What lies in the folders people change while the game runs, as one number (game/lookout.blood). A thread works it out, for
+// asking a busy disk about every file takes long. It rests while nobody asks. 0 means that it isn't known.
+static pthread_mutex_t post = PTHREAD_MUTEX_INITIALIZER; static char post_root[4096]; static uint64_t post_sum; static int64_t post_asked = -10000;
+static int post_is(B r, size_t n) { return n < sizeof post_root && strlen(post_root) == n && !memcmp(post_root, r, n); }
+uint64_t hs_outlook(B r, size_t n) { pthread_mutex_lock(&post); uint64_t v = 0; if (post_is(r, n)) { v = post_sum; post_asked = now_ms(); } pthread_mutex_unlock(&post); return v; }
+// Whether somebody asked lately. If not, what was known no longer counts.
+int32_t hs_outlook_due(B r, size_t n) {
+  pthread_mutex_lock(&post); if (n < sizeof post_root && !post_is(r, n)) { memcpy(post_root, r, n); post_root[n] = 0; post_sum = 0; }
+  int due = now_ms() - post_asked < 2000; if (!due) post_sum = 0; pthread_mutex_unlock(&post); return due;
+}
+void hs_outlook_tell(uint64_t v) { pthread_mutex_lock(&post); post_sum = v; pthread_mutex_unlock(&post); }

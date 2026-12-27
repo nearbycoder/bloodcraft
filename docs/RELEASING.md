@@ -2,19 +2,36 @@
 
 ## A release
 
-Push a tag such as `v0.2.0`. That is all: `.github/workflows/release.yml` builds every download, tries it, signs the Mac app, has Apple look it over, tries it again as a stranger would, and leaves a **draft** release with `SHA256SUMS.txt`. Look at the pictures kept with the run, read the draft, and publish it. A tag with a dash, such as `v0.2.0-rc.1`, goes the same way and is marked as a prerelease.
+Write `docs/release-notes/0.2.0.md` for the people who will play it: what is new, how to get it, what isn't tried. Then push a tag such as `v0.2.0`. That is all: `.github/workflows/release.yml` builds every download, tries it, signs the Mac app, has Apple look it over, tries it again as a stranger would, and leaves a **draft** release with `SHA256SUMS.txt`. Look at the pictures kept with the run, read the draft, and publish it. A tag with a dash, such as `v0.2.0-rc.1`, goes the same way with the same notes, and is marked as a prerelease. It takes about an hour and a half, mostly on Macs without a graphics chip. The first job looks for the notes and ends the run if they are missing. It also warns when the piece of a world on the website grows other land than this release; `tools/island build TAG` makes it anew. A tag with a dash, such as `v0.2.0-rc.1`, is a trial: should one of its checks fail, the Mac app is signed and the draft made all the same, with a warning on top that not every check passed. A release needs them all.
+
+The website follows by itself. When a release is published, changed or removed, `versions.yml` has it published again, and `tools/versions.py` writes [all versions](https://bloodcraft.app/versions/) and the downloads on the front page from GitHub's list. Drafts are never named there, a prerelease is shown as a trial, and only tags like `v0.2.0` or `v0.2.0-rc.1` count. The page takes its few lines from the notes: the first paragraph, the first five points under `## New` and the first four under `## Good to know`. A fault found later goes into `site/versions/faults.json`.
 
 | Download | What it is |
 | --- | --- |
 | `Bloodcraft-linux-x86_64.AppImage`, `Bloodcraft-linux-arm64.AppImage` | One file. Make it executable and open it. |
 | `Bloodcraft-linux-x86_64.tar.gz`, `Bloodcraft-linux-arm64.tar.gz` | The same as a folder. |
 | `Bloodcraft-macos-arm64.dmg` | A disk image. Drag the app to Applications. |
+| `Bloodcraft-web.zip` | The game as a page: the folder `play` of the website, see [WEB.md](WEB.md). Built on Linux; a release goes out without it if that fails. The website shows it only once the repository's variable `PLAY_IN_BROWSER` is `yes`. |
+| `Bloodcraft-windows-x86_64-setup.exe`, `Bloodcraft-windows-x86_64.zip` | An installer, and the same as a folder. |
+| `Bloodcraft-android-arm64.apk` | For phones, added by hand: see below. |
+| `Bloodcraft-server-linux-x86_64.tar.gz`, `Bloodcraft-server-linux-arm64.tar.gz` | The server alone, from `tools/package-server`: [SERVER.md](SERVER.md). |
 
-`ci.yml` does everything except signing, for pull requests and for `main`, and needs no secrets. What it makes can be fetched from the run for a week; its Mac app is sealed for nobody in particular, so a Mac asks its owner to allow it.
+`ci.yml` does everything except signing, and needs no secrets. A pull request or a push to `main` gets its short run: the packages, the server and the tests on Linux for Intel and AMD, and nothing at all when only words or the website changed. macOS, Windows and ARM come with a release's tag, before anything is signed, or when somebody asks: `gh workflow run ci.yml --ref BRANCH`. Ask only for a reason; those machines are slow and shared with everyone. What it makes can be fetched from the run for a week; its Mac app is sealed for nobody in particular, so a Mac asks its owner to allow it.
+
+## The app for Android
+
+Every release has one, or the front page says "Not yet". The key that signs it is on one computer only and never on GitHub, so this is done by hand once the draft is there and before it is published. The same run has built the app and played it on two emulated phones. If that went wrong the run is red, but the draft for computers is made all the same.
+
+    gh run download RUN -n android-to-sign -D apk                  # RUN: the number of the release's run
+    APKSIGNER=.../apksigner.jar tools/phone/sign apk/Bloodcraft-android-arm64.apk Bloodcraft-android-arm64.apk KEYS
+    gh release download TAG -p SHA256SUMS.txt && sha256sum Bloodcraft-android-arm64.apk >> SHA256SUMS.txt
+    gh release upload TAG Bloodcraft-android-arm64.apk SHA256SUMS.txt --clobber
+
+Take `Bloodcraft-android-arm64.apk` and not `trying.apk`, which anybody with a cable can look into. `sign` ends with an error if a file inside changed. The certificate must be the one in [PHONES.md](PHONES.md), or nobody can update. The number by which Android tells newer from older comes from the tag (`tools/phone/number`), so each release's tag has to be higher than the last one's.
 
 ## How they are made
 
-`tools/package` makes a folder and a `.tar.gz` for the system it runs on. The rest starts from that folder: `tools/release/appimage` makes the AppImage, and `tools/release/mac-dmg` the disk image. `tools/release/try` takes any of them and plays it: a new world, building, plugins, a picture, stopping, starting again, and joining over real sockets. `tools/release/mac-prove` installs the Mac app and opens it with a window. It is for a computer nobody uses.
+`tools/package` makes a folder and a `.tar.gz` for the system it runs on. The rest starts from that folder: `tools/release/appimage` makes the AppImage, and `tools/release/mac-dmg` the disk image. `tools/release/try` takes any of them and plays it: a new world, building, plugins, a picture, stopping, starting again, and joining over real sockets. `tools/release/mac-prove` installs the Mac app and opens it with a window. It is for a computer nobody uses. `tools/release/try-server` starts the server's package with nothing of the build near it, joins it with the finished game, builds something, and sees that it is there after a restart.
 
 The Linux packages are built in Debian 11, set up by `tools/release/debian`, so they start on any system with glibc 2.31 (2020) or newer. SDL3 (`tools/release/sdl`), Blood (`tools/fetch-blood`), tailcat (`tools/fetch-tailcat`) and the AppImage runtime are downloaded from their makers' releases and checked against sums kept in those files. To move to a new version, change the number and the sum together.
 
@@ -58,9 +75,9 @@ Both use the same code. `game/native/port.h` has the few calls that macOS spells
 
 Two downloads: `Bloodcraft-windows-x86_64.zip`, a folder that runs where it is, and `Bloodcraft-windows-x86_64-setup.exe`, which installs the same folder for one person without an administrator. `tools/release/windows.ps1` gets a build machine ready, `windows-package.ps1` makes both, and `windows-try.ps1` plays them on a computer that never saw the source.
 
-**The compiler.** Blood 0.0.19 has no Windows download. Its makers build, install and test one in their own workflow, and `windows.ps1` takes exactly that file, checked against the sum in the script. GitHub deletes it on 21 January 2027. Our workflow keeps a checked copy in its cache, but a cache unused for a week goes away. Blood is under MIT, so before that date somebody with the right to make releases here should put the file, with Blood's licence and notices that are inside it, into a pre-release named `blood-0.0.19-windows`; the script looks there first. When Blood publishes a release with a Windows archive, change the address and the sum. Players need the compiler only to write plugins.
+**The compiler.** `windows.ps1` takes Blood's own Windows archive from the release named in the script and checks it against the sum there. Its makers call it experimental. Players need the compiler only to write plugins.
 
-**The code.** `game/native/port_win.c` gives Windows the Unix calls the other C files use: sockets, files, helpers, clocks. `bcraft` links it too. So there is one path through the game, not two. `gl_win.c` looks up every OpenGL call after 1.1 when the game starts. `start_win.c` does what the script `Bloodcraft` does elsewhere: it readies `%LOCALAPPDATA%\Bloodcraft` before `main`. Started without a console, the game runs as a second copy whose words go to `last-run.txt`, and the first shows a message if that one stops unexpectedly.
+**The code.** `game/native/port_win.c` gives Windows the Unix calls the other C files use: sockets, files, helpers, clocks. `bcraft` links it too. So there is one path through the game, not two. `gl_win.c` looks up every OpenGL call after 1.1 when the game starts. `start_win.c` does what the script `Bloodcraft` does elsewhere: it readies `%LOCALAPPDATA%\Bloodcraft` before `main`. Started without a console, the game runs as a second copy whose words go to `last-run.txt`, and the first shows a message if that one stops unexpectedly. `tools/windows_names.py` says on any system, in a second, whether a call in that list or the Windows half of a function is missing. `tools/other_systems.py` compiles all our C as Windows, a Mac and an iPhone would, on Linux or a Mac, in a few seconds, and looks for every name it asks for in the lists of those systems' libraries. `tools/x check` runs both. With `--blood`, which is `tools/x others` and part of `tools/x all`, Blood also translates the game and `bcraft` for Windows and the Mac. The headers come out of Zig's compiler, fetched once and checked against a sum. So what GitHub's machines still tell is how the game behaves there, not whether it builds. Android is read too when `ANDROID_NDK_HOME` is set.
 
 **Plugins.** Each runs on a fiber, a stack of its own (`plug_win.h`). A crash is caught before anything else sees it, and an endless loop is ended by a second thread that points the game's thread elsewhere. That is done only while the thread is in the plugin's own code, because inside Windows it may hold a lock the game needs. A plugin stuck inside Windows for ten seconds ends the game with a message, and the world is as it was last saved.
 

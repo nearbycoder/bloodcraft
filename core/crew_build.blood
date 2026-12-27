@@ -1,10 +1,11 @@
 /// How companions build: a command such as `fill` or `hollow` becomes a plan, and the plan is laid
-/// block by block at a pace worth watching, always bottom up and never on top of a person. All that
+/// block by block, quickly, always bottom up and never on top of a person. crew_cast.blood has the pace,
+/// how far it reaches and what there is to see. All that
 /// one request laid is remembered together, so it can be taken back as one step.
 namespace core
 
 /// Blocks still to lay, in order. `at` is how far along it is.
-pub struct Laying { pub cells: Vec<Edit>, pub at: u64 = 0, pub task: u32 = 0, pub fast: bool = false, pub lo: V3 = V3 {}, pub hi: V3 = V3 {}, late: u32 = 0 }
+pub struct Laying { pub cells: Vec<Edit>, pub at: u64 = 0, pub task: u32 = 0, pub fast: bool = false, pub lo: V3 = V3 {}, pub hi: V3 = V3 {}, late: u32 = 0, skipped: u64 = 0, pub hurry: bool = false, carry: Vec<Load> = [], lifted: bool = false }
 
 @derive(Copy) pub struct MateLaid { pub x: i32, pub y: i32, pub z: i32, pub was: u32, pub now: u32 }
 
@@ -15,6 +16,8 @@ pub struct Feat {
     pub laid: Vec<MateLaid>
     /// Plugins it wrote, and whether each was new.
     pub plugins: Vec<(str, bool)> = []
+    /// What blocks held, or signs said, that went along with a move: from where, to where, and whether it was a copy.
+    carried: Vec<((i32, i32, i32), (i32, i32, i32), bool)> = []
 }
 
 /// Marks a stack that is only for show: the block a creative companion holds while it builds.
@@ -40,7 +43,7 @@ fn low(a: V3, b: V3) -> V3 { v3(if a.x < b.x { a.x } else { b.x }, if a.y < b.y 
 fn high(a: V3, b: V3) -> V3 { v3(if a.x > b.x { a.x } else { b.x }, if a.y > b.y { a.y } else { b.y }, if a.z > b.z { a.z } else { b.z }) }
 
 /// Commands whose blocks a companion lays by hand instead of all at once.
-fn is_building(c: str) -> bool { " set fill hollow sphere line build ".contains(" $c ") }
+fn is_building(c: str) -> bool { " set fill hollow sphere line build text paste cut shift clone spin replace ".contains(" $c ") }
 
 /// Runs a building command without touching the world and plans what it would have changed.
 fn Server.plan_command(mut s: Server, w: u64, line: str) -> str {
@@ -78,7 +81,7 @@ fn Server.plan(mut s: Server, w: u64, move cells: Vec<Edit>, fast: bool) -> u64 
     let lo = v3(all[0].x.to_f32(), all[0].y.to_f32(), all[0].z.to_f32())
     let hi = lo
     for e in all { let p = v3(e.x.to_f32(), e.y.to_f32(), e.z.to_f32()); lo = low(lo, p); hi = high(hi, p) }
-    if s.crew[w].plans.len() == 0 { s.crew[w].total = 0; s.crew[w].due = 0.0; s.crew[w].wait = 0.0 }
+    if s.crew[w].plans.len() == 0 { s.crew[w].total = 0; s.crew[w].due = 0.0; s.crew[w].wait = 0.0; s.crew[w].aimed = false; s.crew[w].rest = 0.0; s.crew[w].astray = 0 }
     let n = all.len()
     s.crew[w].total += n.to_u32()
     let task = s.crew[w].task
@@ -139,9 +142,10 @@ fn Server.next_cell(mut s: Server, w: u64) -> Option<Edit> {
     while s.crew[w].plans.len() > 0 {
         let at = s.crew[w].plans[0].at
         if at >= s.crew[w].plans[0].cells.len() {
-            let _ = s.crew[w].plans.remove(0) ?? Laying { cells: [] }
+            let done = s.crew[w].plans.remove(0) ?? Laying { cells: [] }
+            if done.lifted { s.set_down(done.carry.clone()) }
             s.crew_new = true
-            if s.crew[w].plans.len() == 0 { s.crew[w].ahead = Map.new(); s.crew[w].lack = ""; s.g.events.push("built ${s.crew[w].name} ${s.crew[w].total}") }
+            if s.crew[w].plans.len() == 0 { s.crew[w].ahead = Map.new(); s.crew[w].lack = ""; s.crew[w].aimed = false; s.g.events.push("built ${s.crew[w].name} ${s.crew[w].total}") }
             continue
         }
         let e = s.crew[w].plans[0].cells[at]
@@ -157,44 +161,71 @@ fn Server.pass_cell(mut s: Server, w: u64, e: Edit) {
     if s.crew[w].ahead.lookup(k) == .Some(e.b) { let _ = s.crew[w].ahead.remove(k) }
 }
 
-/// Lays what is due this step. The body has already been sent toward `e`.
+/// Lays what is due this step. The body has already been told where to stand for `first`.
 fn Server.lay(mut s: Server, w: u64, k: u64, first: Edit) {
+    let mortal = s.g.seats[k].p.mode is .Survival
     let left = s.crew[w].left().to_f32()
     let fast = s.crew[w].plans[0].fast
-    // A hut takes ten seconds and a castle a minute or two, rather than an hour.
-    let rate = clampf(left / 16.0, if fast { 60.0 } else { 9.0 }, 2400.0) * s.crew[w].pace
+    let rate = (if s.crew[w].craft { unhurried(left) } else if mortal { clampf(left / 6.0, 20.0, 90.0) } else { brisk(s.crew[w].total.to_f32()) }) * s.crew[w].pace
+    if s.crew[w].plans[0].hurry { rate = clampf(left * 3.0, rate, MOST_RATE) }
     let c = v3(first.x.to_f32() + 0.5, first.y.to_f32() + 0.5, first.z.to_f32() + 0.5)
-    let far = c.sub(s.g.seats[k].p.body.p.add(v3(0.0, 1.2, 0.0))).len()
-    // Slow work waits for the body to arrive. Fast work only needs it to be on its way.
-    if far > 6.5 && s.crew[w].wait < (if rate > 60.0 { 0.6 } else { 2.5 }) { s.crew[w].wait += STEP; s.crew[w].due = 0.0; return }
-    s.crew[w].due = clampf(s.crew[w].due + rate * STEP, 0.0, rate * 0.25 + 2.0)
+    let yaw = s.g.seats[k].p.yaw
+    let way = c.sub(palm(s.g.seats[k].p))
+    // Nothing happens where it can't reach. It is on its way, and if there is none, it blinks there.
+    if way.len() > s.reach_of(w, mortal) {
+        s.crew[w].wait += STEP
+        s.crew[w].due = 0.0
+        s.crew[w].aimed = false
+        if s.crew[w].wait > 3.0 { s.crew[w].wait = 0.0; s.blink(w, k); s.crew[w].astray += 1 }
+        // Someone on foot has tried twice: from here, then, however long the thread.
+        if !mortal || s.crew[w].astray < 2 { return }
+    }
+    // As soon as the hand points that way.
+    if !s.crew[w].aimed && s.crew[w].wait < 0.25 && way.len() > 1.5 && wrap(way.x.atan2(-way.z) - yaw).abs() > 0.8 { s.crew[w].wait += STEP; s.crew[w].due = 0.0; return }
+    if !s.crew[w].aimed { s.crew[w].aimed = true; s.crew[w].due = 1.0 }
+    s.crew[w].wait = 0.0
+    s.crew[w].due = clampf(s.crew[w].due + rate * STEP, -20.0, rate * 0.25 + 2.0)
+    // Everything still planned is where somebody stands. It waits for them to step aside.
+    if s.crew[w].rest > 0.0 { s.crew[w].rest -= STEP; s.crew[w].due = 0.0; return }
+    if s.beat % lay_beat(rate) != 0 { return }
     let shown: u32 = 0
-    let mortal = s.g.seats[k].p.mode is .Survival
+    let laid: u32 = 0
     while s.crew[w].due >= 1.0 {
         let .Some(e) = s.next_cell(w) else { return }
+        let at = v3(e.x.to_f32() + 0.5, e.y.to_f32() + 0.5, e.z.to_f32() + 0.5)
+        if s.outshone(w, k, at, rate, shown) { return }
         s.crew[w].due -= 1.0
         // Someone is standing there. Come back to it once the rest is done.
         if s.g.r.blocks[(e.b & ID).to_u64()].shape is .Cube && s.in_the_way(e) {
+            let n = s.crew[w].plans[0].cells.len() - s.crew[w].plans[0].at
+            s.crew[w].plans[0].at += 1
+            s.crew[w].plans[0].cells.push(e)
+            s.crew[w].plans[0].skipped += 1
+            if s.crew[w].plans[0].skipped < n { continue }
+            s.crew[w].plans[0].skipped = 0
             s.crew[w].plans[0].late += 1
-            if s.crew[w].plans[0].late < 600 { s.crew[w].plans[0].at += 1; s.crew[w].plans[0].cells.push(e) } else { s.pass_cell(w, e) }
-            if s.crew[w].plans[0].at + 1 >= s.crew[w].plans[0].cells.len() { s.crew[w].due = 0.0; return }
-            continue
+            s.crew[w].rest = 0.25
+            if s.crew[w].plans[0].late == 4 { s.set_status(w, "waiting for room") }
+            // Long enough: what is under somebody's feet stays as it is.
+            if s.crew[w].plans[0].late > 40 { s.set_status(w, ""); while s.crew[w].plans[0].at < s.crew[w].plans[0].cells.len() { let q = s.crew[w].plans[0].cells[s.crew[w].plans[0].at]; s.pass_cell(w, q) } }
+            return
         }
-        if mortal && !s.pay_for(w, k, e) { s.crew[w].due = 0.0; return }
+        // Before anything is dug, what it holds comes along.
+        if !s.crew[w].plans[0].lifted && s.crew[w].plans[0].carry.len() > 0 { s.lift_load(w) }
         let was = s.g.w.cell(e.x, e.y, e.z)
+        if mortal && !s.pay_for(w, k, e) { s.crew[w].due = 0.0; return }
         let _ = s.g.w.set(e.x, e.y, e.z, e.b)
+        s.crew[w].plans[0].skipped = 0
         s.pass_cell(w, e)
-        s.crew[w].wait = 0.0
         if !fast { s.remember_laid(w, MateLaid { x: e.x, y: e.y, z: e.z, was, now: e.b }) }
-        s.gesture(k, DEED_PLACE)
+        s.show_work(w, k, at, was, e.b, rate, mut shown)
+        s.crew[w].latest = at
+        s.crew[w].admire = 0.7
+        laid += 1
+        if laid > 1 { continue }
+        if s.g.seats[k].p.swing < 0.35 { s.gesture(k, if e.b == AIR { DEED_DIG } else { DEED_PLACE }) }
         if e.b != AIR && !mortal { s.g.seats[k].p.bag[SHOW_SLOT] = Stack { item: e.b & ID, n: SHOW }; s.g.seats[k].p.held = SHOW_SLOT }
-        if shown < 2 {
-            shown += 1
-            let at = v3(e.x.to_f32() + 0.5, e.y.to_f32() + 0.5, e.z.to_f32() + 0.5)
-            let look = if e.b == AIR { was } else { e.b }
-            s.g.burst(at, if e.b == AIR { s.g.r.texs[s.g.r.blocks[(look & ID).to_u64()].side.to_u64()].base } else { s.crew[w].trim }, 4, 1.3, 0.7)
-            if s.beat % 3 == 0 || rate < 20.0 { s.g.note_at(if e.b == AIR { 1 } else { 4 }, 0.45, at) }
-        }
+        if s.beat.wrapping_sub(s.crew[w].rang) >= 4 { s.crew[w].rang = s.beat; s.g.note_at(if e.b == AIR { 1 } else { 4 }, 0.45, at) }
     }
 }
 
@@ -231,11 +262,14 @@ fn Server.unwrite(mut s: Server, id: u32, d: Feat) -> str {
 
 /// Stops building. What stands stays.
 fn Server.drop_plans(mut s: Server, w: u64) {
-    s.crew[w].plans.clear()
+    let gone = std.mem.take(mut s.crew[w].plans)
+    for q in gone { if q.lifted { s.set_down(q.carry) } }
+    s.crew[w].closing = ""
     s.crew[w].ahead = Map.new()
     s.crew[w].lack = ""
     s.crew[w].total = 0
     s.crew[w].owes = false
+    s.crew[w].admire = 0.0
     s.crew_new = true
 }
 
@@ -248,6 +282,8 @@ fn Server.undo(mut s: Server, w: u64) -> str {
     if n == 0 { return if now > 0 { "ok $now blocks will not be laid" } else { "error: ${s.crew[w].name} has built nothing it can take back" } }
     let d = s.crew[w].deeds.remove(n - 1) ?? Feat { task: 0, what: "", laid: [] }
     let k = if d.laid.len() > 0 { s.plan(w, s.reverse(d), true) } else { 0 }
+    // And what went along goes back.
+    if k > 0 { let last = s.crew[w].plans.len() - 1; s.crew[w].plans[last].carry = [Load { from: q.1, to: q.0 } for q in d.carried if !q.2] }
     s.crew[w].what = "taking back ${d.what}"
     "ok taking back $k blocks${s.unwrite(s.crew[w].id, d)}${if d.what.len() > 0 { ": ${d.what}" } else { "" }}"
 }

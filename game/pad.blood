@@ -46,8 +46,9 @@ const PAD_PITCH: f32 = 1.9
 const PAD_RUSH: f32 = 0.7
 
 pub struct Pad {
-    /// As hs_pad fills it: six axes, buttons low and high, SDL's type, how many, a number for which, its charge.
-    pub raw: [f32; 12] = [0.0; 12]
+    /// As hs_pad fills it: six axes, buttons low and high, SDL's type, how many, a number for which, its charge,
+    /// whether one has two sticks.
+    pub raw: [f32; 13] = [0.0; 13]
     pub here: bool = false
     /// Buttons down now, and in the last frame.
     pub now: u32 = 0
@@ -100,20 +101,32 @@ pub fn pulled(v: f32, at: f32, was: bool) -> bool { v > (if was { std.f32.max(at
 
 /// Reads the controller, if there is one, and says what it wants.
 pub fn Pad.poll(mut q: Pad, mut set: Settings, hands: Hands, plight: Plight, hidden: bool, m: [f32], dt: f32) needs { Win } {
+    let here = Win.pad(if hidden { 1 } else { 0 }, mut q.raw) != 0
+    q.hear(mut set, here, hands, plight, m, dt)
+}
+
+fn Pad.hear(mut q: Pad, mut set: Settings, here: bool, hands: Hands, plight: Plight, m: [f32], dt: f32) {
     let had = q.here
-    q.here = Win.pad(if hidden { 1 } else { 0 }, mut q.raw) != 0
+    let whole = set.deeds.sticks
+    q.here = here
+    set.deeds.sticks = here && q.raw[12] > 0.0
+    set.deeds.left = false
     set.deeds.here = q.here
     set.deeds.raw = q.raw
     if !q.here {
-        // Taken out in the middle of something: nothing stays pressed, and the hints go back to the keys.
-        if had { let raw = q.raw; q = Pad { raw, hands, who: q.who }; if set.deeds.device == .Pad { set.deeds.used(.Keys) } }
+        // Taken out in the middle of something: nothing stays pressed, and what was used before it counts again.
+        if had { let raw = q.raw; q = Pad { raw, hands, who: q.who }; set.deeds.pad_gone() }
         return
     }
-    // Plugged in before anything else was touched: whoever starts the game from a sofa sees its buttons at once.
-    if !had && !set.deeds.begun { set.deeds.used(.Pad) }
+    if whole && !set.deeds.sticks { set.deeds.pad_gone() }
+    // Plugged in before anything else was touched: whoever starts the game from a sofa sees its buttons at once. Somebody
+    // playing with fingers does as well, since one that has sticks plays instead of them.
+    if !had && !set.deeds.begun || set.deeds.sticks && !whole && (set.deeds.phone || set.deeds.device == .Touch) { set.deeds.used(.Pad) }
     if q.who != q.raw[10] { q.who = q.raw[10]; q.spent = 0; set.deeds.brand = brand_of(q.raw[8]) }
     q.turn(mut set, hands, plight, m, dt)
 }
+
+fn Deeds.pad_gone(mut q: Deeds) { if q.device == .Pad { q.left = true; q.used(q.without_pad()) } }
 
 /// Whether a button is down and wasn't pressed for something else.
 fn Pad.on(q: Pad, b: u64) -> bool { q.now & ~q.spent & (1u32 << b.to_u32()) != 0 }
@@ -126,15 +139,16 @@ pub fn Pad.turn(mut q: Pad, mut set: Settings, hands: Hands, plight: Plight, m: 
     if pulled(q.raw[4], set.pad.trigger, was & (1u32 << 26) != 0) { q.now |= 1u32 << 26 }
     if pulled(q.raw[5], set.pad.trigger, was & (1u32 << 27) != 0) { q.now |= 1u32 << 27 }
     q.spent = q.spent & q.now
-    if hands != q.hands { q.hands = hands; q.spent = q.now & was; q.leans = 0; q.rush = 0.0; q.x = -1.0; for i in 0..28u64 { q.age[i] = 0.0 }; if hands != .Playing { q.runs = false } }
+    if hands != q.hands { q.hands = hands; q.spent = q.now & was; q.leans = 0; q.rush = 0.0; q.x = -1.0; for i in 0..28u64 { q.age[i] = 0.0 }; if hands != .Playing { q.runs = false }; if hands == .Roaming { set.deeds.px = -1.0 } }
     // Drawn for another controller, A and B change places: what is still held from choosing that is not a press of the other.
     let crossed = set.pad.crossed(set.deeds.brand)
     if crossed != q.crossed { q.crossed = crossed; q.spent |= q.now & was }
     let (ax, ay, bx, by) = if set.pad.swap { (q.raw[2], q.raw[3], q.raw[0], q.raw[1]) } else { (q.raw[0], q.raw[1], q.raw[2], q.raw[3]) }
     let (lx, ly) = push_of(ax, ay, set.pad.dead_walk, 1.0)
     let (rx, ry) = push_of(bx, by, set.pad.dead_look, set.pad.curve)
-    // The first press on a page only shows where the focus is. Nobody means to press what they can't see.
-    if set.deeds.device != .Pad && hands != .Playing { q.spent |= q.now & ~was }
+    // The first press on a page only shows where the focus is. Nobody means to press what they can't see. Going back is
+    // meant whatever is in sight.
+    if set.deeds.device != .Pad && hands != .Playing { let back = if crossed { P_A } else { P_B }; q.spent |= q.now & ~was & ~(1u32 << back.to_u32()) }
     if q.now & ~was != 0 || lx.abs() + ly.abs() + rx.abs() + ry.abs() > 0.02 { set.deeds.used(.Pad) }
     match hands {
         .Playing => q.play(mut set, plight, lx, ly, rx, ry, dt)

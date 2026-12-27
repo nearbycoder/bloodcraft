@@ -12,6 +12,7 @@ The game never asks which button is down. It asks for a deed by name, and `game/
 | `sh.set.walk(keys)` | (to the right, ahead), each from -1 to 1 |
 | `sh.set.gaze(keys)` | (yaw, pitch) in radians a stick or a finger turned the view by; the mouse stays in `m` |
 | `sh.set.deeds.device` | `.Keys`, `.Pad` or `.Touch`: the one used last |
+| `sh.set.deeds.sticks` | a controller with two sticks is connected, so fingers have no buttons on the screen |
 | `sh.set.cap("jump")` | what to press for it on that device, for `u.keycap`, `u.hints` and `u.hint`; empty when there is no such button |
 
 A deed is a row of `BINDS` in `game/prefs.blood`, which has a key a player can change, or a name in `DEEDS` in `game/input.blood`. A new row in either is a new deed; nothing else needs to know.
@@ -36,7 +37,7 @@ A device speaks between `Win.pump` and `deal`, every frame, through `sh.set.deed
 | `used(.Touch)` | the player did something with it, so hints change over |
 | `push("jump", 1.0)` | it is held this frame, this far |
 | `tap("jump")` | pressed and let go already, so it counts once and no press is lost |
-| `stroll(side, fwd)` | walking, each from -1 to 1 |
+| `stroll(side, fwd)` | walking, each from -1 to 1: pushed halfway, one walks at half speed, on the server and for everyone watching too |
 | `turn(yaw, pitch)` | looking, in radians, with the player's own sensitivity already in it |
 | `point(x, y)` | where its pointer is, in pixels. `push("strike", 1.0)` then presses there. The mouse is never moved |
 | `scroll(1.0)` | the wheel, up above zero |

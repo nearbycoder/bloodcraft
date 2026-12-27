@@ -69,7 +69,7 @@ void hg_into(int32_t c0, int32_t c1, int32_t d, int32_t layer) {
     if (c1 >= 0) glFramebufferTexture2D(GL_FRAMEBUFFER, bufs[1], GL_TEXTURE_2D, sf[c1].tex, 0);
     if (d >= 0) { if (sf[d].layers) glFramebufferTextureLayer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, sf[d].tex, 0, layer); else glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, sf[d].tex, 0); }
     if (c0 < 0) { glDrawBuffer(GL_NONE); glReadBuffer(GL_NONE); } else glDrawBuffers(c1 >= 0 ? 2 : 1, bufs);
-    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER); if (st != GL_FRAMEBUFFER_COMPLETE) fprintf(stderr, "surface %d/%d/%d: framebuffer 0x%x\n", c0, c1, d, st);
+    GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER); if (st != GL_FRAMEBUFFER_COMPLETE) es_note("surface %d/%d/%d: framebuffer 0x%x", c0, c1, d, st);
   }
   glBindFramebuffer(GL_FRAMEBUFFER, fbs[k].fb); glViewport(0, 0, sf[s].w, sf[s].h);
   if (bank && !whole) {
@@ -77,6 +77,9 @@ void hg_into(int32_t c0, int32_t c1, int32_t d, int32_t layer) {
     glEnable(GL_SCISSOR_TEST); glScissor(x, y, (int)(crop[2] * (float)sf[s].w) - x + 1, (int)(crop[3] * (float)sf[s].h) - y + 1);
   } else glDisable(GL_SCISSOR_TEST);
 }
+// Draws into one color that is about to be painted over whole. A chip that draws in tiles would fetch what was there first,
+// unless it is told that nothing of it is wanted. Others only lose time by being told.
+void hg_over(int32_t i) { hg_into(i, -1, -1, 0); if (es_tiles) { glClearColor(0, 0, 0, 0); glClear(GL_COLOR_BUFFER_BIT); } }
 // Reads a surface through a texture unit. `plain` reads depth as numbers instead of comparisons.
 void hg_tex(int32_t unit, int32_t i, int32_t plain) {
   i = banked(i);
@@ -90,6 +93,13 @@ void hg_copy_depth(int32_t from, int32_t to) {
   hg_into(-1, -1, to, 0); GLint dst; glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dst); hg_into(-1, -1, from, 0);
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, (GLuint)dst); glDepthMask(1); from = banked(from); to = banked(to); glBlitFramebuffer(0, 0, sf[from].w, sf[from].h, 0, 0, sf[to].w, sf[to].h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
 }
+// Copies one layer of an array of depths onto another. Not to be used where hg_can_copy says no.
+int32_t hg_can_copy(void) { return es_copies(); }
+void hg_copy_layer(int32_t i, int32_t from, int32_t to) {
+  int at = banked(i); if (es_depths(sf[at].tex, from, to, sf[at].w, sf[at].h)) { hg_into(-1, -1, i, to); glDepthMask(1); glDisable(GL_SCISSOR_TEST); return; }
+  GLint src; hg_into(-1, -1, i, from); glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &src); hg_into(-1, -1, i, es_spoilt("blit") ? 0 : to); i = at;
+  glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)src); glDepthMask(1); glDisable(GL_SCISSOR_TEST); glBlitFramebuffer(0, 0, sf[i].w, sf[i].h, 0, 0, sf[i].w, sf[i].h, GL_DEPTH_BUFFER_BIT, GL_NEAREST);
+}
 void hg_wipe(int32_t color, int32_t depth) { glDepthMask(1); glClearColor(0, 0, 0, 0); glClear((color ? GL_COLOR_BUFFER_BIT : 0) | (depth ? GL_DEPTH_BUFFER_BIT : 0)); }
 // Blending: 0 off, 1 over, 2 add, 3 mix by a constant, 4 times the shader's second color plus its first. Depth test: 0 off, 1 nearer, 2 nearer or equal.
 void hg_mode(int32_t blend, int32_t test, int32_t write, int32_t cull, int32_t bias, float k) {
@@ -102,44 +112,51 @@ void hg_shared(const float *d, size_t n) {
   static GLuint b; if (!b) glGenBuffers(1, &b);
   glBindBuffer(GL_UNIFORM_BUFFER, b); glBufferData(GL_UNIFORM_BUFFER, (GLsizeiptr)(n * 4), d, GL_STREAM_DRAW); glBindBufferBase(GL_UNIFORM_BUFFER, 0, b);
 }
-// Called for each new program, so nobody has to set which unit a texture is on.
+// The first ones draw before there is a frame. A shader that names `Frame` and finds nothing there ends the game on some
+// computers (Apple's software renderer does), even if it never reads it. So it finds zeros.
+void hg_zeros(void) { static int done; if (!done) { static const float none[1024]; done = 1; hg_shared(none, 1024); } }
+// Called for each new program (programs.c), so nobody has to set which unit a texture is on.
 void hg_wire_up(uint32_t p) {
-  // The first ones draw before there is a frame. A shader that names `Frame` and finds nothing there ends the game on some
-  // computers (Apple's software renderer does), even if it never reads it. So it finds zeros.
-  static int first = 1; if (first) { static const float none[1024]; first = 0; hg_shared(none, 1024); }
 #define X(name, unit, sampler) {sampler, unit},
-  static const struct { const char *n; int u; } at[] = {UNITS(X)};
+  // The far land borrows two units right before it draws (horizon.c). Until then both of its pictures would be on unit 0, and a
+  // program with two kinds of picture on one unit can't be drawn with.
+  const struct { const char *n; int u; } at[] = {UNITS(X) {"tracts", hg_at_paint}, {"covered", hg_at_work}};
 #undef X
   GLint was; glGetIntegerv(GL_CURRENT_PROGRAM, &was); glUseProgram(p);
   for (size_t i = 0; i < sizeof at / sizeof *at; i++) if (at[i].n[0]) { GLint l = glGetUniformLocation(p, at[i].n); if (l >= 0) glUniform1i(l, at[i].u); }
   GLuint b = glGetUniformBlockIndex(p, "Frame"); if (b != GL_INVALID_INDEX) glUniformBlockBinding(p, b, 0); glUseProgram(glIsProgram((GLuint)was) ? (GLuint)was : 0); // it may have been freed while in use
 }
-extern void hg_forget(void); // in host.c
-void hg_program_free(uint32_t p) { if (p) glDeleteProgram(p); hg_forget(); }
 
 // ---- light volume: sky and lamp light for each cell, wrapped around the player ----
 static GLuint vols[2]; static int vws[2], vhs[2], which;
 #define vol vols[which]
 #define vw vws[which]
 #define vh vhs[which]
-// Chooses the set of surfaces and the light volume everything after this uses.
-void hg_bank(int32_t surfaces, int32_t volume) { bank = surfaces != 0; which = volume != 0; if (!bank) glDisable(GL_SCISSOR_TEST); }
+extern void hg_horizon_side(int32_t k);
+// Chooses the set of surfaces, the light volume and the far land everything after this uses.
+void hg_bank(int32_t surfaces, int32_t volume) { bank = surfaces != 0; which = volume != 0; hg_horizon_side(volume); if (!bank) glDisable(GL_SCISSOR_TEST); }
 void hg_crop(float x0, float y0, float x1, float y1) { crop[0] = x0; crop[1] = y0; crop[2] = x1; crop[3] = y1; }
 // Leaves out what lies behind the plane `cut` in the block and body programs.
-void hg_cut(int32_t on) { es_switch(GL_CLIP_DISTANCE0, on); }
+void hg_cut(int32_t on) { if (on || !hg_es || !es_spoilt("cut")) es_switch(GL_CLIP_DISTANCE0, on); }
+// How many layers of each chunk's column in a volume may hold something else than open sky.
+static uint8_t deep[2][1024];
 int32_t hg_volume(int32_t unit, int32_t w, int32_t h) {
   glActiveTexture(GL_TEXTURE0 + (GLenum)unit); int fresh = !vol || vw != w || vh != h;
   if (fresh) {
-    if (vol) glDeleteTextures(1, &vol); glGenTextures(1, &vol); glBindTexture(GL_TEXTURE_3D, vol); vw = w; vh = h;
+    if (vol) glDeleteTextures(1, &vol); glGenTextures(1, &vol); glBindTexture(GL_TEXTURE_3D, vol); vw = w; vh = h; memset(deep[which], 255, sizeof deep[which]);
     glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA4, w, w, h, 0, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, NULL);
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_REPEAT); glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_T, GL_REPEAT); glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
   }
   glBindTexture(GL_TEXTURE_3D, vol); return fresh;
 }
-void hg_volume_put(int32_t cx, int32_t cz, const uint16_t *d, size_t n) {
-  if (!vol || n < (size_t)(256 * vh)) return; int c = vw / 16; glActiveTexture(GL_TEXTURE0 + hg_at_work); glBindTexture(GL_TEXTURE_3D, vol); glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
-  glTexSubImage3D(GL_TEXTURE_3D, 0, ((cx % c + c) % c) * 16, ((cz % c + c) % c) * 16, 0, 16, 16, vh, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, d); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+// From layer `tall` up there is only open sky. What is there already isn't sent again, which is most of the work.
+void hg_volume_put(int32_t cx, int32_t cz, const uint16_t *d, size_t n, int32_t tall) {
+  if (!vol || n < (size_t)(256 * vh)) return; int c = vw / 16;
+  uint8_t *was = &deep[which][((cz % c + c) % c * c + (cx % c + c) % c) & 1023]; int layers = tall > *was ? tall : *was; if (layers > vh) layers = vh;
+  *was = (uint8_t)(tall < 0 ? 0 : tall > 255 ? 255 : tall); if (layers < 1) return;
+  glActiveTexture(GL_TEXTURE0 + hg_at_work); glBindTexture(GL_TEXTURE_3D, vol); glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+  glTexSubImage3D(GL_TEXTURE_3D, 0, ((cx % c + c) % c) * 16, ((cz % c + c) % c) * 16, 0, 16, 16, layers, GL_RGBA, GL_UNSIGNED_SHORT_4_4_4_4, d); glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
 }
 
 // Pictures for moving things, 128 by 128. See game/skin.blood.
@@ -167,8 +184,28 @@ void hg_skin(uint32_t layer, const uint8_t *d, size_t n) {
 // ---- timing: a mark is the moment the GPU finished everything before it ----
 enum { RING = 5, MARKS = 24, KEEP = 180 };
 static GLuint tq[RING][MARKS]; static uint8_t used[RING][MARKS]; static int ring, timing; static float past[MARKS][KEEP]; static int np[MARKS];
+// 1 asks the chip's own clock, which costs next to nothing. 2 is for chips that have none to ask, as on a Mac: it waits at every
+// mark for the chip to be done and looks at the computer's clock. That slows the game, so only the performance test does it.
 void hg_timing(int32_t on) { timing = on; memset(np, 0, sizeof np); }
+static float ms_now(void) { static struct timespec t0; struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); if (!t0.tv_sec) t0 = t; return (float)((double)(t.tv_sec - t0.tv_sec) * 1e3 + (double)(t.tv_nsec - t0.tv_nsec) / 1e6); }
+static void mark_waiting(int32_t k) {
+  static float from, last; if (k < 0 || k >= MARKS) return;
+  if (k == 0 && last > from) past[0][np[0]++ % KEEP] = last - from;
+  glFinish(); float t = ms_now(); if (k == 0) from = t; else past[k][np[k]++ % KEEP] = t - last;
+  last = t;
+}
+// Whether the chip's clock can be asked and runs. A driver may have the call and always answer 0.
+int32_t hg_clocked(void) {
+  static int ok = -1; if (ok >= 0) return ok; if (!es_timed()) return ok = 0;
+  GLuint q[2]; GLuint64 a = 0, b = 0; glGenQueries(2, q); glQueryCounter(q[0], GL_TIMESTAMP); glFinish(); glQueryCounter(q[1], GL_TIMESTAMP); glFinish();
+  glGetQueryObjectui64v(q[0], GL_QUERY_RESULT, &a); glGetQueryObjectui64v(q[1], GL_QUERY_RESULT, &b); return ok = a && b > a;
+}
+void hg_arena_turn(void); // in arena.c
+void hg_part_over(int32_t k); // in firsts.c
 void hg_mark(int32_t k) {
+  if (hg_tally.watch) hg_part_over(k);
+  if (!k && !bank) hg_arena_turn();
+  if (timing == 2 && !bank) { mark_waiting(k); return; }
   if (bank || !timing || !es_timed() || k < 0 || k >= MARKS) return;
   if (!tq[0][0]) glGenQueries(RING * MARKS, &tq[0][0]);
   if (k == 0) {
@@ -179,11 +216,13 @@ void hg_mark(int32_t k) {
   glQueryCounter(tq[ring][k], GL_TIMESTAMP); used[ring][k] = 1;
 }
 static int by(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
-// Milliseconds for each mark since the one before it: the median, then the fastest quarter's edge. Mark 0 is the whole frame.
+// Milliseconds for each mark since the one before it: the median, then the fastest quarter's edge. Mark 0 is the whole frame. With
+// room for 24 more, those are averages without the slowest fiftieth, for what isn't done in every frame.
 int32_t hg_times(float *o, size_t n) {
   int c = 0; for (int i = 0; i < MARKS && (size_t)(i * 2 + 1) < n; i++) {
     int m = np[i] < KEEP ? np[i] : KEEP; float v[KEEP]; memcpy(v, past[i], sizeof(float) * (size_t)m); qsort(v, (size_t)m, sizeof(float), by);
     o[i * 2] = m ? v[m / 2] : -1; o[i * 2 + 1] = m ? v[m / 4] : -1; if (m) c = i + 1;
+    if ((size_t)(MARKS * 2 + i) < n) { double sum = 0; int k = m - m / 50; for (int j = 0; j < k; j++) sum += v[j]; o[MARKS * 2 + i] = k ? (float)(sum / k) : -1; }
   }
   return c;
 }
@@ -199,5 +238,72 @@ float hg_span(int32_t start) {
   } else { glQueryCounter(q[at][1], GL_TIMESTAMP); live[at] = 1; }
   return last;
 }
+// How long the GPU takes over whole frames, for the automatic scale (game/pace.blood), without ever waiting for an answer.
+// Apple's OpenGL has queries too, but what they say on a chip that draws tile by tile is not to be trusted, and asking may
+// stall. There a frame is timed by waiting for it, and only when `ask` says so. BLOODCRAFT_CLOCK=0 or 1 decides by hand.
+static float took_ms[9]; static int took_n, took_at, era; static float by_wait; static double t_from; static int hand;
+static double now_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6; }
+int32_t hg_chip_clock(void) {
+  static int is = -1; if (is >= 0) return is;
+  const char *e = getenv("BLOODCRAFT_CLOCK"); is = hg_clocked();
+#if WEB
+  is = 1;
+#elif defined(__APPLE__) && !PHONE
+  is = 0;
+#endif
+  if (e) is = atoi(e) && es_timed(); return is;
+}
+#if WEB
+// Chrome has a clock for the chip, as an extension of its own. Without it nothing is measured, and frames that come late have to do.
+#include <emscripten.h>
+EM_JS(void, clock_begins, (void), {
+  const g = GLctx, c = Module.chip ??= { x: g.getExtension("EXT_disjoint_timer_query_webgl2"), live: [], now: null };
+  if (c.x && !c.now && c.live.length < 6) g.beginQuery(c.x.TIME_ELAPSED_EXT, c.now = g.createQuery());
+});
+EM_JS(void, clock_ends, (int era), { const c = Module.chip; if (!c || !c.now) return; GLctx.endQuery(c.x.TIME_ELAPSED_EXT); c.live.push([c.now, era]); c.now = null; });
+EM_JS(double, clock_says, (int era), {
+  const g = GLctx, c = Module.chip; if (!c || !c.live.length || !g.getQueryParameter(c.live[0][0], g.QUERY_RESULT_AVAILABLE)) return -1;
+  const [q, of] = c.live.shift(), v = g.getQueryParameter(q, g.QUERY_RESULT) / 1e6; g.deleteQuery(q); return of === era && !g.getParameter(c.x.GPU_DISJOINT_EXT) ? v : 0;
+});
+void hg_chip_start(int32_t ask) {
+  (void)ask; double v; while ((v = clock_says(era)) >= 0) if (v > 0) { took_ms[took_at++ % 9] = (float)v; if (took_n < 9) took_n++; }
+  clock_begins();
+}
+void hg_chip_end(void) { clock_ends(era); }
+#else
+enum { CHIPS = 6 };
+static GLuint cq[CHIPS][2]; static int c_era[CHIPS], c_at; static uint8_t c_live[CHIPS];
+void hg_chip_start(int32_t ask) {
+  hand = 0;
+  if (!hg_chip_clock()) { if (ask) { glFinish(); hand = 1; t_from = now_ms(); } return; }
+  if (!cq[0][0]) glGenQueries(CHIPS * 2, &cq[0][0]);
+  for (int i = 0; i < CHIPS; i++) if (c_live[i]) {
+    GLuint done = 0; glGetQueryObjectuiv(cq[i][1], GL_QUERY_RESULT_AVAILABLE, &done); if (!done) continue;
+    GLuint64 a = 0, b = 0; glGetQueryObjectui64v(cq[i][0], GL_QUERY_RESULT, &a); glGetQueryObjectui64v(cq[i][1], GL_QUERY_RESULT, &b); c_live[i] = 0;
+    if (c_era[i] == era && b > a) { took_ms[took_at++ % 9] = (float)(b - a) / 1e6f; if (took_n < 9) took_n++; }
+  }
+  c_at = (c_at + 1) % CHIPS; if (c_live[c_at]) { hand = -1; return; } // all still under way: this frame goes untimed
+  c_era[c_at] = era; glQueryCounter(cq[c_at][0], GL_TIMESTAMP);
+}
+void hg_chip_end(void) {
+  if (hg_chip_clock()) { if (!hand && cq[0][0]) { glQueryCounter(cq[c_at][1], GL_TIMESTAMP); c_live[c_at] = 1; } return; }
+  if (hand != 1) return;
+  // The chip may have begun while the calls were still being made, so a third of that time counts as its own. Who waits for it
+  // only briefly was the slower one, however long that took.
+  double mid = now_ms(), mine = mid - t_from; glFinish(); double wait = now_ms() - mid; by_wait = (float)(wait + (mine * 0.33 < wait * 0.5 ? mine * 0.33 : wait * 0.5)); hand = 0;
+}
+#endif
+// Forgets what was measured: the picture has another size now.
+void hg_chip_anew(void) { took_n = took_at = 0; era++; by_wait = 0; }
+// Milliseconds: the middle one of the last nine frames, or the one frame timed by waiting, which is told once. 0 for not known.
+float hg_chip(void) {
+  if (!hg_chip_clock()) { float v = by_wait; by_wait = 0; return v; }
+  if (took_n < 5) return 0;
+  float v[9]; memcpy(v, took_ms, sizeof(float) * (size_t)took_n); qsort(v, (size_t)took_n, sizeof *v, by); return v[took_n / 2];
+}
 // Milliseconds of work this thread has done, however busy the machine is with others.
+#if WEB
+double hg_worked(void) { return now_ms() - hw_waited; }
+#else
 double hg_worked(void) { struct timespec t; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t); return (double)t.tv_sec * 1e3 + (double)t.tv_nsec / 1e6; }
+#endif

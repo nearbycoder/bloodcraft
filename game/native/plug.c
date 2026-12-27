@@ -126,6 +126,8 @@ static void body(void) { struct Plug *p = cur; for (;;) { int32_t v = p->event(p
 // Begins `body` on the plugin's own stack, and never comes back here.
 #if defined(__APPLE__) || defined(__ANDROID__) // neither has makecontext
 static void set_off(struct Plug *p) { __asm__ volatile("mov sp, %0\n mov x29, xzr\n mov x30, xzr\n br %1" : : "r"(p->stack + STACK), "r"(body)); __builtin_unreachable(); }
+#elif defined(__EMSCRIPTEN__)
+static void set_off(struct Plug *p) { (void)p; abort(); } // no plugin gets this far there
 #else
 static void set_off(struct Plug *p) { static _Thread_local ucontext_t at; getcontext(&at); at.uc_stack.ss_sp = p->stack; at.uc_stack.ss_size = STACK; at.uc_link = NULL; makecontext(&at, body, 0); setcontext(&at); }
 #endif
@@ -143,6 +145,8 @@ static void where_code(struct Plug *p) {
   Dl_info d; unsigned long n = 0; if (!dladdr((void *)p->event, &d)) return;
   uint8_t *at = getsectiondata((const struct mach_header_64 *)d.dli_fbase, "__TEXT", "__text", &n); if (at) { p->lo = (uintptr_t)at; p->hi = p->lo + n; }
 }
+#elif defined(__EMSCRIPTEN__)
+static void where_code(struct Plug *p) { (void)p; }
 #else
 static int find_code(struct dl_phdr_info *i, size_t n, void *to) {
   struct Plug *p = to; uintptr_t lo = 0, hi = 0, at = (uintptr_t)p->event; (void)n;
@@ -152,6 +156,9 @@ static int find_code(struct dl_phdr_info *i, size_t n, void *to) {
 static void where_code(struct Plug *p) { dl_iterate_phdr(find_code, p); }
 #endif
 static int load(struct Plug *p, const char *path, void (**bind)(uint64_t), uint8_t *err, size_t en, uint32_t *el) {
+#ifdef __EMSCRIPTEN__
+  static const char why[] = "plugins don't run in a browser"; (void)path; *bind = NULL; *el = (uint32_t)(sizeof why - 1 < en ? sizeof why - 1 : en); memcpy(err, why, *el); if (!*bind) return 0;
+#endif
   dlerror(); void *h = dlopen(path, RTLD_NOW | RTLD_LOCAL); *bind = h ? dlsym(h, "plugin_bind") : NULL; p->event = h ? dlsym(h, "plugin_event") : NULL;
   uint8_t *st = *bind && p->event ? mmap(NULL, STACK + 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK | MAP_NORESERVE, -1, 0) : MAP_FAILED;
   if (st == MAP_FAILED) { const char *m = dlerror(); if (!m) m = "not a plugin"; size_t c = strlen(m); if (c > en) c = en; memcpy(err, m, c); *el = (uint32_t)c; if (h) dlclose(h); return 0; }
@@ -176,9 +183,9 @@ static void p_send(B s, size_t n) {
 static void settle(void) { size_t n; if (cur && cur->out_n) p_ask(NULL, 0, &n); }
 static int32_t p_block(int32_t x, int32_t y, int32_t z) {
   settle(); if (y < 0 || y > 127 || !cells) return 0;
-  int32_t cx = x >> 4, cz = z >> 4; size_t h = (cx & 63) + (cz & 63) * 64;
-  for (int k = 0; k < 8; k++) {
-    const int32_t *s = slots + ((h + k * 521) & 4095) * 4; if (s[0] != cx || s[1] != cz || !s[2]) continue;
+  int32_t cx = x >> 4, cz = z >> 4; size_t h = (cx & 127) + (cz & 63) * 128;
+  for (int k = 0; k < 12; k++) { // as World.find_far does
+    const int32_t *s = slots + ((h + k * 521) & 8191) * 4; if (s[0] != cx || s[1] != cz || !s[2]) continue;
     size_t i = (size_t)s[3] * 32768 + (x & 15) + (z & 15) * 16 + y * 256; return i < cells_n ? cells[i] & 0xffff : 0;
   }
   return 0;
@@ -229,8 +236,22 @@ int64_t hp_clock(void) { return (int64_t)time(NULL); }
 // A helper and all it starts are one group, so they can be stopped together. The game makes the group as well as the helper:
 // on a busy machine the helper may not have run at all yet when it is told to stop, and the signal would reach nobody.
 static pid_t grouped(pid_t p) { if (p > 0) setpgid(p, p); return p; }
+// One clock for several games: how long the one that films has played, in a small file they all map.
+static volatile double *tempo_at(void) {
+  static volatile double *at; static int tried; if (tried) return at;
+  tried = 1; const char *p = getenv("BLOODCRAFT_TEMPO"); int f = p ? open(p, O_RDWR | O_CLOEXEC) : -1; if (f < 0) return NULL;
+  void *m = mmap(NULL, sizeof(double), PROT_READ | PROT_WRITE, MAP_SHARED, f, 0); if (m != MAP_FAILED) at = m;
+  close(f); return at;
+}
+void hp_tempo_tell(double more) { volatile double *t = tempo_at(); if (t) *t += more; }
+double hp_tempo_hear(double was, int32_t most) {
+  volatile double *t = tempo_at(); if (!t) return was + 1.0 / 60; if (*t == 0) return 0;
+  for (int i = 0; i < most && *t <= was; i++) { struct timespec s = {0, 1000000}; nanosleep(&s, NULL); }
+  return *t;
+}
 
 int hp_confine(const char *home); // confine.c
+size_t ha_path(char *to, size_t room); // agents/native/find.c: a game opened from an icon has a short PATH, so everything looks in one place
 
 // In a new process: keeps nothing of ours (no sockets, no window, no save file) and ends when the
 // game does, however it ends.
@@ -252,26 +273,27 @@ static void shed(const char *dir, const char *log, pid_t game) {
 }
 
 // Runs `blood build` beside the game, so a slow compile never drops a frame. `quick` skips the optimizer.
+void limit_child(void); void watch_child(pid_t p, const char *log); void check_child(pid_t p); void forget_child(pid_t p, int killed); // limits.c
 int32_t hp_build(B dir, size_t dn, B name, size_t nn, B so, size_t sn, B log, size_t ln, int32_t quick) {
-  char d[4096], a[128], o[4096], l[4096], np[8192]; cstr(d, sizeof d, dir, dn); cstr(a, sizeof a, name, nn); cstr(o, sizeof o, so, sn); cstr(l, sizeof l, log, ln);
-  const char *home = getenv("HOME"), *path = getenv("PATH"); snprintf(np, sizeof np, "%s/.blood/bin:%s", home ? home : "", path ? path : "");
-  pid_t us = getpid(), p = split(); if (p) return grouped(p);
-  shed(d, l, us); if (!quick) setpriority(PRIO_PROCESS, 0, 10);
+  char d[4096], a[128], o[4096], l[4096], np[36864], all[32768]; cstr(d, sizeof d, dir, dn); cstr(a, sizeof a, name, nn); cstr(o, sizeof o, so, sn); cstr(l, sizeof l, log, ln);
+  const char *home = getenv("HOME"); ha_path(all, sizeof all); snprintf(np, sizeof np, "%s/.blood/bin:%s", home ? home : "", all);
+  pid_t us = getpid(), p = split(); if (p) { watch_child(p, l); return grouped(p); }
+  shed(d, l, us); limit_child(); if (!quick) setpriority(PRIO_PROCESS, 0, 10);
   setenv("PATH", np, 1);
   // A plugin that is hard to compile may not take the machine with it, nor look around in it.
   if (!hp_confine(home)) dprintf(2, "note: this kernel can't wall off a build\n");
-  execlp("blood", "blood", "build", a, "--emit", "cdylib", "-o", o, quick ? "--dev" : "--release", (char *)0); dprintf(2, "error: could not run blood; is it installed?\n"); _exit(127);
+  execlp("blood", "blood", "build", a, "--emit", "cdylib", "-o", o, quick ? "--dev" : "--release", (char *)0); dprintf(2, "error: there is no Blood compiler here, so this plugin can't be built. docs/SERVER.md says how to add one\n"); _exit(127);
 }
 // Whether hp_build has a compiler to run.
 int32_t hp_compiler(void) {
-  const char *home = getenv("HOME"), *path = getenv("PATH"); char f[8192];
+  const char *home = getenv("HOME"); char f[36864], path[32768]; ha_path(path, sizeof path);
   snprintf(f, sizeof f, "%s/.blood/bin/blood", home ? home : ""); if (!access(f, X_OK)) return 1;
   for (const char *p = path; p && *p;) { size_t n = strcspn(p, ":"); snprintf(f, sizeof f, "%.*s/blood", (int)n, p); if (n && !access(f, X_OK)) return 1; p += n; if (*p) p++; }
   return 0;
 }
 uint64_t hp_toil(void) { return (uint64_t)port_worked_ns(pthread_self()); }
 // -1 still running, otherwise the exit code
-int32_t hp_built(int32_t pid) { if (pid <= 0) return 253; int s; pid_t r = waitpid(pid, &s, WNOHANG); if (r == 0) return -1; return r < 0 ? 255 : WIFEXITED(s) ? WEXITSTATUS(s) : 254; }
+int32_t hp_built(int32_t pid) { if (pid <= 0) return 253; int s = 0; check_child(pid); pid_t r = waitpid(pid, &s, WNOHANG); if (r == 0) return -1; forget_child(pid, r > 0 && WIFSIGNALED(s)); return r < 0 ? 255 : WIFEXITED(s) ? WEXITSTATUS(s) : 254; }
 
 // Starts a helper program with its output in a file. `args` are separated by byte 1.
 int32_t hp_run(B dir, size_t dn, B args, size_t an, B env, size_t en, B log, size_t ln) {

@@ -22,6 +22,8 @@ pub struct Peer {
     last: Map<u8, Vec<u8>> = Map.new<u8, Vec<u8>>()
     holds: Map<u64, u8> = Map.new<u64, u8>()
     wants: Vec<u64> = []
+    /// Far buildings it has been told of. See gist.blood.
+    spy: Spy = Spy {}
     acts: u32 = 0
     /// The shortest its queue of steps has been lately: that much is delay nobody needs.
     standing: u64 = 0
@@ -56,7 +58,10 @@ pub struct Peer {
     /// What its greeting was salted with, once the hello has used that up.
     salted: Vec<u8> = []
     steps: Vec<Step> = []
+    trust: Trust = Trust {}
     credit: f32 = 0.0
+    /// How many bytes may wait for this line before what will be said again anyway is left out.
+    late: u64 = LATE
     seq: u32 = 0
     begun: u64 = 0
     quiet: f32 = 0.0
@@ -101,6 +106,9 @@ pub struct Saved { pub token: str, pub name: str, pub p: Player, pub played: f32
 
 pub struct Server {
     pub g: Game
+    /// Outlines of what was built, and how many more may be drawn in this step. See gist.blood.
+    gists: Gists = Gists {}
+    gist_left: u32 = 0
     /// Answers kept for whoever loses their line, and when the first visitor came. See kept.blood.
     told: Vec<Kept> = []
     up_since: f64 = 0.0
@@ -109,6 +117,11 @@ pub struct Server {
     pub peers: Vec<Peer>
     /// What the world is called, in menus and on the local network.
     pub title: str = "home"
+    /// Told to everyone who joins.
+    pub motd: str = ""
+    /// What a server's log should say. Filled only when `keep_log` is on.
+    pub log: Vec<str> = []
+    pub keep_log: bool = false
     /// Made from the password; empty when there is none. See door.blood.
     key: Vec<u8> = []
     salt: Vec<u8> = []
@@ -133,6 +146,8 @@ pub struct Server {
     next: u32 = 1
     beat: u32 = 0
     spade: u32 = 0
+    /// How many rings less of land everyone gets because the table is full.
+    squeeze: i32 = 0
     past: Vec<Past> = []
     work: std.compress.deflate.CompressScratch = std.compress.deflate.CompressScratch.new()
     roster_new: bool = false
@@ -159,13 +174,17 @@ pub struct Server {
     pub shelf: Shelf = Shelf {}
     pub offers: Offers = Offers {}
     looks: Vec<Looked> = []
+    /// How long steps take. See pace.blood.
+    pub pace: Pace = Pace {}
+    /// What it leaves out when there is no time for everything. See thrift.blood.
+    pub thrift: Thrift = Thrift {}
 }
 
 pub fn Server.new(seed: u32) -> Server {
     let g = Game.new(seed)
     g.serving = true
     g.p.spawn = first_camp(g.r, seed, find_spawn(seed))
-    g.p.body.p = g.p.spawn
+    g.p.body.put(g.p.spawn)
     Server { g, peers: [], vault: [], errands: [], closed: [] }
 }
 
@@ -232,7 +251,8 @@ fn Server.unseat(mut s: Server, i: u64) {
 
 pub fn hex_of(b: [u8]) -> str { let v: Vec<u8> = []; for x in b { v.push_hex(x.to_u64(), 2, .Lower) }; std.text.from_utf8_lossy(v) }
 
-fn clean_name(raw: str) -> str {
+/// What a name comes down to: up to 16 small letters, numbers and _.
+pub fn clean_name(raw: str) -> str {
     let out: Vec<u8> = []
     let b: [u8] = raw
     for c in b {
@@ -262,7 +282,7 @@ fn Server.newcomer(mut s: Server) -> Player {
     let k = s.g.seats.len().to_f32()
     let at = s.g.p.spawn.add(v3((k * 2.4).sin() * 1.8 * k.sqrt(), 0.0, (k * 2.4).cos() * 1.8 * k.sqrt()))
     let _ = s.g.w.stream(s.g.r, at, 1, 9)
-    p.body.p = s.g.open_ground(at, 14)
+    p.body.put(s.g.open_ground(at, 14))
     p.spawn = p.body.p
     p.suit(s.g.mode)
     p
@@ -276,7 +296,7 @@ pub fn Server.summon(mut s: Server, name: str, near: V3) -> u32 {
     let p = Player.new()
     p.mode = .Creative
     p.flying = true
-    p.body.p = near.add(v3(1.5, 1.0, 1.5))
+    p.body.put(near.add(v3(1.5, 1.0, 1.5)))
     p.spawn = p.body.p
     if s.crew_mortal { p.mode = .Survival; p.flying = false }
     let at = p.body.p
@@ -322,9 +342,13 @@ fn Server.take_seat(mut s: Server, i: u64, token: str, name: str) -> bool {
     // Whoever's machine a world runs on owns it, and still does when it moves to a server.
     if s.peers[i].link < 0 && s.role_of(token) != .Owner { s.take_over(token, clean_name(name)) }
     let at = s.vault.find_index { v => v.token == token }
+    let was = if at is .Some(k) { s.vault[k].name.clone() } else { "" }
     let p: Player = if at is .Some(k) { let v = s.vault.remove(k) ?? Saved { token: "", name: "", p: Player {} }; s.peers[i].guard.played = v.played; v.p } else { s.newcomer() }
     s.settle_veil(mut p)
     s.add_seat(i, name, move p)
+    if s.motd.len() > 0 { let k = s.seat(s.peers[i].id).to_u64(); s.g.seats[k].p.mail.push(s.motd.clone()) }
+    let now = s.name_of(s.peers[i].id)
+    s.renamed(token, was, now)
     true
 }
 
@@ -401,10 +425,12 @@ fn Server.take_frame(mut s: Server, i: u64, kind: u8, mut r: std.bytes.Reader) -
         MOVE => {
             let st = get_step(mut r)?
             // A client that sends faster than time passes only fills its own short queue.
-            if s.peers[i].steps.len() < 90 { s.peers[i].steps.push(st) }
+            if s.peers[i].steps.len() < 90 + s.thrift.slack.to_u64() { s.peers[i].steps.push(st) } else { s.peers[i].trust.missed += 1 }
         }
         WANT => return s.take_want(i, mut r)
+        SURVEY => return s.take_survey(i, mut r)
         FORGET => return s.take_forget(i, mut r)
+        SPY => return s.take_spy(i, mut r)
         ACT => {
             let what = r.u8()?
             let a = r.u32_le()?
@@ -472,7 +498,7 @@ pub fn Server.answer(mut s: Server, id: u32, tag: u32, text: str) {
     s.peers[i].out = move b
 }
 
-const OPEN_TO_ALL: str = " sounds help pos bag look blocks items kinds who get unit waypoint name pets dishes sign "
+const OPEN_TO_ALL: str = " goto sounds help pos bag look blocks items kinds who get unit waypoint name pets dishes sign "
 
 /// Runs a line for someone; id 0 is this machine's console and tools.
 pub fn Server.command(mut s: Server, id: u32, raw: str) -> str { s.run_line(s.speaker(id), id, raw) }
@@ -511,6 +537,7 @@ fn Server.carry_out(mut s: Server, by: Speaker, id: u32, raw: str) -> str {
     if s.exec_role(by, a) is .Some(r) { return r }
     if s.exec_access(by, id, a, line) is .Some(r) { return r }
     if c == "companion" || c == "companions" { return s.crew_command(id, a) }
+    if c == "goto" { return s.exec_goto(by, id, a) }
     if c == "zone" { return s.exec_zone(id, a) }
     if c == "region" || c == "flat" { return s.exec_survey(id, a) }
     if c == "who" { return "ok ${std.text.join([q.name.clone() for q in s.g.seats], " ")}" }
@@ -546,8 +573,13 @@ fn Server.exec_as(mut s: Server, by: Speaker, a: Vec<str>) -> str {
 }
 
 /// One sixtieth of a second.
-pub fn Server.step(mut s: Server) {
+pub fn Server.step(mut s: Server) { s.advance(true) }
+
+/// A step for everyone who plays, and for the world unless it has to wait.
+fn Server.advance(mut s: Server, world: bool) {
+    s.pace.begin()
     for i in 0..s.peers.len() { s.receive(i) }
+    s.pace.part(0)
     s.sweep()
     s.g.sit(-1)
     for i in 0..s.peers.len() {
@@ -558,7 +590,7 @@ pub fn Server.step(mut s: Server) {
         if s.peers[i].link >= 0 && s.peers[i].quiet > (if s.peers[i].joined || s.is_looking(i) { 20.0 } else { 6.0 }) { s.drop_peer(i, "Timed out."); continue }
         if !s.peers[i].joined { continue }
         // Steps spend credit that only real time earns, so nobody moves faster than the clock.
-        s.peers[i].credit = clampf(s.peers[i].credit + 1.0, 0.0, 30.0)
+        s.peers[i].credit = clampf(s.peers[i].credit + 1.0, 0.0, s.most_credit())
         let q = std.mem.take(mut s.peers[i].steps)
         let used: u64 = 0
         s.refence(i)
@@ -576,18 +608,26 @@ pub fn Server.step(mut s: Server) {
             if st.input.lift && s.g.may_fly() { s.g.p.flying = !s.g.p.flying }
             let moved = if s.peers[i].link >= 0 && s.g.about_to_strike(st.input) { s.rewind(st.seen) } else { [] }
             s.g.portals.smooth = st.smooth
+            if st.flown is .Some(q) { if s.may_have_flown(i, q) { s.g.told = st.flown; s.g.told_missed = s.peers[i].trust.makes_up() } }
+            let told = s.g.told.is_some()
             s.g.tick_player(if s.g.p.calm > 3.7 { Input {} } else { st.input }, STEP)
             s.g.portals.smooth = false
+            if told && s.g.told.is_some() { s.peers[i].trust.since = s.beat; s.g.told = .None }
+            s.peers[i].trust.settle()
+            s.peers[i].trust.p = s.g.p.body.p
+            s.peers[i].trust.v = s.g.p.body.v
             if moved.len() > 0 { s.unwind(moved) }
         }
         s.g.sit(-1)
         s.peers[i].fence = std.mem.take(mut s.g.w.fence)
         s.hurry(i, q, used)
     }
+    s.pace.part(1)
     let at: Vec<V3> = [q.p for q in s.g.people()]
     at.append_copy(s.g.warm_points())
     s.load_ground(at)
-    s.g.tick_world(STEP)
+    s.pace.part(2)
+    if world { s.g.tick_world(STEP) }
     s.tick_guard()
     s.beat += 1
     // Twice a second for each, but not for all of them in the same step.
@@ -604,12 +644,16 @@ pub fn Server.step(mut s: Server) {
     s.wake_crew()
     if s.beat % 30 == 0 { s.tend_jobs(STEP * 30.0) }
     if s.beat % 60 == 0 { s.g.grow_gifts(at) }
+    s.pace.part(3)
     if s.beat % 2 == 0 { s.keep_past(); s.publish() } else if s.g.changes.len() > 0 && s.g.defs_new.len() == 0 { s.publish_edits() }
+    s.pace.part(4)
+    s.pace.end(world)
 }
 
 /// Block changes don't wait for the next full picture of the world, so a broken block is gone at once.
 fn Server.publish_edits(mut s: Server) {
     let edits = blobs_of(std.mem.take(mut s.g.changes))
+    s.wear_gists(edits)
     for i in 0..s.peers.len() {
         if (!s.peers[i].joined && !s.is_looking(i)) || s.peers[i].agent || s.peers[i].gone { continue }
         let b: Vec<u8> = []
@@ -625,7 +669,10 @@ fn Server.publish(mut s: Server) {
     for d in s.g.defs_new { text_frame(mut shared, DEFINE, d) }
     s.g.defs_new.clear()
     for t in s.g.posts { text_frame(mut shared, TEXT, t) }
+    if s.keep_log { s.log.append_cloned(s.g.posts) }
     s.g.posts.clear()
+    // Private words are nobody else's, so only these are written down.
+    if s.keep_log { for w in s.said { s.log.push(if w.name.len() > 0 { "${w.name}: ${w.text}" } else { w.text.clone() }) } }
     for w in s.said { put_word(mut shared, w) }
     s.said.clear()
     if s.g.huds_new { put_huds(mut shared, s.g.huds); s.g.huds_new = false }
@@ -645,7 +692,7 @@ fn Server.publish(mut s: Server) {
     if s.g.sky.changed { put_sky_frame(mut shared, s.g.sky); s.g.sky.changed = false }
     for q in s.g.signs_new { put_sign(mut shared, q) }
     s.g.signs_new.clear()
-    if s.crew_new && s.beat % 6 == 0 || s.beat % 12 == 0 && s.crew.any({ q => q.plans.len() > 0 }) { s.put_crew(mut shared); s.crew_new = false }
+    if s.crew_new || s.beat % 12 == 0 && s.crew.any({ q => q.plans.len() > 0 }) { s.put_crew(mut shared); s.crew_new = false }
     let fx = std.mem.take(mut s.g.fx)
     let shows = std.mem.take(mut s.g.shows)
     let news = std.mem.take(mut s.g.f.news)
@@ -653,6 +700,8 @@ fn Server.publish(mut s: Server) {
     let edits = blobs_of(std.mem.take(mut s.g.changes))
     let stage = s.stage()
     let turn = s.beat / 2
+    s.wear_gists(edits)
+    s.gist_left = if s.thrift.level > 0 { 1 } else { 3 }
     for i in 0..s.peers.len() {
         if s.is_looking(i) && !s.peers[i].gone { let b = seen.clone(); put_blobs(mut b, edits, s.peers[i].holds); s.show_looker(i, b); continue }
         if !s.peers[i].joined || s.peers[i].agent || s.peers[i].gone { continue }
@@ -670,7 +719,7 @@ fn Server.publish(mut s: Server) {
         s.peers[i].words.clear()
         s.peers[i].breath = clampf(s.peers[i].breath + TALK * STEP * 2.0, 0.0, BREATH)
         if !s.peers[i].fence_told { put_fence(mut b, s.peers[i].fence); s.peers[i].fence_told = true }
-        if behind > LATE { s.send(i, b); continue }
+        if behind > s.peers[i].late { s.send(i, b); continue }
         let lean = b.len()
         s.put_fleet(mut b, i, k)
         s.g.put_saddle(mut b, s.g.seats[k].p)
@@ -701,8 +750,9 @@ fn Server.publish(mut s: Server) {
             end(mut b, at)
         }
         put_shows(mut b, shows, me)
-        put_puffs(mut b, [q for q in motes if q.at.sub(me).len() < (if q.kind == P_BOLT { 400.0 } else { 80.0 })])
+        put_puffs(mut b, [q for q in motes if q.at.sub(me).len() < (if q.kind == P_BOLT { 400.0 } else { 80.0 }) || q.kind == P_BEAM && q.to.sub(me).len() < 80.0])
         s.serve_chunks(mut b, i, behind)
+        s.put_gists(mut b, i, me, behind)
         s.send(i, b)
     }
 }
@@ -714,6 +764,7 @@ fn Server.send(mut s: Server, i: u64, b: Vec<u8>) {
     let from = s.peers[i].out.len()
     s.peers[i].out.append_copy(b)
     if s.peers[i].link >= 0 { let o = std.mem.take(mut s.peers[i].out); pack_frames(mut o, from, mut s.work); s.peers[i].out = move o }
+    if s.peers[i].link >= 0 { s.pace.now.bytes += s.peers[i].out.len() - from }
     // A client too slow to read is dropped before it can fill the server's memory.
     if s.peers[i].out.len() > 16000000 { s.peers[i].out.clear(); s.drop_peer(i, "Your connection fell too far behind.") }
 }
@@ -736,7 +787,7 @@ fn Server.put_me(mut s: Server, mut b: Vec<u8>, i: u64, k: u64) {
     b.push_u32_le(s.peers[i].seq)
     b.push_u16_le((s.peers[i].acts & 0xffff).to_u16())
     b.push_u16_le((s.beat & 0xffff).to_u16())
-    put_v(mut b, s.g.seats[k].p.body.p)
+    put_place(mut b, s.g.seats[k].p.body)
     put_v(mut b, s.g.seats[k].p.body.v)
     b.push((if s.g.seats[k].p.body.grounded { 1u8 } else { 0 }) | (if s.g.seats[k].p.body.wet { 2u8 } else { 0 }) | (if s.g.seats[k].p.flying { 4u8 } else { 0 }) | (if s.g.seats[k].p.mode is .Creative { 8u8 } else { 0 }) | (s.role(s.peers[i].id).level() << 4) | (if s.g.seats[k].p.sat { 64u8 } else { 0 }))
     b.push(s.g.seats[k].p.turns.to_u8())

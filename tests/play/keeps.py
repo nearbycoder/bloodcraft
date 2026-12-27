@@ -19,12 +19,12 @@ def told(g):
             "journal": g.cmd("journal").strip()}
 
 
-def same(g, before, when):
+def same(g, before, when, mapped=True):
     now = told(g)
     for k in ("bag", "at", "ways", "journal"):
         if now[k] != before[k]:
             g.failures.append(f"{when}, {k} was {before[k][:200]!r} and is {now[k][:200]!r}")
-    if not now["map"]:
+    if mapped and not now["map"]:
         g.failures.append(f"{when}, the map has forgotten everything")
 
 
@@ -66,6 +66,18 @@ def play():
     place(g, "4-title", "after quitting")
     g.do(*press("Continue"), "until 25 pos = mode=survival", "wait 1", "shot 5-back", "tap m", "wait 0.6", "expect clear", "shot 6-map")
     same(g, before, "after quitting and starting again")
+    bad = g.failures
+    g.quit()
+    # The same world as a browser would have saved it, put into the folder by hand: found, and called what its file is.
+    [file] = glob.glob(f"{g.home}/worlds/*.blood-world")
+    for f in glob.glob(f"{g.home}/worlds/*"):
+        os.rename(f, f"{g.home}/worlds/Far Away (1).blood-world") if f == file else os.remove(f)
+    g = Game("keeps", "--menu", "--name", "keeper", fresh=False, keep=True)
+    g.failures += bad
+    g.do("until 15 see Continue", "expect see Far Away", *press("Continue"), "until 25 pos = mode=survival", "wait 1")
+    same(g, before, "after its file came back under another name", mapped=False)    # what the map showed is not in the file
+    if not os.path.exists(f"{g.home}/worlds/far_away.blood-world"):
+        g.failures.append(f"the file has no plain name: {os.listdir(f'{g.home}/worlds')}")
     g.quit()
     return g.failures
 

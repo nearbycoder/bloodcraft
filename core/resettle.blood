@@ -1,0 +1,209 @@
+/// Moves the underworld of an older world to where it lies now. The surface has grown over the place
+/// it had, so a file from before is copied once with every place below in it shifted; the rest of its
+/// bytes stay as they were. This follows the file as `Server.load` reads it: a part read there
+/// differently has to be read differently here.
+namespace core
+
+/// How far everything below moved east.
+pub const UNDER_MOVED: i32 = 122880
+
+/// Where a place in an older world lies now. What stood in the strip the underworld now has makes way too, so no two places become one.
+pub fn moved_x(x: i32) -> i32 { if x >= 16384 && x < 49152 || x >= 139264 && x < 7000000 { x + UNDER_MOVED } else { x } }
+fn moved_chunk(k: u64) -> Option<u64> { let (cx, cz) = safe_chunk(k)?; .Some(chunk_key(moved_x(cx * 16) >> 4, cz)) }
+/// A cell's key; zero stands for none.
+fn moved_spot(k: u64) -> u64 { if k == 0 { return 0 }; let (x, y, z) = unspot(k); spot(moved_x(x), y, z) }
+
+/// Copying, a piece at a time: each reads from the old file, writes to the new one, and hands back what a later piece depends on.
+fn hand(mut r: std.bytes.Reader, mut b: Vec<u8>, n: u64) -> Option<()> { b.push_bytes(r.take(n)?); .Some(()) }
+fn hand1(mut r: std.bytes.Reader, mut b: Vec<u8>) -> Option<u32> { let v = r.u8()?; b.push(v); .Some(v.to_u32()) }
+fn hand2(mut r: std.bytes.Reader, mut b: Vec<u8>) -> Option<u32> { let v = r.u16_le()?; b.push_u16_le(v); .Some(v.to_u32()) }
+fn hand4(mut r: std.bytes.Reader, mut b: Vec<u8>) -> Option<u32> { let v = r.u32_le()?; b.push_u32_le(v); .Some(v) }
+fn hand_s(mut r: std.bytes.Reader, mut b: Vec<u8>) -> Option<()> { let n = hand2(mut r, mut b)?; hand(mut r, mut b, n.to_u64()) }
+fn hand_n(mut r: std.bytes.Reader, mut b: Vec<u8>) -> Option<u32> { let v = get_n(mut r)?; put_n(mut b, v); .Some(v) }
+fn hand_stack(mut r: std.bytes.Reader, mut b: Vec<u8>, old: bool) -> Option<()> { hand_s(mut r, mut b)?; hand(mut r, mut b, if old { 1 } else { 3 }) }
+fn hand_pile(mut r: std.bytes.Reader, mut b: Vec<u8>) -> Option<()> { hand_stack(mut r, mut b, false)?; hand(mut r, mut b, 4) }
+
+/// The pieces that move: a cell, a place, a body with what rounding would take from it, a cell's key and a chunk's.
+fn move_cell(mut r: std.bytes.Reader, mut b: Vec<u8>) -> Option<()> { put_i(mut b, moved_x(get_i(mut r)?)); hand(mut r, mut b, 8) }
+fn move_place(mut r: std.bytes.Reader, mut b: Vec<u8>) -> Option<()> { let p = get_v(mut r)?; put_v(mut b, v3(p.x + (moved_x(fi(p.x)) - fi(p.x)).to_f32(), p.y, p.z)); .Some(()) }
+fn move_body(mut r: std.bytes.Reader, mut b: Vec<u8>) -> Option<()> {
+    let q = Body {}
+    q.put(get_v(mut r)?)
+    q.shift(v3((moved_x(fi(q.p.x)) - fi(q.p.x)).to_f32(), 0.0, 0.0))
+    put_place(mut b, q)
+    .Some(())
+}
+fn move_spot(mut r: std.bytes.Reader, mut b: Vec<u8>) -> Option<()> { b.push_u64_le(moved_spot(r.u64_le()?)); .Some(()) }
+fn move_chunk(mut r: std.bytes.Reader, mut b: Vec<u8>) -> Option<()> { b.push_u64_le(moved_chunk(r.u64_le()?)?); .Some(()) }
+
+fn move_player(mut r: std.bytes.Reader, mut b: Vec<u8>, old: bool) -> Option<()> {
+    move_body(mut r, mut b)?
+    move_place(mut r, mut b)?
+    hand(mut r, mut b, 26)?
+    for _i in 0..33u32 { hand_stack(mut r, mut b, old)? }
+    if !old { for _i in 0..hand2(mut r, mut b)? { hand_s(mut r, mut b)?; let n = hand4(mut r, mut b)?; hand(mut r, mut b, n.to_u64())? } }
+    .Some(())
+}
+
+/// A whole file from before, after its head. `narrow` and `old` say what `Server.load` found in that head.
+fn resettle(mut r: std.bytes.Reader, narrow: bool, old: bool, parts: bool) -> Option<Vec<u8>> {
+    let b: Vec<u8> = []
+    hand(mut r, mut b, 13)?
+    move_place(mut r, mut b)?
+    for _i in 0..hand4(mut r, mut b)? { hand_s(mut r, mut b)? }
+    for _i in 0..hand4(mut r, mut b)? { hand_s(mut r, mut b)? }
+    for _i in 0..hand4(mut r, mut b)? {
+        move_chunk(mut r, mut b)?
+        for _k in 0..hand4(mut r, mut b)? { hand(mut r, mut b, 2)?; if narrow { hand(mut r, mut b, 2)? } else { put_cell(mut b, get_cell(mut r)?) } }
+    }
+    for _i in 0..hand4(mut r, mut b)? {
+        move_cell(mut r, mut b)?
+        hand(mut r, mut b, if narrow { 10 } else { 12 })?
+        hand_s(mut r, mut b)?
+        for _k in 0..hand1(mut r, mut b)? { hand_stack(mut r, mut b, old)? }
+    }
+    for _i in 0..hand4(mut r, mut b)? { hand_s(mut r, mut b)?; hand_s(mut r, mut b)?; move_player(mut r, mut b, old)? }
+    if !parts { return .Some(b) }
+    for _i in 0..hand4(mut r, mut b)? {
+        let name = get_s(mut r)?
+        let n = r.u32_le()?.to_u64()
+        let was = r.take(n)?
+        let q = std.bytes.Reader.new(was)
+        let now: Vec<u8> = []
+        move_part(name, mut q, mut now)?
+        // What a reader leaves unread at a part's end goes along as it is.
+        now.push_bytes(q.take(q.remaining())?)
+        put_s(mut b, name)
+        b.push_u32_le(now.len().to_u32())
+        b.append_copy(now)
+    }
+    .Some(b)
+}
+
+fn move_part(name: str, mut r: std.bytes.Reader, mut b: Vec<u8>) -> Option<()> {
+    if name == "fleet" { return move_fleet(mut r, mut b) }
+    if name == "trains" { return move_trains(mut r, mut b) }
+    if name == "railway" { return move_railway(mut r, mut b) }
+    if name == "falling" { for _i in 0..hand4(mut r, mut b)? { move_cell(mut r, mut b)?; hand_s(mut r, mut b)? } }
+    if name == "herd" { for _i in 0..hand4(mut r, mut b)? { hand_s(mut r, mut b)?; move_body(mut r, mut b)?; move_place(mut r, mut b)?; hand(mut r, mut b, 21)?; hand_s(mut r, mut b)?; hand_s(mut r, mut b)? } }
+    if name == "herd_more" { for _i in 0..hand4(mut r, mut b)? { move_place(mut r, mut b)?; hand(mut r, mut b, 4)?; for _k in 0..hand1(mut r, mut b)? { let _ = hand_n(mut r, mut b)?; hand(mut r, mut b, 7)? } } }
+    if name == "signs" { for _i in 0..hand4(mut r, mut b)? { move_cell(mut r, mut b)?; hand_s(mut r, mut b)? } }
+    if name == "forges" { for _i in 0..hand4(mut r, mut b)? { move_cell(mut r, mut b)?; hand_s(mut r, mut b)? } }
+    if name == "flora" { for _i in 0..hand4(mut r, mut b)? { move_cell(mut r, mut b)? } }
+    if name == "marks" {
+        if hand1(mut r, mut b)? != 1 { return .Some(()) }
+        for _i in 0..hand4(mut r, mut b)? { hand(mut r, mut b, 2)?; hand_s(mut r, mut b)?; hand(mut r, mut b, 4)?; move_place(mut r, mut b)?; for _k in 0..3u32 { hand_s(mut r, mut b)? } }
+    }
+    if name == "plots" {
+        for _i in 0..hand2(mut r, mut b)? {
+            for _k in 0..3u32 { hand_s(mut r, mut b)? }
+            // Both corners move with the middle, or a plot across the old border would grow by the whole way.
+            let (x0, z0, x1, z1) = (get_i(mut r)?, get_i(mut r)?, get_i(mut r)?, get_i(mut r)?)
+            let mid = x0 + (x1 - x0) / 2
+            let by = moved_x(mid) - mid
+            for v in [x0 + by, z0, x1 + by, z1] { put_i(mut b, v) }
+            for _k in 0..hand1(mut r, mut b)? { hand_s(mut r, mut b)?; hand_s(mut r, mut b)? }
+        }
+    }
+    if name == "crew" {
+        if hand1(mut r, mut b)? != 2 { return .Some(()) }
+        hand(mut r, mut b, 1)?
+        for _i in 0..hand1(mut r, mut b)? {
+            hand_s(mut r, mut b)?; hand(mut r, mut b, 9)?; hand_s(mut r, mut b)?; hand(mut r, mut b, 1)?
+            move_place(mut r, mut b)?; hand(mut r, mut b, 1)?; move_place(mut r, mut b)?
+            move_player(mut r, mut b, false)?; hand_s(mut r, mut b)?
+        }
+    }
+    if name == "bestowed" {
+        for _i in 0..hand2(mut r, mut b)? { hand_s(mut r, mut b)?; hand_s(mut r, mut b)?; hand(mut r, mut b, 4)? }
+        let kinds: Vec<str> = []
+        for _i in 0..hand2(mut r, mut b)? { let w = get_s(mut r)?; put_s(mut b, w); kinds.push(w); hand_s(mut r, mut b)?; hand(mut r, mut b, 4)? }
+        for _i in 0..hand4(mut r, mut b)? {
+            // A chunk's key mixed with what grew there: whichever kind gives a sound chunk back is the one.
+            let k = r.u64_le()?
+            for w in kinds { if gift_chunk(k, w) is .Some((cx, cz)) { k = gift_key(moved_x(cx * 16) >> 4, cz, w); break } }
+            b.push_u64_le(k)
+        }
+    }
+    if name == "sky" { hand(mut r, mut b, 16)?; for _i in 0..hand1(mut r, mut b)? { hand(mut r, mut b, 2)?; let x = get_f(mut r)?; put_f(mut b, x + (moved_x(fi(x)) - fi(x)).to_f32()); hand(mut r, mut b, 17)? } }
+    if name == "signals" { hand(mut r, mut b, 8)?; for _i in 0..hand4(mut r, mut b)? { move_cell(mut r, mut b)?; hand_s(mut r, mut b)?; hand(mut r, mut b, 24)?; hand_stack(mut r, mut b, false)? } }
+    if name == "works" {
+        for _i in 0..hand4(mut r, mut b)? { move_spot(mut r, mut b)?; let n = hand4(mut r, mut b)?; hand(mut r, mut b, n.to_u64())? }
+        for _i in 0..hand4(mut r, mut b)? { move_spot(mut r, mut b)?; hand_s(mut r, mut b)?; for _k in 0..hand1(mut r, mut b)? { hand_pile(mut r, mut b)?; hand(mut r, mut b, 5)? } }
+        for _i in 0..hand4(mut r, mut b)? { hand_pile(mut r, mut b)?; move_spot(mut r, mut b)?; hand(mut r, mut b, 5)?; move_spot(mut r, mut b)? }
+        for _i in 0..hand4(mut r, mut b)? { move_spot(mut r, mut b)?; hand(mut r, mut b, 1)? }
+    }
+    if name == "journals" {
+        for _i in 0..hand4(mut r, mut b)? {
+            hand_s(mut r, mut b)?
+            for _k in 0..hand2(mut r, mut b)? { hand_s(mut r, mut b)? }
+            for _k in 0..hand2(mut r, mut b)? { hand_s(mut r, mut b)?; hand(mut r, mut b, 4)? }
+            for _k in 0..hand2(mut r, mut b)? { hand_s(mut r, mut b)? }
+            for _k in 0..hand2(mut r, mut b)? { hand_s(mut r, mut b)? }
+            for _k in 0..hand1(mut r, mut b)? { move_cell(mut r, mut b)? }
+        }
+    }
+    if name == "doom" {
+        if hand1(mut r, mut b)? != 1 { return .Some(()) }
+        hand(mut r, mut b, 12)?
+        for _i in 0..hand1(mut r, mut b)? { hand_s(mut r, mut b)?; hand(mut r, mut b, 10)? }
+        for _i in 0..hand1(mut r, mut b)? { hand(mut r, mut b, 1)?; move_place(mut r, mut b)?; move_place(mut r, mut b)?; hand(mut r, mut b, 13)? }
+    }
+    if name == "gates" {
+        hand(mut r, mut b, 4)?
+        for _i in 0..hand4(mut r, mut b)? {
+            hand(mut r, mut b, 8)?; move_cell(mut r, mut b)?; hand(mut r, mut b, 2)?; hand_s(mut r, mut b)?
+            let k = hand1(mut r, mut b)?
+            if k > 0 { hand_s(mut r, mut b)? }
+            if k == 1 { hand(mut r, mut b, 2)? }
+        }
+        for _i in 0..hand4(mut r, mut b)? { hand(mut r, mut b, 4)?; move_place(mut r, mut b)?; hand_stack(mut r, mut b, false)? }
+        for _i in 0..hand4(mut r, mut b)? { hand(mut r, mut b, 4)?; move_place(mut r, mut b)?; hand_s(mut r, mut b)?; hand(mut r, mut b, 9)? }
+    }
+    if name == "data" { while !r.is_empty() { for _i in 0..3u32 { put_long(mut b, moved_text(get_long(mut r)?)) } } }
+    .Some(())
+}
+
+fn move_fleet(mut r: std.bytes.Reader, mut b: Vec<u8>) -> Option<()> {
+    for _i in 0..hand4(mut r, mut b)? {
+        hand_s(mut r, mut b)?
+        move_body(mut r, mut b)?
+        hand(mut r, mut b, 25)?
+        if hand1(mut r, mut b)? & 1 != 0 { hand(mut r, mut b, 20)? }
+        for _k in 0..hand1(mut r, mut b)? { hand_stack(mut r, mut b, false)? }
+        for _k in 0..hand2(mut r, mut b)? { hand(mut r, mut b, 5)?; hand_s(mut r, mut b)? }
+    }
+    .Some(())
+}
+
+fn move_trains(mut r: std.bytes.Reader, mut b: Vec<u8>) -> Option<()> {
+    if hand1(mut r, mut b)? != 1 { return .Some(()) }
+    for _i in 0..hand4(mut r, mut b)? { hand(mut r, mut b, 8)?; hand_s(mut r, mut b)?; hand(mut r, mut b, 4)? }
+    for _i in 0..hand4(mut r, mut b)? {
+        hand(mut r, mut b, 4)?
+        for _k in 0..hand1(mut r, mut b)? { hand(mut r, mut b, 10)? }
+        // The track under it: where it begins, then a step at a time.
+        let n = hand1(mut r, mut b)?
+        move_cell(mut r, mut b)?
+        hand(mut r, mut b, n.to_u64() * 3 + 25)?
+    }
+    .Some(())
+}
+
+fn move_railway(mut r: std.bytes.Reader, mut b: Vec<u8>) -> Option<()> {
+    if hand1(mut r, mut b)? != 1 { return .Some(()) }
+    for _i in 0..hand4(mut r, mut b)? { move_cell(mut r, mut b)?; hand_s(mut r, mut b)? }
+    for _i in 0..hand4(mut r, mut b)? { move_cell(mut r, mut b)? }
+    for _i in 0..hand4(mut r, mut b)? { move_spot(mut r, mut b)?; hand(mut r, mut b, 2)? }
+    for _i in 0..hand4(mut r, mut b)? { move_spot(mut r, mut b)? }
+    for _i in 0..hand4(mut r, mut b)? { move_spot(mut r, mut b)? }
+    for _i in 0..hand4(mut r, mut b)? {
+        hand(mut r, mut b, 5)?
+        hand_s(mut r, mut b)?
+        hand(mut r, mut b, 8)?
+        move_spot(mut r, mut b)?
+        hand(mut r, mut b, 4)?
+        for _k in 0..hand1(mut r, mut b)? { move_spot(mut r, mut b)? }
+    }
+    .Some(())
+}
