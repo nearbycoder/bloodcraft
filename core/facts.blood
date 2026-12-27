@@ -1,0 +1,120 @@
+/// What items say about themselves beyond their names. `deffact` gives every kind of item a short word
+/// under a label ("worth 64"), sent once with the other definitions. `gauge` gives one numbered item
+/// (`phial#store~17`) a line and a bar that may change at any moment. Both are only for reading.
+namespace core
+
+pub struct FactPage { pub label: str, page: str, pub of: Map<u32, str> }
+
+/// `bar` below nothing is no bar. `rev` says when it last changed, so each player hears only what is new.
+pub struct Reading { pub brand: u32, pub text: str = "", pub bar: f32 = -1.0, rev: u32 = 0 }
+
+pub struct Gauges { pub all: Map<u32, Reading>, rev: u32 = 0 }
+
+const FACT_PAGES: u64 = 400
+const FACT_LONG: u64 = 24
+const FACTS: u8 = 155
+/// Numbered items with a gauge at once; the one unchanged for longest makes room.
+const MOST_GAUGES: u64 = 4096
+const GAUGE_LONG: u64 = 80
+
+/// Printable, and at most `most` bytes: it is drawn over whatever the player is doing.
+fn tidy_words(raw: str, most: u64) -> str {
+    let out: Vec<u8> = []
+    let b: [u8] = raw
+    for c in b { if out.len() < most && c >= 32 && c < 127 { out.push(c) } }
+    std.text.from_utf8_lossy(out)
+}
+
+/// deffact LABEL PAGE ITEM=TEXT ...     A line holds about a hundred items, hence pages. No items empties the page.
+fn Game.exec_deffact(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 3 || !valid_name(a[1]) || !valid_name("p${a[2]}") { return "error: deffact LABEL PAGE ITEM=TEXT ...   (_ in TEXT reads as a space)" }
+    let of: Map<u32, str> = Map.new()
+    for k in 3..a.len() {
+        let w = a[k].split("=")
+        if w.len() != 2 || w[1].len() == 0 { return "error: '${a[k]}' should be ITEM=TEXT" }
+        // An item that is gone says nothing; the others still do.
+        if g.r.find_item(w[0]) is .Some(i) { of.insert(i, tidy_words(w[1].replace("_", " "), FACT_LONG)) }
+    }
+    for i in 0..g.r.facts.len() { if g.r.facts[i].label == a[1] && g.r.facts[i].page == a[2] { g.r.facts[i].of = move of; return "ok" } }
+    if g.r.facts.len() >= FACT_PAGES { return "error: $FACT_PAGES pages of facts is the most" }
+    g.r.facts.push(FactPage { label: a[1].clone(), page: a[2].clone(), of: move of })
+    "ok"
+}
+
+/// Everything known about a kind of item: `worth 64`.
+pub fn Registry.facts_of(r: Registry, item: u32) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in r.facts { if out.len() < 6 && f.of.lookup(item) is .Some(t) { out.push("${f.label.replace("_", " ")} $t") } }
+    out
+}
+
+/// gauge BRAND~N [0..1|-] [TEXT]     One numbered item's bar and line. Nothing after the name takes both away.
+fn Game.exec_gauge(mut g: Game, line: str, a: Vec<str>) -> str {
+    let help = "error: gauge BRAND~N [0..1|-] [TEXT]   (brand a thing NAME~new for its number)"
+    if a.len() < 2 { return help }
+    let name = a[1].split("#")
+    let .Some(brand) = g.r.find_brand(name[name.len() - 1]) else { return "error: no brand '${a[1]}'" }
+    if (brand >> BRAND_BITS) == 0 { return help }
+    let bar: f32 = -1.0
+    if a.len() > 2 && a[2] != "-" {
+        let .Some(x) = (try std.num.parse_f64(a[2])).ok() else { return help }
+        if !x.is_finite() { return help }
+        bar = clampf(x.to_f32(), 0.0, 1.0)
+    }
+    let text = if a.len() > 3 { tidy_words(std.text.join([a[k].clone() for k in 3..a.len()], " "), GAUGE_LONG) } else { "" }
+    g.gauges.put(brand, text, bar)
+    "ok"
+}
+
+fn Gauges.put(mut q: Gauges, brand: u32, text: str, bar: f32) {
+    if q.all.lookup(brand) is .Some(old) { if old.text == text && old.bar == bar { return } } else if text.len() == 0 && bar < 0.0 { return }
+    q.make_room(brand)
+    q.rev += 1
+    q.all.insert(brand, Reading { brand, text: text.clone(), bar, rev: q.rev })
+}
+
+fn Gauges.make_room(mut q: Gauges, brand: u32) {
+    if q.all.len() < MOST_GAUGES || q.all.lookup(brand) is .Some(_) { return }
+    let who: u32 = 0
+    let least: u32 = 0xffffffff
+    for k in q.all.keys_view() { let .Some(m) = q.all.lookup(k) else { continue }; if m.rev < least { least = m.rev; who = k } }
+    let _ = q.all.remove(who)
+}
+
+/// What one particular item shows, if it shows anything.
+pub fn Game.gauge_of(g: Game, s: Stack) -> Option<Reading> {
+    if (s.brand >> BRAND_BITS) == 0 { return .None }
+    let m = g.gauges.all.lookup(s.brand)?
+    if m.text.len() == 0 && m.bar < 0.0 { .None } else { .Some(m) }
+}
+
+/// Sends a player the gauges that changed since it last heard, at most a few hundred at a time.
+fn Server.put_gauges(mut s: Server, mut b: Vec<u8>, i: u64) {
+    let had = s.peers[i].gauges_rev
+    if had == s.g.gauges.rev || (s.beat / 2 + i.to_u32() * 3) % 3 != 0 { return }
+    let new: Vec<(u32, u32)> = []
+    for k in s.g.gauges.all.keys_view() { let .Some(m) = s.g.gauges.all.lookup(k) else { continue }; if m.rev > had { new.push((m.rev, k)) } }
+    new.sort()
+    let at = begin(mut b, FACTS)
+    let last = s.g.gauges.rev
+    for j in 0..new.len() {
+        if j >= 300 { last = new[j - 1].0; break }
+        let .Some(m) = s.g.gauges.all.lookup(new[j].1) else { continue }
+        b.push_u32_le(m.brand)
+        put_f(mut b, m.bar)
+        put_s(mut b, m.text)
+    }
+    end(mut b, at)
+    s.peers[i].gauges_rev = last
+}
+
+fn Client.take_gauges(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    while !r.is_empty() {
+        let brand = r.u32_le()?
+        let bar = get_f(mut r)?
+        let text = tidy_words(get_s(mut r)?, GAUGE_LONG)
+        if text.len() == 0 && bar < 0.0 { let _ = c.g.gauges.all.remove(brand); continue }
+        c.g.gauges.put(brand, text, if bar < 0.0 { -1.0 } else { clampf(bar, 0.0, 1.0) })
+    }
+    .Some(())
+}

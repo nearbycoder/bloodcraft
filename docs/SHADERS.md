@@ -45,6 +45,7 @@ All but `picture` work in linear light, where 1.0 is a sunlit white wall and lam
 
 ## What you can use
 
+- `world`, `p` and `eye` are measured from a round place nearby, since far from the middle of the world a number on the graphics card is too coarse for a blade of grass. Within 12,000 blocks of the middle that place is the middle itself. `world + far_home.xyz` is the true place anywhere; ask for it only when a pattern must not change as somebody travels past, for it is coarse far out.
 - `noise`: a texture that repeats, four kinds of roughness in `rgba`. `texture(noise, world.xz * 0.05).r`
 - `clock.x` seconds, `eye.xyz` the camera, `fwd.xyz` where it looks, `sun.xyz` toward the light and `sun.w` how much day it is, `star.xyz` toward the sun itself, `mood.x` the Red Hour, `clock.w` lightning, `key.w` how far an eclipse has come, `omen` the color a world event gives the sky and how far, `fog.w` how open to the sky you are, `air.z` rain, `screen` the size in pixels and one over it. `Frame` in `game/light_shaders.blood` has them all.
 - `sky(d)` in every part that draws the world.

@@ -1,0 +1,654 @@
+/// Block orders carried out at once: what the words in crew_words.blood point at, and what has to change.
+/// The same few ways of changing things serve minds as commands and tools: `shift`, `clone`, `spin`, `swap`.
+///
+///     companion NAME work WORDS      "ok ..." when it is done or being done, "unsure" when a mind should read it
+///
+/// It never guesses at something destructive. What isn't certain is "unsure": a wall that hangs together
+/// with half a mountain, something in the way that somebody made, a house nobody built just now.
+namespace core
+
+/// Moves of what a block holds or says, beside the block itself: a coffer's things, a sign's words.
+pub struct Load { from: (i32, i32, i32), to: (i32, i32, i32), twin: bool = false, block: u32 = 0, unit: Option<Unit> = .None, text: str = "" }
+
+/// Cells one order may change, and how many blocks of one kind may hang together before it is no longer
+/// clear what is meant.
+const ORDER_MOST: u64 = 60000
+const BITS_MOST: u64 = 3000
+const POINTS_AT: f32 = 48.0
+const NEXT_TO: [(i32, i32, i32); 6] = [(1, 0, 0), (-1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1), (0, 0, -1)]
+
+/// A cell as it will be once everything planned is laid.
+fn Server.cell_to_be(s: Server, w: u64, x: i32, y: i32, z: i32) -> u32 { if s.crew[w].ahead.lookup(cell_key(x, y, z)) is .Some(v) { v } else { s.g.w.cell(x, y, z) } }
+
+/// What everyday words mean when they name a material to build with. Nothing when several blocks would do.
+fn Game.stuff_called(g: Game, said: str) -> Option<u32> {
+    let all = words(said)
+    if all.len() == 0 { return .None }
+    for name in [std.text.join(all.clone(), "_"), std.text.join(all.clone(), "")] {
+        if g.r.find_block(name) is .Some(b) { return .Some(b) }
+        if name.ends_with("s") { if g.r.find_block(name[0..name.len() - 1]) is .Some(b) { return .Some(b) } }
+        let plain = if name.ends_with("s") && !name.ends_with("ss") { name[0..name.len() - 1].clone() } else { name.clone() }
+        let known = match plain {
+            "glass" | "clear_glass" => "clearglass"
+            "wood" | "plank" | "wooden" | "wood_plank" | "board" => "ribplank"
+            "brick" => "bonebrick"
+            "stone" | "rock" => "bonestone"
+            "dirt" | "earth" | "soil" => "loam"
+            "grass" => "veinmoss"
+            "sand" => "ashsand"
+            "lamp" | "light" | "torch" | "torche" => "emberlamp"
+            "log" => "ribwood"
+            "nothing" | "air" => "air"
+            _ => if g.r.find_block("${plain}_block").is_some() { "${plain}_block" } else { "" }
+        }
+        if known.len() > 0 { return g.r.find_block(known) }
+    }
+    .None
+}
+
+/// Every block a word can mean when it names what is already there.
+fn Game.stuffs_called(g: Game, said: str) -> Vec<u32> {
+    let out = g.quarry(std.text.join(words(said), "_"))
+    if g.stuff_called(said) is .Some(b) { if b != AIR && !out.contains(b) { out.push(b) } }
+    out
+}
+
+/// Whether an order may touch this cell at all.
+fn Server.may_touch(s: Server, w: u64, x: i32, y: i32, z: i32) -> bool {
+    if y < 1 || y >= CH || !s.g.w.has(x >> 4, z >> 4) { return false }
+    s.g.r.blocks[(s.cell_to_be(w, x, y, z) & ID).to_u64()].hard <= 9000.0
+}
+
+fn cell_ids(c: (i32, i32, i32)) -> u64 { cell_key(c.0, c.1, c.2) }
+
+/// The blocks that hang together with `from`. `plane` keeps to one sheet: 0 east-west, 1 height, 2 north-south,
+/// 3 all ways. `same` keeps to one block. Only what somebody placed counts, so it can't run off into the land.
+/// Nothing when that is more than anyone means by "this".
+fn Server.hangs_together(s: Server, w: u64, from: (i32, i32, i32), plane: u32, only: Vec<u32>, most: u64) -> Option<Vec<(i32, i32, i32)>> {
+    let out: Vec<(i32, i32, i32)> = [from]
+    let seen: Map<u64, bool> = Map.new()
+    seen.insert(cell_ids(from), true)
+    if !s.g.is_made(from.0, from.1, from.2) { return .None }
+    let i: u64 = 0
+    while i < out.len() {
+        let (x, y, z) = out[i]
+        i += 1
+        for (dx, dy, dz) in NEXT_TO {
+            if plane == 0 && dx != 0 || plane == 1 && dy != 0 || plane == 2 && dz != 0 { continue }
+            let q = (x + dx, y + dy, z + dz)
+            if seen.contains(cell_ids(q)) { continue }
+            seen.insert(cell_ids(q), true)
+            let b = s.cell_to_be(w, q.0, q.1, q.2) & ID
+            if b == AIR || !s.g.is_made(q.0, q.1, q.2) || !s.may_touch(w, q.0, q.1, q.2) || only.len() > 0 && !only.contains(b) { continue }
+            if out.len() >= most { return .None }
+            out.push(q)
+        }
+    }
+    .Some(out)
+}
+
+/// A tree from the trunk pointed at: its wood, and the leaves close to it that no other trunk holds.
+fn Server.whole_tree(s: Server, w: u64, from: (i32, i32, i32)) -> Option<Vec<(i32, i32, i32)>> {
+    if !s.is_bark(w, from) { return .None }
+    let out: Vec<(i32, i32, i32)> = [from]
+    let seen: Map<u64, bool> = Map.new()
+    seen.insert(cell_ids(from), true)
+    let i: u64 = 0
+    while i < out.len() {
+        let (x, y, z) = out[i]
+        i += 1
+        for dy in -1..=1i32 { for dz in -1..=1i32 { for dx in -1..=1i32 {
+            let q = (x + dx, y + dy, z + dz)
+            if seen.contains(cell_ids(q)) || !s.is_bark(w, q) { continue }
+            seen.insert(cell_ids(q), true)
+            // A trunk that goes on for ever is a wood, or somebody's house of logs.
+            if out.len() >= 400 || s.g.is_made(q.0, q.1, q.2) != s.g.is_made(from.0, from.1, from.2) { return .None }
+            out.push(q)
+        } } }
+    }
+    let wood = out.len()
+    for k in 0..wood { for dy in -2..=3i32 { for dz in -3..=3i32 { for dx in -3..=3i32 {
+        let q = (out[k].0 + dx, out[k].1 + dy, out[k].2 + dz)
+        if seen.contains(cell_ids(q)) || !(s.paint_at(w, q) is .Leaf) { continue }
+        seen.insert(cell_ids(q), true)
+        if out.len() >= 4000 { return .None }
+        out.push(q)
+    } } } }
+    // Wood without a leaf is a post, not a tree.
+    if out.len() < wood + 4 { .None } else { .Some(out) }
+}
+fn Server.paint_at(s: Server, w: u64, q: (i32, i32, i32)) -> Paint { s.g.r.texs[s.g.r.blocks[(s.cell_to_be(w, q.0, q.1, q.2) & ID).to_u64()].side.to_u64()].paint }
+fn Server.is_bark(s: Server, w: u64, q: (i32, i32, i32)) -> bool { q.1 > 0 && q.1 < CH && s.paint_at(w, q) is .Bark && s.may_touch(w, q.0, q.1, q.2) }
+
+/// What "it" is: what the last order left standing, or else what the last request built.
+fn Server.last_thing(s: Server, w: u64) -> Vec<(i32, i32, i32)> {
+    let n = s.crew[w].deeds.len()
+    if n == 0 { return [] }
+    let out: Vec<(i32, i32, i32)> = []
+    if s.crew[w].thing_of == s.crew[w].deeds[n - 1].task { for q in s.crew[w].thing { if s.cell_to_be(w, q.0, q.1, q.2) & ID != AIR { out.push(q) } }; return out }
+    let seen: Map<u64, bool> = Map.new()
+    for i in 0..s.crew[w].deeds[n - 1].laid.len() {
+        let l = s.crew[w].deeds[n - 1].laid[s.crew[w].deeds[n - 1].laid.len() - 1 - i]
+        let q = (l.x, l.y, l.z)
+        if seen.contains(cell_ids(q)) { continue }
+        seen.insert(cell_ids(q), true)
+        if l.now & ID != AIR && s.g.w.has(l.x >> 4, l.z >> 4) && s.cell_to_be(w, l.x, l.y, l.z) == l.now { out.push(q) }
+    }
+    out
+}
+
+/// The box a player marked, with `zone` or with the mason wand.
+fn Server.marked_box(mut s: Server, b: u64) -> Option<[i32; 6]> {
+    if s.peer(s.g.seats[b].id) is .Some(q) { if s.peers[q].zone is .Some(z) { return .Some([fi(z.lo.x), std.num.max(fi(z.lo.y), 1), fi(z.lo.z), fi(z.hi.x), std.num.min(fi(z.hi.y), CH - 1), fi(z.hi.z)]) } }
+    let name = s.g.seats[b].name.clone()
+    let .Some(i) = s.g.builders.find_index({ q => q.name == name }) else { return .None }
+    let (x0, y0, z0) = s.g.builders[i].a?
+    let (x1, y1, z1) = s.g.builders[i].b?
+    .Some([std.num.min(x0, x1), std.num.max(std.num.min(y0, y1), 1), std.num.min(z0, z1), std.num.max(x0, x1), std.num.max(y0, y1), std.num.max(z0, z1)])
+}
+
+fn Server.filled_cells(s: Server, w: u64, b: [i32; 6]) -> Vec<(i32, i32, i32)> {
+    let out: Vec<(i32, i32, i32)> = []
+    for y in b[1]..=b[4] { for z in b[2]..=b[5] { for x in b[0]..=b[3] { if s.cell_to_be(w, x, y, z) & ID != AIR && s.may_touch(w, x, y, z) { out.push((x, y, z)) } } } }
+    out
+}
+
+fn bounds(v: Vec<(i32, i32, i32)>) -> [i32; 6] {
+    let b: [i32; 6] = [v[0].0, v[0].1, v[0].2, v[0].0, v[0].1, v[0].2]
+    for q in v { b = [std.num.min(b[0], q.0), std.num.min(b[1], q.1), std.num.min(b[2], q.2), std.num.max(b[3], q.0), std.num.max(b[4], q.1), std.num.max(b[5], q.2)] }
+    b
+}
+
+/// What an order comes to: the changes, what goes along with them, what "it" is from now on, and what to say.
+struct Doing { cells: Vec<Edit> = [], carry: Vec<Load> = [], thing: Vec<(i32, i32, i32)> = [], said: str = "" }
+
+@derive(Copy) struct Shifted { from: (i32, i32, i32), to: (i32, i32, i32), cell: u32 }
+
+const IN_THE_WAY: str = "Something is in the way there."
+
+/// Puts blocks somewhere else, or copies of them. What somebody made is only overwritten when `anyway`.
+/// Where they stood, the ground comes back if this companion had built into it.
+fn Server.relocate(s: Server, w: u64, all: Vec<Shifted>, leaves: bool, anyway: bool) -> Result<Doing, str> {
+    let d = Doing {}
+    let from: Map<u64, bool> = Map.new()
+    let to: Map<u64, bool> = Map.new()
+    for q in all { if leaves { from.insert(cell_ids(q.from), true) }; to.insert(cell_ids(q.to), true) }
+    for q in all {
+        let (x, y, z) = q.to
+        if !from.contains(cell_ids(q.to)) {
+            if !s.may_touch(w, x, y, z) { return .Err("That doesn't fit there.") }
+            let b = s.cell_to_be(w, x, y, z) & ID
+            if !anyway && s.g.is_made(x, y, z) && !(s.g.r.blocks[b.to_u64()].shape is .Air | .Liquid | .Plant) { return .Err(IN_THE_WAY) }
+        }
+        d.cells.push(Edit { x, y, z, b: q.cell })
+        d.thing.push(q.to)
+        let holds = s.g.unit_at(q.from.0, q.from.1, q.from.2).is_some() && leaves
+        if holds || s.g.sign_at(q.from.0, q.from.1, q.from.2).is_some() { d.carry.push(Load { from: q.from, to: q.to, twin: !leaves }) }
+    }
+    if leaves {
+        let ground: Map<u64, u32> = Map.new()
+        let n = s.crew[w].deeds.len()
+        if n > 0 { for l in s.crew[w].deeds[n - 1].laid { if l.was & ID != AIR && !(s.g.r.blocks[(l.was & ID).to_u64()].shape is .Plant) { ground.insert(cell_ids((l.x, l.y, l.z)), l.was) } else { let _ = ground.remove(cell_ids((l.x, l.y, l.z))) } } }
+        for q in all { if !to.contains(cell_ids(q.from)) { d.cells.push(Edit { x: q.from.0, y: q.from.1, z: q.from.2, b: ground.lookup(cell_ids(q.from)) ?? AIR }) } }
+    }
+    .Ok(move d)
+}
+
+/// The low corner of a box after `n` quarter turns about its middle.
+fn turned_corner(b: [i32; 6], n: i32) -> (i32, i32, i32) {
+    let (wide, deep) = (b[3] - b[0] + 1, b[5] - b[2] + 1)
+    if n & 1 == 1 { (b[0] + (wide - deep) / 2, b[1], b[2] + (deep - wide) / 2) } else { (b[0], b[1], b[2]) }
+}
+
+/// The same cells `n` quarter turns clockwise, seen from above, about the middle of the box `b`.
+fn Server.turned_about(s: Server, w: u64, v: Vec<(i32, i32, i32)>, b: [i32; 6], n: i32) -> Vec<Shifted> {
+    let out: Vec<Shifted> = [Shifted { from: q, to: q, cell: s.cell_to_be(w, q.0, q.1, q.2) } for q in v]
+    let (wide, deep) = (b[3] - b[0] + 1, b[5] - b[2] + 1)
+    let turns = (n % 4 + 4) % 4
+    let (ox, _, oz) = turned_corner(b, n)
+    for i in 0..out.len() {
+        let (x, z) = (out[i].from.0 - b[0], out[i].from.2 - b[2])
+        for _k in 0..turns { out[i].cell = s.g.r.turned_cell(out[i].cell) }
+        let (tx, tz) = if turns == 1 { (deep - 1 - z, x) } else if turns == 2 { (wide - 1 - x, deep - 1 - z) } else if turns == 3 { (z, wide - 1 - x) } else { (x, z) }
+        out[i].to = (ox + tx, out[i].from.1, oz + tz)
+    }
+    out
+}
+
+/// What the player points at within reach of a voice.
+fn Server.pointed(mut s: Server, b: i32) -> Option<Hit> {
+    s.g.sit(b)
+    let h = raycast(s.g.w, s.g.r, s.g.eye(), look_dir(s.g.p.yaw, s.g.p.pitch), POINTS_AT)
+    s.g.sit(-1)
+    h
+}
+
+/// Which blocks an order is about. An empty error means that it isn't certain.
+fn Server.meant(mut s: Server, w: u64, b: u64, o: Bidding, hit: Option<Hit>) -> Result<Vec<(i32, i32, i32)>, str> {
+    if o.on is .Boxed {
+        let .Some(z) = s.marked_box(b) else { return .Err("") }
+        if volume(z) > 200000 { return .Err("That box is too large for one order.") }
+        return .Ok(s.filled_cells(w, z))
+    }
+    if o.on is .Thing {
+        let v = s.last_thing(w)
+        if v.len() == 0 { return .Err("") }
+        // One order after another is about the same thing, and moving the wrong one breaks nothing.
+        let goes_on = o.noun.len() == 0 && !(o.chore is .Remove | .Swap) && s.crew[w].thing_of != 0 && s.crew[w].thing_of == s.crew[w].deeds[s.crew[w].deeds.len() - 1].task
+        if o.sure || o.way is .Here || goes_on { return .Ok(move v) }
+        // "Remove it" while they look at something else that somebody made: which of the two?
+        let at_it = if hit is .Some(h) { v.any({ q => q == (h.x, h.y, h.z) }) } else { false }
+        let other = if hit is .Some(h) { !at_it && s.g.is_made(h.x, h.y, h.z) } else { false }
+        let n = s.crew[w].deeds.len()
+        if other || (o.noun.len() > 0 && !at_it && !s.crew[w].deeds[n - 1].what.lower().contains(o.noun)) { return .Err("") }
+        return .Ok(move v)
+    }
+    let .Some(h) = hit else { return .Err("") }
+    let at = (h.x, h.y, h.z)
+    if !s.may_touch(w, h.x, h.y, h.z) { return .Err("") }
+    let id = s.cell_to_be(w, h.x, h.y, h.z) & ID
+    if id == AIR { return .Err("") }
+    if o.stuff.len() > 0 && !(o.on is .Stuff) && !s.g.stuffs_called(o.stuff).contains(id) { return .Err("") }
+    // To take away or change a wall is about its stone; to move or raise it is about all of it.
+    let only: Vec<u32> = if o.chore is .Remove | .Swap || o.stuff.len() > 0 { [id] } else { [] }
+    let got: Option<Vec<(i32, i32, i32)>> = match o.on {
+        .One => .Some(s.whole_block(w, at))
+        .Upright => if h.ny != 0 { .None } else { s.hangs_together(w, at, if h.nx != 0 { 0 } else { 2 }, only, BITS_MOST) }
+        .Level => s.hangs_together(w, at, 1, only, BITS_MOST)
+        .Bits => s.hangs_together(w, at, 3, [id], BITS_MOST)
+        .Tree => s.whole_tree(w, at)
+        _ => .None
+    }
+    if got is .Some(v) { .Ok(move v) } else { .Err("") }
+}
+
+/// One block, and the other half of it if it is a door.
+fn Server.whole_block(s: Server, w: u64, at: (i32, i32, i32)) -> Vec<(i32, i32, i32)> {
+    let c = s.cell_to_be(w, at.0, at.1, at.2)
+    let out: Vec<(i32, i32, i32)> = [at]
+    if s.g.r.blocks[(c & ID).to_u64()].made.kit is .Door {
+        let q = (at.0, at.1 + (if (c >> STATE) & 8 != 0 { -1 } else { 1 }), at.2)
+        if s.cell_to_be(w, q.0, q.1, q.2) & ID == c & ID { out.push(q) }
+    }
+    out
+}
+
+fn many(n: u64) -> str { "$n block${if n == 1 { "" } else { "s" }}" }
+
+/// Which way "left" and the others are for someone who looks along `yaw`, as a step on the grid.
+fn step_to(way: Whither, yaw: f32) -> (i32, i32, i32) {
+    let d = quarter_of(yaw).to_u64()
+    let q = match way { .Up => return (0, 1, 0), .Down => return (0, -1, 0), .Off => d, .Right => (d + 1) & 3, .Near => (d + 2) & 3, .Left => (d + 3) & 3, .North => 0, .East => 1, .South => 2, .West => 3, _ => return (0, 0, 0) }
+    (AHEAD[q][0], 0, AHEAD[q][1])
+}
+
+/// Works out an order. An error with nothing in it means that it isn't certain.
+fn Server.sort_out(mut s: Server, w: u64, b: u64, o: Bidding) -> Result<Doing, str> {
+    let hit = s.pointed(b.to_i32())
+    let yaw = s.g.seats[b].p.yaw
+    if o.chore is .Wall | .Floor { return s.sort_sheet(w, b, o, hit) }
+    if o.chore is .Light { return s.sort_lights(w, b, o, hit) }
+    if o.chore is .Put { return s.sort_put(w, b, o, hit) }
+    let into: u32 = AIR
+    if o.chore is .Swap | .Fill {
+        let .Some(q) = s.g.stuff_called(o.into) else { return .Err("") }
+        let k = s.g.r.blocks[q.to_u64()]
+        if k.made.kit is .Door || k.shape is .Rig || (k.shape is .Liquid && !(o.chore is .Fill)) { return .Err("") }
+        into = q
+    }
+    if o.chore is .Fill {
+        let .Some(z) = s.marked_box(b) else { return .Err("") }
+        if volume(z) > ORDER_MOST.to_i64() { return .Err("That box is too large for one order.") }
+        let d = Doing { said: "Filled with ${s.g.r.blocks[into.to_u64()].name.replace("_", " ")}." }
+        for y in z[1]..=z[4] { for zz in z[2]..=z[5] { for x in z[0]..=z[3] { if s.may_touch(w, x, y, zz) { d.cells.push(Edit { x, y, z: zz, b: into }); d.thing.push((x, y, zz)) } } } }
+        return .Ok(move d)
+    }
+    let v: Vec<(i32, i32, i32)> = if o.on is .Stuff { s.all_of(w, b, o.stuff, hit) } else { match s.meant(w, b, o, hit) { .Ok(q) => q, .Err(no) => return .Err(no) } }
+    if v.len() == 0 { return .Err("") }
+    if v.len() > ORDER_MOST { return .Err("That is ${v.len()} blocks, more than I do on one word.") }
+    match o.chore {
+        .Remove => {
+            let d = Doing { said: if v.len() == 1 { "Gone." } else { "${many(v.len())} gone." } }
+            for (x, y, z) in v { d.cells.push(Edit { x, y, z, b: AIR }) }
+            .Ok(move d)
+        }
+        .Swap => {
+            // "Make it glass": a wall, yes. A house with its door and its lamps, hardly.
+            let first = s.cell_to_be(w, v[0].0, v[0].1, v[0].2) & ID
+            if o.on is .Thing && v.any({ q => s.cell_to_be(w, q.0, q.1, q.2) & ID != first }) { return .Err("") }
+            let d = Doing { said: "${many(v.len())} changed to ${s.g.r.blocks[into.to_u64()].name.replace("_", " ")}." }
+            for (x, y, z) in v {
+                let was = s.cell_to_be(w, x, y, z)
+                // Like for like keeps how it stands.
+                let keep = into != AIR && s.g.r.blocks[(was & ID).to_u64()].made.kit == s.g.r.blocks[into.to_u64()].made.kit
+                d.cells.push(Edit { x, y, z, b: if keep { into | (was >> STATE << STATE) } else { into } })
+                d.thing.push((x, y, z))
+            }
+            .Ok(move d)
+        }
+        .Move | .Copy => {
+            let leaves = o.chore is .Move
+            let k = bounds(v)
+            let by: (i32, i32, i32) = (0, 0, 0)
+            if o.way is .Here {
+                let .Some(h) = hit else { return .Err("") }
+                if o.on is .One | .Upright | .Level | .Bits | .Tree || v.any({ q => q == (h.x, h.y, h.z) }) { return .Err("") }
+                let (x, y, z) = paste_spot(h, k[3] - k[0] + 1, k[5] - k[2] + 1)
+                by = (x - k[0], y - k[1], z - k[2])
+            } else {
+                let (dx, dy, dz) = step_to(o.way, yaw)
+                // With no number a copy stands right beside what it is a copy of.
+                let n = if o.n > 0 { o.n } else { dx.abs() * (k[3] - k[0] + 1) + dy.abs() * (k[4] - k[1] + 1) + dz.abs() * (k[5] - k[2] + 1) }
+                by = (dx * n, dy * n, dz * n)
+            }
+            if by == (0, 0, 0) { return .Err("") }
+            let all: Vec<Shifted> = [Shifted { from: q, to: (q.0 + by.0, q.1 + by.1, q.2 + by.2), cell: s.cell_to_be(w, q.0, q.1, q.2) } for q in v]
+            s.told(s.relocate(w, all, leaves, false), if leaves { "Moved." } else { "Copied." })
+        }
+        .Turn => s.told(s.relocate(w, s.turned_about(w, v, bounds(v), o.n), true, false), "Turned.")
+        .Taller | .Wider => s.sort_longer(w, o, v, hit, yaw)
+        _ => .Err("")
+    }
+}
+
+fn Server.told(s: Server, move r: Result<Doing, str>, words: str) -> Result<Doing, str> { match move r { .Ok(q) => { let d = move q; d.said = words.clone(); .Ok(move d) }, .Err(no) => .Err(no) } }
+
+/// All of a material: in the marked box, or in what was built last if they look at it, or what hangs together where they look.
+fn Server.all_of(mut s: Server, w: u64, b: u64, stuff: str, hit: Option<Hit>) -> Vec<(i32, i32, i32)> {
+    let ids = s.g.stuffs_called(stuff)
+    if ids.len() == 0 { return [] }
+    if s.marked_box(b) is .Some(z) {
+        if volume(z) > 200000 { return [] }
+        return [q for q in s.filled_cells(w, z) if ids.contains(s.cell_to_be(w, q.0, q.1, q.2) & ID)]
+    }
+    let .Some(h) = hit else { return [] }
+    let at = (h.x, h.y, h.z)
+    let v = s.last_thing(w)
+    if v.any({ q => q == at }) { return [q for q in v if ids.contains(s.cell_to_be(w, q.0, q.1, q.2) & ID)] }
+    if !ids.contains(s.cell_to_be(w, h.x, h.y, h.z) & ID) { return [] }
+    s.hangs_together(w, at, 3, ids, BITS_MOST) ?? []
+}
+
+/// Taller and wider, for what is one block thick: which way a house grows is a question of taste.
+fn Server.sort_longer(mut s: Server, w: u64, o: Bidding, v: Vec<(i32, i32, i32)>, hit: Option<Hit>, yaw: f32) -> Result<Doing, str> {
+    let k = bounds(v)
+    let (wide, deep) = (k[3] - k[0] + 1, k[5] - k[2] + 1)
+    if wide > 1 && deep > 1 { return .Err("") }
+    let all: Vec<Shifted> = []
+    if o.chore is .Taller {
+        for x in k[0]..=k[3] { for z in k[2]..=k[5] {
+            let top: i32 = -1
+            for q in v { if q.0 == x && q.2 == z && q.1 > top { top = q.1 } }
+            if top < 0 { continue }
+            let c = s.cell_to_be(w, x, top, z)
+            // A row of battlements or a sloping roof on top isn't made taller by more of it.
+            if !(s.g.r.blocks[(c & ID).to_u64()].shape is .Cube) { return .Err("") }
+            for n in 1..=o.n { all.push(Shifted { from: (x, top, z), to: (x, top + n, z), cell: c }) }
+        } }
+        return s.told(s.grown(w, all, v), "${o.n} taller.")
+    }
+    let along_x = wide > 1 || (deep == 1 && quarter_of(yaw) & 1 == 0)
+    let (lo, hi) = if along_x { (k[0], k[3]) } else { (k[2], k[5]) }
+    let up: bool = if o.way is .None {
+        // At the end they point nearest to.
+        let .Some(h) = hit else { return .Err("") }
+        let at = if along_x { h.x } else { h.z }
+        if hi - at == at - lo { return .Err("") }
+        hi - at < at - lo
+    } else {
+        let (dx, _, dz) = step_to(o.way, yaw)
+        let d = if along_x { dx } else { dz }
+        if d == 0 { return .Err("") }
+        d > 0
+    }
+    for q in v {
+        if (if along_x { q.0 } else { q.2 }) != (if up { hi } else { lo }) { continue }
+        for n in 1..=o.n { let m = if up { n } else { -n }; all.push(Shifted { from: q, to: if along_x { (q.0 + m, q.1, q.2) } else { (q.0, q.1, q.2 + m) }, cell: s.cell_to_be(w, q.0, q.1, q.2) }) }
+    }
+    s.told(s.grown(w, all, v), "${o.n} wider.")
+}
+
+/// More of something: "it" is all of it afterwards, and nothing it holds is there twice.
+fn Server.grown(s: Server, w: u64, all: Vec<Shifted>, v: Vec<(i32, i32, i32)>) -> Result<Doing, str> {
+    match move s.relocate(w, all, false, false) { .Ok(q) => { let d = move q; d.carry.clear(); d.thing.append_copy(v); .Ok(move d) }, .Err(no) => .Err(no) }
+}
+
+/// What they hold, if one can build with it.
+fn Server.in_hand(s: Server, b: u64, other: u32) -> u32 {
+    let q = s.g.seats[b].p.bag[s.g.seats[b].p.held]
+    if q.n > 0 && q.item != AIR && q.item < ITEM_BASE && s.g.r.blocks[(q.item & ID).to_u64()].shape is .Cube { q.item & ID } else { other }
+}
+
+/// A wall or a floor of a size, square to whoever asks.
+fn Server.sort_sheet(mut s: Server, w: u64, b: u64, o: Bidding, hit: Option<Hit>) -> Result<Doing, str> {
+    let up = o.chore is .Wall
+    let into = if o.into.len() > 0 { s.g.stuff_called(o.into) ?? AIR } else { s.in_hand(b, if up { BONEBRICK } else { RIBPLANK }) }
+    if into == AIR || !(s.g.r.blocks[into.to_u64()].shape is .Cube) { return .Err("") }
+    let d = Doing { said: if up { "There is your wall." } else { "There is your floor." } }
+    let spots: Vec<(i32, i32, i32)> = []
+    if o.on is .Boxed {
+        let .Some(z) = s.marked_box(b) else { return .Err("") }
+        if volume(z) > 200000 { return .Err("That box is too large for one order.") }
+        if !up { for zz in z[2]..=z[5] { for x in z[0]..=z[3] { spots.push((x, z[1], zz)) } } }
+        else {
+            let top = if o.m > 0 { z[1] + o.m - 1 } else { std.num.max(z[4], z[1] + 2) }
+            for y in z[1]..=top { for zz in z[2]..=z[5] { for x in z[0]..=z[3] { if x == z[0] || x == z[3] || zz == z[2] || zz == z[5] { spots.push((x, y, zz)) } } } }
+        }
+    } else {
+        let yaw = s.g.seats[b].p.yaw
+        let p = s.g.seats[b].p.body.p
+        let front = s.g.in_front(p, yaw, 5.0)
+        let at = (fi(front.x), fi(front.y), fi(front.z))
+        if o.way is .None { if hit is .Some(h) { at = (h.x + h.nx, h.y + h.ny, h.z + h.nz) } }
+        // Sunk into the ground, a floor is level with it.
+        if !up && !s.g.is_made(at.0, at.1 - 1, at.2) && solid_at(s.g.w, s.g.r, at.0, at.1 - 1, at.2) { at.1 -= 1 }
+        let (rx, _, rz) = step_to(.Right, yaw)
+        let (fx, _, fz) = step_to(.Off, yaw)
+        let (n, m) = (if o.n > 0 { o.n } else { 7 }, if o.m > 0 { o.m } else if up { 3 } else if o.n > 0 { o.n } else { 7 })
+        for j in 0..m { for i in 0..n { let k = i - n / 2; spots.push(if up { (at.0 + rx * k, at.1 + j, at.2 + rz * k) } else { (at.0 + rx * k + fx * j, at.1, at.2 + rz * k + fz * j) }) } }
+    }
+    for (x, y, z) in spots {
+        if !s.may_touch(w, x, y, z) { return .Err("That doesn't fit there.") }
+        let now = s.cell_to_be(w, x, y, z)
+        if s.g.is_made(x, y, z) && now & ID != into && !(s.g.r.blocks[(now & ID).to_u64()].shape is .Air | .Liquid | .Plant) { return .Err(IN_THE_WAY) }
+        d.cells.push(Edit { x, y, z, b: into })
+        d.thing.push((x, y, z))
+    }
+    .Ok(move d)
+}
+
+/// Lamps on the ground, a few steps apart, in the box, in and around what was built, or around a place.
+fn Server.sort_lights(mut s: Server, w: u64, b: u64, o: Bidding, hit: Option<Hit>) -> Result<Doing, str> {
+    let k: [i32; 6] = [0; 6]
+    if o.on is .Boxed { let .Some(z) = s.marked_box(b) else { return .Err("") }; k = z }
+    else if o.on is .Thing | .One | .Level {
+        let v = if o.on is .Thing { s.last_thing(w) } else { [] }
+        if v.len() > 0 { k = bounds(v); k = [k[0] - 2, k[1] - 2, k[2] - 2, k[3] + 2, k[4], k[5] + 2] }
+        else {
+            let p = s.g.seats[b].p.body.p
+            let at = if hit is .Some(h) { if v3(h.x.to_f32() - p.x, 0.0, h.z.to_f32() - p.z).len() < 24.0 { (h.x + h.nx, h.y + h.ny, h.z + h.nz) } else { (fi(p.x), fi(p.y), fi(p.z)) } } else { (fi(p.x), fi(p.y), fi(p.z)) }
+            k = [at.0 - 5, at.1 - 2, at.2 - 5, at.0 + 5, at.1 + 3, at.2 + 5]
+        }
+    } else { return .Err("") }
+    if k[3] - k[0] > 80 || k[5] - k[2] > 80 { return .Err("That is too wide to light on one word.") }
+    let d = Doing {}
+    // One in the middle of each patch, or as near to it as there is room.
+    let (nx, nz) = (std.num.max((k[3] - k[0] + 4) / 6, 1), std.num.max((k[5] - k[2] + 4) / 6, 1))
+    for iz in 0..nz { for ix in 0..nx {
+        let (x0, x1) = (k[0] + (k[3] - k[0] + 1) * ix / nx, k[0] + (k[3] - k[0] + 1) * (ix + 1) / nx - 1)
+        let (z0, z1) = (k[2] + (k[5] - k[2] + 1) * iz / nz, k[2] + (k[5] - k[2] + 1) * (iz + 1) / nz - 1)
+        let best: Option<(i32, i32, i32)> = .None
+        let off: i32 = 999
+        for z in z0..=z1 { for x in x0..=x1 { for y in k[1]..=k[4] {
+            if !s.may_touch(w, x, y, z) || s.cell_to_be(w, x, y, z) & ID != AIR || !solid_at(s.g.w, s.g.r, x, y - 1, z) || s.in_the_way(Edit { x, y, z, b: EMBERLAMP }) { continue }
+            let q = (x * 2 - x0 - x1).abs() + (z * 2 - z0 - z1).abs()
+            if q < off { off = q; best = .Some((x, y, z)) }
+            break
+        } } }
+        if best is .Some(q) { d.cells.push(Edit { x: q.0, y: q.1, z: q.2, b: EMBERLAMP }); d.thing.push(q) }
+    } }
+    if d.cells.len() == 0 { return .Err("") }
+    d.said = "${d.cells.len()} lamp${if d.cells.len() == 1 { "" } else { "s" }} lit."
+    .Ok(move d)
+}
+
+/// One block against what they point at, standing as it would if they had set it themselves.
+fn Server.sort_put(mut s: Server, w: u64, b: u64, o: Bidding, hit: Option<Hit>) -> Result<Doing, str> {
+    let .Some(h) = hit else { return .Err("") }
+    let .Some(q) = s.g.stuff_called(o.into) else { return .Err("") }
+    let k = s.g.r.blocks[q.to_u64()]
+    if q == AIR || k.made.kit is .Door || k.shape is .Rig | .Liquid { return .Err("") }
+    s.g.sit(b.to_i32())
+    let cell = q | (s.g.stance(q, h) << STATE)
+    let (x, y, z) = s.g.spot_by(h)
+    let free = s.g.free_for(x, y, z, cell)
+    s.g.sit(-1)
+    if !free || !s.may_touch(w, x, y, z) { return .Err(IN_THE_WAY) }
+    .Ok(Doing { cells: [Edit { x, y, z, b: cell }], thing: [(x, y, z)], said: "There." })
+}
+
+/// `companion NAME work WORDS`: carries out a block order. "unsure" means that nothing was done.
+fn Server.work(mut s: Server, id: u32, name: str, ask: str) -> str {
+    let .Some(o) = order_of(ask) else { return "unsure" }
+    let w = match s.call_mate(id, name) { .Ok(w) => w, .Err(no) => return no }
+    let b = s.boss_seat(w)
+    if b < 0 { return "error: nobody is playing" }
+    let what = ask.clone()
+    if o.chore is .Again {
+        // The same once more, with what it did it to: a copy of the copy, one step further.
+        what = s.crew[w].bidden.clone()
+        let .Some(q) = order_of(what) else { return "unsure" }
+        o = move q
+        if o.chore is .Move | .Copy | .Turn | .Taller | .Wider { if !(o.on is .Boxed) || o.chore is .Move { o.on = .Thing; o.sure = true; o.noun = ""; o.stuff = "" } }
+        if o.way is .Here { o.sure = false }
+    }
+    let d = match s.sort_out(w, b.to_u64(), o) { .Ok(d) => d, .Err(no) => { if no.len() == 0 { return "unsure" }; s.mate_says(w, no); return "ok $no" } }
+    // What is left of the job before is finished at once, so nobody waits for it.
+    s.hasten(w)
+    let n = s.crew[w].name.clone()
+    s.begin_task(n, id, first_words(what, 80))
+    s.crew[w].halted = false
+    s.crew[w].idle_t = 0.0
+    s.crew[w].mood = .Idle
+    s.crew[w].status = ""
+    s.crew[w].heed = .None
+    s.crew_new = true
+    s.log_made(w, "asked: $ask")
+    let count = s.plan(w, d.cells.clone(), false)
+    s.crew[w].bidden = what.clone()
+    // "It" stays what it was.
+    if count == 0 { s.mate_says(w, "It is like that already."); return "ok 0" }
+    s.crew[w].thing = d.thing.clone()
+    s.crew[w].thing_of = s.crew[w].task
+    let last = s.crew[w].plans.len() - 1
+    s.crew[w].plans[last].carry = d.carry.clone()
+    s.crew[w].owes = s.crew[w].brief || o.chore is .Wall | .Floor | .Copy
+    s.crew[w].closing = d.said.clone()
+    let me = s.seat(s.crew[w].id)
+    if me >= 0 { s.gesture(me.to_u64(), DEED_USE) }
+    "ok $count"
+}
+
+// ---- what blocks hold ----
+
+/// Takes what the blocks of a move hold into its hands, before the first of them is touched.
+fn Server.lift_load(mut s: Server, w: u64) {
+    s.crew[w].plans[0].lifted = true
+    s.g.hear_edits()
+    let k = s.feat_for(w, s.crew[w].plans[0].task)
+    let all = std.mem.take(mut s.crew[w].plans[0].carry)
+    s.take_load(mut all)
+    for q in all { s.crew[w].deeds[k].carried.push((q.from, q.to, q.twin)) }
+    s.crew[w].plans[0].carry = move all
+}
+
+fn Server.take_load(mut s: Server, mut all: Vec<Load>) {
+    for i in 0..all.len() {
+        let (x, y, z) = all[i].from
+        all[i].block = s.g.w.get(x, y, z)
+        if s.g.sign_at(x, y, z) is .Some(k) { all[i].text = s.g.signs[k].text.clone() }
+        if all[i].twin { continue }
+        let .Some(u) = s.g.unit_at(x, y, z) else { continue }
+        all[i].unit = .Some(s.g.f.units[u].clone())
+        // Nothing may spill out of the empty one, and nothing be there twice.
+        for k in 0..s.g.f.units[u].slots.len() { s.g.f.units[u].slots[k] = Stack {} }
+        for k in 0..s.g.f.units[u].plugs.len() { s.g.f.units[u].plugs[k] = Stack {} }
+        s.g.f.units[u].cargo.clear()
+    }
+}
+
+/// Puts it where the blocks have gone, or back if they never did. With neither standing it lies on the ground.
+fn Server.set_down(mut s: Server, all: Vec<Load>) {
+    if all.len() == 0 { return }
+    s.g.hear_edits()
+    for q in all {
+        let at = if s.g.w.get(q.to.0, q.to.1, q.to.2) == q.block { q.to } else { q.from }
+        let stands = s.g.w.get(at.0, at.1, at.2) == q.block
+        if stands && q.text.len() > 0 { s.g.write_sign(at.0, at.1, at.2, q.text) }
+        let .Some(u) = q.unit else { continue }
+        if stands {
+            let to = u.clone()
+            to.x = at.0
+            to.y = at.1
+            to.z = at.2
+            to.dir = side_in(s.g.w.cell(at.0, at.1, at.2))
+            s.g.settle_unit(move to)
+            continue
+        }
+        let p = v3(q.to.0.to_f32() + 0.5, q.to.1.to_f32() + 0.6, q.to.2.to_f32() + 0.5)
+        for t in u.slots { if t.n > 0 { s.g.spill(p, t) } }
+        for t in u.plugs { if t.n > 0 { s.g.spill(p, t) } }
+        for t in u.cargo { let left = t; while left.n > 0 { s.g.spill(p, split(mut left, 99)) } }
+    }
+}
+
+// ---- the same for minds ----
+
+/// `shift X Y Z X Y Z DX DY DZ`, `clone X Y Z X Y Z TO_X TO_Y TO_Z [TURNS]`, `spin X Y Z X Y Z TURNS` and
+/// `replace X Y Z X Y Z FROM TO`, planned and laid like any building of theirs. Blocks keep how they stand,
+/// and what they hold goes along with a move.
+fn Server.box_command(mut s: Server, w: u64, a: Vec<str>) -> str {
+    let c = a[0].clone()
+    let usage = if c == "shift" { "error: shift X Y Z X Y Z EAST UP SOUTH" } else if c == "clone" { "error: clone X Y Z X Y Z TO_X TO_Y TO_Z [QUARTER_TURNS]" } else if c == "spin" { "error: spin X Y Z X Y Z QUARTER_TURNS" } else { "error: replace X Y Z X Y Z FROM TO" }
+    let .Some(p) = s.g.point(a, 1) else { return usage }
+    let .Some(q) = s.g.point(a, 4) else { return usage }
+    let k: [i32; 6] = [fi(if p.x < q.x { p.x } else { q.x }), std.num.max(fi(if p.y < q.y { p.y } else { q.y }), 1), fi(if p.z < q.z { p.z } else { q.z }), fi(if p.x > q.x { p.x } else { q.x }), std.num.min(fi(if p.y > q.y { p.y } else { q.y }), CH - 1), fi(if p.z > q.z { p.z } else { q.z })]
+    if volume(k) > 200000 { return "error: at most 200000 blocks at a time" }
+    let v = s.filled_cells(w, k)
+    if v.len() == 0 { return "error: there is nothing in that box" }
+    let got: Result<Doing, str> = .Err("")
+    if c == "replace" {
+        if a.len() != 9 { return usage }
+        let olds: Vec<u32> = if s.g.r.find_cell(a[7]) is .Some(x) { [x] } else { s.g.stuffs_called(a[7]) }
+        if olds.len() == 0 { return s.g.no_block(a[7]) }
+        let .Some(new) = s.g.r.find_cell(a[8]) else { return s.g.no_block(a[8]) }
+        let d = Doing {}
+        for (x, y, z) in v {
+            let was = s.cell_to_be(w, x, y, z)
+            if !olds.any({ m => if a[7].contains("@") { was == m } else { was & ID == m & ID } }) { continue }
+            let keep = !a[8].contains("@") && s.g.r.blocks[(was & ID).to_u64()].made.kit == s.g.r.blocks[(new & ID).to_u64()].made.kit
+            d.cells.push(Edit { x, y, z, b: if keep { new | (was >> STATE << STATE) } else { new } })
+        }
+        got = .Ok(move d)
+    } else if c == "spin" {
+        let n = if a.len() == 8 { num(a[7]) ?? 0.0 } else { 0.0 }
+        if n != 1.0 && n != 2.0 && n != 3.0 { return usage }
+        got = s.relocate(w, s.turned_about(w, v, k, n.to_i32()), true, true)
+    } else {
+        if a.len() < 10 { return usage }
+        let far: [i32; 3] = [0; 3]
+        if c == "clone" { let .Some(t) = s.g.point(a, 7) else { return usage }; far = [fi(t.x), fi(t.y), fi(t.z)] }
+        else { for i in 0..3u64 { let .Some(n) = num(a[7 + i]) else { return usage }; far[i] = clampf(n, -4000.0, 4000.0).to_i32() } }
+        let n = if c == "clone" && a.len() > 10 { clampf(num(a[10]) ?? 0.0, -3.0, 3.0).to_i32() } else { 0 }
+        let all = s.turned_about(w, v, k, n)
+        // A copy is told where its own low corner goes, turned or not.
+        let low: (i32, i32, i32) = if c == "clone" { turned_corner(k, n) } else { (0, 0, 0) }
+        for i in 0..all.len() { let t = all[i].to; all[i].to = (t.0 - low.0 + far[0], t.1 - low.1 + far[1], t.2 - low.2 + far[2]) }
+        got = s.relocate(w, all, c == "shift", true)
+    }
+    let d = match got { .Ok(d) => d, .Err(no) => return "error: ${if no.len() > 0 { no } else { "that can't be done" }}" }
+    let room = s.crew[w].left()
+    if room + d.cells.len() > MOST_PLANNED { return "error: that is ${d.cells.len()} more blocks and the limit is $MOST_PLANNED at a time" }
+    let n = s.plan(w, d.cells.clone(), false)
+    if n > 0 { let last = s.crew[w].plans.len() - 1; s.crew[w].plans[last].carry = d.carry.clone(); "ok $n planned" } else { "ok 0, it is already like that" }
+}

@@ -27,7 +27,9 @@ const NEAR: f32 = 0.06
 const VOLUME: i32 = 512
 
 /// One shadow map: where it was measured from and how the world falls onto it.
-@derive(Copy) struct Cascade { anchor: core.V3 = core.V3 {}, x: core.V3 = core.V3 {}, y: core.V3 = core.V3 {}, z: core.V3 = core.V3 {}, cx: f32 = 0.0, cy: f32 = 0.0, cz: f32 = 0.0, half: f32 = 1.0, live: bool = false }
+@derive(Copy) struct Cascade { anchor: core.V3 = core.V3 {}, x: core.V3 = core.V3 {}, y: core.V3 = core.V3 {}, z: core.V3 = core.V3 {}, cx: f32 = 0.0, cy: f32 = 0.0, cz: f32 = 0.0, half: f32 = 1.0, live: bool = false
+    /// Land in it has changed since it was drawn, and creatures were in it when it last was.
+    late: bool = false, peopled: bool = false }
 /// Blocks a shadow map reaches toward and away from the light.
 const SPAN: f32 = 176.0
 
@@ -39,6 +41,11 @@ pub struct Lab {
     /// The shader file being worn.
     pub look: Guise = Guise {}
     built: u32 = 0
+    /// Asked for, and being made: see `ask`.
+    want: [u32; 2] = [0; 2]
+    soon: Vec<u32> = []
+    soon_gfx: Gfx = Gfx {}
+    soon_look: Guise = Guise {}
     sky_lut: u32 = 0
     sky: u32 = 0
     cloud: u32 = 0
@@ -49,6 +56,12 @@ pub struct Lab {
     /// Colored glass of any shape. See shape_shader.blood.
     stained: u32 = 0
     depth_t: u32 = 0
+    /// The same two for what has no holes in it.
+    whole: u32 = 0
+    depth_w: u32 = 0
+    /// Land out to the horizon. See horizon.blood.
+    vast: u32 = 0
+    relic: u32 = 0
     depth_b: u32 = 0
     half: u32 = 0
     veil: u32 = 0
@@ -74,7 +87,8 @@ pub struct Lab {
     n: u32 = 0
     flip: i32 = 0
     was: [f32; 16] = [0.0; 16]
-    was_eye: core.V3 = core.V3 {}
+    was_at: Vantage = Vantage {}
+    was_fwd: core.V3 = core.V3 {}
     was_w: i32 = 0
     was_h: i32 = 0
     was_clock: f32 = 0.0
@@ -102,11 +116,12 @@ pub fn Lab.new() -> Lab needs { Gl } {
 const NEAR_CHUNKS: i32 = 15
 fn chunk_key(cx: i32, cz: i32) -> u64 { (cx + 0x40000000).to_u64() << 32 | (cz + 0x40000000).to_u64() }
 
-fn Lab.keep(mut l: Lab, cells: [u16], cx: i32, cz: i32, px: i32, pz: i32) needs { Gl } {
+/// `tall` is the layer from which up `cells` are open sky.
+fn Lab.keep(mut l: Lab, cells: [u16], tall: i32, cx: i32, cz: i32, px: i32, pz: i32) needs { Gl } {
     if (cx - px).abs() > NEAR_CHUNKS || (cz - pz).abs() > NEAR_CHUNKS { return }
     // The far side's volume is made on first use. Before that, light put in it would be lost and never asked for again.
     let _ = Gl.volume(2, VOLUME, core.CH)
-    Gl.volume_put(cx, cz, cells)
+    Gl.volume_put(cx, cz, cells, tall)
     l.holds[((cx & 31) + (cz & 31) * 32).to_u64()] = chunk_key(cx, cz)
 }
 
@@ -126,11 +141,12 @@ fn Gpu.recall(mut u: Gpu, mut w: core.World, px: i32, pz: i32) {
 /// The start of a program: settings, shared values, and what the shader file adds to this stage.
 fn Lab.stage(l: Lab, name: str, need: [u64]) -> str { "#version 330 core\n${l.gfx.defines()}$FRAME_FN$LOOK_FN\n${l.look.head(name, need)}\n#line 1000\n" }
 
-/// Compiles every program for the current settings and shader file. "" or what went wrong.
-fn Lab.build(mut l: Lab) -> str needs { Gl } {
-    for p in [l.sky_lut, l.sky, l.cloud, l.terrain, l.body, l.liquid, l.glass, l.stained, l.depth_t, l.depth_b, l.half, l.veil, l.smooth, l.resolve, l.blend, l.down, l.up, l.expose, l.last, l.edge, l.motes, l.stuff] { Gl.program_free(p) }
-    for p in [l.pelt, l.depth_p, l.clay, l.depth_c] { Gl.program_free(p) }
-    Gl.calm()
+/// Begins every program for these settings and this shader file, and answers their numbers in the order `put_on` reads
+/// them. To add one, put it at the end of both. None is there yet: see native/programs.c.
+fn Lab.begin(mut l: Lab, g: Gfx, k: Guise) -> Vec<u32> needs { Gl } {
+    let was = (l.gfx.clone(), l.look.clone())
+    l.gfx = g.clone()
+    l.look = k.clone()
     let v = l.stage("OTHER", [])
     let deep = l.stage("DEPTH", [])
     let bend = l.stage("SHAPE", [0])
@@ -140,51 +156,146 @@ fn Lab.build(mut l: Lab) -> str needs { Gl } {
     let blocks = "$bend$SHAPED_FN$SWAY_FN$TERRAIN_VS"
     let waves = "$bend\n#define LIQUID 1\n#define ONLY_GLASS 0\n$SHAPED_FN$SWAY_FN$TERRAIN_VS"
     let near = "${l.stage("BODIES", [1, 2, 3, 4])}$SKY_FN$LIGHT_FN"
-    l.sky_lut = Gl.program(screen, "$v$AIR_FN$SKYLUT_FS")
-    l.sky = Gl.program(screen, "$heaven$AIR_FN$ORB_FN$SKY_FS")
-    l.cloud = Gl.program(screen, "$heaven$CLOUD_FS")
-    l.terrain = Gl.program(blocks, "${l.stage("BLOCKS", [1, 2, 3, 4])}$SKY_FN$LIGHT_FN$SURFACE_FN$LEAN_FN$TERRAIN_FS")
-    l.stained = Gl.program(blocks, "${l.stage("BLOCKS", [1, 2, 3, 4])}$SKY_FN$LIGHT_FN$SURFACE_FN$LEAN_FN$TINT_FS")
-    l.body = Gl.program("$bend$BODY_VS", "$near$BODY_FS")
-    l.clay = Gl.program("$bend$HERD_KIT$CLAY_VS", "$near$BODY_FS")
-    l.depth_c = Gl.program("$deep$HERD_KIT$CLAY_VS", DEPTH_PELT_FS)
-    l.motes = Gl.program("$bend$MOTE_VS", "$near$MOTE_FS")
-    l.stuff = Gl.program("$bend$STUFF_VS", "$near$STUFF_FS")
-    l.pelt = Gl.program("$bend$HERD_KIT$PELT_VS", "$near$PELT_FS")
-    l.depth_p = Gl.program("$deep$HERD_KIT$PELT_VS", DEPTH_PELT_FS)
-    l.liquid = Gl.program(waves, "${l.stage("LIQUID", [2, 3, 4])}$SKY_FN$LIGHT_FN$SURFACE_FN$LIQUID_FS")
-    l.glass = Gl.program("$bend\n#define ONLY_GLASS 1\n$SHAPED_FN$SWAY_FN$TERRAIN_VS", "${l.stage("LIQUID", [2, 3, 4])}$SKY_FN$LIGHT_FN$SURFACE_FN$GLASS_FS")
-    l.depth_t = Gl.program("$deep$SHAPED_FN$SWAY_FN$TERRAIN_VS", DEPTH_FS)
-    l.depth_b = Gl.program("$deep$BODY_VS", DEPTH_BODY_FS)
-    l.half = Gl.program(screen, "$v$HALF_FS")
-    l.veil = Gl.program(screen, "$air$LIGHT_FN$VEIL_FS")
-    l.smooth = Gl.program(screen, "$v$SMOOTH_FS")
-    l.resolve = Gl.program(screen, "$v$RESOLVE_FS")
-    l.blend = Gl.program(screen, "$v$BLEND_FS")
-    l.down = Gl.program(screen, "$v$DOWN_FS")
-    l.up = Gl.program(screen, "$v$UP_FS")
-    l.expose = Gl.program(screen, "$v$EXPOSE_FS")
+    let level = "\n#define SEA_TOP ${core.SEA}.875\n"
     let (tools, pic) = l.look.picture()
-    l.last = Gl.program(screen, "#version 330 core\n${l.gfx.defines()}$FRAME_FN$LOOK_FN\n$tools\n#line 2000\n$FINAL_FN\n$pic\n#line 3000\n$FINAL_FS")
-    l.edge = Gl.program(screen, "$v$EDGE_FS")
-    let err: Vec<u8> = Vec.zeroed_u8(1600)
-    let bad = Gl.trouble(mut err)
+    let all = [
+        Gl.program(screen, "$v$AIR_FN$SKYLUT_FS"),
+        Gl.program(screen, "$heaven$AIR_FN$ORB_FN$SKY_FS"),
+        Gl.program(screen, "$heaven$CLOUD_FS"),
+        Gl.program(blocks, "${l.stage("BLOCKS", [1, 2, 3, 4])}$SKY_FN$LIGHT_FN$SURFACE_FN$LEAN_FN$TERRAIN_FS"),
+        Gl.program(blocks, "${l.stage("BLOCKS", [1, 2, 3, 4])}$SKY_FN$LIGHT_FN$SURFACE_FN$LEAN_FN$TINT_FS"),
+        Gl.program("$bend$BODY_VS", "$near$BODY_FS"),
+        Gl.program("$bend$HERD_KIT$CLAY_VS", "$near$BODY_FS"),
+        Gl.program("$deep$HERD_KIT$CLAY_VS", DEPTH_PELT_FS),
+        Gl.program("$bend$MOTE_VS", "$near$MOTE_FS"),
+        Gl.program("$bend$STUFF_VS", "$near$STUFF_FS"),
+        Gl.program("$bend$HERD_KIT$PELT_VS", "$near$PELT_FS"),
+        Gl.program("$deep$HERD_KIT$PELT_VS", DEPTH_PELT_FS),
+        Gl.program(waves, "${l.stage("LIQUID", [2, 3, 4])}$SKY_FN$LIGHT_FN$SURFACE_FN$LIQUID_FS"),
+        Gl.program("$bend\n#define ONLY_GLASS 1\n$SHAPED_FN$SWAY_FN$TERRAIN_VS", "${l.stage("LIQUID", [2, 3, 4])}$SKY_FN$LIGHT_FN$SURFACE_FN$GLASS_FS"),
+        Gl.program("$deep$SHAPED_FN$SWAY_FN$TERRAIN_VS", DEPTH_FS),
+        Gl.program("$deep$BODY_VS", DEPTH_BODY_FS),
+        Gl.program(screen, "$v$HALF_FS"),
+        Gl.program(screen, "$air$LIGHT_FN$VEIL_FS"),
+        Gl.program(screen, "$v$SMOOTH_FS"),
+        Gl.program(screen, "$v$RESOLVE_FS"),
+        Gl.program(screen, "$v$BLEND_FS"),
+        Gl.program(screen, "$v$DOWN_FS"),
+        Gl.program(screen, "$v$UP_FS"),
+        Gl.program(screen, "$v$EXPOSE_FS"),
+        Gl.program(screen, "#version 330 core\n${l.gfx.defines()}$FRAME_FN$LOOK_FN\n$tools\n#line 2000\n$FINAL_FN\n$pic\n#line 3000\n$FINAL_FS"),
+        Gl.program(screen, "$v$EDGE_FS"),
+        Gl.program(screen, "$v$NOISE_FS"),
+        Gl.program("$v$level$VAST_VS", "${l.stage("BLOCKS", [1, 2, 3, 4])}$SKY_FN$LIGHT_FN$level$VAST_FS"),
+        Gl.program("$v$RELIC_VS", "${l.stage("BLOCKS", [1, 2, 3, 4])}$SKY_FN$LIGHT_FN$RELIC_FS"),
+        Gl.program(blocks, "${l.stage("BLOCKS", [1, 2, 3, 4])}\n#define WHOLE 1\n$SKY_FN$LIGHT_FN$SURFACE_FN$LEAN_FN$TERRAIN_FS"),
+        Gl.program("$deep$SHAPED_FN$SWAY_FN$TERRAIN_VS", DEPTH_WHOLE_FS),
+    ]
+    l.gfx = move was.0
+    l.look = move was.1
+    all
+}
+
+/// Draws with these from now on, and lets the ones before go.
+fn Lab.put_on(mut l: Lab, k: Vec<u32>) needs { Gl } {
+    for p in [l.sky_lut, l.sky, l.cloud, l.terrain, l.body, l.liquid, l.glass, l.stained, l.depth_t, l.depth_b, l.half, l.veil, l.smooth, l.resolve, l.blend, l.down, l.up, l.expose, l.last, l.edge, l.motes, l.stuff] { Gl.program_free(p) }
+    for p in [l.pelt, l.depth_p, l.clay, l.depth_c, l.vast, l.relic, l.whole, l.depth_w] { Gl.program_free(p) }
+    l.sky_lut = k[0]
+    l.sky = k[1]
+    l.cloud = k[2]
+    l.terrain = k[3]
+    l.stained = k[4]
+    l.body = k[5]
+    l.clay = k[6]
+    l.depth_c = k[7]
+    l.motes = k[8]
+    l.stuff = k[9]
+    l.pelt = k[10]
+    l.depth_p = k[11]
+    l.liquid = k[12]
+    l.glass = k[13]
+    l.depth_t = k[14]
+    l.depth_b = k[15]
+    l.half = k[16]
+    l.veil = k[17]
+    l.smooth = k[18]
+    l.resolve = k[19]
+    l.blend = k[20]
+    l.down = k[21]
+    l.up = k[22]
+    l.expose = k[23]
+    l.last = k[24]
+    l.edge = k[25]
+    l.vast = k[27]
+    l.relic = k[28]
+    l.whole = k[29]
+    l.depth_w = k[30]
     if l.built == 0 {
-        let tile = Gl.program(screen, "$v$NOISE_FS")
         let _ = Gl.surface(NOISE, 512, 512, 0, 1 + 16)
         Gl.into(NOISE, -1, -1, 0)
         Gl.mode(0, 0, 0, 0, 0, 0.0)
-        Gl.use_program(tile)
+        Gl.use_program(k[26])
         Gl.fullscreen()
-        Gl.program_free(tile)
     }
+    Gl.program_free(k[26])
     l.built = l.gfx.version
     l.fresh = true
     for i in 0..4u64 { l.maps[i].live = false }
+}
+
+/// Compiles every program for the current settings and shader file and waits for them, for single pictures. "" or what
+/// went wrong. Whoever plays gets them through `ask` and `arrive`, which hold nothing up.
+fn Lab.build(mut l: Lab) -> str needs { Gl } {
+    Gl.calm()
+    let all = l.begin(l.gfx.clone(), l.look.clone())
+    let err: Vec<u8> = Vec.zeroed_u8(1600)
+    let bad = Gl.trouble(mut err)
+    l.put_on(all)
     if bad > 0 { std.text.from_utf8_lossy(err.view_of()[0..bad.to_u64()]) } else { "" }
 }
 
-/// Puts on a shader file. If it doesn't compile, the one before stays on and the reason comes back.
+/// Says how the picture should be drawn. What is compiled into programs is begun in the background, and what is drawn
+/// stays as it was until all of it is there; everything else counts at once. Asking for the same again does nothing.
+pub fn Lab.ask(mut l: Lab, g: Gfx, k: Guise) needs { Gl } {
+    if l.want[0] == g.version && l.want[1] == k.version { return }
+    l.want = [g.version, k.version]
+    for p in std.mem.take(mut l.soon) { Gl.program_free(p) }
+    if l.built != 0 && k.version == l.look.version && g.defines() == l.gfx.defines() {
+        l.gfx = g.clone()
+        l.built = g.version
+        l.fresh = true
+        for i in 0..4u64 { l.maps[i].live = false }
+        return
+    }
+    l.soon = l.begin(g, k)
+    l.soon_gfx = g.clone()
+    l.soon_look = k.clone()
+}
+
+/// Whether there is anything to draw the world with.
+pub fn Lab.lit(l: Lab) -> bool { l.built != 0 || l.soon.len() == 0 }
+/// Whether it is drawn as was asked for last.
+pub fn Lab.settled(l: Lab) -> bool { l.soon.len() == 0 }
+
+/// Goes over to what was asked for once every program of it is there. If one doesn't compile, what is on stays on, and
+/// the reason comes back.
+pub fn Lab.arrive(mut l: Lab) -> str needs { Gl } {
+    if l.soon.len() == 0 { return "" }
+    for p in l.soon { if Gl.ready(p) == 0 { return "" } }
+    let err: Vec<u8> = Vec.zeroed_u8(1600)
+    let bad = ""
+    for p in l.soon { let n = Gl.fault(p, mut err); if n > 0 { bad = std.text.from_utf8_lossy(err.view_of()[0..n.to_u64()]); break } }
+    let all = std.mem.take(mut l.soon)
+    let plain = l.soon_look.name.len() == 0
+    if bad.len() == 0 || plain && l.built == 0 { l.gfx = l.soon_gfx.clone(); l.look = l.soon_look.clone(); l.put_on(all); return bad }
+    for p in all { Gl.program_free(p) }
+    // The settings may have changed along with the shader file. They are not to blame.
+    let g = l.soon_gfx.clone()
+    if l.built == 0 || g.defines() != l.gfx.defines() { let k = l.look.clone(); l.soon = l.begin(g, k); l.soon_look = move k } else { l.gfx = move g; l.built = l.gfx.version }
+    bad
+}
+
+/// Puts on a shader file and waits for it. If it doesn't compile, the one before stays on and the reason comes back.
 pub fn Lab.wear(mut l: Lab, k: Guise) -> str needs { Gl } {
     let old = l.look.clone()
     l.look = k.clone()
@@ -211,19 +322,22 @@ fn halton(i: u32, base: u32) -> f32 {
 
 /// Picks where a shadow map looks. Its edges sit on whole texels, counted from an anchor nearby, so
 /// nothing shimmers as the player moves and hardly anything as the sun does.
-fn aim(eye: core.V3, fwd: core.V3, sun: core.V3, half: f32, size: i32) -> Cascade {
+fn aim(v: Vantage, fwd: core.V3, sun: core.V3, half: f32, size: i32) -> Cascade {
     let z = sun
     let x = norm(cross(if z.y.abs() > 0.99 { core.v3(1.0, 0.0, 0.0) } else { core.v3(0.0, 1.0, 0.0) }, z))
     let y = cross(z, x)
+    let eye = v.eye
     let anchor = core.v3((eye.x / 16.0).floor() * 16.0, (eye.y / 16.0).floor() * 16.0, (eye.z / 16.0).floor() * 16.0)
-    let c = eye.sub(anchor).add(fwd.mul(half * 0.55))
+    let c = core.apart(eye, v.rest, anchor).add(fwd.mul(half * 0.55))
     let texel = half * 2.0 / size.to_f32()
     Cascade { anchor, x, y, z, cx: (dot(x, c) / texel).floor() * texel, cy: (dot(y, c) / texel).floor() * texel, cz: dot(z, c), half, live: true }
 }
 
-/// Rows of a matrix over positions measured from `from`. `unit` gives 0 to 1 for looking up, otherwise clip space.
-fn Cascade.matrix(k: Cascade, from: core.V3, unit: bool) -> [f32; 16] {
-    let d = from.sub(k.anchor)
+/// The place it looks at, but for how far that is along the light.
+fn Cascade.middle(k: Cascade) -> core.V3 { k.anchor.add(k.x.mul(k.cx)).add(k.y.mul(k.cy)).add(k.z.mul(k.cz)) }
+
+/// Rows of a matrix over positions measured from a place `d` from its anchor. `unit` gives 0 to 1 for looking up, otherwise clip space.
+fn Cascade.matrix(k: Cascade, d: core.V3, unit: bool) -> [f32; 16] {
     let s: f32 = if unit { 0.5 } else { 1.0 }
     let o: f32 = if unit { 0.5 } else { 0.0 }
     let a = s / k.half
@@ -237,26 +351,26 @@ fn shine(r: core.Registry, s: core.Stack) -> f32 { if s.n > 0 && s.item < core.I
 fn shine_hue(r: core.Registry, s: core.Stack) -> Rgb { let t = hue_of(r.texs[r.blocks[s.item.to_u64()].side.to_u64()].base); t.mul(1.0 / (t.lum() + 0.05)).toward(hue(1.0, 0.75, 0.5), 0.5) }
 
 /// Held lamps and creatures that shine, nearest first.
-fn find_lamps(g: core.Game, others: Vec<core.Other>, eye: core.V3, c: Cam) -> Vec<Lamp> {
+fn find_lamps(g: core.Game, others: Vec<core.Other>, v: Vantage, c: Cam) -> Vec<Lamp> {
     let all: Vec<Lamp> = []
     let mine = g.held()
     if shine(g.r, mine) > 2.0 {
         let f = core.look_dir(g.p.yaw, 0.0)
         let at = g.eye().add(f.mul(0.45)).add(core.v3(-f.z * 0.35, -0.25, f.x * 0.35))
-        all.push(Lamp { at: at.sub(eye), reach: 4.0 + shine(g.r, mine) * 0.95, c: shine_hue(g.r, mine).mul(shine(g.r, mine) / 15.0 * 1.5) })
+        all.push(Lamp { at: v.to(at), reach: 4.0 + shine(g.r, mine) * 0.95, c: shine_hue(g.r, mine).mul(shine(g.r, mine) / 15.0 * 1.5) })
     }
     // The glow effect: light all around whoever has it.
-    if g.p.ails.of(core.GLOW) > 0.0 { all.push(Lamp { at: g.eye().sub(eye).add(core.v3(0.0, 0.3, 0.0)), reach: 13.0, c: hue(0.80, 0.56, 0.30) }) }
+    if g.p.ails.of(core.GLOW) > 0.0 { all.push(Lamp { at: v.to(g.eye()).add(core.v3(0.0, 0.3, 0.0)), reach: 13.0, c: hue(0.80, 0.56, 0.30) }) }
     for q in others {
-        let v = shine(g.r, q.held)
-        if v > 2.0 && q.p.sub(g.p.body.p).len() > 0.7 { all.push(Lamp { at: q.p.add(core.v3(0.0, 1.0, 0.0)).sub(eye), reach: 4.0 + v * 0.95, c: shine_hue(g.r, q.held).mul(v / 15.0 * 1.4) }) }
-        else if q.agent { all.push(Lamp { at: q.p.add(core.v3(0.0, 1.2, 0.0)).sub(eye), reach: 7.0, c: hue(0.25, 0.9, 0.8).mul(0.6) }) }
+        let k = shine(g.r, q.held)
+        if k > 2.0 && q.p.sub(g.p.body.p).len() > 0.7 { all.push(Lamp { at: v.to(q.p.add(core.v3(0.0, 1.0, 0.0))), reach: 4.0 + k * 0.95, c: shine_hue(g.r, q.held).mul(k / 15.0 * 1.4) }) }
+        else if q.agent { all.push(Lamp { at: v.to(q.p.add(core.v3(0.0, 1.2, 0.0))), reach: 7.0, c: hue(0.25, 0.9, 0.8).mul(0.6) }) }
     }
     for m in g.mobs {
         let k = lit_by(g.kinds[m.kind.to_u64()], m)
-        if k < 0.3 || m.body.p.sub(eye).len() > 70.0 { continue }
+        if k < 0.3 || m.body.p.sub(v.eye).len() > 70.0 { continue }
         let t = hue_of(if g.kinds[m.kind.to_u64()].glow > 0.8 { g.kinds[m.kind.to_u64()].color } else { g.kinds[m.kind.to_u64()].accent })
-        all.push(Lamp { at: m.body.p.add(core.v3(0.0, m.body.tall * 0.6, 0.0)).sub(eye), reach: 3.0 + m.size * 6.0 * k, c: t.mul(k * 0.9 / (t.lum() + 0.15)) })
+        all.push(Lamp { at: v.to(m.body.p.add(core.v3(0.0, m.body.tall * 0.6, 0.0))), reach: 3.0 + m.size * 6.0 * k, c: t.mul(k * 0.9 / (t.lum() + 0.15)) })
     }
     all.sort_by_key({ l => (l.at.len() * 100.0).to_i32() })
     all
@@ -302,40 +416,48 @@ fn Lab.feel(mut l: Lab, a: core.Air, dt: f32, fresh: bool) {
 }
 
 pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut art: Painter, w: i32, h: i32) needs { Gl, Art, Pics, std.tasks.Tasks } {
-    if u.lab.built != u.lab.gfx.version { let _ = u.lab.build() }
+    if u.lab.built != u.lab.gfx.version && u.lab.soon.len() == 0 { let _ = u.lab.build() }
     u.stock_up(g, others, mut art)
+    if u.lab.built == 0 { u.unlit(c, w, h); return }
     let q = u.lab.gfx
     let iw = core.clampf((w.to_f32() * q.scale).round(), 16.0, 16384.0).to_i32()
     let ih = core.clampf((h.to_f32() * q.scale).round(), 16.0, 16384.0).to_i32()
     // The view through a gate stops short of the finished picture. See yonder.blood.
     let glance = u.far.on
     let blend = q.smooth == 2 && !glance
-    let eye = c.eye
-    if g.shake > 0.0 { eye = eye.add(u.feel.jolt(g.shake, c.clock)) }
+    let (eye, rest) = if g.shake > 0.0 { core.carry(c.eye, c.rest, u.feel.jolt(g.shake, c.clock)) } else { (c.eye, c.rest) }
+    let v = Vantage.new(eye, rest)
     let fwd = core.look_dir(c.yaw, c.pitch)
-    let reach = (c.radius * 16).to_f32() * 0.92
-    let far = core.clampf(reach * 1.6, 700.0, 4000.0)
+    let reach = (c.reach() * 16).to_f32() * 0.92
+    let far = core.clampf(reach * 1.6, 700.0, 9000.0)
     let aspect = w.to_f32() / h.to_f32()
     let lens = perspective(c.fov, aspect, NEAR, far)
     u.troupe.hands.wide = aspect
-    u.vp = mul(lens, view(eye, fwd, core.v3(0.0, 1.0, 0.0)))
+    u.stand(v, lens, fwd)
     u.land.look(u.vp, eye)
     let steady = mul(lens, view(core.V3 {}, fwd, core.v3(0.0, 1.0, 0.0)))
     // Drawn at another size, the last picture is of no use, but nothing else has jumped.
-    let resized = u.lab.was_w != iw || u.lab.was_h != ih
-    if eye.sub(u.lab.was_eye).len() > 24.0 { u.lab.fresh = true }
+    // The blended picture is as large as the window, however large each frame is drawn, so only the window counts for it.
+    let (tw, th) = if blend { (w, h) } else { (iw, ih) }
+    let resized = u.lab.was_w != tw || u.lab.was_h != th
+    if eye.sub(u.lab.was_at.eye).len() > 24.0 { u.lab.fresh = true }
     let leap = u.lab.leap && !glance
     if leap { u.lab.fresh = true; u.lab.leap = false }
     let fresh = u.lab.fresh
     u.lab.n += 1
     let n = u.lab.n
-    let jx: f32 = if blend { (halton(n % 16 + 1, 2) - 0.5) * 2.0 / iw.to_f32() } else { 0.0 }
-    let jy: f32 = if blend { (halton(n % 16 + 1, 3) - 0.5) * 2.0 / ih.to_f32() } else { 0.0 }
+    // Fewer pixels drawn need more frames, each looking a little beside the last, to fill in all that are shown.
+    let finer: f32 = if blend && iw < w { iw.to_f32() / w.to_f32() } else { 1.0 }
+    // Blending over time brings out finer detail than one frame can hold without flicker, so pictures on blocks are read for it.
+    let keen: f32 = if blend { finer * 0.6 } else { 1.0 }
+    let turns: u32 = if finer > 0.85 { 16 } else if finer > 0.6 { 32 } else { 48 }
+    let jx: f32 = if blend { (halton(n % turns + 1, 2) - 0.5) * 2.0 / iw.to_f32() } else { 0.0 }
+    let jy: f32 = if blend { (halton(n % turns + 1, 3) - 0.5) * 2.0 / ih.to_f32() } else { 0.0 }
     lens[8] = -jx
     lens[9] = -jy
     let cam = mul(lens, view(core.V3 {}, fwd, core.v3(0.0, 1.0, 0.0)))
     let was = if fresh || resized { steady } else { u.lab.was }
-    let moved = if fresh || resized { core.V3 {} } else { eye.sub(u.lab.was_eye) }
+    let moved = if fresh || resized { core.V3 {} } else { v.here.sub(u.lab.was_at.here).add(v.near.sub(u.lab.was_at.near)) }
     for k in 0..4u64 { was[12 + k] += was[k] * moved.x + was[4 + k] * moved.y + was[8 + k] * moved.z }
     let dt = core.clampf(c.clock - u.lab.was_clock, 0.0, 0.25)
 
@@ -375,31 +497,47 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     let draw: [bool; 4] = [false; 4]
     for i in 0..q.shadows.to_u64() {
         let m = u.lab.maps[i]
-        // Far maps change slowly, so they take turns: never more than two in a frame.
-        let due = i == 0 || (i == 1 && n % 2 == 1) || (i == 2 && n % 4 == 0) || (i == 3 && n % 4 == 2)
-        if deep && m.live && !fresh { continue }
-        if !fresh && m.live && !due && dot(m.z, day.sun) > 0.99985 { continue }
-        u.lab.maps[i] = aim(eye, fwd, day.sun, halves[i], q.shadow_size)
+        if deep && m.live && !fresh { u.lab.maps[i].late = true; continue }
+        let next = aim(v, fwd, day.sun, halves[i], q.shadow_size)
+        // Far maps change slowly, so they are kept until the view has moved on, the sun has crept half a texel or land in them
+        // has changed, and then take turns: never more than two in a frame. What moves is drawn over them below.
+        if i > 0 && m.live && !fresh {
+            let turned = m.z.sub(day.sun).len()
+            if u.land.shaken.to_f32() * 16.0 < halves[i] * 1.6 + 32.0 || (n + i.to_u32() * 20) % 60 == 0 { u.lab.maps[i].late = true }    // and once a second whatever happens
+            let on = core.v3(dot(m.x, next.middle().sub(m.middle())), dot(m.y, next.middle().sub(m.middle())), 0.0).len()
+            // In a quick turn or flight they wait a little longer, as nobody sees which map a shadow comes from; where one ends
+            // the next wider one goes on. As soon as the view slows down they are where they belong again.
+            let haste = (fwd.sub(u.lab.was_fwd).len() * 0.55 + moved.len() / halves[i]) / std.f32.max(dt, 0.001)
+            let room = 0.06 + core.clampf((haste - 0.35) * 0.15, 0.0, if i + 1 == q.shadows.to_u64() { 0.05 } else { 0.15 })
+            if turned < 0.017 {
+                if !u.lab.maps[i].late && turned < 0.0022 && on < halves[i] * room { continue }
+                // What somebody digs or builds close by shows at once.
+                if u.land.shaken > 2 && !((i == 1 && n % 2 == 1) || (i == 2 && n % 4 == 0) || (i == 3 && n % 4 == 2)) { continue }
+            }
+        }
+        u.lab.maps[i] = next
         draw[i] = true
     }
+
+    u.land.shaken = NOT_SHAKEN
 
     // ---- the block every shader reads ----
     let half_t = (c.fov * 0.5).tan()
     let sx = norm(cross(fwd, core.v3(0.0, 1.0, 0.0)))
     let sy = cross(sx, fwd)
     u.lab.data.clear()
-    for v in cam { u.lab.data.push(v) }
-    for v in was { u.lab.data.push(v) }
-    for i in 0..4u64 { for v in u.lab.maps[i].matrix(eye, true) { u.lab.data.push(v) } }
+    for x in cam { u.lab.data.push(x) }
+    for x in was { u.lab.data.push(x) }
+    for i in 0..4u64 { for x in u.lab.maps[i].matrix(core.apart(eye, rest, u.lab.maps[i].anchor), true) { u.lab.data.push(x) } }
     for i in 0..4u64 { let m = u.lab.maps[i]; u.lab.put(m.half * 2.0 / q.shadow_size.to_f32(), m.half * 2.0, SPAN * 2.0, if m.live { 1.0 } else { 0.0 }) }
-    u.lab.put3(eye, n.to_f32())
+    u.lab.put3(v.here, n.to_f32())
     u.lab.put3(day.sun, g.daylight())
     u.lab.put(red, day.by_day, day.night, core.realm_of(ex).to_f32())
     u.lab.put(reach, if clear { 0.7 } else if drowned { 1.0 } else { 0.0 }, mist, u.lab.open)
     u.lab.put(c.clock, if blend { (n % 64).to_f32() } else { 0.0 }, g.day.to_f32(), u.feel.glare())
     u.lab.put_rgb(day.key, omen.eclipse)
-    u.lab.put_rgb(day.up, 0.0)
-    u.lab.put_rgb(day.side, 0.0)
+    u.lab.put_rgb(day.up, keen)
+    u.lab.put_rgb(day.side, keen.log2())
     u.lab.put_rgb(day.down, 0.0)
     u.lab.put_rgb(day.glow, 0.0)
     u.lab.put3(day.star, (g.day % 8).to_f32() / 8.0)
@@ -408,12 +546,13 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     u.lab.put_rgb(u.lab.tint.toward(u.lab.dye, core.clampf(u.lab.fog * 1.3, 0.0, 0.8)).toward(omen.dye, omen.thick), core.clampf(u.lab.fog + omen.thick, 0.0, 1.0))
     u.lab.put_rgb(murk, if clear { 0.030 } else { 0.055 })
     u.lab.put(cover, u.lab.wet, rain, c.clock * 2.2)
+    let size_at = u.lab.data.len()
     u.lab.put(iw.to_f32(), ih.to_f32(), 1.0 / iw.to_f32(), 1.0 / ih.to_f32())
     u.lab.put3(fwd, far + NEAR)
     u.lab.put3(sx.mul(half_t * aspect), far - NEAR)
     u.lab.put3(sy.mul(half_t), 2.0 * far * NEAR)
-    u.lab.put(jx, jy, if blend && !fresh && !resized { 1.0 } else { 0.0 }, q.sharp)
-    let lamps = find_lamps(g, others, eye, c)
+    u.lab.put(jx, jy, if blend && !fresh && !resized { 1.0 } else { 0.0 }, if q.sharp > 0.0 { std.f32.min(q.sharp + (1.0 - finer) * 0.7, 1.0) } else { 0.0 })
+    let lamps = find_lamps(g, others, v, c)
     for i in 0..8u64 { if i < lamps.len() { u.lab.put3(lamps[i].at, lamps[i].reach) } else { u.lab.put(0.0, 0.0, 0.0, 0.0) } }
     for i in 0..8u64 { if i < lamps.len() { u.lab.put_rgb(lamps[i].c, 0.0) } else { u.lab.put(0.0, 0.0, 0.0, 0.0) } }
     if den is .Some(d) {
@@ -422,50 +561,88 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
         u.lab.put_rgb(d.lamp, 0.0)
         u.lab.put_rgb(d.glow, d.sea)
     } else { for _i in 0..4u32 { u.lab.put(0.0, 0.0, 0.0, 0.0) } }
-    u.feel.put_wind(mut u.lab.data, g, others, eye)
+    u.feel.put_wind(mut u.lab.data, g, others, v)
     // The sky takes the land's hue by day, and mostly keeps its own at night and in a red hour.
     u.lab.put_rgb(even(over.low), over.tint * (0.20 + 0.60 * g.daylight()) * (1.0 - red))
     u.lab.put_rgb(even(over.high), 0.0)
     u.lab.put_rgb(omen.sky, omen.much)
+    u.lab.put3(v.near, 0.0)
     Gl.shared(u.lab.data)
 
     Gl.mark(0)
     let _ = Gl.volume(2, VOLUME, core.CH)
     Gl.tex(4, NOISE, 0)
     let _ = Gl.surface(SKYLUT, 128, 96, 0, 0)
-    Gl.into(SKYLUT, -1, -1, 0)
+    Gl.over(SKYLUT)
     Gl.mode(0, 0, 0, 0, 0, 0.0)
     Gl.use_program(u.lab.sky_lut)
     Gl.fullscreen()
     Gl.tex(3, SKYLUT, 0)
+    // Clouds come first, so what is drawn into the scene goes in at one go: chips that draw in tiles pay for each return.
+    let hw = (iw + 1) / 2
+    let hh = (ih + 1) / 2
+    let _ = Gl.surface(CLOUDS, hw, hh, 0, 0)
+    Gl.over(CLOUDS)
+    Gl.use_program(u.lab.cloud)
+    Gl.fullscreen()
     Gl.mark(1)
 
-    let cast = u.gather(g, others, c, eye, fwd)
+    let (shade, cast, moving) = u.gather(g, others, c, v, fwd)
     Gl.stream(2, u.geo)
     u.fauna.send()
-    if Gl.surface(SHADOW, q.shadow_size, q.shadow_size, q.shadows.to_i32(), 5) != 0 { for i in 0..q.shadows.to_u64() { draw[i] = true } }
+    // Behind the maps lie two more, of what stands still in the second and third.
+    let maps = q.shadows.to_i32()
+    let kept = if Gl.can_copy() == 0 { 0 } else if maps > 3 { 2 } else { maps - 1 }
+    if Gl.surface(SHADOW, q.shadow_size, q.shadow_size, maps + kept, 5) != 0 { for i in 0..q.shadows.to_u64() { draw[i] = true } }
+    let loose = u.yard.ships.len() > 0 || g.flow.fallers.len() > 0
     for i in 0..q.shadows.to_u64() {
-        if !draw[i] { continue }
         let k = u.lab.maps[i]
-        Gl.into(-1, -1, SHADOW, i.to_i32())
-        Gl.wipe(0, 1)
-        Gl.mode(0, 1, 1, 0, 1, 0.0)
-        let m = k.matrix(k.anchor, false)
-        Gl.use_program(u.lab.depth_t)
-        Gl.mat("vp", m)
-        Gl.vec("base", k.anchor.x, k.anchor.y, k.anchor.z, if i >= 2 { 1.0 } else { 0.0 })
-        u.land.cast(k.matrix(core.V3 {}, false), k.half * 1.6 + SPAN)
-        u.yard.sail(g, false)
-        u.falls(g, eye)
-        if i < 3 {
+        let m = k.matrix(core.V3 {}, false)
+        let at = v.of(k.anchor)
+        let layer = i.to_i32()
+        let split = layer > 0 && layer <= kept
+        let still = if split { maps + layer - 1 } else { layer }
+        if draw[i] {
+            Gl.into(-1, -1, SHADOW, still)
+            Gl.wipe(0, 1)
+            Gl.mode(0, 1, 1, 0, 1, 0.0)
+            for p in [u.lab.depth_w, u.lab.depth_t] {
+                Gl.use_program(p)
+                Gl.mat("vp", m)
+                Gl.vec("base", at.x, at.y, at.z, if i >= 2 { 1.0 } else { 0.0 })
+            }
+            u.land.cast(k.matrix(k.anchor.mul(-1.0), false), k.half * 1.6 + SPAN, u.lab.depth_w, u.lab.depth_t)
+            if !loose || !split { u.yard.sail(g, v, false); u.falls(g) }
+            if i < 3 {
+                Gl.use_program(u.lab.depth_b)
+                Gl.mat("vp", m)
+                Gl.vec("base", at.x, at.y, at.z, 0.0)
+                u.yard.track(g.w, u.vp, v, k.half + 16.0, true)
+                u.shop.draw_still(g.w, u.vp, v, k.half + 16.0, true)
+            }
+        }
+        // Below the ground the nearest map isn't drawn again either. What moves would then be drawn with whatever drew last, as hundreds of layers of cloud.
+        if i >= 3 || (!split && !draw[i]) { continue }
+        if split {
+            // What moves goes on top of a copy, as often as the map used to be drawn whole.
+            let peopled = loose || moving > 0 || u.fauna.within(i)
+            if !draw[i] && !((peopled || k.peopled) && (if i == 1 { n % 2 == 1 } else { n % 4 == 0 })) { continue }
+            u.lab.maps[i].peopled = peopled
+            Gl.copy_layer(SHADOW, still, layer)
+            Gl.mode(0, 1, 1, 0, 1, 0.0)
+            if loose {
+                Gl.use_program(u.lab.depth_t)
+                Gl.mat("vp", m)
+                Gl.vec("base", at.x, at.y, at.z, if i >= 2 { 1.0 } else { 0.0 })
+                u.yard.sail(g, v, false)
+                u.falls(g)
+            }
             Gl.use_program(u.lab.depth_b)
             Gl.mat("vp", m)
-            Gl.vec("base", k.anchor.x, k.anchor.y, k.anchor.z, 0.0)
-            u.yard.track(g.w, u.vp, eye, k.half + 16.0, true)
-            u.shop.draw_still(g.w, u.vp, eye, k.half + 16.0, true)
-            if cast > 0 { Gl.again(cast.to_u32()) }
-            u.fauna.cast(u.lab, i, m, k.anchor)
+            Gl.vec("base", at.x, at.y, at.z, 0.0)
         }
+        if cast > 0 { Gl.again(0, cast.to_u32()) }
+        u.fauna.cast(u.lab, i, m, at)
     }
     Gl.tex(1, SHADOW, 0)
     Gl.tex(11, SHADOW, 1)
@@ -477,37 +654,36 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     Gl.into(SCENE, -1, SCENE_Z, 0)
     Gl.wipe(1, 1)
     Gl.mode(0, 1, 1, 0, 0, 0.0)
+    // What has no holes goes first, by itself: a chip that draws in tiles then never colors what lies behind it.
+    Gl.use_program(u.lab.whole)
+    Gl.mat("vp", cam)
+    Gl.vec("base", v.here.x, v.here.y, v.here.z, -1.0)
+    u.trim_view(v)
+    u.drawn = u.land.draw(SOLID)
+    if !glance || c.far > 0 { u.horizon(v, cam) }
     Gl.use_program(u.lab.terrain)
     Gl.mat("vp", cam)
-    Gl.vec("base", eye.x, eye.y, eye.z, -1.0)
-    u.trim_view(eye)
-    u.drawn = u.land.draw(SOLID)
-    Gl.vec("base", eye.x, eye.y, eye.z, 0.0)
+    Gl.vec("base", v.here.x, v.here.y, v.here.z, 0.0)
+    u.trim_view(v)
+    let _ = u.land.draw(LOOSE)
     u.draw_fine(SHAPED)
-    u.yard.sail(g, false)
-    u.falls(g, eye)
+    u.yard.sail(g, v, false)
+    u.falls(g)
     Gl.mark(3)
     Gl.use_program(u.lab.body)
     Gl.mat("vp", cam)
-    Gl.vec("base", eye.x, eye.y, eye.z, 0.0)
-    u.trim_view(eye)
-    Gl.again(u.geo.len().to_u32())
-    u.yard.track(g.w, u.vp, eye, reach, false)
-    u.shop.draw_still(g.w, u.vp, eye, reach, false)
-    u.packs.dig(g, cam, eye)
-    for q in [u.lab.pelt, u.lab.clay] { Gl.use_program(q); u.trim_view(eye) }
-    u.fauna.show(u.lab, cam, eye)
-    u.draw_shapes(g, eye, fwd, cam)
+    Gl.vec("base", v.here.x, v.here.y, v.here.z, 0.0)
+    u.trim_view(v)
+    Gl.again(shade.to_u32(), u.geo.len().to_u32())
+    u.yard.track(g.w, u.vp, v, reach, false)
+    u.shop.draw_still(g.w, u.vp, v, reach, false)
+    u.packs.dig(g, cam, v)
+    for q in [u.lab.pelt, u.lab.clay] { Gl.use_program(q); u.trim_view(v) }
+    u.fauna.show(u.lab, cam, v.here)
+    u.draw_shapes(g, c, v, fwd, cam)
     Gl.cut(0)
     Gl.mark(4)
 
-    let hw = (iw + 1) / 2
-    let hh = (ih + 1) / 2
-    let _ = Gl.surface(CLOUDS, hw, hh, 0, 0)
-    Gl.into(CLOUDS, -1, -1, 0)
-    Gl.mode(0, 0, 0, 0, 0, 0.0)
-    Gl.use_program(u.lab.cloud)
-    Gl.fullscreen()
     Gl.tex(10, CLOUDS, 0)
     Gl.into(SCENE, -1, SCENE_Z, 0)
     Gl.mode(0, 2, 0, 0, 0, 0.0)
@@ -522,22 +698,22 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     Gl.tex(6, SCENE_Z, 0)
     if q.occlusion + q.shafts > 0 {
         let _ = Gl.surface(HALF_Z, hw, hh, 0, 8 + 32)
-        Gl.into(HALF_Z, -1, -1, 0)
+        Gl.over(HALF_Z)
         Gl.use_program(u.lab.half)
         Gl.fullscreen()
         Gl.mark(6)
         Gl.tex(7, HALF_Z, 0)
         for s in [VEIL, VEIL2] { let _ = Gl.surface(s, hw, hh, 0, 0) }
-        Gl.into(VEIL, -1, -1, 0)
+        Gl.over(VEIL)
         Gl.use_program(u.lab.veil)
         Gl.fullscreen()
         Gl.mark(7)
         Gl.use_program(u.lab.smooth)
-        Gl.into(VEIL2, -1, -1, 0)
+        Gl.over(VEIL2)
         Gl.tex(9, VEIL, 0)
         Gl.vec("dir", 1.0 / hw.to_f32(), 0.0, 0.0, 0.0)
         Gl.fullscreen()
-        Gl.into(VEIL, -1, -1, 0)
+        Gl.over(VEIL)
         Gl.tex(9, VEIL2, 0)
         Gl.vec("dir", 0.0, 1.0 / hh.to_f32(), 0.0, 0.0)
         Gl.fullscreen()
@@ -546,12 +722,12 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     }
     let _ = Gl.surface(WHOLE, iw, ih, 0, 0)
     let _ = Gl.surface(WHOLE_Z, iw, ih, 0, 4)
-    Gl.into(WHOLE, -1, -1, 0)
+    Gl.over(WHOLE)
     Gl.use_program(u.lab.resolve)
     Gl.fullscreen()
     Gl.mark(9)
 
-    let glassy = u.has_veils(g, eye) || u.land.seen.any({ s => u.land.patches[s.i.to_u64()].n[LIQUID] + u.land.patches[s.i.to_u64()].n[TINT] > 0 }) || u.yard.ships.len() > 0 || u.beams.len() > 0
+    let glassy = u.has_veils(g, v) || u.land.seen.any({ s => u.land.patches[s.i.to_u64()].n[LIQUID] + u.land.patches[s.i.to_u64()].n[TINT] > 0 }) || u.yard.ships.len() > 0 || u.beams.len() > 0
     if glassy {
         Gl.copy_depth(SCENE_Z, WHOLE_Z)
         Gl.into(WHOLE, -1, WHOLE_Z, 0)
@@ -559,31 +735,31 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
         Gl.use_program(u.lab.liquid)
         Gl.vec("drawn", if u.packs.liquids { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0)
         Gl.mat("vp", cam)
-        Gl.vec("base", eye.x, eye.y, eye.z, 0.0)
+        Gl.vec("base", v.here.x, v.here.y, v.here.z, 0.0)
         let _ = u.land.draw(LIQUID)
-        u.yard.sail(g, true)
+        u.yard.sail(g, v, true)
         Gl.mode(4, 1, 0, 1, 0, 0.0)
         Gl.use_program(u.lab.glass)
         Gl.mat("vp", cam)
-        Gl.vec("base", eye.x, eye.y, eye.z, 0.0)
-        u.trim_view(eye)
+        Gl.vec("base", v.here.x, v.here.y, v.here.z, 0.0)
+        u.trim_view(v)
         let _ = u.land.draw(LIQUID)
-        u.yard.sail(g, true)
+        u.yard.sail(g, v, true)
         // Colored glass goes over all of that, so liquid shows through it.
         Gl.mode(1, 1, 0, 0, 0, 0.0)
         Gl.use_program(u.lab.stained)
         Gl.mat("vp", cam)
-        Gl.vec("base", eye.x, eye.y, eye.z, 0.0)
-        u.trim_view(eye)
+        Gl.vec("base", v.here.x, v.here.y, v.here.z, 0.0)
+        u.trim_view(v)
         u.draw_fine(TINT)
-        u.yard.sail_shapes(g, true)
+        u.yard.sail_shapes(g, v, true)
         Gl.cut(0)
-        if !glance { u.veils(eye, c.clock, reach, w, h) }
-        if !glance && u.beams.len() > 0 {
-            if u.beam == 0 { u.beam = Gl.program(BEAM_VS, BEAM_FS) }
+        if !glance { u.veils(v, u.close, c.clock, reach, w, h) }
+        if !glance && u.beams.len() > 0 && Gl.ready(u.beam) != 0 {
             Gl.mode(1, 1, 0, 0, 0, 0.0)
             Gl.use_program(u.beam)
-            Gl.mat("vp", u.vp)
+            Gl.mat("vp", u.close)
+            Gl.vec("near", v.near.x, v.near.y, v.near.z, 0.0)
             Gl.vec("clock", c.clock, 0.0, 0.0, 0.0)
             Gl.stream(0, u.beams)
         }
@@ -594,17 +770,17 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     Gl.into(WHOLE, -1, if glassy { WHOLE_Z } else { SCENE_Z }, 0)
     Gl.mode(1, 1, 0, 0, 0, 0.0)
     Gl.use_program(u.lab.motes)
-    u.feel.motes.draw(eye, fwd)
+    u.feel.motes.draw(fwd)
     Gl.mode(0, 0, 0, 0, 0, 0.0)
     Gl.mark(10)
-    if glance { u.lab.settle(steady, eye, iw, ih, c.clock); return }
+    if glance { u.lab.settle(steady, v, fwd, iw, ih, c.clock); return }
 
     // ---- from light to picture ----
     let done = WHOLE
     if blend {
         let flip = 1 - u.lab.flip
-        for s in [PAST, PAST + 1] { let _ = Gl.surface(s, iw, ih, 0, 0) }
-        Gl.into(PAST + flip, -1, -1, 0)
+        for s in [PAST, PAST + 1] { let _ = Gl.surface(s, w, h, 0, 0) }
+        Gl.over(PAST + flip)
         Gl.tex(5, WHOLE, 0)
         Gl.tex(12, PAST + u.lab.flip, 0)
         Gl.use_program(u.lab.blend)
@@ -612,6 +788,12 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
         u.lab.flip = flip
         done = PAST + flip
         Gl.mark(11)
+        // From here on the picture has the window's own size.
+        if iw != w || ih != h {
+            let size: [f32; 4] = [w.to_f32(), h.to_f32(), 1.0 / w.to_f32(), 1.0 / h.to_f32()]
+            for k in 0..4u64 { u.lab.data[size_at + k] = size[k] }
+            Gl.shared(u.lab.data)
+        }
     }
     let levels = q.bloom.to_i32()
     Gl.use_program(u.lab.down)
@@ -620,7 +802,7 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
         let bw = if (hw >> i) < 2 { 2 } else { hw >> i }
         let bh = if (hh >> i) < 2 { 2 } else { hh >> i }
         let _ = Gl.surface(GLARE + i, bw, bh, 0, 3)
-        Gl.into(GLARE + i, -1, -1, 0)
+        Gl.over(GLARE + i)
         Gl.tex(5, from, 0)
         Gl.vec("dir", 0.5 / bw.to_f32(), 0.5 / bh.to_f32(), if i == 0 { 1.0 } else { 0.0 }, 0.0)
         Gl.fullscreen()
@@ -650,11 +832,11 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
     Gl.mark(13)
 
     let edges = q.smooth == 1
-    if edges { let _ = Gl.surface(PLAIN, iw, ih, 0, 1); Gl.into(PLAIN, -1, -1, 0) } else { Gl.target(4, w, h) }
+    if edges { let _ = Gl.surface(PLAIN, iw, ih, 0, 1); Gl.over(PLAIN) } else { Gl.target(4, w, h) }
     Gl.tex(5, done, 0)
     Gl.tex(14, GLARE, 0)
     Gl.use_program(u.lab.last)
-    let survival = g.p.mode is .Survival
+    let survival = g.p.mode is .Survival && !c.apart
     Gl.vec("fx", if survival { g.p.hurt + core.clampf(0.35 - g.p.health / 100.0, 0.0, 0.35) } else { 0.0 }, if survival { core.clampf(1.0 - g.p.warmth / 35.0, 0.0, 1.0) } else { 0.0 }, if drowned { 0.22 } else { 0.09 }, 0.0)
     Gl.fullscreen()
     Gl.mark(14)
@@ -665,24 +847,44 @@ pub fn Gpu.frame(mut u: Gpu, g: core.Game, others: Vec<core.Other>, c: Cam, mut 
         Gl.fullscreen()
         Gl.mark(15)
     }
-    u.lab.settle(steady, eye, iw, ih, c.clock)
+    u.lab.settle(steady, v, fwd, tw, th, c.clock)
+}
+
+/// A picture without the world, while there is nothing yet to draw it with: the color of dusk, as the window has from the
+/// first moment. What the interface needs to know about the view holds all the same.
+fn Gpu.unlit(mut u: Gpu, c: Cam, w: i32, h: i32) needs { Gl } {
+    if u.far.on { return }
+    let lens = perspective(c.fov, w.to_f32() / h.to_f32(), NEAR, 1000.0)
+    u.stand(Vantage.new(c.eye, c.rest), lens, core.look_dir(c.yaw, c.pitch))
+    Gl.target(4, w, h)
+    Gl.clear(0.11, 0.05, 0.08)
+}
+
+/// Sets the matrices everything asks for that wants to know where on the screen a place is.
+fn Gpu.stand(mut u: Gpu, v: Vantage, lens: [f32; 16], fwd: core.V3) {
+    let up = core.v3(0.0, 1.0, 0.0)
+    u.vp = mul(lens, view(v.eye, fwd, up))
+    u.near = v.near
+    u.close = mul(lens, view(v.here, fwd, up))
 }
 
 /// Remembers this frame for the next.
-fn Lab.settle(mut l: Lab, steady: [f32; 16], eye: core.V3, iw: i32, ih: i32, clock: f32) {
+fn Lab.settle(mut l: Lab, steady: [f32; 16], v: Vantage, fwd: core.V3, iw: i32, ih: i32, clock: f32) {
     l.was = steady
-    l.was_eye = eye
+    l.was_at = v
+    l.was_fwd = fwd
     l.was_w = iw
     l.was_h = ih
     l.was_clock = clock
     l.fresh = false
 }
 
-/// Looking through a gate, nothing on this side of its plane may stand in the way.
-fn Gpu.trim_view(u: Gpu, eye: core.V3) needs { Gl } {
-    if !u.far.on { return }
-    // A little before the middle of the gate, so its two halves overlap and no sky shows between them.
+/// Looking through a gate, nothing on this side of its plane may stand in the way. In any other view the shaders are told that
+/// nothing is cut, and not only the switch: an Adreno 830 went on cutting half the land away by the last gate's plane.
+fn Gpu.trim_view(u: Gpu, v: Vantage) needs { Gl } {
+    if !u.far.on { Gl.vec("cut", 0.0, 0.0, 0.0, 1.0); return }
+    // From just inside the near face of the gate, so where the veil ripples it shows more of the frame and never the sky.
     let n = u.far.plane
-    Gl.vec("cut", n.x, n.y, n.z, dot(n, eye.sub(u.far.spot)) + 0.03)
+    Gl.vec("cut", n.x, n.y, n.z, dot(n, core.apart(v.eye, v.rest, u.far.spot)) + 0.4)
     Gl.cut(1)
 }

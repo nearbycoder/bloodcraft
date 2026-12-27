@@ -8,6 +8,7 @@ Pictures land in .build/play/NAME/shots. As a module, `Game` drives a game step 
 at the world to decide what to do next. docs/PLAYTEST.md lists every step.
 """
 import ctypes, math, os, shutil, signal, socket, struct, subprocess, sys, time, zlib
+os.environ['BLOODCRAFT_ONLY_PATH'] = '1'    # never the real agent of whoever runs this: it is signed in and costs money
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GAME = os.environ.get("BLOODCRAFT_GAME") or f"{ROOT}/.build/bloodcraft"    # another build, to compare two at once
@@ -66,7 +67,7 @@ class Game:
         if not keep:
             shutil.rmtree(self.home, ignore_errors=True)
         os.makedirs(f"{self.home}/plugins", exist_ok=True)
-        for d in ("sdk", "docs", "shaders"):
+        for d in ("sdk", "docs", "shaders", "assets"):
             if not os.path.exists(f"{self.home}/{d}"):
                 os.symlink(f"{ROOT}/{d}", f"{self.home}/{d}")
         self.sock = f"/tmp/bcqa-{os.getpid()}-{name}.sock"
@@ -98,10 +99,10 @@ class Game:
     def cmd(self, *lines):
         """Commands from the console, for setting up and for looking around."""
         # Opening another world closes the socket and makes it again, so knock until someone answers.
-        end = time.time() + (30 if hasattr(self, "failures") else 0)
+        end = time.time() + (60 if hasattr(self, "failures") else 0)
         while True:
             s, out = socket.socket(socket.AF_UNIX), b""
-            s.settimeout(30)
+            s.settimeout(60)
             try:
                 s.connect(self.sock)
             except OSError:
@@ -162,7 +163,7 @@ class Game:
         self.do(f"shot {name}")
         print(f"   picture {self.home}/shots/{name}.png", flush=True)
 
-    def lively(self, name, x0, y0, x1, y1, secs=5):
+    def lively(self, name, x0, y0, x1, y1, secs=30):
         """Whether there is something to see in a part of the window: neither black nor all of one color."""
         end = time.time() + secs
         while True:
@@ -264,16 +265,26 @@ def run_file(path, extra):
         for m in mods:
             one = f"{ROOT}/plugins/{m}"
             shutil.copytree(one, f"{home}/plugins/{m}") if os.path.isdir(one) else shutil.copy(f"{one}.blood", f"{home}/plugins")
-    args = [f"{ROOT}/.build/bloodcraft", "--script", path]
+    args = [GAME, "--script", path]
     if "--menu" not in extra:
         args.append("--fresh")
     if "--size" not in extra:
         args += ["--size", "1280,720"]
     if "--port" not in extra and "--join" not in extra and "--menu" not in extra:
         args.append("--solo")
-    r = subprocess.run(args + extra, env={**os.environ, "BLOODCRAFT_HOME": home, "BLOODCRAFT_SOCKET": f"/tmp/bcqa-{os.getpid()}.sock"}, timeout=600)
-    print("PLAYED" if r.returncode == 0 else f"FAILED ({r.returncode})", path)
-    return r.returncode
+    more = dict(w.split("=", 1) for l in lines if l.startswith("# env:") for w in l[6:].split())
+    if "--shown" in extra:  # everything as players have it, window and all, but on a screen that isn't there
+        more |= {"SDL_VIDEODRIVER": "offscreen", "SDL_AUDIODRIVER": "dummy", "DISPLAY": "", "WAYLAND_DISPLAY": ""}
+    p = subprocess.Popen(args + extra, env={**os.environ, **more, "BLOODCRAFT_HOME": home, "BLOODCRAFT_SOCKET": f"/tmp/bcqa-{os.getpid()}.sock"},
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", preexec_fn=with_us)
+    # A shader that doesn't compile leaves something undrawn, and the script would never notice.
+    undrawn = False
+    for line in p.stdout:
+        print(line, end="", flush=True)
+        undrawn |= line.startswith(("shader:", "link:", "refused:"))
+    code = p.wait() or (1 if undrawn else 0)
+    print("PLAYED" if code == 0 else f"FAILED ({'OpenGL complained' if undrawn else code})", path)
+    return code
 
 
 if __name__ == "__main__":

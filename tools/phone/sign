@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# sign APK OUT KEYS   Signs an APK built elsewhere with the key in the folder KEYS (bloodcraft.p12 and password), so a build machine never sees it,
+#   and looks whether everything in it is still the same. APKSIGNER is the apksigner.jar of Android's build tools (Debian's works), JAVA the java to run it with.
+set -euo pipefail; [ $# = 3 ] || { sed -n 2,3p "$0"; exit 2; }; run() { "${JAVA:-java}" -jar "${APKSIGNER:?where apksigner.jar is}" "$@"; }
+[ -n "$(find "$3" -maxdepth 0 -perm 700)" ] || { echo "others can look into $3"; exit 1; }
+run sign --ks "$3/bloodcraft.p12" --ks-type PKCS12 --ks-pass "file:$3/password" --min-sdk-version 28 --out "$2" "$1"; rm -f "$2.idsig"
+run verify --print-certs --min-sdk-version 28 -v "$2" | grep -E "v[23] scheme|certificate (DN|SHA-256)"
+python3 -I - "$1" "$2" <<'P'
+import struct, sys, zipfile
+def files(path):
+    with zipfile.ZipFile(path) as z, open(path, "rb") as f:
+        out = {}
+        for i in z.infolist():
+            f.seek(i.header_offset + 26)
+            out[i.filename] = (i.CRC, i.file_size, i.compress_type, i.header_offset + 30 + sum(struct.unpack("<HH", f.read(4))))
+        return {k: v for k, v in out.items() if not k.startswith("META-INF/")}
+was, now = map(files, sys.argv[1:])
+other = [k for k in was.keys() | now.keys() if was.get(k, ())[:3] != now.get(k, ())[:3]]
+# Phones with pages of 16 KB load a library only from such a place in the file.
+off = [k for k, v in now.items() if k.endswith(".so") and (v[2] or v[3] % 16384)]
+print(f"changed: {other}, misplaced: {off}" if other or off else f"all {len(now)} files as they were, the libraries on 16 KB")
+sys.exit(bool(other or off))
+P
+sha256sum "$2"

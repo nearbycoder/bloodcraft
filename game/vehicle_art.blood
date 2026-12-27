@@ -19,7 +19,8 @@ fn Yard.lay(mut y: Yard, game: core.Game, cx: i32, cz: i32, mut stock: Stock) ne
     if i == core.TABLE || game.w.slots[i].pure { return }
     let g: Vec<f32> = []
     let flat: Vec<u32> = []
-    for (x, ry, z) in core.rails_in(game.w, i) { if game.w.flat_rails.len() > 0 { flat_rail(mut flat, game, x, ry, z) }; if game.w.get(x, ry, z) == core.SINEW_ROPE { draw_rope(mut g, core.v3(x.to_f32() + 0.5, ry.to_f32(), z.to_f32() + 0.5), x * 7 + z * 3) } else { draw_line_thing(mut g, game.w, x, ry, z) } }
+    let from = core.v3((cx * 16).to_f32(), 0.0, (cz * 16).to_f32())
+    for (x, ry, z) in core.rails_in(game.w, i) { if game.w.flat_rails.len() > 0 { flat_rail(mut flat, game, x, ry, z) }; if game.w.get(x, ry, z) == core.SINEW_ROPE { draw_rope(mut g, core.v3(x.to_f32() + 0.5, ry.to_f32(), z.to_f32() + 0.5).sub(from), x * 7 + z * 3) } else { draw_line_thing(mut g, game.w, from, x, ry, z) } }
     let pics: Vec<u32> = []
     for i in 0..flat.len() / 2 { let p = core.pic_of(flat[i * 2], flat[i * 2 + 1]); if !pics.contains(p) { pics.push(p) } }
     stock.take(pics)
@@ -65,42 +66,52 @@ fn Yard.refit(mut y: Yard, g: core.Game, mut s: core.Scratch, mut stock: Stock) 
 }
 
 /// Draws hulls with the terrain program, each where its ship is.
-fn Yard.sail(y: Yard, g: core.Game, clear: bool) needs { Gl } {
+fn Yard.sail(y: Yard, g: core.Game, v: Vantage, clear: bool) needs { Gl } {
     if !clear { for r in y.rails { if r.flat != 0 { Gl.vec("origin", (r.cx * 16).to_f32(), 0.0, (r.cz * 16).to_f32(), 0.0); Gl.mesh_draw(r.flat, r.flat_n) } } }
     for h in y.ships {
         let mesh = if clear { h.clear } else { h.solid }
         let .Some(i) = g.fleet.find(h.id) else { continue }
         if mesh == 0 { continue }
-        let o = core.hull_offset(g.fleet.list[i].show)
-        Gl.vec("origin", o.x, o.y, o.z, 0.0)
+        v.launch(g.fleet.list[i])
         Gl.mesh_draw(mesh, if clear { h.clear_n } else { h.solid_n })
     }
-    if !clear { y.sail_shapes(g, false) }
+    Gl.vec("off", 0.0, 0.0, 0.0, 0.0)
+    if !clear { y.sail_shapes(g, v, false) }
+}
+
+/// For the terrain program: the next mesh is this ship's hull. `origin` is on whole blocks, `off` the rest of the way.
+fn Vantage.launch(v: Vantage, q: core.Vehicle) needs { Gl } {
+    let o = core.hull_offset(q.show)
+    let n = core.v3(o.x.floor(), o.y, o.z.floor())
+    Gl.vec("origin", n.x, n.y, n.z, 0.0)
+    Gl.vec("off", o.x - n.x + q.show_rest.x, 0.0, o.z - n.z + q.show_rest.z, 0.0)
 }
 
 /// What on the ships isn't a cube, in the finer format. See shape_draw.blood.
-fn Yard.sail_shapes(y: Yard, g: core.Game, tint: bool) needs { Gl } {
+fn Yard.sail_shapes(y: Yard, g: core.Game, v: Vantage, tint: bool) needs { Gl } {
     for h in y.ships {
         let mesh = if tint { h.tint } else { h.shaped }
         let .Some(i) = g.fleet.find(h.id) else { continue }
         if mesh == 0 { continue }
-        let o = core.hull_offset(g.fleet.list[i].show)
         Gl.int("fine", 1)
-        Gl.vec("origin", o.x, o.y, o.z, 0.0)
+        v.launch(g.fleet.list[i])
         Gl.mesh_draw(mesh, if tint { h.tint_n } else { h.shaped_n })
         Gl.int("fine", 0)
     }
+    Gl.vec("off", 0.0, 0.0, 0.0, 0.0)
 }
 
 /// Draws rails with the body program: those `within` of the eye, and in the picture unless `all`.
-fn Yard.track(y: Yard, w: core.World, vp: [f32; 16], eye: core.V3, within: f32, all: bool) needs { Gl } {
-    let v = core.Lens.of(vp)
+fn Yard.track(y: Yard, w: core.World, vp: [f32; 16], v: Vantage, within: f32, all: bool) needs { Gl } {
+    let lens = core.Lens.of(vp)
     for r in y.rails {
-        let dx = (r.cx * 16 + 8).to_f32() - eye.x
-        let dz = (r.cz * 16 + 8).to_f32() - eye.z
-        if dx * dx + dz * dz > within * within || (!all && v.sections(r.cx, r.cz, 255) == 0) { continue }
+        let dx = (r.cx * 16 + 8).to_f32() - v.eye.x
+        let dz = (r.cz * 16 + 8).to_f32() - v.eye.z
+        if dx * dx + dz * dz > within * within || (!all && lens.sections(r.cx, r.cz, 255) == 0) { continue }
+        v.shifted(r.cx, r.cz)
         Gl.solid_draw(r.mesh, r.n)
     }
+    Gl.vec("off", 0.0, 0.0, 0.0, 0.0)
 }
 
 // ---- ropes ----
@@ -134,15 +145,16 @@ fn in_view(p: core.V3, eye: core.V3, fwd: core.V3) -> bool {
     far < 220.0 && (far < 28.0 || dot(d, fwd) > far * 0.35)
 }
 
-fn draw_vehicle(mut g: Vec<f32>, v: core.Vehicle, c: core.Craft, clock: f32) {
-    let f = if v.train != 0 && v.fore.len() > 0.5 { Frame { o: v.show, x: cross(v.fore, v.over), y: v.over, z: v.fore } } else { yaw_frame(v.show, v.show_yaw).trim(v.m.tilt, 0.0) }
+fn draw_vehicle(mut g: Vec<f32>, v: core.Vehicle, c: core.Craft, from: Vantage, clock: f32) {
+    let at = core.apart(v.show, v.show_rest, from.near)
+    let f = if v.train != 0 && v.fore.len() > 0.5 { Frame { o: at, x: cross(v.fore, v.over), y: v.over, z: v.fore } } else { yaw_frame(at, v.show_yaw).trim(v.m.tilt, 0.0) }
     match c.drive {
         .Skiff => draw_skiff(mut g, f, v, c, clock)
         .Cart => draw_cart(mut g, f, v, c, clock)
-        .Walker => draw_walker(mut g, f, v, c, clock)
+        .Walker => draw_walker(mut g, f, v, c, from.near, clock)
         .Ship => {
             if v.hull.len() == 0 { return }
-            let o = core.hull_offset(v.show)
+            let o = core.hull_offset(at)
             for (x, y, z, b) in core.hull_cells(v.hull[0]) { if b & core.ID == core.SINEW_ROPE { draw_rope(mut g, o.add(core.v3(x.to_f32() + 0.5, y.to_f32(), z.to_f32() + 0.5)), x * 7 + z * 3) } }
         }
     }
@@ -201,7 +213,7 @@ fn bone_between(mut g: Vec<f32>, a: core.V3, b: core.V3, wide: f32, color: u32) 
 }
 
 /// A palanquin with nobody carrying it: a litter on four long legs.
-fn draw_walker(mut g: Vec<f32>, base: Frame, v: core.Vehicle, c: core.Craft, clock: f32) {
+fn draw_walker(mut g: Vec<f32>, base: Frame, v: core.Vehicle, c: core.Craft, near: core.V3, clock: f32) {
     let s = c.size
     let lifted: f32 = 0.0
     for q in v.feet { if q.t < 1.0 { lifted += (q.t * 3.14159).sin() } }
@@ -228,7 +240,7 @@ fn draw_walker(mut g: Vec<f32>, base: Frame, v: core.Vehicle, c: core.Craft, clo
         let side: f32 = if i % 2 == 0 { -1.0 } else { 1.0 }
         let end: f32 = if i < 2 { 1.0 } else { -1.0 }
         let hip = f.p(side * 0.60 * s, 0.36 * s, end * 0.72 * s)
-        let foot = v.feet[i].at
+        let foot = v.feet[i].at.sub(near)
         let long = foot.sub(hip).len()
         let bend = knee(hip, foot, if long * 0.52 > 1.45 * s { long * 0.52 } else { 1.45 * s }, f.x.mul(side * 0.8).add(f.y.mul(0.9)).add(f.z.mul(end * 0.5)))
         boxy(mut g, yaw_frame(hip, v.show_yaw), core.v3(0.0, 0.0, 0.0), core.v3(0.15 * s, 0.15 * s, 0.15 * s), 0.0, dark, 0.0)
@@ -241,10 +253,10 @@ fn draw_walker(mut g: Vec<f32>, base: Frame, v: core.Vehicle, c: core.Craft, clo
 }
 
 /// The bars around a hull's block, when that is nearer than the ground's. False if it isn't.
-fn draw_ship_target(mut g: Vec<f32>, game: core.Game) -> bool {
+fn draw_ship_target(mut g: Vec<f32>, game: core.Game, v: Vantage) -> bool {
     let .Some((i, h)) = game.look_ship(core.REACH) else { return false }
     if game.look() is .Some(t) { if t.d < h.d { return false } }
-    let o = core.hull_offset(game.fleet.list[i].m.body.p)
+    let o = core.hull_offset(v.body(game.fleet.list[i].m.body))
     let (lo, hi) = core.bounds_at(game.fleet.list[i].hull[0], game.r, h.x, h.y, h.z)
     draw_bars(mut g, o.add(core.v3(h.x.to_f32(), h.y.to_f32(), h.z.to_f32())).add(lo.add(hi).mul(0.5)), hi.sub(lo).mul(0.5), game.p.mine_t)
     true

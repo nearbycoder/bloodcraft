@@ -2,6 +2,8 @@
 
 Everything here is a command, so a plugin needs no code for it: `sdk.run` the lines when it loads. `plugins/foundry.blood` is a whole tech tree written this way. Define the block or item first (`defblock`, `defitem`), then say what it does. Defining something again changes it in place, also where it already stands.
 
+![A windmill turning a grindstone, powered machines on one cable, and belts sorting ore into crates](shots/factory-belts.png)
+
 ## Machines
 
     defblock crusher paint=brick base=6a5a5e accent=c84050 hard=2
@@ -53,6 +55,8 @@ A cargo cart waits at a `loadrail` while anything still fills it, and at a `drop
 ## Settings
 
 Everyone can change these at a machine's screen; the commands are for plugins.
+
+By hand, all of this is on a machine's **Setup** page (sides, on a small copy of it that turns) and its **Makes** page (what to make). **At work** shows what it is doing, or in plain words why it stands still.
 
 `side X Y Z east|west|up|down|south|north both|in|out|shut` · `gate X Y Z always|with|without` a signal · `filter X Y Z ITEM..` · `pin X Y Z ITEM` (make only this) · `plug X Y Z ITEM` · `turn X Y Z SIDE` · `learn X Y Z ITEM..` · `shelf X Y Z` · `order X Y Z ITEM N` · `fluid X Y Z NAME N` · `crank X Y Z`
 

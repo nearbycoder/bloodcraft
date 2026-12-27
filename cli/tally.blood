@@ -1,0 +1,70 @@
+/// How an agent's use of the game's tools went. An agent that says it is done may have been cut off from the
+/// game all along, so what really arrived here is counted, whatever its own program reports.
+namespace cli
+
+/// In the job's own folder. The runner makes it, and whoever answers a tool call adds a line.
+const TALLY: str = "tally"
+
+struct Tally { ok: u32 = 0, bad: u32 = 0, last: str = "" }
+
+fn short_line(t: str) -> str { let l = t.trim().lines(); if l.len() == 0 { "" } else { let w = l[0].trim(); w[0..w.floor_char_boundary(if w.len() < 200 { w.len() } else { 200 })].clone() } }
+
+fn Tally.count(mut t: Tally, name: str, failed: bool, words: str) { if failed { t.bad += 1; t.last = "$name: ${short_line(words)}" } else { t.ok += 1 } }
+
+fn note_call(who: str, line: str) needs { std.sys.Host, agents.Procs } {
+    if who.len() == 0 || !agents.name_ok(who) { return }
+    let _ = agents.Procs.note("${agents.folder(full_home())}/run/$who/$TALLY", "$line\n")
+}
+
+/// Counts what a tool answered: `r` is the inside of an MCP result.
+fn count_call(who: str, name: str, r: str) needs { std.sys.Host, agents.Procs } {
+    if who.len() == 0 { return }
+    let (failed, words) = try {
+        let c = std.json.Cursor.new("{$r}")
+        let f = if c.get_field("isError")? is .Some(v) { v.as_bool()? } else { false }
+        (f, if f { plain_words(std.text.from_utf8_lossy(c.field("content")?.raw()?)) } else { "" })
+    } catch { std.json.Bad { .. } => (true, "") }
+    note_call(who, if failed { "bad ${short_line(name)}: ${short_line(words)}" } else { "ok ${short_line(name)}" })
+}
+
+fn count_plain(who: str, name: str, ok: bool) needs { std.sys.Host, agents.Procs } { note_call(who, if ok { "ok ${short_line(name)}" } else { "bad ${short_line(name)}: the game said no" }) }
+
+fn read_tally(path: str) -> Tally needs { std.sys.Fs } {
+    let t = Tally {}
+    let all: str = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    for l in all.lines() { if l.starts_with("ok ") { t.ok += 1 } else if l.starts_with("bad ") { t.bad += 1; t.last = l[4..l.len()].clone() } }
+    t
+}
+
+/// The end of a job that says it is done. `tried` is how often the agent believes it used a tool. For a program of the
+/// player's own that is not known here.
+fn Tally.end(t: Tally, a: agents.Agent, j: agents.Job, tried: u32) -> u8 needs { std.sys.Stdio } {
+    let why = t.verdict(a, j.id == "test", tried)
+    if why.len() > 0 { emit(.Failed(why)); return 1 }
+    if j.id == "test" && t.ok == 0 { emit(.Says("(Its tool call arrived. The game's answer was \"${t.last}\")")) }
+    emit(.Done)
+    0
+}
+
+/// Why a job that says it is done is not, or nothing.
+fn Tally.verdict(t: Tally, a: agents.Agent, trial: bool, tried: u32) -> str {
+    if t.ok > 0 { return "" }
+    if trial {
+        if t.bad > 0 { return "" }
+        return "it answers, but it never used the game's tools, so it could talk and not build. ${if a.kind == "model" { "Choose a model that can use tools" } else if a.preset == "custom" { "Its command has to use the tools in {mcp}, or {bcraft}; docs/AGENTS.md says how" } else { "Bring ${agents.preset(a.preset).title} up to date, or choose another with: agent use NAME" }}"
+    }
+    if t.bad > 0 { return "nothing it tried in the game worked, so nothing was done. The last answer was \"${t.last}\"" }
+    if tried > 0 { return "it could not reach the game's tools, so nothing was done. To see what is wrong: agent test ${a.name}" }
+    ""
+}
+
+/// Where else on this computer a model may be listening, when nobody answered at its address.
+fn elsewhere(a: agents.Agent) -> str needs { agents.Procs } {
+    let .Some(u) = agents.read_url(a.url) else { return "" }
+    if u.host != "127.0.0.1" && u.host != "localhost" { return "" }
+    let out = " at port ${u.port}. Is it running, with its server switched on?"
+    for p in [1234u32, 1235, 1236, 1337, 8000, 8080, 11434] {
+        if "$p" != u.port && agents.Procs.listens(p) != 0 { return "$out Something does listen on port $p; if that is it: agent add ${a.name} model ${if u.safe { "https" } else { "http" }}://${u.host}:$p${u.path} ${a.model}" }
+    }
+    out
+}

@@ -1,0 +1,86 @@
+namespace core
+
+fn aim_room() -> Game {
+    let g = arena()
+    g.p.mode = .Survival
+    let _ = g.exec("fill -10 41 -20 10 60 -4 bonestone")
+    let _ = g.exec("fill -10 41 -3 10 60 3 air")
+    g.p.body.p = v3(0.5, 44.0, -1.5)
+    g.p.yaw = 0.0
+    g.p.pitch = 0.0
+    g
+}
+
+test "an aim is read, kept to its limits and said back" {
+    let a = aim_from("wall:2:3,same,digs") ?? Aim {}
+    assert a.shape == 3 && a.size == 2 && a.deep == 3 && a.same && a.digs && a.said() == "wall:2:3,same,digs"
+    assert Aim.unpack(a.pack()) == a && (aim_from("box:90:90") ?? Aim {}).said() == "box:3:6"
+    for bad in ["cone", "box:x", "box,loud", "", "box:1:1:1"] { assert aim_from(bad).is_none() }
+    // Nonsense from a wire is held to the same limits.
+    for n in [0xffffffffu32, 0x1f7, 0x1ff1] { let q = Aim.unpack(n); assert aim_from(q.said()) == .Some(q) }
+}
+
+test "shapes mean the blocks one would think, all of them there" {
+    let g = aim_room()
+    let .Some(t) = g.look() else { assert false; return }
+    assert t.nz == 1 && t.z == -4
+    let count = [("none", 1u64), ("box:1", 18), ("wall:1", 9), ("wall:2:3", 75), ("line:5", 6), ("floor:1", 6), ("none,same", 1)]
+    for (w, n) in count { let all = g.aimed(aim_from(w) ?? Aim {}, t); assert all.len() == n && all[0] == (t.x, t.y, t.z) }
+    // A vein follows its own kind, corners too, and nothing else.
+    let _ = g.exec("set ${t.x} ${t.y} ${t.z} hemite_ore\nset ${t.x + 1} ${t.y + 1} ${t.z - 1} hemite_ore\nset ${t.x + 2} ${t.y + 1} ${t.z - 1} hemite_ore\nset ${t.x + 4} ${t.y + 1} ${t.z - 1} hemite_ore")
+    for l in ["set ${t.x} ${t.y} ${t.z} hemite_ore", "set ${t.x + 1} ${t.y + 1} ${t.z - 1} hemite_ore", "set ${t.x + 2} ${t.y + 1} ${t.z - 1} hemite_ore", "set ${t.x + 4} ${t.y + 1} ${t.z - 1} hemite_ore"] { let _ = g.exec(l) }
+    assert g.aimed(aim_from("vein:4") ?? Aim {}, t).len() == 3
+    // However large, there is an end to it.
+    for w in ["box:3", "ball:4", "wall:4:6", "vein:4", "floor:4:6"] { assert g.aimed(aim_from(w) ?? Aim {}, t).len() <= AIM_CELLS }
+}
+
+test "the outline of one block has twelve edges, a slab of nine no seams, and a hole shows" {
+    assert edges_of([(5, 6, 7)]).len() == 12
+    let wall: Vec<(i32, i32, i32)> = []
+    for y in 0..3i32 { for x in 0..3i32 { wall.push((x, y, 0)) } }
+    let e = edges_of(wall)
+    let long: f32 = 0.0
+    for (a, b) in e { long += b.sub(a).len() }
+    assert e.len() == 12 && (long - 28.0).abs() < 0.01
+    wall.retain { c => c != (1, 1, 0) }
+    assert edges_of(wall).len() == 24
+}
+
+test "a digging aim takes a wall at once, wears for each, and stops at what is not its business" {
+    let g = aim_room()
+    assert g.exec("defitem maul kind=tool tier=2 power=900 life=200 aim=wall:1,digs").starts_with("ok")
+    g.p.bag[0] = Stack { item: g.r.find_item("maul") ?? 0, n: 1 }
+    g.p.held = 0
+    let .Some(t) = g.look() else { assert false; return }
+    let _ = g.exec("set ${t.x + 1} ${t.y} ${t.z} satchel_box")
+    let machine = g.r.blocks.find_index({ b => b.role is .Machine }) ?? 0
+    let _ = g.w.set(t.x + 1, t.y, t.z, machine.to_u32())
+    run(mut g, Input { mine: true, hit: true }, STEP)
+    assert g.w.get(t.x, t.y, t.z) == AIR && g.w.get(t.x - 1, t.y - 1, t.z) == AIR && g.w.get(t.x + 1, t.y, t.z) == machine.to_u32()
+    assert g.p.bag[0].wear == 8
+    // Eight blocks fell, in one heap.
+    let n: u32 = 0
+    for d in g.drops { n += d.s.n }
+    assert n == 8 && g.drops.len() == 1
+    // Sneaking takes one.
+    let .Some(u) = g.look() else { assert false; return }
+    run(mut g, Input { mine: true, hit: true, sink: true }, STEP)
+    assert g.w.get(u.x, u.y, u.z) == AIR && g.w.get(u.x - 1, u.y - 1, u.z) != AIR
+}
+
+test "at 150 ms a whole wall comes down at once on both sides" {
+    let n = far_player(FAR, .Survival)
+    for l in ["defitem maul kind=tool tier=9 power=900 aim=box:1,digs", "give maul 1"] { assert n.s.command(0, l).starts_with("ok") }
+    n.run(40)
+    assert n.all[0].c.g.held().item == (n.s.g.r.find_item("maul") ?? 0)
+    let .Some(t) = n.all[0].c.g.look() else { assert false; return }
+    let all = n.all[0].c.g.dug(t, false)
+    assert all.len() > 3 && n.all[0].c.outline().len() >= 12
+    n.all[0].input = Input { mine: true, hit: true }
+    n.step()
+    n.all[0].input = Input {}
+    for (x, y, z) in all { assert n.all[0].c.g.w.get(x, y, z) == AIR && n.s.g.w.get(x, y, z) != AIR }
+    for _k in 0..50u32 { n.step(); for (x, y, z) in all { assert n.all[0].c.g.w.get(x, y, z) == AIR } }
+    for (x, y, z) in all { assert n.s.g.w.get(x, y, z) == AIR }
+    assert n.all[0].c.guess.cells.len() == 0 && ground_agrees(n, 0)
+}

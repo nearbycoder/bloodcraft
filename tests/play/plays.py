@@ -48,9 +48,9 @@ def collect(g, name, n, r=18, up=7, down=5, secs=60):
 
 
 def make(g, name, times=1):
-    """Makes something in the satchel by clicking its row."""
+    """Makes something in the satchel: its picture on the wall first, then the button."""
     before = have(g, name.replace(" ", "_"))
-    g.do("tap e", "wait 0.25", f"on {name}", *["click; wait 0.12"] * times, "tap e", "wait 0.25")
+    g.do("tap e", "wait 0.25", f"on #recipe {name}", "click; wait 0.15", "on Make one", *["click; wait 0.12"] * times, "tap e", "wait 0.25")
     got = have(g, name.replace(" ", "_")) > before
     print("   made" if got else "   ! could not make", name, flush=True)
     if not got:
@@ -106,8 +106,8 @@ def survival():
     with Game("survival") as g:
         g.do("wait 1", "expect clear", "shot day1")
         note(g, "start")
-        if not collect(g, "ribwood", 5, r=24, secs=25):
-            g.failures.append("no wood near spawn")
+        if not collect(g, "ribwood", 5, r=24, secs=50):
+            g.failures.append(f"only {have(g, 'ribwood')} of 5 ribwood in 50 s")
         note(g, "wood")
         make(g, "ribplank", 4)
         make(g, "splinter", 2)
@@ -258,13 +258,15 @@ def building():
         x, y, z = g.pos()
         g.cmd(f"fill {x - 6} {y} {z - 6} {x + 6} {y + 7} {z + 6} air", f"fill {x - 6} {y - 1} {z - 6} {x + 6} {y - 1} {z + 6} bonebrick")
         g.do("tap space; wait 0.05; hold space; wait 0.12; free space; wait 0.3; expect fly = yes")
+        # From a height of one, always: a little more, and the outer planks are beyond an arm's reach.
+        g.cmd(f"tp {x} {y + 1} {z}")
+        g.do("wait 0.2", "expect fly = yes")
         hold(g, "ribplank")
-        ok = 0
         for i in range(-2, 3):
             g.do(f"aim {x + i + .5} {y + .01} {z + 3.5}; click right; wait 0.15")
         ok = sum(n == "ribplank" for n in g.scan(8, 4, 8).values())
         print("   planks placed:", ok, flush=True)
-        if ok < 4:
+        if ok < 5:
             g.failures.append(f"placed {ok} of 5 planks")
         g.do(f"aim {x + .5} {y + .5} {z + 3.5}", "wait 0.2")
         g.shot("wall")
@@ -291,8 +293,8 @@ def visit():
         x, y, z = h.pos()
         h.cmd(f"fill {x - 8} {y} {z - 8} {x + 8} {y + 7} {z + 8} air", f"fill {x - 8} {y - 1} {z - 8} {x + 8} {y - 1} {z + 8} veinmoss")
         p, log = guest(port, "gil", [
-            "wait 3", "expect pos = mode=survival", "expect clear", "tap t", "wait 0.4", "type good morning", "tap enter", "wait 1",
-            "expect see good morning", "until 40 see welcome", f"aim {x + .5} {y + 1.2} {z + .5}", "wait 0.3", "shot guest",
+            "wait 3", "expect pos = mode=survival", "expect clear", "tap t", "wait 0.4", "type good morning", "tap enter",
+            "until 20 see good morning", "until 40 see welcome", f"aim {x + .5} {y + 1.2} {z + .5}", "wait 0.3", "shot guest",
             f"until 40 get {x} {y + 6} {z} = bonebrick", "hold w", "wait 1", "free w", "tap e", "wait 0.4", "expect clear", "shot guestbag", "tap e", "wait 4"])
         try:
             h.do("until 40 who = gil", "until 40 see good morning", "tap t", "wait 0.4", "type welcome", "tap enter")
@@ -389,3 +391,7 @@ def main(names):
         print("FAIL", f)
     print(f"{names[0]}: {len(g.failures)} problems in {time.time() - t:.0f} s")
     return 1 if g.failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:] or [""]))

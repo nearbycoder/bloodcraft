@@ -1,0 +1,115 @@
+/// Why a machine stands still, found out the way it would find out itself. The screen says it in words
+/// (game/machine_hud.blood); this only names the reason and the thing that is missing.
+namespace core
+
+@derive(Copy, Eq) pub enum Rest {
+    /// It works.
+    None
+    /// A signal it waits for, or one that holds it.
+    Signal
+    Held
+    /// A plugin's bridle keeps it.
+    Reined
+    /// Nothing asked of it yet.
+    Unasked
+    /// Something to work on: anything it takes, or more of one thing.
+    Empty
+    Lacks
+    /// No place for what it makes.
+    Full
+    Power
+    Fuel
+    Shaft
+    Stuck
+    Fluid
+    TankFull
+    /// It makes power and has all it can hold.
+    Charged
+    Dark
+    /// It would work if there were anything about to work on.
+    Idle
+}
+
+pub fn rest_from(k: u8) -> Rest { let all: [Rest; 17] = [.None, .Signal, .Held, .Reined, .Unasked, .Empty, .Lacks, .Full, .Power, .Fuel, .Shaft, .Stuck, .Fluid, .TankFull, .Charged, .Dark, .Idle]; if k < 17 { all[k.to_u64()] } else { .Idle } }
+fn Rest.code(r: Rest) -> u8 { for k in 0..17u8 { if rest_from(k) == r { return k } }; 16 }
+
+/// The reason, and the item or fluid it is about, or 0.
+pub fn Game.why_still(g: Game, i: u64) -> (Rest, u32) {
+    let m = g.f.units[i].m.to_u64()
+    if !g.f.units[i].allowed() { return (if g.f.units[i].gate == 1 { .Signal } else { .Held }, 0) }
+    if g.reined(g.f.units[i].x, g.f.units[i].y, g.f.units[i].z) { return (.Reined, 0) }
+    if g.f.units[i].busy || g.f.units[i].warm > 0.0 { return (.None, 0) }
+    if g.f.units[i].block == FORGE { return g.forge_rest(i) }
+    let turned = g.f.machines[m].strain > 0.0
+    if turned { if g.line_of(i) is .Some(l) { if l.2 { return (.Stuck, 0) } }; if g.f.units[i].spin <= 0.0 { return (.Shaft, 0) } }
+    if g.f.machines[m].makes > 0.0 {
+        if g.f.units[i].power >= g.f.machines[m].store { return (.Charged, 0) }
+        if g.f.machines[m].solar { return (.Dark, 0) }
+        if g.f.machines[m].drink.n > 0 && g.holding(i, Sip { fluid: g.f.machines[m].drink.fluid, n: 1 }).is_none() { return (.Fluid, g.f.machines[m].drink.fluid) }
+        return (if g.f.machines[m].burns { .Fuel } else { .Idle }, 0)
+    }
+    if g.f.machines[m].does.len() > 0 { return g.work_rest(i, m) }
+    let broke = g.f.machines[m].draw > 0.0 && g.f.units[i].power < g.f.machines[m].draw * 0.1
+    if broke { return (.Power, 0) }
+    if !(g.f.machines[m].mover is .Still) {
+        if g.f.machines[m].burns { return (.Fuel, 0) }
+        if g.f.machines[m].drink.n > 0 { return (.Fluid, g.f.machines[m].drink.fluid) }
+        return (.Idle, 0)
+    }
+    if g.f.machines[m].pump > 0 { return (if g.f.units[i].tanks.any({ t => t.n > 0 }) { .TankFull } else { .Idle }, 0) }
+    if g.f.machines[m].bore >= 0 { return (if g.f.units[i].slots.all({ s => s.n > 0 }) { .Full } else { .Idle }, 0) }
+    (.Idle, 0)
+}
+
+fn Game.forge_rest(g: Game, u: u64) -> (Rest, u32) {
+    let want = g.f.units[u].want
+    if want == 0 { return (.Unasked, 0) }
+    if g.forge_job(u) is .Some(j) {
+        if g.landing(u, g.r.recipes[j].out, FORGE_FUEL + 1).is_none() { return (.Full, 0) }
+        return (.Fuel, 0)
+    }
+    for c in g.r.recipes { if c.forge && c.out.item == want { for q in [c.a, c.b, c.c] { if q.n > 0 && g.stocked(u, q, FORGE_FUEL).is_none() { return (.Lacks, q.item) } } } }
+    (.Empty, 0)
+}
+
+fn Game.work_rest(g: Game, i: u64, m: u64) -> (Rest, u32) {
+    let j = g.f.units[i].job
+    if j >= 0 {
+        if g.f.machines[m].burns && g.f.machines[m].makes <= 0.0 && g.f.units[i].fuel <= 0.0 { return (.Fuel, 0) }
+        return (if g.f.processes[j.to_u64()].power > 0.0 { .Power } else { .Idle }, 0)
+    }
+    // Whichever process it already has something for is the one it is waiting to do.
+    let ins = g.f.machines[m].ins.to_u64()
+    let pin = g.f.units[i].pin
+    let best: (Rest, u32) = (.Empty, 0)
+    for q in g.f.machines[m].does {
+        if pin >= 0 && q.to_i32() != pin { continue }
+        let p = g.f.processes[q.to_u64()]
+        let has = false
+        let lacks: u32 = 0
+        for part in [p.a, p.b, p.c] {
+            if part.n == 0 { continue }
+            if g.stocked(i, part, ins).is_some() { has = true } else { if g.f.units[i].slots.any({ s => s.n > 0 && s.item == part.item }) { has = true }; if lacks == 0 { lacks = part.item } }
+        }
+        let solid = p.a.n + p.b.n + p.c.n > 0
+        if p.drinks.n > 0 && g.holding(i, p.drinks).is_none() { if has || !solid { return (.Fluid, p.drinks.fluid) }; continue }
+        if !has && solid { if pin >= 0 && lacks != 0 { return (.Lacks, lacks) }; continue }
+        if lacks != 0 { best = (.Lacks, lacks); continue }
+        // Nothing is missing: it starts in a moment.
+        if g.ready(i, p) { return (.None, 0) }
+        if p.pours.n > 0 && g.vat_room(i, p.pours.fluid, 2) < p.pours.n { return (.TankFull, 0) }
+        return (.Full, 0)
+    }
+    best
+}
+
+/// What a machine is at right now, as (item it makes, seconds for one at this pace, what goes in).
+fn Game.now_making(g: Game, i: u64) -> (u32, f32, u32) {
+    let m = g.f.units[i].m.to_u64()
+    if g.f.units[i].block == FORGE { return if g.forge_job(i) is .Some(j) { (g.r.recipes[j].out.item, g.r.forge_time(g.r.recipes[j]), g.r.recipes[j].a.item) } else { (g.f.units[i].want, 0.0, 0) } }
+    let j = g.f.units[i].job
+    if j < 0 || j.to_u64() >= g.f.processes.len() { return (0, 0.0, 0) }
+    let p = g.f.processes[j.to_u64()]
+    let pace = g.pace_of(i, m)
+    (p.out.item, if pace > 0.0 { p.secs / pace } else { 0.0 }, if p.a.n > 0 { p.a.item } else { 0 })
+}

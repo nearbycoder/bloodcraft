@@ -10,7 +10,7 @@ NAMES = {**{4 + i: chr(97 + i) for i in range(26)}, **{30 + i: str(i + 1) for i 
 used, bad = collections.defaultdict(list), []
 CONST = {m[1]: int(m[2]) for f in glob.glob("game/*.blood") for m in re.finditer(r"const (KEY_\w+): u\d+ = (\d+)", open(f).read())}
 for f in sorted(glob.glob("game/*.blood")):
-    if f.endswith("script.blood"):
+    if f.endswith(("script.blood", "_tests.blood")):
         continue
     for n, l in enumerate(open(f), 1):
         code = l.split("//")[0]
@@ -41,8 +41,12 @@ if "fn steer(" in main and ".Play => {" in main:
     end = re.search(r"\n        \.\w+", arm)
     lines = [l.split("//")[0] for l in arm[: end.start() if end else None].splitlines()]
     seen = collections.Counter(int(k) for l in lines for k in set(re.findall(r"\bif [^{]*?\bhits\[(\d+)\]", l)))
-    seen += collections.Counter(binds[k] for l in lines for k in set(re.findall(r'\bif [^{]*?\bhit\(hits, "(\w+)"\)', l)))
+    seen += collections.Counter(binds[k] for l in lines for k in set(re.findall(r'\bif [^{]*?\bhit\(hits, "(\w+)"\)', l)) if k in binds)
     bad += [f"`{NAMES.get(k, k)}` does {n} things while playing (game/main.blood, steer)" for k, n in seen.items() if n > 1]
+# What the game asks a controller or a finger for is either a key above or one of DEEDS: a slip in a name would go unheard.
+deeds = set(re.findall(r'"(\w+)"', re.search(r"const DEEDS: .*?\n\]", open("game/input.blood").read(), re.S)[0]))
+asked = set(re.findall(r'\b(?:fresh_deed|begun_deed|held_deed|set\.hit|set\.held)\((?:mut )?[\w.]+, "(\w+)"', code))
+bad += [f"nothing is called \"{n}\", which the game asks for: not in BINDS (game/prefs.blood) and not in DEEDS (game/input.blood)" for n in sorted(asked - deeds - set(binds))]
 # Every command the world answers to is in its help.
 source = open("core/command.blood").read()
 told = source[source.index("HELP"): source.index('"""', source.index('HELP: str = """') + 20)]

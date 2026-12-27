@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+# old-libc   Prints a folder holding the C library of Debian 10 (glibc 2.28) to build against, so what
+# comes out starts on any Linux server from about 2018 on. The first run downloads five packages, about
+# 9 MB, from Debian's archive and checks each against the sum below. Nothing is installed.
+set -eu
+to=${BLOODCRAFT_OLD_LIBC:-${XDG_CACHE_HOME:-$HOME/.cache}/bloodcraft-glibc-2.28}
+# put FILE   writes standard input there in one step, unless it says that already.
+put() { local t; t=$(mktemp "$to/put.XXXX"); cat > "$t"; if cmp -s "$t" "$to/$1"; then rm "$t"; else chmod 755 "$t"; mv "$t" "$to/$1"; fi; }
+wrap() {
+  # Threads and dlopen were libraries of their own back then, so linking names them.
+  put cc <<'SH'
+#!/bin/sh
+d=$(dirname "$0"); l="$d/late.o -Wl,--as-needed -ldl -lpthread"; i=
+for a; do case $a in -c|-E|-S|--version) l=;; *.c) i="-include $d/since.h";; esac; done
+exec clang --sysroot="$d" $i "$@" $l
+SH
+  # Calls Linux has and that library doesn't know yet. An older Linux answers ENOSYS, so have a way round.
+  put since.h <<'H'
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <sys/syscall.h>
+#include <unistd.h>
+static inline int bc_close_range(unsigned a, unsigned b, int f) { return (int)syscall(436, a, b, f); }
+#define close_range bc_close_range
+H
+  # A function Blood's own library links to, which came with glibc 2.29: the system's where there is one. Without it,
+  # starting a program in another folder fails and says so. Nothing of ours needs that so far.
+  put late.c <<'H'
+#include <dlfcn.h>
+#include <errno.h>
+int posix_spawn_file_actions_addchdir_np(void *a, const char *path) {
+  int (*real)(void *, const char *) = (int (*)(void *, const char *))dlsym(RTLD_NEXT, "posix_spawn_file_actions_addchdir_np");
+  return real ? real(a, path) : ENOSYS;
+}
+H
+  "$to/cc" -D_GNU_SOURCE -O2 -ffunction-sections -c -o "$to/late.o.$$" "$to/late.c" && mv "$to/late.o.$$" "$to/late.o"
+}
+[ -e "$to/ready" ] && { wrap; echo "$to"; exit; }
+mkdir -p "$(dirname "$to")"; work=$(mktemp -d "$to.XXXX"); trap 'rm -rf "$work"' EXIT
+while read -r sum path; do
+  curl -fsS -m 120 -A curl -o "$work/p.deb" "https://archive.debian.org/debian/pool/main/$path"
+  echo "$sum  $work/p.deb" | sha256sum -c --quiet
+  ( cd "$work"; ar x p.deb; tar xf data.tar.*; rm -f data.tar.* control.tar.* debian-binary p.deb )
+done <<'SUMS'
+0ee0f0bfcd7b59ffda1dbc76ef58fa79512913204f2a336206467bfbf45bc69f g/glibc/libc6_2.28-10+deb10u1_amd64.deb
+76b8413920d91a9a4289f99839933d0d30095e0ec12b05bb4f1a7f27e5ef4a55 g/glibc/libc6-dev_2.28-10+deb10u1_amd64.deb
+c512f30f5abe413464b79ed23b54958df8cc104446c3ae93d83d28e23728a571 l/linux/linux-libc-dev_4.19.249-2_amd64.deb
+a52d5216858c7185bc245e52ad95a6ad515d087bc25e8556df06c5626b41a837 g/gcc-8/libgcc-8-dev_8.3.0-6_amd64.deb
+b1bb7611f3372732889d502cb1d09fe572b5fbb5288a4a8b1ed0363fecc3555a g/gcc-8/libgcc1_8.3.0-6_amd64.deb
+SUMS
+# Debian keeps some links absolute and the loader in lib64; both must stay inside this folder.
+find "$work" -type l | while read -r l; do t=$(readlink "$l"); case $t in /*) ln -sfn "$work$t" "$l.tmp"; r=$(realpath --relative-to="$(dirname "$l")" "$work$t"); rm "$l.tmp"; ln -sfn "$r" "$l";; esac; done
+touch "$work/ready"; rm -rf "$to"; mv "$work" "$to"; trap - EXIT; wrap; echo "$to"

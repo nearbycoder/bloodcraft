@@ -1,0 +1,121 @@
+/// Companions at work in a field: picking what is ripe, which leaves the root planted, and sowing
+/// bare furrows. The crops themselves are farm.blood's.
+namespace core
+
+const FIELD: i32 = 12
+
+/// What a field asks for next: the cell, and the seed to sow there, or nothing when it is to be picked.
+@derive(Copy) struct FieldTask { x: i32, y: i32, z: i32, sow: Option<u32> }
+
+fn Server.farm(mut s: Server, w: u64, k: u64) {
+    let me = s.g.seats[k].p.body.p
+    let post = s.crew[w].post
+    if s.crew[w].spot is .None {
+        s.crew[w].goal = post
+        s.crew[w].near = 3.0
+        s.crew[w].look_t -= STEP
+        if s.crew[w].look_t > 0.0 { return }
+        s.crew[w].look_t = 0.6
+        let Some(c) = s.field_task(w, k, me) else {
+            s.watch_people(w, me)
+            let n = s.crew[w].got
+            if n > 0 { s.crew[w].got = 0; s.mate_says(w, "$n ${if n == 1 { "plant" } else { "plants" }} seen to. I'll watch over the rest.") }
+            s.crew[w].look_t = 3.0
+            return
+        }
+        s.crew[w].spot = .Some((c.x, c.y, c.z))
+        s.crew[w].route_t = 0.0
+        s.crew[w].look_t = 0.0
+    }
+    let (x, y, z) = s.crew[w].spot ?? (0, 0, 0)
+    let at = v3(x.to_f32() + 0.5, y.to_f32() + 0.3, z.to_f32() + 0.5)
+    s.crew[w].gaze = .Some(at)
+    s.crew[w].goal = at
+    s.crew[w].near = 1.6
+    s.crew[w].haste = 4.6
+    s.crew[w].look_t += STEP
+    if at.sub(me).len() > 2.6 {
+        if s.crew[w].look_t > 9.0 { s.crew[w].bad.push((x, y, z)); s.crew[w].spot = .None; s.crew[w].look_t = 0.0 }
+        return
+    }
+    if s.g.seats[k].p.swing > 0.05 { return }
+    s.crew[w].spot = .None
+    s.crew[w].look_t = 0.12
+    // Someone may have been quicker.
+    let b = s.g.w.cell(x, y, z)
+    s.g.sit(k.to_i32())
+    if s.g.r.pickable(b) {
+        if crop_of(b & ID) is .Some((c, _s)) { let _ = s.g.w.set(x, y, z, CROPS + (c * 4).to_u32()); s.g.pay_out(c, x, y, z, false) }
+        else if s.g.r.breed_of(b & ID) is .Some(q) { s.g.set_stage(q, x, y, z, 0, q.keeps.to_u32()); s.g.pay_crop(q, x, y, z, y, false) }
+        s.g.note(1, 0.5)
+        s.g.act_out(DEED_USE)
+        s.crew[w].got += 1
+    } else if b == AIR && is_furrow(s.g.w.get(x, y - 1, z)) {
+        if s.seed_for(k) is .Some(c) { s.sow(k, c, x, y, z); s.crew[w].got += 1 }
+        else if s.g.p.mode is .Creative { if s.neighbour_crop(x, y, z) is .Some(c) { s.sow(k, c, x, y, z); s.crew[w].got += 1 } }
+    }
+    s.g.sit(-1)
+}
+
+/// Whether a plant is ripe and grows on when it is picked.
+fn Registry.pickable(r: Registry, cell: u32) -> bool {
+    if crop_of(cell & ID) is .Some((_c, 3)) { return true }
+    let .Some(q) = r.breed_of(cell & ID) else { return false }
+    let t = sprout_of(cell)
+    !t.wild && t.up == 0 && t.stage >= q.ripe() && q.keeps >= 0
+}
+
+/// What a seed becomes in tilled ground. Climbers and those that stand in liquid need more than that.
+fn Registry.seedling(r: Registry, seed: u32) -> Option<u32> {
+    if seed >= SEEDS && seed < SEEDS + CROP_COUNT { return .Some(CROPS + (seed - SEEDS) * 4) }
+    let .Some(q) = r.breed_sown(seed) else { return .None }
+    if q.way is .Row | .Bush { .Some(crop_cell(q.block, 0, 0)) } else { .None }
+}
+
+/// Puts a crop in the ground for whoever is seated, out of their satchel if they live by survival.
+fn Server.sow(mut s: Server, k: u64, seed: u32, x: i32, y: i32, z: i32) {
+    let .Some(cell) = s.g.r.seedling(seed) else { return }
+    if !(s.g.p.mode is .Creative) {
+        let .Some(i) = s.g.p.bag.find_index({ q => q.n > 0 && q.item == seed }) else { return }
+        s.g.p.bag[i].n -= 1
+    }
+    let _ = s.g.w.set(x, y, z, cell)
+    s.g.act_out(DEED_USE)
+    s.g.note(4, 0.5)
+}
+
+/// Seed this body carries.
+fn Server.seed_for(s: Server, k: u64) -> Option<u32> {
+    let bag = if s.g.turn == k.to_i32() { s.g.p.bag } else { s.g.seats[k].p.bag }
+    for q in bag { if q.n > 0 && s.g.r.seedling(q.item).is_some() { return .Some(q.item) } }
+    .None
+}
+
+/// Seed of what grows beside a cell, so that a row goes on as it began.
+fn Server.neighbour_crop(s: Server, x: i32, y: i32, z: i32) -> Option<u32> {
+    for r in 1..5i32 { for (dx, dz) in [(r, 0i32), (-r, 0), (0, r), (0, -r)] {
+        let b = s.g.w.get(x + dx, y, z + dz)
+        let seed = if crop_of(b) is .Some((c, _s)) { SEEDS + c.to_u32() } else if s.g.r.breed_of(b) is .Some(q) { q.seed } else { 0u32 }
+        if seed != 0 && s.g.r.seedling(seed).is_some() { return .Some(seed) }
+    } }
+    .None
+}
+
+fn Server.field_task(s: Server, w: u64, k: u64, me: V3) -> Option<FieldTask> {
+    let post = s.crew[w].post
+    let best: Option<FieldTask> = .None
+    let least: f32 = 1.0e9
+    let seed = s.seed_for(k)
+    let mortal = s.g.seats[k].p.mode is .Survival
+    for y in fi(post.y) - 4..fi(post.y) + 5 { for z in fi(post.z) - FIELD..=fi(post.z) + FIELD { for x in fi(post.x) - FIELD..=fi(post.x) + FIELD {
+        let b = s.g.w.cell(x, y, z)
+        let ripe = s.g.r.pickable(b)
+        if !ripe && !(b == AIR && is_furrow(s.g.w.get(x, y - 1, z))) { continue }
+        let sow: Option<u32> = if ripe { .None } else if seed is .Some(c) { .Some(c) } else if mortal { .None } else { s.neighbour_crop(x, y, z) }
+        if !ripe && sow is .None || s.crew[w].bad.contains((x, y, z)) { continue }
+        // Ripe plants come first.
+        let far = v3(x.to_f32() + 0.5, y.to_f32(), z.to_f32() + 0.5).sub(me).len() + (if ripe { 0.0 } else { 40.0 })
+        if far < least { least = far; best = .Some(FieldTask { x, y, z, sow }) }
+    } } }
+    best
+}

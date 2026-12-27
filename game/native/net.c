@@ -1,31 +1,29 @@
 // Sockets: the door others join through, dialling out, and calls on the local network.
 // Nothing here blocks the game. Everything crosses as numbers or (pointer, length) pairs.
 #define _GNU_SOURCE
-#include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
-#include <ifaddrs.h>
-#include <net/if.h>
-#include <netdb.h>
-#include <netinet/tcp.h>
-#include <poll.h>
-#include <pthread.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
-#include <sys/time.h>
-#include <unistd.h>
+#ifndef _WIN32
+#include <arpa/inet.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netdb.h>
+#include <netinet/tcp.h>
+#endif
+#include "port.h"
 
 typedef const uint8_t *B;
 static char *cstr(char *o, size_t cap, B p, size_t n) { if (n >= cap) n = cap - 1; memcpy(o, p, n); o[n] = 0; return o; }
 
 // Little waits unsent in the kernel, so what the server decides to send now is what goes next.
 static int tune(int f) {
-  int y = 1, low = 32768; setsockopt(f, IPPROTO_TCP, TCP_NODELAY, &y, sizeof y); setsockopt(f, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &low, sizeof low);
+  int y = 1, low = 32768; port_quiet(f); setsockopt(f, IPPROTO_TCP, TCP_NODELAY, &y, sizeof y); setsockopt(f, IPPROTO_TCP, TCP_NOTSENT_LOWAT, &low, sizeof low);
   fcntl(f, F_SETFL, fcntl(f, F_GETFL) | O_NONBLOCK); fcntl(f, F_SETFD, FD_CLOEXEC); return f;
 }
 // `at` is the address to listen on, or empty for every one this machine has.
@@ -37,7 +35,7 @@ int32_t hn_listen(B at, size_t an, uint32_t port) {
   setsockopt(f, SOL_SOCKET, SO_REUSEADDR, &y, sizeof y); if (!is4) setsockopt(f, IPPROTO_IPV6, IPV6_V6ONLY, &n, sizeof n);
   if (bind(f, is4 ? (void *)&four : (void *)&six, is4 ? sizeof four : sizeof six) || listen(f, 16)) { close(f); return -1; } return tune(f);
 }
-int32_t hn_accept(int32_t l) { int f = l < 0 ? -1 : accept(l, NULL, NULL); return f < 0 ? -1 : tune(f); }
+int32_t hn_accept(int32_t l) { int f = l < 0 ? -1 : accept4(l, NULL, NULL, SOCK_CLOEXEC); return f < 0 ? -1 : tune(f); }
 // The port a listening socket got, for a listen on port 0.
 uint32_t hn_port(int32_t f) { struct sockaddr_storage a; socklen_t n = sizeof a; if (f < 0 || getsockname(f, (void *)&a, &n)) return 0; return ntohs(a.ss_family == AF_INET ? ((struct sockaddr_in *)&a)->sin_port : ((struct sockaddr_in6 *)&a)->sin6_port); }
 
@@ -77,8 +75,20 @@ uint64_t hn_dial(B h, size_t n, uint32_t port) {
 int32_t hn_dialled(uint64_t h) { struct call *c = (void *)h; if (!c) return -1; if (atomic_load(&c->state) != 1) return -2; int f = c->fd; free(c); return f; }
 void hn_hang(uint64_t h) { struct call *c = (void *)h; int was = 0; if (!c) return; if (!atomic_compare_exchange_strong(&c->state, &was, 2)) { if (c->fd >= 0) close(c->fd); free(c); } }
 int32_t hn_busy(void) { return atomic_load(&busy); }
+// How many sockets this program has open. Files don't count: worlds are written by a thread of their own, whenever it gets to it.
+#ifdef _WIN32
+int32_t hn_sockets(void) { return port_sockets(); }
+#else
+int32_t hn_sockets(void) {
+  int n = 0, kind; long most = sysconf(_SC_OPEN_MAX); if (most < 0 || most > 65536) most = 65536;
+  for (int f = 0; f < most; f++) { socklen_t l = sizeof kind; n += !getsockopt(f, SOL_SOCKET, SO_TYPE, &kind, &l); }
+  return n;
+}
+#endif
 
 // Bytes read, 0 for nothing yet, -1 once closed.
+// There and back in microseconds, as the system measured it while connecting. 0 if it can't say.
+uint32_t hn_delay(int32_t f) { return f < 0 ? 0 : port_rtt(f); }
 int32_t hn_read(int32_t f, uint8_t *b, size_t n) { ssize_t r = recv(f, b, n, 0); return r > 0 ? (int32_t)r : r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ? 0 : -1; }
 // In steady.c, which speaks when we can't.
 int line_take(int f); void line_gone(int f);
@@ -130,5 +140,9 @@ int32_t hn_heard(int32_t f, uint8_t *b, size_t n, uint8_t *who, size_t wn, uint3
 int32_t hn_typed(uint8_t *b, size_t n) { struct pollfd p = {.fd = 0, .events = POLLIN}; if (poll(&p, 1, 0) <= 0) return 0; if (!(p.revents & (POLLIN | POLLHUP))) return p.revents ? -1 : 0; ssize_t r = read(0, b, n); return r > 0 ? (int32_t)r : r < 0 && errno == EAGAIN ? 0 : -1; }
 
 static volatile sig_atomic_t halt; static void on_quit(int s) { (void)s; halt = 1; }
+#ifdef _WIN32
+void hn_catch(void) { port_on_end(on_quit); }
+#else
 void hn_catch(void) { signal(SIGINT, on_quit); signal(SIGTERM, on_quit); }
+#endif
 int32_t hn_quit(void) { return halt; }

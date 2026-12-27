@@ -2,7 +2,6 @@
 // it prints through a pipe (never a file: the invite code is in there), and makes sure it dies with us.
 // What to run and what the lines mean is all in tunnel.blood.
 #define _GNU_SOURCE
-#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -10,14 +9,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/prctl.h>
-#include <sys/resource.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/un.h>
-#include <sys/wait.h>
 #include <time.h>
-#include <unistd.h>
+#include "port.h"
+#ifdef _WIN32
+#include "tunnel_win.h"
+#else
+#include <dirent.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 
 typedef const uint8_t *B;
 static char *cstr(char *o, size_t cap, B p, size_t n) { if (n >= cap) n = cap - 1; memcpy(o, p, n); o[n] = 0; return o; }
@@ -28,7 +27,7 @@ static int runs(const char *p) { struct stat s; return !stat(p, &s) && S_ISREG(s
 // The helper beside the game, or on PATH. BLOODCRAFT_TAILCAT names another, or "none" to do without.
 int32_t hs_tube_find(uint8_t *b, size_t n) {
   char p[4400], me[4096]; const char *o = getenv("BLOODCRAFT_TAILCAT"); if (o && *o) return runs(o) ? give(o, b, n) : 0;
-  ssize_t k = readlink("/proc/self/exe", me, sizeof me - 1);
+  ssize_t k = port_self(me, sizeof me - 1);
   if (k > 0) { me[k] = 0; char *s = strrchr(me, '/'); if (s) { *s = 0; snprintf(p, sizeof p, "%s/tailcat", me); if (runs(p)) return give(p, b, n); } }
   for (const char *s = getenv("PATH"); s && *s;) {
     const char *e = strchrnul(s, ':'); int l = (int)(e - s);
@@ -39,12 +38,38 @@ int32_t hs_tube_find(uint8_t *b, size_t n) {
 }
 
 // The script that fetches it, beside the game's own files.
+// Not on a Mac: there is nothing to download, and a file added to a sealed app would break the seal. Nor where the game lies
+// in a place that can't be written to, such as an AppImage.
 int32_t hs_tube_fetcher(uint8_t *b, size_t n) {
-  char p[4400], me[4096]; ssize_t k = readlink("/proc/self/exe", me, sizeof me - 1); if (k <= 0) return 0; me[k] = 0; char *s = strrchr(me, '/'); if (!s) return 0; *s = 0;
-  snprintf(p, sizeof p, "%s/../tools/fetch-tailcat", me); return runs(p) ? give(p, b, n) : 0;
+#ifdef __APPLE__
+  (void)b; (void)n; return 0;
+#else
+  char p[4400], me[4096]; ssize_t k = port_self(me, sizeof me - 1); if (k <= 0) return 0; me[k] = 0; char *s = strrchr(me, '/'); if (!s) return 0; *s = 0;
+  snprintf(p, sizeof p, "%s/../tools/fetch-tailcat", me); return !access(me, W_OK) && runs(p) ? give(p, b, n) : 0;
+#endif
+}
+// What sort of copy this is, for telling the player how to get the helper: 1 on a Mac, 2 on Windows, else 0, and 4 more when
+// it was built here from its source.
+int32_t hs_tube_copy(void) {
+  char p[4400], me[4096]; ssize_t k = port_self(me, sizeof me - 1); int source = 0;
+  if (k > 0) { me[k] = 0; char *s = strrchr(me, '/'); if (s) { *s = 0; snprintf(p, sizeof p, "%s/../workspace.blood", me); source = access(p, R_OK) ? 0 : 4; } }
+#ifdef __APPLE__
+  source |= 1;
+#endif
+  return source;
 }
 
 // ---- a folder only this user can open, for the socket and a key while it is needed ----
+// Empties one, with what the helper keeps there for itself: a list of relays, and nothing else so far. Never follows a link.
+static void empty(int f, int deep) {
+  DIR *d = fdopendir(f); struct dirent *e; if (!d) { close(f); return; }
+  while ((e = readdir(d))) {
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !unlinkat(dirfd(d), e->d_name, 0)) continue;
+    int in = deep ? openat(dirfd(d), e->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC) : -1; if (in >= 0) empty(in, deep - 1);
+    unlinkat(dirfd(d), e->d_name, AT_REMOVEDIR);
+  }
+  closedir(d);
+}
 static void sweep(const char *top) {
   // Folders left by games that crashed. Each is named after the process that made it.
   DIR *d = opendir(top); struct dirent *e; if (!d) return;
@@ -52,7 +77,7 @@ static void sweep(const char *top) {
     int pid; if (sscanf(e->d_name, "bloodcraft-far-%d-", &pid) != 1 || pid <= 0 || !kill(pid, 0) || errno != ESRCH) continue;
     char p[4400]; struct stat s; snprintf(p, sizeof p, "%s/%s", top, e->d_name); if (lstat(p, &s) || !S_ISDIR(s.st_mode) || s.st_uid != getuid()) continue;
     int f = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); if (f < 0) continue;
-    unlinkat(f, "door", 0); unlinkat(f, "key.private.json", 0); close(f); rmdir(p);
+    empty(f, 6); rmdir(p);
   }
   closedir(d);
 }
@@ -62,8 +87,9 @@ int32_t hs_tube_room(uint8_t *b, size_t n) {
   return mkdtemp(p) ? give(p, b, n) : 0;
 }
 void hs_tube_unroom(B d, size_t dn) {
-  char p[128], q[160]; cstr(p, sizeof p, d, dn); if (!strstr(p, "/bloodcraft-far-")) return;
-  snprintf(q, sizeof q, "%s/door", p); unlink(q); snprintf(q, sizeof q, "%s/key.private.json", p); unlink(q); rmdir(p);
+  char p[128]; cstr(p, sizeof p, d, dn); if (!strstr(p, "/bloodcraft-far-")) return;
+  int f = open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC); if (f >= 0) empty(f, 6);
+  rmdir(p);
 }
 // Writes a secret where only this user can read it, all at once or not at all.
 int32_t hs_tube_hide(B at, size_t an, B b, size_t n) {
@@ -104,10 +130,9 @@ int32_t hs_tube_start(B prog, size_t pn, B room, size_t rn, B args, size_t an) {
   int null = open("/dev/null", O_RDWR | O_CLOEXEC); pid_t us = getpid(), c = fork();
   if (!c) {
     // A game that crashes can't tidy up, so the kernel is asked to.
-    prctl(PR_SET_PDEATHSIG, SIGKILL); if (getppid() != us) _exit(125);
-    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); struct rlimit none = {0, 0}; setrlimit(RLIMIT_CORE, &none);
+    port_tie(us); struct rlimit none = {0, 0}; setrlimit(RLIMIT_CORE, &none);
     sigset_t z; sigemptyset(&z); sigprocmask(SIG_SETMASK, &z, NULL); setpgid(0, 0); signal(SIGPIPE, SIG_DFL);
-    dup2(null, 0); dup2(io[1], 1); dup2(io[1], 2); if (close_range(3, ~0u, 0) && errno == ENOSYS) for (int i = 3; i < 1024; i++) close(i);
+    dup2(null, 0); dup2(io[1], 1); dup2(io[1], 2); port_close_from(3);
     if (chdir(d)) _exit(126); execve(p, v, e); _exit(127);
   }
   for (int i = 0; i < m; i++) free(e[i]); close(io[1]); if (null >= 0) close(null); if (c < 0) { close(io[0]); return 0; }
@@ -143,10 +168,11 @@ int32_t hs_tube_visitor(int32_t door, int32_t h) {
   struct tube *t = of(h);
   for (int i = 0; i < 8; i++) {
     int f = door < 0 ? -1 : accept4(door, NULL, NULL, SOCK_NONBLOCK | SOCK_CLOEXEC); if (f < 0) return -1;
-    struct ucred u; socklen_t l = sizeof u; if (t && t->pid > 0 && !getsockopt(f, SOL_SOCKET, SO_PEERCRED, &u, &l) && u.pid == t->pid) return f;
+    pid_t pid; uid_t uid; if (t && t->pid > 0 && !port_peer(f, &pid, &uid) && pid == t->pid) return f;
     close(f);
   }
   return -1;
 }
 int32_t hs_tube_trial(void) { return getenv("BLOODCRAFT_FAR_TRIAL") != NULL; }
 int32_t hs_tube_tty(void) { return isatty(2); }
+#endif

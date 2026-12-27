@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
-# x check|test|build|shot|bench|live|remote|steady|guide|play|menus|mcp|music|cli|net|keys|all   Builds and checks. Only a few run at once on this machine, so
-# many people (or agents) can share it. Every step has a deadline, long enough for when dozens of games share one graphics chip.
-set -u; cd "$(dirname "$0")/.."; export PATH="$HOME/.blood/bin:$PATH"; mkdir -p .build
+# x check|test|build|shot|inturn|rehearse|bench|speed|live|guard|fuzz|remote|steady|held|guide|play|menus|mcp|music|cli|net|others|web|keys|agents|crew|quick|older|all   Builds and checks. At most six steps run at once,
+# so the computer stays usable. Every step has a deadline, long enough for a busy machine.
+set -u; cd "$(dirname "$0")/.."; export PATH="$(tools/blood-bin):$PATH"; mkdir -p .build
+export BLOOD_TOOLCHAIN=${BLOOD_TOOLCHAIN-$(tools/blood-bin --version)}    # also for the plugins a game builds while it is tried
+export BLOODCRAFT_ONLY_PATH=1    # a test never finds your own agent, which is signed in and costs money (agents/native/find.c)
 export BLOOD_TEST_TIMEOUT_MS=${BLOOD_TEST_TIMEOUT_MS:-120000}    # for each test; the usual 30 s run out on a busy machine
-slots=${BLOODCRAFT_SLOTS:-$HOME/.cache/bloodcraft-src/slots}; mkdir -p "$slots"
+# Working copies cloned from one repository on this computer count together: their slots are beside it. Any other clone has its own.
+slots=$(git config remote.origin.url 2>/dev/null); case $slots in /*) slots=${slots%/*}/slots;; *) slots=$PWD/.build/slots;; esac
+slots=${BLOODCRAFT_SLOTS:-$slots}; mkdir -p "$slots"
 slot() { while :; do for i in 1 2 3 4 5 6; do exec 9>"$slots/$i"; flock -n 9 && return; done; sleep 0.$((RANDOM % 5 + 2)); done; }
 quiet() { grep -vE '^\s*\|$|^query-v2|pass cases'; }
 one() { ( slot; nice -n ${BLOODCRAFT_NICE:-10} timeout "$1" "${@:2}" 9>&- 2>&1 | quiet; r=${PIPESTATUS[0]}; [ $r -ne 124 ] || echo "FAIL out of time after $1 s: ${*:2}"; exit $r ); }
@@ -20,25 +24,48 @@ bl() {
 case ${1:-all} in
 far) one 180 tools/far-check;;    # playing by invite code, with a stand-in for tailcat and no network
 check) # x check [PACKAGE...]
-  shift; [ $# -gt 0 ] || set -- core skin sdk cli game
-  at=(); for p in "$@"; do bl 180 blood check $p & at+=($!); done; r=0; for j in "${at[@]}"; do wait $j || r=1; done; exit $r;;
+  shift; at=(); r=0; [ $# -gt 0 ] || { set -- core skin sdk cli game agents island phone web; python3 tools/windows_names.py & at+=($!); one 240 python3 tools/other_systems.py & at+=($!); }    # and whether our C builds on Windows, a Mac and phones
+  for p in "$@"; do bl 180 blood check $p & at+=($!); done; for j in "${at[@]}"; do wait $j || r=1; done; exit $r;;
 test) # x test [PACKAGE...]. In turn, since some core tests measure time.
-  shift; [ $# -gt 0 ] || set -- core skin game cli
-  r=0; for p in "$@"; do case $p in game) fast=--release;; *) fast=;; esac; bl 300 blood test --engine native $fast $p || r=1; done; exit $r;;
+  shift; [ $# -gt 0 ] || set -- core skin game cli agents
+  r=0; for p in "$@"; do case $p in game) fast=--release;; *) fast=;; esac; bl 600 blood test --engine native $fast $p || r=1; done; exit $r;;
 build) # One at a time: blood drops a build when a newer one starts on the same sources.
   # A build cut off has to begin again, so on a busy machine a short limit costs more than it saves.
   bl 1200 blood build game.main --release -o .build/bloodcraft && bl 600 blood build cli.main --release -o .build/bcraft;;
 shot) shift; one 60 .build/bloodcraft --shot "$@";;    # x shot OUT.png [--run "cmd; cmd"] [--look Y,P] [--size W,H]
+inturn) BLOODCRAFT_PROGRAMS=one one 60 .build/bloodcraft --shot .build/inturn.png --size 640,360;;    # the same where shaders are made one after another, as for some drivers on Windows
+rehearse) # Is everything drawn as its shaders say (`//drawn`, `//corners`)? What isn't makes a Mac stand still when it is first drawn: native/programs.c
+  h=$(mktemp -d .build/rehearse.XXXX); BLOODCRAFT_HOME=$h BLOODCRAFT_GL=41 BLOODCRAFT_PROGRAMS=rehearse BLOODCRAFT_START=1 one 60 .build/bloodcraft --shot "$h/a.png" --size 640,360 > "$h/log"; r=$?; [ $r -eq 0 ] || cat "$h/log"
+  grep -q 'letters$' "$h/log" || { echo "FAIL rehearse: nothing was rehearsed"; r=1; }; grep -E 'NEW for|REFUSED' "$h/log" && { echo "FAIL rehearse: these need a //drawn or //corners line"; r=1; }; rm -r "$h"; exit $r;;
 bench) shift; h=$(mktemp -d .build/bench.XXXX); BLOODCRAFT_HOME=$h BLOODCRAFT_SOCKET=$h/s one 90 .build/bloodcraft --bench "$@"; r=$?; rm -r "$h"; exit $r;;    # x bench [--radius N] [--size W,H]: speed, on a fixed path
 net) h=$(mktemp -d .build/net.XXXX); BLOODCRAFT_HOME=$h one 180 .build/bloodcraft --nettest; r=$?; rm -r "$h"; exit $r;;    # joining, hosting and leaving over real sockets on 127.0.0.1
+serverbuild) bl 600 tools/build-server;;    # the server program, for old systems: docs/SERVER.md
+server) # starts it, joins it, kills it, restores it, and changes its plugins from another machine
+  one 240 python3 tools/server_test.py "${@:2}" & a=$!; r=0
+  [ $# -gt 1 ] || { BLOODCRAFT_SERVER=$PWD/.build/bloodcraft-server one 240 bash tools/remote.sh || r=1; BLOODCRAFT_SERVER=.build/bloodcraft-server one 240 python3 tools/crew_test.py own || r=1; }
+  wait $a && exit $r; exit 1;;
+speed) shift; one 240 python3 tools/speed.py "$@";;    # x speed [show|keep [NAME...]]: has the game become slower? By counts, not by the clock: tests/speed.txt
 live) # x live [edits|bad|talk|hands]: plugins in a running game. Without a name, all parts side by side.
   if [ $# -gt 1 ]; then one 300 bash tools/live.sh "$2"; exit; fi
-  at=(); for p in edits bad talk hands; do one 300 bash tools/live.sh $p & at+=($!); done; r=0; for j in "${at[@]}"; do wait $j || r=1; done; exit $r;;
+  at=(); for p in edits bad talk hands; do one 300 bash tools/live.sh $p & at+=($!); done
+  one 300 python3 tools/assay_test.py $((20000 + RANDOM % 9000)) worth & at+=($!); r=0;    # and no way to gain, however definitions change
+  for j in "${at[@]}"; do wait $j || r=1; done; exit $r;;
 remote) one 240 bash tools/remote.sh;;    # an admin changing plugins on a server they are not on
-steady) one 120 python3 tools/steady.py;;    # nobody drops while the server is held up, and a push survives a line that does
+steady) one 300 python3 tools/steady.py;;    # nobody drops while the server is held up, and a push survives a line that does
+held) one 120 python3 tools/held_up.py;;    # a friend gets in although their game or the host's stands still for longer than anyone waits
 guide) one 240 python3 tools/guide.py;;    # every plugin in docs/PLUGINS.md
-keys) python3 tools/keys.py;;    # docs/CONTROLS.md and help against the code
+others) bl 900 python3 tools/other_systems.py --blood;;    # has Blood translate the game and bcraft for Windows and the Mac
+keys) python3 tools/keys.py && python3 tools/units.py;;    # docs/CONTROLS.md and help against the code, and texture units used twice
+guard) one 240 bash tools/guard.sh & a=$!; one 120 bash tools/walls.sh & b=$!; wait $a; r=$?; wait $b && exit $r; exit 1;;    # what plugins, their builds, companions and local tools must not manage
+fuzz) shift; export BLOOD_TEST_TIMEOUT_MS=110000; at=(); for p in core skin; do one 120 blood test --engine native --release $p -k fuzz --seeds "${1:-0:20}" & at+=($!); done; r=0; for j in "${at[@]}"; do wait $j || r=1; done; exit $r;;    # x fuzz START:COUNT
+web) # the game in a browser: docs/WEB.md. Emscripten is 1.4 GB, so only where it has been fetched already.
+  [ -d "${BLOODCRAFT_EMSDK:-$HOME/.cache/bloodcraft-src/emsdk}" ] || { echo "web: not built and not tried, there is no Emscripten here (tools/web build fetches it)"; exit 0; }
+  bl 900 tools/web build && one 400 tools/web check;;
 mcp) one 180 python3 tools/mcp_test.py;;    # a strict MCP client against a game of its own
+older) one 300 python3 tools/older_worlds.py;;    # worlds made by older releases, with everything in them
+crew) one 300 python3 tools/crew_test.py;;    # /make and companions, from the keyboard to the blocks, with a fake agent
+quick) shift; one 240 python3 tools/quick.py "$@";;    # x quick [RUNS] [--pace S] [NAMES]: how long a companion takes from Enter to the last block, and where it goes
+agents) one 240 python3 tools/agent_test.py;;    # who thinks for companions: fakes of every kind, good and hostile
 play) # x play [FILE.play...]: a scripted player, see docs/PLAYTEST.md. Several run side by side; without a file, every one of them.
   shift; [ $# -gt 0 ] || set -- tests/play/*.play
   at=(); for p in "$@"; do one 300 tools/play.py "$p" & at+=($!); done; r=0; for j in "${at[@]}"; do wait $j || r=1; done; exit $r;;
@@ -53,9 +80,15 @@ all) # Steps that don't need each other run side by side; the slots keep the mac
   case $(ps -o args= -p $PPID) in *tools/land*) case $slots in */landing) ;; *) export BLOODCRAFT_SLOTS=$slots/landing BLOODCRAFT_NICE=0;; esac
     # Files that passed in someone else's landing needn't be checked twice.
     passed=${slots%/landing}/passed/$(git rev-parse 'HEAD^{tree}'); [ -z "$(git status --porcelain)" ] && [ -e "$passed" ] && { echo "these exact files have passed already"; exit 0; };; esac
+  "$0" serverbuild & own=$!; "$0" others & others=$!    # beside everything else
   both() { local at=() r=0 j; for j in "$@"; do "$0" $j & at+=($!); done; for j in "${at[@]}"; do wait $j || r=1; done; return $r; }
-  both check test build keys && both "shot .build/smoke.png --size 640,360" live remote steady guide play mcp music cli net || exit 1
+  both check test build keys || exit 1
+  "$0" web & web=$!    # after `build`: Blood drops a build when a newer one starts on the same sources
+  both "shot .build/smoke.png --size 640,360" inturn rehearse speed live guard remote steady held guide play mcp music cli net agents crew older || exit 1
   "$0" far || exit 1
+  wait $own && "$0" server || exit 1
+  wait $others || exit 1
+  wait $web || exit 1
   [ -z "${passed:-}" ] || [ -n "$(git status --porcelain)" ] || { mkdir -p "${passed%/*}"; : > "$passed"; };;
-*) echo "x check|test|build|shot|bench|live|remote|steady|guide|play|menus|mcp|music|cli|net|keys|all"; exit 2;;
+*) echo "x check|test|build|shot|inturn|rehearse|bench|speed|live|guard|fuzz|remote|steady|held|guide|play|menus|mcp|music|cli|net|others|web|keys|agents|crew|quick|older|all"; exit 2;;
 esac

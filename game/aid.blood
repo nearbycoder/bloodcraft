@@ -1,0 +1,65 @@
+/// What a controller gets for not being a mouse: the view slows down across somebody to hit, and the hands feel what
+/// happens. Neither ever moves the view or plays for anyone.
+namespace game
+
+/// How close the crosshair is to a creature one could mean, 0 to 1. Only ever slows the view while it is being turned.
+pub fn near_aim(g: core.Game) -> f32 {
+    let eye = g.eye()
+    let ahead = core.look_dir(g.p.yaw, g.p.pitch)
+    let best: f32 = 0.0
+    for m in g.mobs {
+        if m.hp <= 0.0 || m.tame { continue }
+        let to = core.v3(m.body.p.x - eye.x, m.body.p.y + m.size * 0.5 - eye.y, m.body.p.z - eye.z)
+        let far = to.len()
+        if far < 0.5 || far > 22.0 { continue }
+        let along = to.dot(ahead)
+        if along <= 0.0 { continue }
+        // How far past its edge one looks, against the width of a thumb's slip.
+        let aside = std.f32.max(std.f32.max(far * far - along * along, 0.0).sqrt() - m.size * 0.6, 0.0) / along
+        best = std.f32.max(best, 1.0 - aside / 0.09)
+    }
+    core.clampf(best, 0.0, 1.0)
+}
+
+/// What the last frame was like, to tell what has just happened.
+pub struct Tremor { health: f32 = 100.0, shake: f32 = 0.0, fell: f32 = 0.0, mine: core.V3 = core.V3 {}, solid: bool = false, begun: bool = false }
+
+/// Low and high motor, 0 to 1, and for how many milliseconds; nothing when all is quiet.
+pub fn Tremor.feel(mut q: Tremor, g: core.Game) -> Option<(f32, f32, i32)> {
+    let was = Tremor { health: q.health, shake: q.shake, fell: q.fell, mine: q.mine, solid: q.solid, begun: q.begun }
+    let at = g.p.mine
+    q.health = g.p.health
+    q.shake = g.shake
+    q.fell = g.p.body.v.y
+    q.mine = at
+    q.solid = g.w.get(at.x.floor().to_i32(), at.y.floor().to_i32(), at.z.floor().to_i32()) != 0
+    q.begun = true
+    if !was.begun { return .None }
+    let (low, high, long) = (0.0f32, 0.0f32, 0i32)
+    let lost = was.health - g.p.health
+    if lost > 0.8 && g.p.health > 0.0 { low = core.clampf(0.25 + lost * 0.03, 0.0, 1.0); high = 0.3; long = 170 }
+    // Blasts, heavy blows, and one's own that land.
+    let more = g.shake - was.shake
+    if more > 0.07 { low = std.f32.max(low, core.clampf(more * 1.3, 0.0, 1.0)); high = std.f32.max(high, core.clampf(more * 2.0, 0.0, 0.7)); long = larger_of(long, 90 + (core.clampf(more, 0.0, 1.0) * 260.0).to_i32()) }
+    // Down on the ground after a fall, not after a step.
+    if g.p.body.grounded && was.fell < -8.0 { low = std.f32.max(low, core.clampf((-was.fell - 6.0) / 16.0, 0.15, 1.0)); long = larger_of(long, 90) }
+    // The block came loose.
+    if was.solid && !q.solid && was.mine.sub(at).len() < 0.01 && g.p.swing > 0.0 { high = std.f32.max(high, 0.35); low = std.f32.max(low, 0.12); long = larger_of(long, 55) }
+    if long == 0 { .None } else { .Some((low, high, long)) }
+}
+
+fn larger_of(a: i32, b: i32) -> i32 { if a > b { a } else { b } }
+
+/// Takes what one looks at in hand: from the belt, or from the satchel onto the belt. Answers what to ask for, if anything.
+pub fn picked(mut g: core.Game) -> Option<(u8, u32)> {
+    let .Some(t) = g.look() else { return .None }
+    let b = g.w.get(t.x, t.y, t.z)
+    if b == 0 { return .None }
+    // The block itself, or what it leaves when it is dug.
+    for item in [b, g.r.blocks[b.to_u64()].drop] {
+        if item == 0 { continue }
+        for i in 0..8u64 { if g.p.bag[i].n > 0 && g.p.bag[i].item == item { g.p.held = i; return .None } }
+        for i in 8..32u64 { if g.p.bag[i].n > 0 && g.p.bag[i].item == item { return .Some((core.ACT_NUMBER, (i * 8 + g.p.held).to_u32())) } }
+    }
+    .None
+}
