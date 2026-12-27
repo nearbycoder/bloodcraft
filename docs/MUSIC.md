@@ -33,14 +33,20 @@ Only you hear what you keep. Nothing you type or make leaves your computer.
 
 No model comes with the game. The ready script uses ACE-Step 1.5 for music (MIT) and MOSS-SoundEffect 2 for sounds (Apache-2.0):
 
-    python3 tools/makers/make-audio.py --setup      says what it would download, asks, then does it: about 50 GB
-    python3 tools/makers/make-audio.py --check      says what is ready and what is missing
+    python3 tools/makers/make-audio.py --check      says what is here, where, and what is missing
+    python3 tools/makers/make-audio.py --setup      looks for them, says what it would download, asks, then does it: up to 50 GB
 
 Then put one line in a file named `maker` in the game's folder:
 
     python3 /full/path/to/tools/makers/make-audio.py
 
-The game runs one job at a time, at the lowest priority, and only when 12 GB of memory is free (`BLOODCRAFT_MAKER_MB` changes that). It uses the processor, not the graphics chip, so a song takes a while.
+**Are the models on this computer already?** Then they can stay where they are. Both commands look through the Hugging Face cache and ComfyUI. For any other folder, put its path in a file named `models` in the game's folder, one to a line, or in front of the command:
+
+    BLOODCRAFT_MODELS=/path/to/models python3 /full/path/to/tools/makers/make-audio.py
+
+Such folders are only read. What a song needs to change it copies into the game's folder first, and where `bwrap` is installed the folders can't be written to at all. ACE-Step is found as it comes from its makers: `checkpoints/acestep-v15-turbo` with `vae` and `Qwen3-Embedding-0.6B` beside it. The single file packed for ComfyUI is a different format and isn't used. The programs themselves are looked for in `ace` and `moss`, their Python in `va` and `vm`.
+
+The game runs one job at a time, at the lowest priority, and only when 12 GB of memory is free (`BLOODCRAFT_MAKER_MB` changes that). It uses the processor, up to six threads of it, and not the graphics chip. On a fast one that was busy with other things, a song of half a minute took two minutes and a sound twelve: the sound model always makes ten seconds and throws the rest away.
 
 **The graphics chip is off, and is best left off.** `BLOODCRAFT_MUSIC_ON_CHIP=yes` in front of the command lets songs use it, which is many times faster, **but it can freeze the picture**: while the game was drawing on the same chip, a song has hung it, and the restart that followed closed other programs too. Save your work first. Sounds never use the chip.
 

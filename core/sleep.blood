@@ -1,0 +1,230 @@
+/// What becomes of a plugin's things while the plugin is away. Its blocks and items stay in the world
+/// and in every bag, asleep: they look like a crate in their own colors, do nothing, and keep their
+/// name, their number and whatever is in them. Its recipes, ores, goals and creatures rest too.
+///
+/// There is one mark for all of it, `asleep=PLUGIN` at the end of the line that defined the thing.
+/// Saying the line again without the mark wakes it. The line keeps its place in the log of
+/// definitions, so saves and people who join later agree with everyone else.
+namespace core
+
+const ASLEEP: str = " asleep="
+/// Behind the mark when the plugin is here but its newest version no longer speaks of the thing.
+const DROPPED: str = ":dropped"
+const SLEEPERS: str = " defblock defitem defmob defrecipe defprocess defvein defscatter defgoal defloot defmodel defmusic defevent "
+
+/// Who said what. Keys are definitions without their options: `defblock sunwell`.
+pub struct Authors {
+    /// Whose line is running now; empty for people and the game itself.
+    pub now: str = ""
+    of: Map<str, str>
+    /// What has been defined since `hear_plugin`.
+    said: Map<str, bool>
+    /// How many blocks, items and creatures every world has.
+    own: [u64; 3] = [0; 3]
+}
+
+pub fn Authors.new() -> Authors { Authors { of: Map.new(), said: Map.new() } }
+
+/// The definition without the mark, if it has one.
+fn wide_awake(line: str) -> str { if (try line.find(ASLEEP)).ok() is .Some(k) { line[0..k].clone() } else { line.clone() } }
+
+/// What a line defines: a second line with the same key takes the place of the first.
+fn def_key(line: str) -> str {
+    let a = words(wide_awake(line))
+    if a.len() < 2 { return line.clone() }
+    if (a[0] == "defloot" || a[0] == "defform" || a[0] == "defbody" || a[0] == "defmodel" || a[0] == "deffact") && a.len() > 2 { return "${a[0]} ${a[1]} ${a[2]}" }
+    // A recipe is what goes in and what comes out. How much is a detail, as in `exec_defrecipe`.
+    if a[0] == "defrecipe" || a[0] == "defprocess" {
+        let from: u64 = if a[0] == "defrecipe" { 1 } else { 2 }
+        let out = "${a[0]} ${a[1]}"
+        if from == 2 && a.len() > 2 { out.push(" ${a[2]}") }
+        let k = from + 3
+        while k < a.len() {
+            out.push(" ${a[k]}")
+            if k + 2 < a.len() && a[k + 2] == "+" { k += 3 } else { break }
+        }
+        for w in a { if w.starts_with("fluid=") || w.starts_with("gives=") { out.push(" ${w.split(":")[0]}") } }
+        return out
+    }
+    "${a[0]} ${a[1]}"
+}
+
+/// How long the table is that a definition adds to.
+fn Game.table_len(g: Game, c: str) -> u64 {
+    match c {
+        "defrecipe" => g.r.recipes.len(), "defprocess" => g.f.processes.len(), "defvein" => g.r.veins.len(),
+        "defscatter" => g.r.scatters.len(), "defloot" => g.r.loot.len(), "defgoal" => g.goals.len(), _ => 0,
+    }
+}
+
+/// Whether a line is about something no world has by itself. A plugin that repaints bonestone doesn't own it.
+fn Game.is_foreign(g: Game, a: Vec<str>) -> bool {
+    if a.len() < 2 { return false }
+    match a[0] {
+        "defblock" | "defitem" => match g.r.find_item(a[1]) { .None => true, .Some(i) => if i < ITEM_BASE { i.to_u64() >= g.authors.own[0] } else { (i - ITEM_BASE).to_u64() >= g.authors.own[1] } },
+        "defmob" => match g.find_kind(a[1]) { .None => true, .Some(i) => i.to_u64() >= g.authors.own[2] },
+        "deffact" | "defmodel" | "defbody" | "defmusic" => true,
+        "defevent" => g.omen_named(a[1]).is_none(),
+        _ => false,
+    }
+}
+
+/// Runs a definition and notes whose it is.
+fn Game.define(mut g: Game, line: str) -> str {
+    let a = words(line)
+    let mine = g.authors.now.len() > 0
+    let foreign = mine && g.is_foreign(a)
+    let had = g.table_len(a[0])
+    let r = g.run_line(line)
+    if !r.starts_with("ok") { return r }
+    g.remember(line)
+    if !mine { return r }
+    let key = def_key(line)
+    if foreign || g.table_len(a[0]) > had || g.authors.of.contains(key) { let who = g.authors.now.clone(); g.authors.of.insert(key.clone(), who) }
+    g.authors.said.insert(key, true)
+    r
+}
+
+// ---- on the server ----
+
+/// From here on, what is defined counts as said.
+pub fn Server.hear_plugin(mut s: Server) { s.g.authors.said = Map.new() }
+
+/// Every line in the log that this plugin wrote, with its key.
+fn Game.lines_of(g: Game, name: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for d in g.defs { let k = def_key(d); if g.authors.of.lookup(k) is .Some(who) { if who == name { out.push((k, d.clone())) } } }
+    out
+}
+
+/// A plugin has finished loading. Returns what it spoke of, to be handed back the next time.
+/// What the version before spoke of and this one doesn't goes to sleep; everything else is awake.
+pub fn Server.wake_plugin(mut s: Server, name: str, before: Vec<str>) -> Vec<str> {
+    let was = std.mem.replace(mut s.g.authors.now, "")
+    let old: Map<str, bool> = Map.new()
+    for k in before { old.insert(k.clone(), true) }
+    for (key, line) in s.g.lines_of(name) {
+        if s.g.authors.said.contains(key) { continue }
+        if line.ends_with(DROPPED) { continue }
+        if old.contains(key) { let _ = s.g.lull(line, "$name$DROPPED"); continue }
+        // One that defines its things only once, ever, still gets them back.
+        if line.contains(ASLEEP) { let _ = s.g.exec(wide_awake(line)) }
+    }
+    s.g.authors.now = was
+    let out: Vec<str> = []
+    for k in s.g.authors.said.keys_view() { out.push(k.clone()) }
+    out
+}
+
+/// A plugin has been taken away: all it brought goes to sleep. Returns how many kinds of thing that is.
+pub fn Server.lull_plugin(mut s: Server, name: str) -> u64 {
+    let n: u64 = 0
+    for (key, line) in s.g.lines_of(name) {
+        if line.contains(ASLEEP) && !line.ends_with(DROPPED) { continue }
+        if s.g.lull(line, name) { n += 1 }
+        if key.starts_with("deffact ") { let _ = s.g.authors.of.remove(key) }
+    }
+    n
+}
+
+/// Every plugin that brought something to this world.
+pub fn Server.plugins_known(s: Server) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in s.g.authors.of.keys_view() { if s.g.authors.of.lookup(k) is .Some(who) { if !out.contains(who) { out.push(who.clone()) } } }
+    out.sort()
+    out
+}
+
+fn Game.lull(mut g: Game, line: str, by: str) -> bool {
+    let a = words(line)
+    if a[0] == "deffact" { let _ = g.exec("deffact ${a[1]} ${a[2]}"); return false }
+    // A body harms nobody while its creatures sleep. A part the plugin no longer has does go.
+    if a[0] == "defbody" { if by.ends_with(DROPPED) && line != "defbody ${a[1]} ${a[2]} gone" { let _ = g.exec("defbody ${a[1]} ${a[2]} gone") }; return false }
+    SLEEPERS.contains(" ${a[0]} ") && g.exec("${wide_awake(line)}$ASLEEP$by").starts_with("ok")
+}
+
+// ---- what sleeping does ----
+
+/// The plugin a line's thing waits for.
+fn sleeper(a: Vec<str>) -> Option<str> { let s = opt(a, "asleep")?; .Some(s.split(":")[0].clone()) }
+
+fn Game.doze_block(mut g: Game, a: Vec<str>) {
+    let .Some(id) = g.r.find_block(a[1]) else { return }
+    let i = id.to_u64()
+    let by = sleeper(a) ?? ""
+    let new = g.r.blocks[i].asleep != by
+    g.r.blocks[i].asleep = by.clone()
+    if by.len() == 0 { return }
+    // Its shape stays, since people and other blocks stand on it; so does what a machine holds.
+    if g.r.blocks[i].figure > 0 { g.r.blocks[i].figure = 0; g.r.blocks[i].shape = .Cube; g.r.blocks[i].opaque = true }
+    g.r.blocks[i].glow = 0
+    g.r.blocks[i].tier = 0
+    g.r.blocks[i].burns = 0
+    g.r.blocks[i].falls = false
+    g.r.blocks[i].hears = false
+    if g.r.blocks[i].hard > 6.0 { g.r.blocks[i].hard = 6.0 }
+    // Broken, it gives itself, so it can be put back and be what it was.
+    if !g.r.blocks[i].spare { g.r.blocks[i].drop = 0 }
+    if g.r.growth_of(id).is_some() { g.r.set_growth(Growth { block: id, chance: 0.0 }) }
+    if !(g.r.blocks[i].shape is .Liquid) { for t in [g.r.blocks[i].top, g.r.blocks[i].side, g.r.blocks[i].bottom, g.r.blocks[i].front, g.r.blocks[i].back] { if t > 0 { g.r.texs[t.to_u64()].asleep = true } } }
+    if new { g.art_dirty = true; g.w.touch_all() }
+}
+
+fn Game.doze_item(mut g: Game, a: Vec<str>) {
+    let .Some(by) = sleeper(a) else { return }
+    let .Some(id) = g.r.find_item(a[1]) else { return }
+    if id < ITEM_BASE { return }
+    let old = g.r.items[(id - ITEM_BASE).to_u64()].clone()
+    let look = old.picture
+    if look is .Some(t) { g.r.texs[t.to_u64()].asleep = true } else { look = g.r.crate_picture() }
+    // Armor stays where it is worn. What wears out stays single, or two could wake up as one.
+    g.r.items[(id - ITEM_BASE).to_u64()] = Item { name: old.name, kind: if old.kind is .Armor { .Armor } else { .Material }, power: if old.kind is .Armor { 0.0 } else { 1.0 }, color: old.color, life: old.life, slot: old.slot, holds: old.holds, picture: look, asleep: by }
+    g.art_dirty = true
+}
+
+/// The crate for items that had no picture of their own.
+fn Registry.crate_picture(mut r: Registry) -> Option<u32> {
+    if r.texs.find_index({ t => t.asleep && t.pack == "asleep" }) is .Some(i) { return .Some(i.to_u32()) }
+    if r.texs.len() >= PIC_OWN { return .None }
+    r.texs.push(Tex { paint: .Crate, pack: "asleep", asleep: true })
+    .Some((r.texs.len() - 1).to_u32())
+}
+
+/// Creatures already here stay, tame; no more come.
+fn Game.doze_mob(mut g: Game, a: Vec<str>) {
+    if sleeper(a) is .None { return }
+    let .Some(k) = g.find_kind(a[1]) else { return }
+    let i = k.to_u64()
+    g.kinds[i].haunt = .Nowhere
+    g.kinds[i].figure = 0
+    g.kinds[i].puppet = 0
+    g.kinds[i].weight = 0.0
+    g.kinds[i].hostile = false
+    g.kinds[i].hunts = false
+    g.kinds[i].damage = 0.0
+    g.kinds[i].shoots = ""
+    g.kinds[i].boon = Boon {}
+}
+
+/// The plugin a thing waits for, or nothing.
+pub fn Registry.waits_for(r: Registry, item: u32) -> str {
+    if item < ITEM_BASE { return if item.to_u64() < r.blocks.len() { r.blocks[item.to_u64()].asleep.clone() } else { "" } }
+    if r.item(item) is .Some(it) { it.asleep.clone() } else { "" }
+}
+
+// ---- in the save ----
+
+fn Game.put_authors(g: Game) -> Vec<u8> {
+    let b: Vec<u8> = []
+    let all: Vec<(str, str)> = []
+    for k in g.authors.of.keys_view() { if g.authors.of.lookup(k) is .Some(who) { all.push((k.clone(), who.clone())) } }
+    all.sort()
+    b.push_u32_le(all.len().to_u32())
+    for (k, who) in all { put_s(mut b, k); put_s(mut b, who) }
+    b
+}
+
+fn Game.get_authors(mut g: Game, mut r: std.bytes.Reader) -> Option<()> {
+    for _i in 0..r.u32_le()? { let k = get_s(mut r)?; let who = get_s(mut r)?; g.authors.of.insert(k, who) }
+    .Some(())
+}

@@ -1,0 +1,290 @@
+/// What people built, in a few words for whoever only sees it from far off. A client needs every changed block of the
+/// chunks around it, but for a town on the horizon an outline will do: what stands well above the ground as cubes of 2
+/// blocks, as relic.blood draws them, and how high the ground was raised or how deep dug. Nothing under the ground is
+/// said, nor anything about whoever only looks in through a gate.
+///
+///     spy      client: SPY, how far it sees in chunks (16 bits)
+///     gists    server: GISTS, then for each chunk: x, z, bytes in its outline (16 bits), the outline
+///
+/// Each is sent once, the nearest first, and again when it has changed and then been left alone for a while. They go out
+/// only when the line is empty and nothing nearer is asked for, and never more than `GIST_RATE` a second.
+///
+///     outline  8 bytes, a bit for each 2 x 2 columns where the ground changed; 8 bytes, one for each where something stands
+///              ground, for each bit: height, block or 0 where it was only dug (16 bits)
+///              standing, for each bit: how many pieces, each: lowest cube, cubes less one, block (16 bits)
+namespace core
+
+const SPY: u8 = 12
+const GISTS: u8 = 157
+/// Bytes a second to one player, before they are compressed, and the most at once.
+const GIST_RATE: f32 = 16000.0
+const GIST_BURST: f32 = 6000.0
+/// Beats a chunk is left alone before its outline is drawn again.
+const GIST_REST: u32 = 300
+/// How many outlines a client keeps, and a server.
+const GISTS_MOST: u64 = 60000
+/// Marks a change that stands for every block from here up to the ground: all of it is gone.
+const DUG: u64 = 1 << 16
+
+/// What one player has been told: which outlines, by what they said, and how far along the list of squares around them
+/// (`World.built`) the telling is.
+@derive(std.Default) struct Spy { far: i32 = 0, told: Map<u64, u32> = Map.new(), list: Vec<u64> = [], at: u64 = 0, k: u64 = 0, from: V3 = V3 {}, listed: u32 = 0, purse: f32 = 0.0 }
+
+/// Outlines a server has drawn, with a number each that says what is in it, and those whose chunk changed since, and when.
+@derive(std.Default) struct Gists { all: Map<u64, (u32, Vec<u8>)> = Map.new(), worn: Map<u64, u32> = Map.new(), beat: u32 = 0 }
+
+// ---- drawing one ----
+
+/// The outline of a chunk with these changes, or nothing where they don't show from afar.
+pub fn gist_of(seed: u32, cx: i32, cz: i32, r: Registry, put: Map<u32, u32>) -> Vec<u8> {
+    let fine: Vec<u32> = Vec.filled<u32>(CELLS, AIR)
+    let low: Vec<i32> = Vec.filled<i32>(256, 999)
+    let cells = put.keys_view()
+    for i in 0..put.len() {
+        let b = put.values_view()[i] & ID
+        let k = r.blocks[b.to_u64()]
+        if b != AIR && (k.shape is .Cube || k.dim) { fine[cells[i].to_u64()] = b }
+        let y = (cells[i] >> 8).to_i32()
+        if y < low[(cells[i] & 255).to_u64()] { low[(cells[i] & 255).to_u64()] = y }
+    }
+    let chart = Chart.new(seed, cx * 16, cz * 16, cx * 16 + 15, cz * 16 + 15)
+    let stood = cubes(fine, chart, cx * 16, cz * 16)
+    let ground: Vec<u8> = Vec.filled<u8>(8, 0)
+    let above: Vec<u8> = Vec.filled<u8>(8, 0)
+    let said: Vec<u8> = []
+    let pieces: Vec<u8> = []
+    for k in 0..64i32 {
+        let (x, z) = (k & 7, k >> 3)
+        let sum: i32 = 0
+        let first: i32 = 0
+        let worn: u32 = AIR
+        for q in 0..4i32 {
+            let (fx, fz) = (x * 2 + (q & 1), z * 2 + (q >> 1))
+            if low[(fx + fz * 16).to_u64()] == 999 && q > 0 { continue }
+            let h = chart.column(cx * 16 + fx, cz * 16 + fz).h
+            if q == 0 { first = h }
+            if low[(fx + fz * 16).to_u64()] == 999 { continue }
+            let (top, b) = top_of(fine, put, r, fx, fz, h)
+            if top > h + RELIC_LIFT { continue }
+            sum += top - h
+            if b != AIR { worn = b }
+        }
+        let more = if sum >= 0 { (sum + 2) / 4 } else { -((2 - sum) / 4) }
+        if more != 0 && first + more >= 0 { ground[z.to_u64()] |= 1u8 << x.to_u8(); said.push((first + more).to_u8()); said.push_u16_le(worn.to_u16()) }
+        if stood.len() == 0 { continue }
+        let n: u8 = 0
+        let mine: Vec<u8> = []
+        let y: i32 = 0
+        while y < CH / 2 {
+            let b = stood[(k + y * 64).to_u64()]
+            if b == 0 { y += 1; continue }
+            let e = y + 1
+            while e < CH / 2 && stood[(k + e * 64).to_u64()] == b { e += 1 }
+            mine.push(y.to_u8())
+            mine.push((e - y - 1).to_u8())
+            mine.push_u16_le(b)
+            n += 1
+            y = e
+        }
+        if n > 0 { above[z.to_u64()] |= 1u8 << x.to_u8(); pieces.push(n); pieces.append_copy(mine) }
+    }
+    if said.len() == 0 && pieces.len() == 0 { return [] }
+    let o = ground
+    o.append_copy(above)
+    o.append_copy(said)
+    o.append_copy(pieces)
+    o
+}
+
+/// How high one column of ground stands with its changes, and the changed block on top of it.
+fn top_of(fine: Vec<u32>, put: Map<u32, u32>, r: Registry, x: i32, z: i32, h: i32) -> (i32, u32) {
+    let y = CH - 1
+    while y > h { let b = fine[cell_at(x, y, z)]; if b != AIR { return (y, b) }; y -= 1 }
+    while y > 0 {
+        let .Some(b) = put.lookup(cell_at(x, y, z).to_u32()) else { return (y, AIR) }
+        let k = r.blocks[(b & ID).to_u64()]
+        if b & ID != AIR && (k.shape is .Cube || k.dim) { return (y, b & ID) }
+        y -= 1
+    }
+    (0, AIR)
+}
+
+/// Whether these bytes are an outline, with no block there isn't.
+fn gist_holds(b: Vec<u8>, blocks: u64) -> bool {
+    if b.len() < 16 { return false }
+    let at: u64 = 16
+    for k in 0..64u64 { if b[k >> 3] >> (k & 7).to_u8() & 1 == 1 { if at + 3 > b.len() || b[at] >= CH.to_u8() || word_at(b, at + 1) >= blocks { return false }; at += 3 } }
+    for k in 0..64u64 {
+        if b[8 + (k >> 3)] >> (k & 7).to_u8() & 1 == 0 { continue }
+        if at >= b.len() || b[at] == 0 || b[at] > 64 { return false }
+        let n = b[at].to_u64()
+        at += 1
+        if at + n * 4 > b.len() { return false }
+        for _i in 0..n { if b[at].to_u32() + b[at + 1].to_u32() > 63 || word_at(b, at + 2) == 0 || word_at(b, at + 2) >= blocks { return false }; at += 4 }
+    }
+    at == b.len()
+}
+
+@inline fn word_at(b: Vec<u8>, at: u64) -> u64 { b[at].to_u64() | (b[at + 1].to_u64() << 8) }
+
+/// An outline as changes, as `far_change` packs them, with this chunk's corner at (x0, z0) in the tract.
+fn spell_out(mut out: Vec<u64>, b: Vec<u8>, x0: i32, z0: i32) {
+    let at: u64 = 16
+    for k in 0..64u64 {
+        if b[k >> 3] >> (k & 7).to_u8() & 1 == 0 { continue }
+        let (x, z, y, id) = (x0 + (k & 7).to_i32() * 2, z0 + (k >> 3).to_i32() * 2, b[at].to_i32(), word_at(b, at + 1).to_u32())
+        at += 3
+        for q in 0..4i32 {
+            if y + 1 < CH { out.push(far_change(x + (q & 1), y + 1, z + (q >> 1), AIR) | DUG) }
+            if id != AIR { out.push(far_change(x + (q & 1), y, z + (q >> 1), id)) }
+        }
+    }
+    for k in 0..64u64 {
+        if b[8 + (k >> 3)] >> (k & 7).to_u8() & 1 == 0 { continue }
+        let (x, z, n) = (x0 + (k & 7).to_i32() * 2, z0 + (k >> 3).to_i32() * 2, b[at].to_u64())
+        at += 1
+        for i in 0..n {
+            let id = word_at(b, at + 2).to_u32()
+            // Two blocks make a cube; the uppermost has all four, for where only heights count.
+            for y in b[at].to_i32()..=(b[at].to_i32() + b[at + 1].to_i32()) {
+                let whole = i + 1 == n && y == b[at].to_i32() + b[at + 1].to_i32()
+                for q in 0..4i32 { if whole || q == 0 || q == 3 { out.push(far_change(x + (q & 1), y * 2 + 1, z + (q >> 1), id)) } }
+            }
+            at += 4
+        }
+    }
+}
+
+// ---- the client's side ----
+
+/// Tells the server how far we see, when that has changed.
+pub fn Client.see_far(mut c: Client, chunks: i32) {
+    if !c.joined || c.looking || c.local || chunks == c.spied { return }
+    c.spied = chunks
+    let at = begin(mut c.out, SPY)
+    c.out.push_u16_le(chunks.to_u16())
+    end(mut c.out, at)
+}
+
+fn Client.take_gists(mut c: Client, mut r: std.bytes.Reader) -> Option<()> {
+    while !r.is_empty() {
+        let cx = get_i(mut r)?
+        let cz = get_i(mut r)?
+        if cx.abs() > 500000 || cz.abs() > 500000 { return .None }
+        let b = bytes_of(r.take(r.u16_le()?.to_u64())?)
+        if b.len() > 0 && !gist_holds(b, c.g.r.blocks.len()) { return .None }
+        c.g.w.hear_of(cx, cz, move b)
+    }
+    .Some(())
+}
+
+/// Keeps the outline of a chunk, or forgets it when there is nothing to see any more.
+fn World.hear_of(mut w: World, cx: i32, cz: i32, move b: Vec<u8>) {
+    let k = chunk_key(cx, cz)
+    if b.len() == 0 { if w.gists.remove(k) is .None { return } }
+    else { if w.gists.len() >= GISTS_MOST && !w.gists.contains(k) { return }; w.gists.insert(k, move b) }
+    let square = chunk_key(cx >> 4, cz >> 4)
+    let _ = w.built.update_or_insert(square, || [k], |mut m| { if !m.contains(k) { m.push(k) } })
+    // Where the blocks themselves are known, the outline says nothing new.
+    if !w.edits.contains(k) { w.stirred.insert(square, 1) }
+}
+
+// ---- the server's side ----
+
+fn Server.take_spy(mut s: Server, i: u64, mut r: std.bytes.Reader) -> Option<()> {
+    let far = r.u16_le()?.to_i32()
+    s.peers[i].spy.far = if far > 512 { 512 } else { far }
+    s.peers[i].spy.listed = 0
+    s.peers[i].spy.list.clear()
+    s.peers[i].spy.at = 0
+    .Some(())
+}
+
+/// Notes which chunks have changed.
+fn Server.wear_gists(mut s: Server, all: Vec<Blob>) {
+    if all.len() == 0 { return }
+    s.gists.beat = s.beat
+    for q in all { if s.gists.all.contains(q.key) { s.gists.worn.insert(q.key, s.beat) } }
+}
+
+/// The outline of a chunk by its number, drawn first if need be. `.None` while people are still at it, or when enough
+/// have been drawn in this step.
+fn Server.gist_at(mut s: Server, key: u64) -> Option<u32> {
+    let rests = if s.gists.worn.lookup(key) is .Some(t) { s.beat - t >= GIST_REST } else { true }
+    let old: Option<u32> = if s.gists.all.get_view(key) is .Some(q) { .Some(q.0) } else { .None }
+    if old is .Some(n) { if !s.gists.worn.contains(key) || !rests { if !rests { s.gists.beat = s.beat }; return .Some(n) } }
+    if s.gist_left == 0 { return .None }
+    s.gist_left -= 1
+    let (cx, cz) = key_chunk(key)
+    let b = if s.g.w.edits.get_view(key) is .Some(m) { gist_of(s.g.w.seed, cx, cz, s.g.r, m) } else { [] }
+    let n = mark_of(b)
+    if s.gists.all.len() >= GISTS_MOST { s.gists.all = Map.new(); s.gists.worn = Map.new() }
+    let _ = s.gists.worn.remove(key)
+    s.gists.all.insert(key, (n, move b))
+    .Some(n)
+}
+
+/// A number for what some bytes say; 0 for none.
+fn mark_of(b: Vec<u8>) -> u32 {
+    if b.len() == 0 { return 0 }
+    let h: u32 = 0x811c9dc5
+    for q in b { h = (h ^ q.to_u32()).wrapping_mul(0x01000193) }
+    if h == 0 { 1 } else { h }
+}
+
+/// Tells a player of a few more. `behind` bytes are still waiting for their line.
+fn Server.put_gists(mut s: Server, mut b: Vec<u8>, i: u64, me: V3, behind: u64) {
+    if s.peers[i].spy.far == 0 { return }
+    s.peers[i].spy.purse = clampf(s.peers[i].spy.purse + GIST_RATE * STEP * 2.0, -100000.0, GIST_BURST)
+    if s.peers[i].spy.purse <= 0.0 || behind > 0 || s.peers[i].wants.len() > 0 || b.len() > 6000 || s.thrift.level > 1 { return }
+    if s.peers[i].spy.at >= s.peers[i].spy.list.len() {
+        // Around again only when there may be something new to say.
+        let since = s.beat - s.peers[i].spy.listed
+        let moved = v3(me.x - s.peers[i].spy.from.x, 0.0, me.z - s.peers[i].spy.from.z).len() > 256.0
+        if s.peers[i].spy.listed != 0 && (since < 60 || !moved && (since < GIST_REST || s.gists.beat < s.peers[i].spy.listed)) { return }
+        s.list_squares(i, me)
+        return
+    }
+    let from: Option<u64> = .None
+    let looked: u32 = 0
+    while looked < 64 && s.peers[i].spy.at < s.peers[i].spy.list.len() && s.peers[i].spy.purse > 0.0 {
+        let square = s.peers[i].spy.list[s.peers[i].spy.at]
+        let key: u64 = 0
+        let more = false
+        if s.g.w.built.get_view(square) is .Some(q) { if s.peers[i].spy.k < q.len() { key = q[s.peers[i].spy.k]; more = true } }
+        if !more { s.peers[i].spy.at += 1; s.peers[i].spy.k = 0; continue }
+        looked += 1
+        let .Some(n) = s.gist_at(key) else { break }
+        s.peers[i].spy.k += 1
+        if (s.peers[i].spy.told.lookup(key) ?? 0) == n { continue }
+        s.peers[i].spy.told.insert(key, n)
+        let at = from ?? begin(mut b, GISTS)
+        from = .Some(at)
+        let (cx, cz) = key_chunk(key)
+        put_i(mut b, cx)
+        put_i(mut b, cz)
+        if s.gists.all.get_view(key) is .Some(q) { b.push_u16_le(q.1.len().to_u16()); b.append_copy(q.1); s.peers[i].spy.purse -= (q.1.len() + 10).to_f32() } else { b.push_u16_le(0) }
+    }
+    if from is .Some(at) { end(mut b, at) }
+}
+
+/// Lists the squares with something built in them, the nearest first, as far as this player sees and may see.
+fn Server.list_squares(mut s: Server, i: u64, me: V3) {
+    let far = s.peers[i].spy.far
+    let most = s.g.rule_num("view_distance").to_i32()
+    if most >= 4 && most < 64 && most < far { far = most }
+    let (x, z) = (fi(me.x) >> 8, fi(me.z) >> 8)
+    let ring = far / 16 + 1
+    let all: Vec<(i32, u64)> = []
+    for k in s.g.w.built.keys_view() {
+        let (sx, sz) = key_chunk(k)
+        if (sx - x).abs() > ring || (sz - z).abs() > ring || realm_of(sx * 256) != 0 { continue }
+        all.push(((sx - x) * (sx - x) + (sz - z) * (sz - z), k))
+    }
+    all.sort_by_key({ q => q.0 })
+    s.peers[i].spy.list = [q.1 for q in all]
+    s.peers[i].spy.at = 0
+    s.peers[i].spy.k = 0
+    s.peers[i].spy.from = me
+    s.peers[i].spy.listed = if s.beat == 0 { 1 } else { s.beat }
+}

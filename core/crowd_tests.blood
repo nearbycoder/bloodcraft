@@ -1,0 +1,131 @@
+/// A server with many people, or with less time than it needs.
+namespace core
+
+/// This many people on a wide flat floor, `apart` blocks from each other in rows of eight.
+fn gathering(crowd: u32, apart: f32, road: Road) -> Sim {
+    let s = Server.make(7, .Creative)
+    s.g.time = 0.25
+    s.g.spawn_t = 1000000.0
+    s.most = 200
+    let n = Sim { s: move s }
+    for k in 0..crowd { let i = n.add(road, k.to_u8() + 1, "p$k"); n.all[i].reach = 1 }
+    n.run(90)
+    let home = n.s.g.p.spawn
+    let wide = (apart * 8.0).to_i32() + 60
+    let _ = n.s.command(0, "fill ${home.x.to_i32() - wide / 2} 100 ${home.z.to_i32() - wide / 2} ${home.x.to_i32() + wide / 2} 100 ${home.z.to_i32() + wide / 2} loam")
+    for i in 0..n.s.g.seats.len() { n.s.g.seats[i].p.body.p = v3(home.x + ((i % 8).to_f32() - 3.5) * apart, 101.0, home.z + ((i / 8).to_f32() - 2.0) * apart) }
+    n.run(120)
+    move n
+}
+
+/// How far the server put anyone right during `steps`, at most, while `serve` says what it does with each.
+fn Sim.worst_pull(mut n: Sim, steps: u32, serve: fn(mut Server, u32) -> ()) -> f32 {
+    let worst: f32 = 0.0
+    for k in 0..steps {
+        n.before()
+        serve(mut n.s, k)
+        let was = [q.c.g.p.body.p for q in n.all]
+        n.after()
+        for i in 0..n.all.len() { let d = n.all[i].c.g.p.body.p.sub(was[i]).len(); if d > worst { worst = d } }
+    }
+    worst
+}
+
+test "nobody is pulled back by a server that stands still for two seconds and does not make up for it" {
+    let n = gathering(3, 6.0, Road { delay: 0.03, jitter: 0.005 })
+    for i in 0..3u64 { n.all[i].input = Input { fwd: 1.0 } }
+    n.run(30)
+    let from = n.s.g.seats[0].p.body.p
+    // Two seconds in which it does nothing, then on as if they had never been.
+    assert n.worst_pull(200, { mut s, k => if k == 120 { s.owe(2.0) }; if k >= 120 { s.step() } }) < 0.3
+    n.run(30)
+    assert n.s.g.seats[0].p.body.p.sub(from).len() > WALK * 3.0
+    assert n.s.pace.lost == 2.0
+}
+
+test "with no time for the world the people in it still move at their own pace" {
+    let n = gathering(3, 6.0, Road { delay: 0.03, jitter: 0.005 })
+    n.s.thrift.on = true
+    n.s.thrift.level = MOST_THRIFT
+    for i in 0..3u64 { n.all[i].input = Input { fwd: 1.0 } }
+    n.run(30)
+    let from = n.s.g.seats[0].p.body.p
+    let time = n.s.g.time
+    let day = n.s.g.day_len
+    assert n.worst_pull(180, { mut s, _k => s.thrift.level = MOST_THRIFT; let _ = s.step_behind(0.4) }) < 0.3
+    assert n.s.g.seats[0].p.body.p.sub(from).len() > WALK * 2.5
+    // A third of the steps were the world's.
+    let ran = (n.s.g.time - time) * day
+    assert ran > 0.9 && ran < 1.1 && n.s.thrift.leaned == 120
+    // On time again, it leaves nothing out.
+    assert n.s.step_behind(STEP)
+}
+
+test "a server short of time says so, does with less, and takes it all back later" {
+    let s = Server.new(7)
+    s.thrift.on = true
+    for _k in 0..400u32 { s.pace.note(20.0, true) }
+    for _k in 0..3u32 { s.weigh() }
+    assert s.thrift.level == MOST_THRIFT && s.g.thrift == MOST_THRIFT && s.reach(4) < reach_for(4)
+    assert s.tell_pace("").contains("short of time")
+    for _k in 0..1200u32 { s.pace.note(1.0, true) }
+    for _k in 0..30u32 { s.weigh() }
+    assert s.g.thrift == 0 && s.reach(4) == reach_for(4)
+}
+
+test "far creatures that move in turns get as far as those that move all the time" {
+    let far: Vec<f32> = []
+    for thrift in [0u32, 3] {
+        let g = arena()
+        g.p.body.p = v3(0.5, 41.0, 60.5)
+        g.p.mode = .Creative
+        g.thrift = thrift
+        assert g.exec("spawn loper -8.5 41 0.5").starts_with("ok")
+        let id = g.mobs[g.mobs.len() - 1].id
+        for i in 0..g.mobs.len() { if g.mobs[i].id == id { g.mobs[i].goal = v3(12.5, 41.0, 0.5); g.mobs[i].led = 60.0 } }
+        for _k in 0..240u32 { g.tick_world(STEP) }
+        let .Some(i) = find_mob(g, id) else { assert false; return }
+        far.push(g.mobs[i].body.p.x + 8.5)
+    }
+    assert far[0] > 3.0 && (far[0] - far[1]).abs() < 0.8
+}
+
+test "what one person hears does not grow with every other in a crowd" {
+    let each: Vec<f32> = []
+    for crowd in [16u32, 48] {
+        let n = gathering(crowd, 3.0, Road {})
+        for i in 0..n.all.len() { n.all[i].input = Input { fwd: 1.0 }; n.all[i].c.g.p.yaw = i.to_f32(); let _ = n.traffic(i) }
+        for _k in 0..120u32 { for i in 0..n.all.len() { n.all[i].c.g.p.yaw += 0.05 }; n.step() }
+        let sum: u64 = 0
+        for i in 0..n.all.len() { sum += n.traffic(i).0 }
+        each.push(sum.to_f32() / crowd.to_f32())
+    }
+    // Three times as many people.
+    assert each[1] < each[0] * 1.8
+}
+
+test "a full table gives way to whoever has no ground, and keeps what is close to anyone" {
+    let w = World.new(7)
+    let air: Vec<u32> = Vec.filled<u32>(CELLS, AIR)
+    // Every place chunk 5, 5 could have is taken, by chunks ever farther off.
+    for k in 1..=WAYS.to_i32() { assert w.install(5 + k * 128, 5, air) }
+    assert !w.room(5, 5) && !w.install(5, 5, air)
+    w.make_room(5, 5, [v3(88.0, 60.0, 88.0)])
+    assert w.install(5, 5, air) && w.has(5, 5) && w.has(5 + 128, 5) && !w.has(5 + WAYS.to_i32() * 128, 5)
+    assert w.loaded() == WAYS
+    w.trim_round([v3(88.0, 60.0, 88.0)], 4)
+    assert w.loaded() == 1 && w.has(5, 5)
+}
+
+test "on a line too thin for a crowd people hear less often, not later and later" {
+    let late: Vec<f32> = []
+    for held in [false, true] {
+        let n = gathering(16, 2.5, Road { delay: 0.03 })
+        for i in 0..n.all.len() { n.all[i].wire.rate = 1500.0; n.all[i].input = Input { fwd: 1.0 }; if held { n.s.hold_back(i, 300) } }
+        for k in 0..600u32 { for i in 0..n.all.len() { n.all[i].c.g.p.yaw += 0.05 }; n.step() }
+        let sum: f32 = 0.0
+        for q in n.all { sum += q.c.behind() }
+        late.push(sum / 16.0)
+    }
+    assert late[1] < 0.9 && late[1] < late[0] * 0.5
+}

@@ -1,15 +1,19 @@
 #!/usr/bin/env bash
 # Starts a hidden game and proves plugins load, reload with state, talk to each other, and fail without
 # taking it down. Plugins that don't depend on each other are tried at the same time.
+# BLOODCRAFT_GAME and BLOODCRAFT_BCRAFT try others than the ones built here.
+# BLOODCRAFT_LIGHT is the size of the picture and what else makes it cheap: "320,180 --gfx low --radius 3 --art 32" where there is no graphics chip.
 # live.sh [edits|bad|talk|hands]: one part, in a game of its own, so the parts can run side by side. Without a name, all in turn.
 if [ $# = 0 ]; then r=0; for p in edits bad talk hands; do bash "$0" $p || r=1; done; exit $r; fi
-part=$1
-cd "$(dirname "$0")/.."; R=$PWD; T=$(mktemp -d "$R/.build/live.XXXX"); mkdir "$T/plugins"; C=$R/.build/bcraft; bad=0
+part=$1; slack=${BLOODCRAFT_SLACK:-1}    # how many times longer to wait, on a slow computer
+cd "$(dirname "$0")/.."; R=$PWD; T=$(mktemp -d "$R/.build/live.XXXX"); mkdir "$T/plugins"; C=${BLOODCRAFT_BCRAFT:-$R/.build/bcraft}; bad=0
 export BLOODCRAFT_HOME=$T BLOODCRAFT_SOCKET=$T/g.sock; ln -s "$R/sdk" "$T/sdk"; ln -s "$R/docs" "$T/docs"; [ $part != talk ] || cp -r plugins/* "$T/plugins/"
-"$R/.build/bloodcraft" --solo --fresh --builds 6 --hidden 300 --size 640,400 --script - > "$T/log" 2>&1 & G=$!
-trap 'kill -INT $G 2>/dev/null' EXIT
-for i in $(seq 900); do "$C" pos > /dev/null 2>&1 && break; sleep .05; done
-sees() { local end=$((SECONDS + 100)); while [ $SECONDS -lt $end ]; do "$C" $1 2>/dev/null | grep -q -- "$2" && { echo "ok   $3"; return; }; sleep .02; done; echo "FAIL $3"; "$C" plugins; bad=1; }
+"${BLOODCRAFT_GAME:-$R/.build/bloodcraft}" --solo --fresh --builds ${BLOODCRAFT_BUILDS:-6} --hidden $((300 * slack)) --size ${BLOODCRAFT_LIGHT:-640,400} --script - > "$T/log" 2>&1 & G=$!
+# Windows has no such signal; there the game waits for an event with its number, see port_win.c.
+ends() { if [ -e /proc/$G/winpid ]; then powershell -NoProfile -Command "[void][Threading.EventWaitHandle]::OpenExisting('Local\\Bloodcraft-ends-$(cat /proc/$G/winpid)').Set()"; else kill -INT $G; fi; }
+trap 'ends 2>/dev/null' EXIT
+for i in $(seq $((900 * slack))); do "$C" pos > /dev/null 2>&1 && break; sleep .05; done
+sees() { local end=$((SECONDS + 100 * slack)); while [ $SECONDS -lt $end ]; do "$C" $1 2>/dev/null | grep -q -- "$2" && { echo "ok   $3"; return; }; sleep .02; done; echo "FAIL $3"; "$C" plugins; bad=1; }
 wrap() { printf 'namespace %s\npub fn on_event(e: sdk.Event) needs { sdk.Game } {\n%s\n}\n' "$1" "$2"; }
 one() { wrap "$1" "$2" > "$T/plugins/$1.blood"; }
 put() { one zz "$1"; }
@@ -23,7 +27,8 @@ one bad_deep 'if e.is("tick") { sdk.run("say ${down(e.args.len())}") }
 fn down(n: u64) -> u64 { if n > 4000000000 { 0 } else { down(n + 1) + n % 3 }'
 one bad_big 'if e.is("tick") { let v: Vec<u64> = []; let n: u64 = 0; while n < 9000000000 { v.push(n); n += 1 }; sdk.run("say ${v.len()}") }'
 one bad_file 'provide { std.sys.Host } { let _ = (try std.sys.Fs.read_text("/etc/hostname")).ok() }'
-one bad_libc '}
+one bad_libc 'go()
+}
 extern service Sneak { fn system(s: [u8]) -> i32 = "system" }
 fn go() { provide { Sneak } { let _ = Sneak.system("true") }'
 one bad_need '}'; rm "$T/plugins/bad_need.blood"; mkdir "$T/plugins/bad_need"; wrap bad_need '' > "$T/plugins/bad_need/a.blood"
@@ -42,6 +47,10 @@ if [ $part = hands ]; then
 mkdir -p "$T/plugins/ya_base"
 echo 'Mod { name: "Base" version: "1.4" about: "has settings" options: ["height 4..40 12 how tall", "fruit on|off on whether it bears"] }' > "$T/plugins/ya_base/mod.blood"
 wrap ya_base 'if e.is("config") && sdk.setting(e.arg(0)) == e.arg(1) && sdk.setting_num("height") == 20.0 { sdk.run("defblock ya_${e.arg(0)}_${e.arg(1)}") }' > "$T/plugins/ya_base/main.blood"
+
+# Its setting is changed before it can run at all, since what it needs comes later: the event waits for it.
+mkdir "$T/plugins/yd_late"; echo 'Mod { needs: ["ye_first"] options: ["depth 1..9 3 how deep"] }' > "$T/plugins/yd_late/mod.blood"
+wrap yd_late 'if e.is("config") { sdk.run("defblock yd_${e.arg(0)}_${e.arg(1)}") }' > "$T/plugins/yd_late/main.blood"
 
 # Says no, or something else, before things happen.
 one yg_gates 'if e.is("load") { sdk.listen("before_hurt before_chat before_explode"); sdk.every(1.5, "go") }
@@ -96,6 +105,8 @@ sees drive "ok idle 0 failed" "its panel is on screen"
 sees "plugin config ya_base height" "ok 12" "a setting has its usual value"
 sees "plugin config ya_base height 99" "error: height is a number in 4..40" "a value it doesn't take is refused"
 sees "plugin config ya_base height 20" "ok height = 20" "and another is taken"; sees blocks ya_height_20 "the plugin hears of it"
+sees plugins "yd_late v1: waiting: it needs ye_first" "a plugin waits for another"; sees "plugin config yd_late depth 7" "ok depth = 7" "a setting is taken before its plugin runs"
+one ye_first ''; sees blocks yd_depth_7 "and the plugin hears of it once it does"
 "$C" plugin settings ya_base > /dev/null; "$C" drive "expect see how tall" > /dev/null; "$C" drive "on fruit" > /dev/null; "$C" drive "click left" > /dev/null
 sees blocks ya_fruit_off "its settings screen works"; grep -q "fruit = off" "$T/config/ya_base.conf" || { echo "FAIL settings are written down"; bad=1; }; "$C" drive "on Done" > /dev/null; "$C" drive "click left" > /dev/null
 fi
@@ -151,9 +162,10 @@ put 'if e.is("load") { sdk.run("defblock zz_b${sdk.load(3).to_i32()}") }'; sees 
 ( cd "$T/plugins"; : > zz.blood; sleep .6; wrap zz 'if e.is("load") { sdk.run("defblock zz_whole") }' > zz.blood ); sees blocks zz_whole "a file caught empty while it is saved is left alone"
 put 'let x: u32 = "no"'; sees plugins "zz v4: build error" "a compile error is shown"
 put 'if e.is("tick") { let v: Vec<u32> = [1]; sdk.run("say ${v[e.args.len() + 4]}") }'; sees plugins "zz v5: stopped: it trapped" "a trap stops only its plugin"
-s=$(date +%s%N); put 'if e.is("load") { sdk.run("defblock zz_c") }'; sees blocks zz_c "a stopped plugin comes back when saved"
-ms=$(( ($(date +%s%N) - s) / 1000000 )); echo "     edit to live: $ms ms"
+now() { perl -MTime::HiRes=time -e 'printf "%d", time * 1000'; }    # not every date knows more than seconds
+s=$(now); put 'if e.is("load") { sdk.run("defblock zz_c") }'; sees blocks zz_c "a stopped plugin comes back when saved"
+ms=$(($(now) - s)); echo "     edit to live: $ms ms"
 fi
 
-trap - EXIT; kill -INT $G; wait $G || { echo "FAIL the game exited badly"; tail -5 "$T/log"; bad=1; }
+trap - EXIT; ends; wait $G || { echo "FAIL the game exited badly"; tail -5 "$T/log"; bad=1; }
 [ $bad = 0 ] && rm -r "$T"; exit $bad

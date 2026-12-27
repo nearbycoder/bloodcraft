@@ -12,7 +12,10 @@ from play import Game
 
 LIKES = [("tussock", "oxbarley"), ("sallow", "pagecole"), ("dibble", "yardbean"), ("hodder", "juggourd"), ("scarp", "clubmillet"),
          ("rootle", "drumroot"), ("vigil", "watchfruit"), ("madder", "veinchard"), ("madder", "inkbulb"), ("hackle", "raw_haunch"),
-         ("muffle", "drumroot"), ("dowse", "candleroot"), ("galloon", "oilseed"), ("wend", "glassgrape")]
+         ("muffle", "drumroot"), ("dowse", "candleroot"), ("galloon", "oilseed"), ("wend", "glassgrape"),
+         ("sallow", "heartpear"), ("scarp", "glassleaf"), ("hackle", "gourdflesh"), ("rootle", "peepcap"), ("hodder", "slagnut"),
+         ("vigil", "belldew"), ("madder", "inkcurrant"), ("muffle", "snugpod"), ("dowse", "peepcap"), ("wend", "belldew"),
+         ("galloon", "slagnut"), ("glean", "gourdflesh")]
 bad = []
 
 
@@ -43,6 +46,16 @@ def herd(g, kind):
     return sum(l.startswith(kind + " ") for l in g.cmd("pets").splitlines())
 
 
+def walk_up(g, kind):
+    """To where a hand reaches it, if it has gone off to the far side of its stall."""
+    s = spot(g, kind)
+    if s:
+        x, _, z = (float(v) for v in s.split()[1:])
+        px, _, pz = (float(v.split("=")[1]) for v in g.cmd("pos").split()[1:4])
+        if (x - px) ** 2 + (z - pz) ** 2 > 9:
+            g.cmd(f"tp {max(-3, min(3, x * 0.4)):.1f} 90 {max(-3, min(2, z + 2)):.1f}")
+
+
 def click(g, kind, turn=0):
     s = spot(g, kind, turn)
     return bool(s) and g.do(s, "wait 0.12", "click right", "wait 0.55")
@@ -55,6 +68,8 @@ def check(ok, what):
 
 
 def feed(g, kind, food):
+    # Those of the dusk sleep by day, in a corner if they can.
+    g.cmd("time 0.49" if kind in ("rootle", "glean") else "time 0.3")
     g.cmd("kill", "fill -4 90 -4 4 94 2 air", f"give {food} 40", "tp 0.5 90 1.5", f"spawn {kind} 0.5 90 -1.8")
     g.do("wait 0.2")
     hold(g, food)
@@ -73,6 +88,8 @@ def feed(g, kind, food):
     check(seen, f"{kind}: the screen says it likes {food}")
     clicks = 0
     while not tame(g, kind) and clicks < 24:
+        if kind != "vigil":
+            walk_up(g, kind)
         click(g, kind)
         clicks += 1
     n1 = count(g, food)
@@ -88,6 +105,7 @@ def feed(g, kind, food):
     before = count(g, food)
     mate = False
     for _ in range(4):
+        walk_up(g, kind)
         click(g, kind)
         s = spot(g, kind)
         if s and g.do(s, "wait 0.1", "expect see looking for a mate"):
@@ -123,7 +141,16 @@ def play(n, pairs):
 want = sys.argv[1:]
 todo = [p for p in LIKES if not want or p[0] in want]
 lanes = min(3, len(todo))
-ts = [threading.Thread(target=play, args=(i, todo[i::lanes])) for i in range(lanes)]
+
+
+def lane(i):
+    try:
+        play(i, todo[i::lanes])
+    except Exception as e:    # a game that stopped halfway has checked nothing
+        check(False, f"lane {i} broke off: {e!r}")
+
+
+ts = [threading.Thread(target=lane, args=(i,)) for i in range(lanes)]
 for t in ts:
     t.start()
 for t in ts:

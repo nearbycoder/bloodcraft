@@ -1,0 +1,168 @@
+/// Models a plugin writes: boxes, straight or tilted, in named parts that can turn, swing or slide.
+/// `defmodel NAME PART ...` says one part in one line. A block, an item or a creature wears a model
+/// with `model=NAME`. They are data like any other definition, so they reach every player.
+///
+/// Sizes are in sixteenths of a block. A block fills 0 to 16 each way: x runs east, y up, z south,
+/// and the front looks north, toward -z. A creature stands on y 0 at x 8, z 8.
+namespace core
+
+pub struct Effigy { pub name: str, pub limbs: Vec<Bough> }
+
+/// How a part moves. `kind`: 0 not at all, 1 turns, 2 swings, 3 slides. `axis` is 0 x, 1 y, 2 z.
+@derive(Copy) pub struct Travel { pub kind: u8 = 0, pub axis: u8 = 1, pub far: f32 = 0.0, pub rate: f32 = 0.0, pub phase: f32 = 0.0 }
+
+@derive(Copy, Eq) pub enum When { Always, Busy, Walk, Look }
+
+pub struct Bough {
+    pub name: str
+    /// The part it rides on; -1 for none.
+    pub on: i32 = -1
+    /// What it moves about.
+    pub at: V3 = V3 { x: 8.0, y: 0.0, z: 8.0 }
+    pub sweep: Travel = Travel {}
+    pub when: When = .Always
+    pub slabs: Vec<Slab> = []
+}
+
+/// One box. `skin` from 0 up is a picture's number, below 0 a surface that the shader draws.
+@derive(Copy) pub struct Slab { pub lo: V3, pub hi: V3, pub axis: u8 = 0, pub tilt: f32 = 0.0, pub skin: i32 = -5, pub color: u32 = 0xffffff, pub glow: f32 = 0.0 }
+
+const FIGURE_MOST: u64 = 500
+const LIMB_MOST: u64 = 24
+/// Boxes in one model, and in all of them: twelve triangles each.
+const SLAB_MOST: u64 = 96
+const SLABS_ALL: u64 = 12000
+/// How far a box reaches: a block's own cube and one more on every side.
+const SLAB_LOW: f32 = -16.0
+const SLAB_HIGH: f32 = 32.0
+const STUFFS: [(str, i32); 6] = [("leather", -1), ("cloth", -2), ("metal", -3), ("wrap", -4), ("soft", -5), ("horn", -7)]
+
+const MODEL_HELP: str = "defmodel NAME PART [at=X,Y,Z] [on=PART] [turn=AXIS:DEGREES_A_SECOND | swing=AXIS:DEGREES:A_SECOND[:PHASE] | slide=AXIS:SIXTEENTHS:A_SECOND[:PHASE]] [when=always|busy|walk|look] [skin=PLUGIN/PICTURE|BLOCK|metal|horn|leather|cloth|wrap|soft] [color=RRGGBB] [glow=0..1] box=X,Y,Z,X,Y,Z[/tilt=AXIS:DEGREES][/skin=][/color=][/glow=] box=..."
+
+fn figures_in(s: str) -> Vec<f32> { let out: Vec<f32> = []; for w in s.split(",") { out.push(num(w) ?? 999999.0) }; out }
+fn axis_named(s: str) -> Option<u8> { if s == "x" { .Some(0) } else if s == "y" { .Some(1) } else if s == "z" { .Some(2) } else { .None } }
+
+pub fn Registry.find_figure(r: Registry, name: str) -> Option<u64> { r.figures.find_index({ f => f.name == name }) }
+
+/// What a `skin=` means, as a slab holds it.
+fn Registry.skin_named(mut r: Registry, s: str) -> Result<i32, str> {
+    for (n, k) in STUFFS { if n == s { return .Ok(k) } }
+    if s.contains("/") { return if r.picture_layer(s, false, 0) is .Some(t) { .Ok(t.to_i32()) } else { .Err(r.no_picture()) } }
+    if r.find_block(s) is .Some(b) { .Ok(r.blocks[b.to_u64()].side.to_i32()) } else { .Err("error: no skin named $s: it is PLUGIN/PICTURE, a block, or one of ${std.text.join([n.0.clone() for n in STUFFS], ", ")}") }
+}
+
+/// Reads `turn=y:90`, `swing=x:30:2:0.5` or `slide=y:4:1`.
+fn motion_from(a: Vec<str>) -> Result<Travel, str> {
+    let m = Travel {}
+    for (key, kind) in [("turn", 1u8), ("swing", 2), ("slide", 3)] {
+        let .Some(s) = opt(a, key) else { continue }
+        let bad = "error: $key looks like ${if kind == 1 { "turn=y:90" } else if kind == 2 { "swing=x:30:2" } else { "slide=y:4:1" }}: an axis, ${if kind == 1 { "degrees a second" } else { "how far, how often a second, and where in the round it begins (0 to 1)" }}"
+        if m.kind != 0 { return .Err("error: a part turns, swings or slides, one of them; put one part `on=` another for more") }
+        let w: Vec<str> = [q.clone() for q in s.split(":")]
+        let .Some(axis) = axis_named(w[0]) else { return .Err(bad) }
+        if w.len() < (if kind == 1 { 2 } else { 3 }) { return .Err(bad) }
+        let .Some(x) = num(w[1]) else { return .Err(bad) }
+        m.kind = kind
+        m.axis = axis
+        if kind == 1 { m.rate = clampf(x, -1440.0, 1440.0) } else {
+            let .Some(y) = num(w[2]) else { return .Err(bad) }
+            m.far = clampf(x, -180.0, 180.0)
+            if kind == 3 { m.far = clampf(x, -16.0, 16.0) }
+            m.rate = clampf(y, 0.0, 10.0)
+            if w.len() > 3 { m.phase = clampf(num(w[3]) ?? 0.0, 0.0, 1.0) }
+        }
+    }
+    .Ok(m)
+}
+
+fn Registry.slab_from(mut r: Registry, s: str, like: Slab) -> Result<Slab, str> {
+    let w: Vec<str> = [q.clone() for q in s.split("/")]
+    let n = figures_in(w[0])
+    if n.len() != 6 { return .Err("error: box=$s should be six numbers, X,Y,Z,X,Y,Z") }
+    for x in n { if x < SLAB_LOW || x > SLAB_HIGH { return .Err("error: box=$s reaches outside $SLAB_LOW to $SLAB_HIGH") } }
+    let b = like
+    b.lo = v3(if n[0] < n[3] { n[0] } else { n[3] }, if n[1] < n[4] { n[1] } else { n[4] }, if n[2] < n[5] { n[2] } else { n[5] })
+    b.hi = v3(if n[0] < n[3] { n[3] } else { n[0] }, if n[1] < n[4] { n[4] } else { n[1] }, if n[2] < n[5] { n[5] } else { n[2] })
+    let k: u64 = 1
+    while k < w.len() {
+        let o = w[k].clone()
+        // A picture's name has a stroke of its own in it.
+        if o.starts_with("skin=") && k + 1 < w.len() && !w[k + 1].contains("=") { k += 1; o = "$o/${w[k]}" }
+        k += 1
+        let q: Vec<str> = [t.clone() for t in o.splitn("=", 2)]
+        if q.len() != 2 { return .Err("error: '$o' in box=$s") }
+        if q[0] == "tilt" {
+            let t: Vec<str> = [z.clone() for z in q[1].split(":")]
+            let ax = axis_named(t[0])
+            let far: Option<f32> = if t.len() == 2 { num(t[1]) } else { .None }
+            if ax.is_none() || far.is_none() { return .Err("error: tilt looks like tilt=x:22.5") }
+            b.axis = ax ?? 0
+            b.tilt = clampf(far ?? 0.0, -180.0, 180.0) * 0.017453293
+        } else if q[0] == "color" { let .Some(c) = hex(q[1]) else { return .Err("error: a color looks like c08040") }; b.color = c }
+        else if q[0] == "glow" { b.glow = clampf(num(q[1]) ?? 0.0, 0.0, 1.0) }
+        else if q[0] == "skin" { b.skin = r.skin_named(q[1])? }
+        else { return .Err("error: a box has tilt, skin, color and glow, not ${q[0]}") }
+    }
+    .Ok(b)
+}
+
+/// One part of a model. Saying it again replaces that part; without boxes it is only a joint.
+fn Game.exec_defmodel(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 3 || !valid_name(a[1]) || !valid_name(a[2]) { return "error: $MODEL_HELP" }
+    let i = g.r.find_figure(a[1]) ?? g.r.figures.len()
+    if i >= FIGURE_MOST { return "error: a game has room for $FIGURE_MOST models" }
+    let new = Bough { name: a[2].clone() }
+    // Asleep, a part keeps its place and shows nothing. See sleep.blood.
+    if opt(a, "asleep").is_none() {
+        match motion_from(a) { .Ok(m) => { new.sweep = m }, .Err(e) => return e }
+        if opt(a, "at") is .Some(s) { let n = figures_in(s); if n.len() != 3 || n.any({ x => x < SLAB_LOW || x > SLAB_HIGH }) { return "error: at=$s should be X,Y,Z from $SLAB_LOW to $SLAB_HIGH" }; new.at = v3(n[0], n[1], n[2]) }
+        new.when = match opt(a, "when") ?? "always" { "always" => .Always, "busy" => .Busy, "walk" => .Walk, "look" => .Look, _ => return "error: when is always, busy, walk or look" }
+        let like = Slab { lo: V3 {}, hi: V3 {}, glow: clampf(optf(a, "glow", 0.0), 0.0, 1.0), color: optc(a, "color", 0xffffff) }
+        if opt(a, "skin") is .Some(s) { match g.r.skin_named(s) { .Ok(k) => { like.skin = k }, .Err(e) => return e } }
+        for k in 3..a.len() {
+            if a[k].starts_with("box=") { match g.r.slab_from(a[k][4..a[k].len()].clone(), like) { .Ok(b) => new.slabs.push(b), .Err(e) => return e } }
+            else if !["at=", "on=", "turn=", "swing=", "slide=", "when=", "skin=", "color=", "glow="].any({ w => a[k].starts_with(w) }) { return "error: '${a[k]}'? $MODEL_HELP" }
+        }
+    }
+    let all = new.slabs.len()
+    let every = all
+    for n in 0..g.r.figures.len() { for l in g.r.figures[n].limbs { if n != i || l.name != new.name { every += l.slabs.len(); if n == i { all += l.slabs.len() } } } }
+    if all > SLAB_MOST { return "error: a model has up to $SLAB_MOST boxes" }
+    if every > SLABS_ALL { return "error: all models together have up to $SLABS_ALL boxes" }
+    if i == g.r.figures.len() {
+        if opt(a, "on") is .Some(p) { return "error: ${a[1]} has no part named $p yet; say that one first" }
+        g.r.figures.push(Effigy { name: a[1].clone(), limbs: [] })
+    }
+    let at = g.r.figures[i].limbs.find_index({ l => l.name == new.name }) ?? g.r.figures[i].limbs.len()
+    if at >= LIMB_MOST { return "error: a model has up to $LIMB_MOST parts" }
+    if opt(a, "on") is .Some(p) {
+        let .Some(k) = g.r.figures[i].limbs.find_index({ l => l.name == p }) else { return "error: ${a[1]} has no part named $p yet; say that one first" }
+        // Up the chain, which must end before it comes back here.
+        let q = k.to_i32()
+        let n: u32 = 1
+        while q >= 0 { if q.to_u64() == at { return "error: ${a[2]} can't ride on $p, which rides on it" }; q = g.r.figures[i].limbs[q.to_u64()].on; n += 1 }
+        if n > 8 { return "error: parts ride on each other up to eight deep" }
+        new.on = k.to_i32()
+    }
+    if at == g.r.figures[i].limbs.len() { g.r.figures[i].limbs.push(move new) } else { g.r.figures[i].limbs[at] = move new }
+    g.art_dirty = true
+    g.w.touch_all()
+    "ok $all boxes"
+}
+
+/// Reads `model=`: 0 for none, or one more than its place in the table.
+fn Registry.figure_option(r: Registry, a: Vec<str>) -> Result<u32, str> {
+    let .Some(n) = opt(a, "model") else { return .Ok(0) }
+    if r.find_figure(n) is .Some(i) { .Ok(i.to_u32() + 1) } else { .Err("error: no model named $n; defmodel it first") }
+}
+
+pub fn Registry.figure(r: Registry, k: u32) -> Option<view Effigy> { if k == 0 { return .None }; r.figures.get_view(k.to_u64() - 1) }
+
+/// How far along its movement a part is: an angle in radians, or a distance in sixteenths. `t` is seconds,
+/// or for `Walk` how many double steps have been taken; `amount` fades the movement in and out.
+pub fn Travel.now(m: Travel, t: f32, amount: f32) -> f32 {
+    if m.kind == 1 { return (m.rate * t / 360.0).fract() * 6.2831853 }
+    if m.kind == 0 { return 0.0 }
+    let w = ((m.rate * t + m.phase).fract() * 6.2831853).sin() * m.far * amount
+    if m.kind == 2 { w * 0.017453293 } else { w }
+}

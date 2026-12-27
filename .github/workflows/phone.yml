@@ -13,7 +13,7 @@ defaults: { run: { shell: bash } }
 jobs:
   android-core:
     name: Every core test on Android arm64
-    if: ${{ !contains(github.ref, 'ios') }}
+    if: ${{ github.ref == 'refs/heads/ci/phone-android' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -23,27 +23,20 @@ jobs:
         run: |
           echo "ndk $ANDROID_NDK_HOME latest $ANDROID_NDK_LATEST_HOME"; ls "$ANDROID_HOME" "$ANDROID_HOME"/{licenses,ndk,platforms,build-tools} || true
           sudo chmod 666 /dev/kvm; nproc; free -g | sed -n 2p
-      - name: Get a phone
-        run: |
-          # The licences are the ones this machine came with; nothing is accepted here.
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install emulator platform-tools "$IMAGE" < /dev/null | tail -3
-          echo no | "$ANDROID_HOME/cmdline-tools/latest/bin/avdmanager" create avd -n phone -k "$IMAGE" -d pixel_6 --force
-          nohup "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 4096 -cores 4 > emulator.txt 2>&1 &
       - name: Set up Blood
         run: tools/fetch-blood && echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Build
         run: |
+          tools/phone/emulator > phone.txt 2>&1 &
           python3 tools/phone/core_tests.py /tmp/tests; cd /tmp/tests
-          # Blood 0.0.19 leaves out the declaration of an intrinsic (llvm.fshr.i64), which only newer compilers put up with.
           export ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME; "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/clang --version | head -1
           time blood build probe --emit cdylib --target android-arm64 --release -o libprobe.so
           cc=$(ls "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/aarch64-linux-android28-clang)
           "$cc" -O1 -o trials "$GITHUB_WORKSPACE/tools/phone/probe.c" -L. -lprobe -Wl,-rpath,'$ORIGIN'; ls -l; file trials libprobe.so
       - name: Run
         run: |
-          adb=$ANDROID_HOME/platform-tools/adb; timeout 300 $adb wait-for-device
-          for i in $(seq 100); do [ "$($adb shell getprop sys.boot_completed | tr -d '\r')" = 1 ] && break; sleep 3; done
-          $adb shell 'getprop ro.product.cpu.abilist; getprop ro.build.version.release; uname -m'
+          adb=$ANDROID_HOME/platform-tools/adb; for _ in $(seq 150); do [ "$(timeout 10 $adb shell getprop sys.boot_completed 2> /dev/null | tr -d '\r')" = 1 ] && break; sleep 2; done
+          cat phone.txt; timeout 20 $adb shell 'getprop ro.product.cpu.abilist; getprop ro.build.version.release; uname -m' || { cat emulator.txt; exit 1; }
           $adb push /tmp/tests/trials /tmp/tests/libprobe.so /data/local/tmp/; $adb shell chmod 755 /data/local/tmp/trials
           n=$($adb shell /data/local/tmp/trials | tr -d '\r'); echo "$n tests"; r=0; at=()
           for k in 0 1 2 3; do $adb shell "/data/local/tmp/trials $((n * k / 4)) $((n * (k + 1) / 4)) 2>&1" > "part$k.txt" & at+=($!); done
@@ -56,7 +49,7 @@ jobs:
 
   ios-core:
     name: Every core test in the iOS simulator
-    if: ${{ !contains(github.ref, 'android') }}
+    if: ${{ github.ref == 'refs/heads/ci/phone-ios' }}
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -72,7 +65,7 @@ jobs:
         run: |
           python3 tools/phone/core_tests.py /tmp/tests; cd /tmp/tests
           time blood build probe --emit staticlib --target ios-sim-arm64 --release -o libsim.a
-          xcrun -sdk iphonesimulator clang -target arm64-apple-ios17.0-simulator -O1 -o trials "$GITHUB_WORKSPACE/tools/phone/probe.c" libsim.a
+          xcrun -sdk iphonesimulator clang -target arm64-apple-ios17.4-simulator -O1 -o trials "$GITHUB_WORKSPACE/tools/phone/probe.c" libsim.a
           ls -l; file trials
       - name: Run
         run: |
@@ -86,7 +79,7 @@ jobs:
 
   ios-device:
     name: Core builds for a real iPhone
-    if: ${{ !contains(github.ref, 'android') }}
+    if: ${{ github.ref == 'refs/heads/ci/phone-ios' }}
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -96,4 +89,34 @@ jobs:
         run: |
           tools/fetch-blood; export PATH=$HOME/.blood/bin:$PATH; python3 tools/phone/core_tests.py /tmp/tests; cd /tmp/tests
           time blood build probe --emit staticlib --target ios-arm64 --release -o libphone.a
-          xcrun -sdk iphoneos clang -target arm64-apple-ios17.0 -O1 -o trials "$GITHUB_WORKSPACE/tools/phone/probe.c" libphone.a; ls -l; file trials
+          xcrun -sdk iphoneos clang -target arm64-apple-ios17.4 -O1 -o trials "$GITHUB_WORKSPACE/tools/phone/probe.c" libphone.a; ls -l; file trials
+
+  android:
+    name: The app for Android
+    if: ${{ startsWith(github.ref, 'refs/heads/ci/phone-app') }}
+    uses: ./.github/workflows/android.yml
+    permissions:
+      contents: read
+    with:
+      version: ${{ github.ref_name }}
+      phones: '[{ "api": "34", "kind": "google_apis", "on": "ubuntu-24.04" }, { "api": "36", "kind": "google_apis", "on": "ubuntu-24.04" }, { "api": "36", "kind": "google_apis", "on": "ubuntu-24.04", "hinge": 1 }, { "api": "37.0", "kind": "google_apis", "on": "ubuntu-26.04" }, { "api": "37.0", "kind": "google_apis_ps16k", "on": "ubuntu-26.04" }]'
+
+  ios-app:
+    name: The app for the iOS simulator
+    if: ${{ github.ref == 'refs/heads/ci/phone-mac' }}
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: Build
+        run: |
+          tools/fetch-blood; export PATH=$HOME/.blood/bin:$PATH; blood pkg fetch
+          sudo mkdir -p /opt/build && sudo chown "$USER" /opt/build; cp -R "$GITHUB_WORKSPACE" /opt/build/bloodcraft; cd /opt/build/bloodcraft
+          tools/phone/ios sim "$GITHUB_WORKSPACE/dist"
+      - name: Play
+        timeout-minutes: 18
+        run: tools/phone/try-ios dist/Bloodcraft.app tried
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with: { name: tried-ios, path: tried, retention-days: 7 }

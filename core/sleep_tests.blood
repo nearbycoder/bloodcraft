@@ -1,0 +1,149 @@
+namespace core
+
+/// What a plugin says, line by line, with what the engine does around it.
+fn brings(mut s: Server, name: str, before: Vec<str>, lines: [str]) -> Vec<str> {
+    s.hear_plugin()
+    for l in lines { let r = s.plugin_command(name, l); assert r.starts_with("ok") }
+    s.wake_plugin(name, before)
+}
+
+const LAMPS: [str; 16] = [
+    "defblock lampbox paint=glow base=ff8800 accent=ffee00 glow=12 hard=30 tier=3 touch=yes",
+    "defmachine lampbox in=2 out=1 store=100",
+    "defblock lampore paint=ore base=808080 hard=2",
+    "defitem lampoil color=ffcc00 kind=food power=20 fuel=9",
+    "defitem lamphat kind=armor slot=head power=9 gifts=fly life=80",
+    "defmob lampfly haunt=land weight=9 hostile=yes damage=5",
+    "defrecipe lampbox 1 = coal 4",
+    "defrecipe lampbox 1 = coal 4 + hemite 1",
+    "defprocess lampbox lampoil 1 = coal 1 secs=1",
+    "defvein lampore count=9",
+    "defloot any lampoil 1 3 50",
+    "defgoal lit chapter=lamps on=place:lampbox Light a lamp | Put one down",
+    "deffact glow 0 coal=none",
+    "defmusic lamps/hum for=night",
+    "defevent lampnight chance=1 mobs=lampfly",
+    "defblock bonestone paint=stone base=112233 hard=2 tier=1",
+]
+
+fn block(g: Game, n: str) -> Block { g.r.blocks[(g.r.find_block(n) ?? 0).to_u64()].clone() }
+
+test "a plugin's things sleep while it is away, and wake as they were" {
+    let s = Server.new(5)
+    let said = brings(mut s, "lamps", [], LAMPS)
+    let box = s.g.r.find_item("lampbox") ?? 0
+    let hat = s.g.r.find_item("lamphat") ?? 0
+    let n = s.g.r.blocks.len()
+    let defs = s.g.defs.clone()
+    let old = block(s.g, "lampbox")
+    assert s.plugins_known() == ["lamps"]
+    // Away.
+    assert s.lull_plugin("lamps") == 13
+    let night = s.g.omen_named("lampnight") ?? 0
+    assert s.g.sounds.tunes.len() == 0 && s.g.doom.omens[night.to_u64()].chance == 0.0 && s.g.doom.omens[night.to_u64()].mobs.len() == 0
+    let b = block(s.g, "lampbox")
+    assert b.asleep == "lamps" && b.glow == 0 && !b.hears && b.tier == 0 && b.hard == 6.0 && s.g.r.texs[b.top.to_u64()].asleep
+    assert s.g.r.waits_for(box) == "lamps" && s.g.r.waits_for(hat) == "lamps" && s.g.r.find_item("lampbox") == .Some(box) && s.g.r.blocks.len() == n
+    assert !s.g.r.items[(hat - ITEM_BASE).to_u64()].gifts.any() && s.g.r.life(hat) == 80
+    assert s.g.r.recipes.filter({ c => c.out.item == box && !c.off }).len() == 0
+    assert s.g.r.facts_of(COAL).len() == 0
+    assert s.g.r.veins.filter({ v => v.block == (s.g.r.find_block("lampore") ?? 0) })[0].count == 0.0
+    let k = s.g.find_kind("lampfly") ?? 0
+    assert !s.g.kinds[k.to_u64()].hostile && s.g.kinds[k.to_u64()].weight == 0.0
+    assert !s.g.goals.any({ q => q.chapter == "lamps" })
+    // What every world has only got painted, and stays awake.
+    assert block(s.g, "bonestone").asleep == ""
+    // Twice changes nothing.
+    assert s.lull_plugin("lamps") == 0
+    // Back: the same words, the same numbers, the same log.
+    let _ = brings(mut s, "lamps", said, LAMPS)
+    let c = block(s.g, "lampbox")
+    assert c.asleep == "" && c.glow == 12 && c.hears && c.tier == 3 && c.hard == 30.0 && c.top == old.top && !s.g.r.texs[c.top.to_u64()].asleep
+    assert s.g.r.find_item("lamphat") == .Some(hat) && s.g.r.items[(hat - ITEM_BASE).to_u64()].gifts.any()
+    assert s.g.r.recipes.filter({ c => c.out.item == box && !c.off }).len() == 2 && s.g.goals.any({ q => q.chapter == "lamps" })
+    assert s.g.defs == defs
+    assert s.g.sounds.tunes.len() == 1 && s.g.doom.omens[night.to_u64()].chance == 1.0 && s.g.doom.omens[night.to_u64()].mobs.len() == 1
+}
+
+test "a recipe that begins like another takes nobody's place in the log" {
+    let g = Game.new(5)
+    assert g.exec("defrecipe loam 1 = coal 4 + hemite 1") == "ok" && g.exec("defrecipe loam 1 = coal 4") == "ok"
+    assert g.defs.len() == 2
+}
+
+test "what a new version of a plugin leaves out goes to sleep, and what it says again wakes" {
+    let s = Server.new(5)
+    let one = brings(mut s, "p", [], ["defblock pa", "defblock pb", "defrecipe pa 1 = coal 3"])
+    let two = brings(mut s, "p", one, ["defblock pa", "defrecipe pa 1 = coal 5"])
+    assert block(s.g, "pa").asleep == "" && block(s.g, "pb").asleep == "p"
+    let pa = s.g.r.find_item("pa") ?? 0
+    // The dearer recipe is a change to the same one, so nothing is left of the cheaper.
+    assert s.g.r.recipes.filter({ c => c.out.item == pa && !c.off }).len() == 1
+    // Left out for good: loading again changes nothing.
+    let three = brings(mut s, "p", two, ["defblock pa", "defrecipe pa 1 = coal 5"])
+    assert block(s.g, "pb").asleep == "p"
+    let _ = brings(mut s, "p", three, ["defblock pa", "defblock pb"])
+    assert block(s.g, "pb").asleep == ""
+}
+
+test "a machine asleep keeps what is in it through a save, and works on when its plugin is back" {
+    let s = Server.new(5)
+    let _ = brings(mut s, "lamps", [], LAMPS)
+    s.g.w = arena().w
+    for l in ["set 4 90 4 lampbox", "put 4 90 4 coal 5", "power 4 90 4 50"] { let r = s.command(0, l); assert r.starts_with("ok") }
+    let _ = s.lull_plugin("lamps")
+    for _i in 0..200 { s.g.tick_factory(STEP) }
+    let u = s.g.unit_at(4, 90, 4) ?? 99
+    assert s.g.f.units[u].slots[0].n == 5 && !s.g.f.units[u].busy
+    let .Some(t) = Server.load(s.save()) else { assert false; return }
+    assert t.plugins_known() == ["lamps"] && block(t.g, "lampbox").asleep == "lamps"
+    let v = t.g.unit_at(4, 90, 4) ?? 99
+    assert t.g.f.units[v].slots[0].n == 5
+    let _ = brings(mut t, "lamps", [], LAMPS)
+    assert block(t.g, "lampbox").glow == 12
+    t.g.w = arena().w
+    let _ = t.g.w.set(4, 90, 4, t.g.r.find_block("lampbox") ?? 0)
+    for _i in 0..400 { t.g.tick_factory(STEP) }
+    assert t.g.f.units[v].slots[0].n < 5
+}
+
+test "one that defines its things only once gets them back too" {
+    let s = Server.new(5)
+    let _ = brings(mut s, "q", [], ["defblock qa glow=5"])
+    let _ = s.lull_plugin("q")
+    let _ = brings(mut s, "q", [], [])
+    assert block(s.g, "qa").asleep == "" && block(s.g, "qa").glow == 5
+}
+
+test "someone who joins late sees the same things asleep" {
+    let s = Server.new(5)
+    let _ = brings(mut s, "lamps", [], LAMPS)
+    let _ = s.lull_plugin("lamps")
+    let g = Game.new(5)
+    for d in s.g.defs { let r = g.exec(d); assert r.starts_with("ok") }
+    assert g.r.blocks.len() == s.g.r.blocks.len() && block(g, "lampbox").asleep == "lamps" && block(g, "lampore").asleep == "lamps"
+    for i in 0..g.r.recipes.len() { assert g.r.recipes[i].off == s.g.r.recipes[i].off && g.r.recipes[i].out.item == s.g.r.recipes[i].out.item }
+}
+
+test "a body goes with its creature, and a part no longer spoken of goes away" {
+    let s = Server.new(5)
+    let two: [str; 3] = ["defbody stork torso box=-4,14,-7,4,20,7", "defbody stork neck on=torso box=-1,19,-9,1,31,-7 move=nod", "defmob stork body=stork behavior=graze haunt=land"]
+    let one: [str; 2] = ["defbody stork torso box=-4,14,-7,4,20,7", "defmob stork body=stork behavior=graze haunt=land"]
+    let said = brings(mut s, "birds", [], two)
+    let k = (s.g.find_kind("stork") ?? 0).to_u64()
+    assert s.g.kinds[k].puppet == 1 && s.g.puppets[0].limbs.len() == 2
+    // Away, it looks like one of the game's own; back, like itself.
+    let _ = s.lull_plugin("birds")
+    assert s.g.kinds[k].puppet == 0 && s.g.kinds[k].haunt is .Nowhere
+    let again = brings(mut s, "birds", said, two)
+    assert s.g.kinds[k].puppet == 1 && !s.g.puppets[0].limbs[1].gone
+    let last = brings(mut s, "birds", again, one)
+    assert s.g.puppets[0].limbs[1].gone && !s.g.puppets[0].limbs[0].gone && s.g.kinds[k].puppet == 1
+    let defs = s.g.defs.clone()
+    let _ = brings(mut s, "birds", last, one)
+    assert s.g.defs == defs
+    // Someone who joins now has the same.
+    let late = Game.new(5)
+    for d in defs { let _ = late.exec(d) }
+    assert late.puppets[0].limbs[1].gone && late.puppets[0].limbs.len() == 2
+}

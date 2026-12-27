@@ -1,7 +1,18 @@
 namespace core
 
 /// A host and their server with a crew of one, who works only when told to.
-struct Yard { s: Server, c: Client, id: u32, d: Desk, hands: Scratch }
+/// `post` and `far` are there when the crew shares no memory with the game: see courier.blood.
+struct Yard { s: Server, c: Client, id: u32, d: Desk, hands: Scratch, post: Couriers = Couriers {} }
+
+/// The same frame for a crew that can only be written to. An answer comes a frame after its letter.
+fn Yard.frame_by_mail(mut y: Yard, w: Crew, mut crew: Vec<Apprentice>, mut under_way: Vec<(u64, Vec<u32>)>, chores: std.sync.Channel<u8>, rush: std.sync.Channel<Chore>, out: std.sync.Sink<Made>) {
+    let came = std.mem.take(mut under_way)
+    for (to, b) in came { let a = crew[to].answer(b); y.post.take(w, to, a) }
+    y.frame(w, chores, rush, out, 0)
+    assert rush.len() == 0 && chores.len() == 0
+    if y.post.stale(w) { y.post.learn(w, y.s.lore_lines()) }
+    while y.post.next(w) is .Some(l) { under_way.push(l) }
+}
 
 fn yard() -> Yard {
     let s = Server.new(11)
@@ -15,7 +26,7 @@ fn yard() -> Yard {
 }
 
 /// One frame. The crew finishes at most `n` chores in it.
-fn Yard.frame(mut y: Yard, w: Crew, chores: std.sync.Channel<Chore>, rush: std.sync.Channel<Chore>, out: std.sync.Sink<Made>, n: u32) {
+fn Yard.frame(mut y: Yard, w: Crew, chores: std.sync.Channel<u8>, rush: std.sync.Channel<Chore>, out: std.sync.Sink<Made>, n: u32) {
     for _k in 0..2u32 {
         let .Some(i) = y.s.peer(y.id) else { return }
         y.s.peers[i].inb.append_copy(y.c.out)
@@ -29,22 +40,53 @@ fn Yard.frame(mut y: Yard, w: Crew, chores: std.sync.Channel<Chore>, rush: std.s
     y.c.seek(4, 64)
     y.d.turn(w, mut y.c, mut y.s, true, 4, std.u64.MAX)
     for k in 0..n {
-        let job = if k % 2 == 0 && rush.len() > 0 { rush.try_recv() } else { chores.try_recv() }
-        match move job { .Ok(j) => { let r = if j.shelf == 0 { y.c.g.r.clone() } else { y.s.g.r.clone() }; let _ = out.send(do_chore(move j, r, mut y.hands)) }, .Err(_) => {} }
+        let job: Option<Chore> = if k % 2 == 0 && rush.len() > 0 { (rush.try_recv()).ok() } else if chores.try_recv() is .Ok(_) { w.stores.pick().0 } else { .None }
+        match move job { .Some(j) => { let r = if j.shelf == 0 { y.c.g.r.clone() } else { y.s.g.r.clone() }; let _ = out.send(w.stores.make(move j, r, mut y.hands)) }, .None => {} }
     }
 }
 
-test "a crew builds the same world and the same meshes, whatever happens meanwhile" {
-    let chores = std.sync.Channel.unbounded<Chore>()
+test "a crew builds the same world and the same meshes, whatever happens meanwhile" { yard_day(false) }
+
+test "a crew that is left behind, and whose larder is robbed, still builds the same" { yard_day(true) }
+
+fn yard_day(rough: bool) {
+    let board = new_board()
+    let larder = new_larder(4)
+    let chores = std.sync.Channel.unbounded<u8>()
     let rush = std.sync.Channel.unbounded<Chore>()
     let made = std.sync.Channel.unbounded<Made>()
     let out = made.sink()
     let book = std.sync.Shared.new_mutex(blank_book())
-    let w = Crew.new(chores, rush, move made, book)
+    let w = Crew.new(chores, rush, move made, book, board, larder)
+    w.live_through(chores, rush, out, rough)
+    w.dismiss()
+    w.close()
+    release_stores(move board, move larder)
+    std.sync.Sink.release(move out)
+    std.sync.Channel.release(move chores)
+    std.sync.Channel.release(move rush)
+    std.sync.Shared.release_mutex(move book)
+}
+
+fn Crew.live_through(w: Crew, chores: std.sync.Channel<u8>, rush: std.sync.Channel<Chore>, out: std.sync.Sink<Made>, rough: bool) {
     let y = yard()
     let shown: Map<u64, Mesh> = Map.new()
+    let (lost, dropped): (u64, u64) = (0, 0)
     for i in 0..400u32 {
-        y.frame(w, chores, rush, out, if i < 40 { 3 } else { 40 })
+        y.frame(w, chores, rush, out, if i < 40 { 3 } else if rough && i < 170 { 1 } else { 40 })
+        if rough {
+            // Off over the land, faster than the crew can follow, and then to rest.
+            if i > 60 && i < 170 && y.s.g.seats.len() > 0 {
+                let p = y.c.g.p.body.p
+                p.x += 2.5
+                p.z += 1.5
+                y.c.g.p.body.put(p)
+                y.s.g.seats[0].p.body.put(p)
+            }
+            if i % 7 == 0 { let old = w.stores.larder.with_mutex({ mut l => l.bare() }); lost += old.len(); std.Vec.drain_with(move old, { move f => f.toss() }) }
+            let waits = w.stores.board.with_mutex({ mut b => b.list.len() })
+            if chores.len() > waits { dropped = chores.len() - waits }
+        }
         // Edits land while chunks are being made, and once all terrain is thrown away.
         if i > 10 && i < 200 && i % 5 == 0 {
             let p = y.c.g.p.body.p
@@ -60,6 +102,7 @@ test "a crew builds the same world and the same meshes, whatever happens meanwhi
     }
     assert y.d.idle() && y.c.settled(4)
     assert y.d.shared > 0
+    if rough { assert lost > 0 && dropped > 0 }
     let px = y.c.g.p.body.p.x.floor().to_i32() >> 4
     let pz = y.c.g.p.body.p.z.floor().to_i32() >> 4
     let plain = World.new(11)
@@ -74,14 +117,145 @@ test "a crew builds the same world and the same meshes, whatever happens meanwhi
         for q in 0..CELLS { let b = plain.cells[plain.base(k) + q]; assert y.c.g.w.cells[y.c.g.w.base(i) + q] == b && y.s.g.w.cells[y.s.g.w.base(j) + q] == b }
         if x.abs() < 3 && z.abs() < 3 {
             let m = build_mesh(y.c.g.w, y.c.g.r, px + x, pz + z, mut y.hands)
-            let .Some(have) = shown.get_view(chunk_key(px + x, pz + z)) else { assert false; return }
-            assert have.solid == m.solid && have.liquid == m.liquid
+            let good = if shown.get_view(chunk_key(px + x, pz + z)) is .Some(have) { have.solid == m.solid && have.liquid == m.liquid } else { false }
+            assert good
         }
     } }
+}
+
+test "a crew that can only be written to builds the same" {
+    let board = new_board()
+    let larder = new_larder(3)
+    let chores = std.sync.Channel.unbounded<u8>()
+    let rush = std.sync.Channel.unbounded<Chore>()
+    let made = std.sync.Channel.unbounded<Made>()
+    let out = made.sink()
+    let book = std.sync.Shared.new_mutex(blank_book())
+    let w = Crew.new(chores, rush, move made, book, board, larder, true)
+    let y = yard()
+    y.post = Couriers.new(3)
+    let crew = Vec.new_linear<Apprentice>()
+    for _i in 0..3u32 { crew.push_linear(Apprentice.new()) }
+    let under_way: Vec<(u64, Vec<u32>)> = []
+    let shown: Map<u64, Mesh> = Map.new()
+    let most: u64 = 0
+    for i in 0..1000u32 {
+        // However slow this computer is.
+        if i > 160 && y.d.idle() && y.c.settled(4) && under_way.len() == 0 { break }
+        y.frame_by_mail(w, mut crew, mut under_way, chores, rush, out)
+        for (_to, b) in under_way { if b.len() > most { most = b.len() } }
+        if i > 10 && i < 120 && i % 5 == 0 {
+            let p = y.c.g.p.body.p
+            assert y.s.command(0, "set ${p.x.floor().to_i32() + (i % 31).to_i32() - 15} ${40 + (i % 20).to_i32()} ${p.z.floor().to_i32() + (i % 23).to_i32() - 11} emberlamp").starts_with("ok")
+        }
+        // New blocks, and with them all the land anew.
+        if i == 40 { assert y.s.command(0, "defblock newcomer paint=cobble").starts_with("ok") && y.s.command(0, "defscatter newcomer chance=1 many=8 size=9").starts_with("ok") }
+        for m in y.d.fresh { shown.insert(chunk_key(m.cx, m.cz), m.mesh.clone()) }
+        y.d.fresh.clear()
+    }
+    assert y.d.idle() && y.c.settled(4) && under_way.len() == 0
+    let px = y.c.g.p.body.p.x.floor().to_i32() >> 4
+    let pz = y.c.g.p.body.p.z.floor().to_i32() >> 4
+    let news: u64 = 0
+    let plain = World.new(11)
+    plain.edits = y.s.g.w.edits.clone()
+    for z in -2..=2i32 { for x in -2..=2i32 {
+        let i = y.c.g.w.find(px + x, pz + z)
+        assert i != TABLE && plain.install(px + x, pz + z, generate_with(11, px + x, pz + z, y.s.g.r))
+        let k = plain.find(px + x, pz + z)
+        for q in 0..CELLS { let b = plain.cells[plain.base(k) + q]; assert y.c.g.w.cells[y.c.g.w.base(i) + q] == b; if (b & ID).to_u64() + 1 == y.c.g.r.blocks.len() { news += 1 } }
+        let m = build_mesh(y.c.g.w, y.c.g.r, px + x, pz + z, mut y.hands)
+        let same = if shown.get_view(chunk_key(px + x, pz + z)) is .Some(have) { have.solid == m.solid && have.liquid == m.liquid && have.shaped == m.shaped && have.tint == m.tint && have.pics == m.pics && have.sunny == m.sunny && have.rocks == m.rocks } else { false }
+        assert same
+    } }
+    assert news > 0
+    // The blocks of a chunk are written once and not nine times.
+    assert most < CELLS * 9
+    std.Vec.drain_with(move crew, { move a => a.close() })
     w.dismiss()
     w.close()
+    release_stores(move board, move larder)
     std.sync.Sink.release(move out)
     std.sync.Channel.release(move chores)
     std.sync.Channel.release(move rush)
     std.sync.Shared.release_mutex(move book)
+}
+
+test "nobody is given ground with blocks in it that they haven't been told of yet" {
+    let board = new_board()
+    let larder = new_larder(4)
+    let chores = std.sync.Channel.unbounded<u8>()
+    let rush = std.sync.Channel.unbounded<Chore>()
+    let made = std.sync.Channel.unbounded<Made>()
+    let out = made.sink()
+    let book = std.sync.Shared.new_mutex(blank_book())
+    let w = Crew.new(chores, rush, move made, book, board, larder)
+    let y = yard()
+    // Both sides want the ground around, and the crew has only begun with it.
+    for _i in 0..12u32 { y.frame(w, chores, rush, out, 3) }
+    let both: u64 = 0
+    for z in -6..=6i32 { for x in -6..=6i32 { if y.d.ground.lookup(chunk_key((y.c.g.p.body.p.x.floor().to_i32() >> 4) + x, (y.c.g.p.body.p.z.floor().to_i32() >> 4) + z)) is .Some(o) { if o.sides == FOR_CLIENT | FOR_SERVER { both += 1 } } } }
+    assert both > 0
+    // Then a plugin adds a block that lies about everywhere. The crew works before the news of it has crossed over.
+    let known = y.c.g.r.blocks.len()
+    assert y.s.command(0, "defblock newcomer paint=cobble").starts_with("ok")
+    assert y.s.command(0, "defscatter newcomer chance=1 many=8 size=9").starts_with("ok")
+    assert y.c.g.r.blocks.len() == known && y.s.g.r.blocks.len() == known + 1
+    for _i in 0..3u32 {
+        y.d.turn(w, mut y.c, mut y.s, true, 4, std.u64.MAX)
+        while chores.try_recv() is .Ok(_) { if w.stores.pick().0 is .Some(j) { let r = if j.shelf == 0 { y.c.g.r.clone() } else { y.s.g.r.clone() }; let _ = out.send(w.stores.make(move j, r, mut y.hands)) } }
+    }
+    y.d.turn(w, mut y.c, mut y.s, true, 4, std.u64.MAX)
+    for i in 0..y.c.g.w.slots.len() {
+        if !y.c.g.w.slots[i].ready { continue }
+        for q in 0..CELLS { assert (y.c.g.w.cells[y.c.g.w.base(i) + q] & ID).to_u64() < known }
+    }
+    // Once it has, both have the same ground, newcomers and all.
+    for _i in 0..60u32 { y.frame(w, chores, rush, out, 40) }
+    assert y.d.ground.len() == 0 && y.d.meshing.len() == 0 && y.c.settled(4) && y.c.g.r.blocks.len() == known + 1
+    let seen: u64 = 0
+    for i in 0..y.c.g.w.slots.len() {
+        let p = y.c.g.w.slots[i]
+        if !p.ready { continue }
+        let j = y.s.g.w.find(p.cx, p.cz)
+        if j == TABLE { continue }
+        for q in 0..CELLS { let b = y.c.g.w.cells[y.c.g.w.base(i) + q]; assert b == y.s.g.w.cells[y.s.g.w.base(j) + q]; if (b & ID).to_u64() == known { seen += 1 } }
+    }
+    assert seen > 0
+    w.dismiss()
+    w.close()
+    release_stores(move board, move larder)
+    std.sync.Sink.release(move out)
+    std.sync.Channel.release(move chores)
+    std.sync.Channel.release(move rush)
+    std.sync.Shared.release_mutex(move book)
+}
+
+test "a page that held a tower is air above what comes to it next, however the tower was let go of" {
+    let tower = Vec.filled<u32>(CELLS, 1)
+    let low = Vec.filled<u32>(CELLS, AIR)
+    for i in 0..256u64 { low[i] = 1 }
+    let me = [v3(8.0, 60.0, 8.0)]
+    for way in 0..3u32 {
+        let w = World.new(1)
+        // Every slot the chunk could use, so that one has to go.
+        for k in 0..WAYS { assert w.settle(1000 + k.to_i32() * 128, 1000, tower, CH - 1, 0) }
+        if way == 0 { w.trim(me, 4) } else if way == 1 { w.trim_round(me, 4) } else { w.make_room(1000 + WAYS.to_i32() * 128, 1000, me) }
+        assert w.free.len() == (if way == 2 { 1 } else { WAYS })
+        assert w.settle(1000 + WAYS.to_i32() * 128, 1000, low, 0, 0)
+        let at = w.base(w.find(1000 + WAYS.to_i32() * 128, 1000))
+        for i in 0..CELLS { assert w.cells[at + i] == (if i < 256 { 1 } else { AIR }) }
+    }
+}
+
+test "land drawn from afar can be waiting anywhere in the world" {
+    let b = Board {}
+    // A tract is told by its first block, not by its chunk, and squares of blocks would not fit.
+    for (x, z) in [(48960i32, 16256i32), (155648, -8192), (-130560, 130048)] { b.list.push(Waiting { rank: 0, chore: Chore { work: .Tract, cx: x, cz: z, era: 1, nine: Nine { cells: [] } } }) }
+    b.list.push(Waiting { rank: 0, chore: Chore { work: .Ground, cx: 3000, cz: 0, era: 1, nine: Nine { cells: [] } } })
+    let at = v3(48000.0, 70.0, 16000.0)
+    let gone = b.sort_out(1, at, heading_of(at, V3 {}), .Some(v3(-48000.0, 70.0, 16000.0)), 1000)
+    assert gone.len() == 1 && gone[0].work is .Ground && b.list.len() == 3
+    // The one next to the player comes first of them.
+    assert b.list[0].rank < b.list[1].rank && b.list[0].rank < b.list[2].rank
 }

@@ -1,0 +1,89 @@
+/// A word aside: something the player should hear of that belongs to no page, such as that the phone is hot. It comes at any
+/// moment and over any page, so it looks for a place where it covers no control and no words, and waits if there is none.
+namespace game
+
+@derive(Copy, Eq) pub enum What { Control, Words, Sheet }
+/// What a frame has put where, as far as a word aside cares.
+@derive(Copy) pub struct Taken { pub what: What, pub at: Box }
+
+/// Whether two boxes come closer than `gap`.
+pub fn Box.meets(a: Box, b: Box, gap: f32) -> bool { a.x < b.x + b.w + gap && b.x < a.x + a.w + gap && a.y < b.y + b.h + gap && b.y < a.y + a.h + gap }
+
+/// Notes a place, as much of it as the clip leaves to be seen.
+pub fn Ui.take_place(mut u: Ui, what: What, x: f32, y: f32, w: f32, h: f32) {
+    let (l, t, r, b) = (x, y, x + w, y + h)
+    if u.held.len() > 0 { let c = u.held[u.held.len() - 1]; l = std.f32.max(l, c.x); t = std.f32.max(t, c.y); r = std.f32.min(r, c.x + c.w); b = std.f32.min(b, c.y + c.h) }
+    if r > l && b > t { u.taken.push(Taken { what, at: Box { x: l, y: t, w: r - l, h: b - t } }) }
+}
+
+/// A word aside while it is up.
+pub struct Aside {
+    /// Where it stands, in how many lines, once it has found a place.
+    at: Option<(f32, f32)> = .None
+    lines: Vec<str> = []
+    /// Seconds until it looks again.
+    rest: f32 = 0.0
+}
+
+pub const ASIDE_LASTS: f32 = 8.0
+
+/// Shows `text` where there is room and answers how much older it is: nothing while it waits. `age` is how long it has been
+/// up. Comes after everything else in the frame, with `u.heeds` set since its start. Over the world, `playing`, it keeps to
+/// the upper part, and what is written there may move beneath it.
+pub fn Aside.show(mut a: Aside, mut u: Ui, d: Desk, sign: str, text: str, age: f32, playing: bool, dt: f32) -> f32 {
+    a.rest -= dt
+    if a.at is .Some((x, y)) {
+        let (w, h) = u.plaque_size(a.lines)
+        if !u.is_free(Box { x, y, w, h }, !playing, false) { a.at = .None; a.rest = 0.0 }
+    }
+    if a.at.is_none() {
+        if a.rest > 0.0 { return 0.0 }
+        a.rest = 0.25
+        let whole = u.text_width(text, 9.5)
+        // Beside a page rather than on it, and in few lines rather than many.
+        for (clear, part) in [(true, 1.01f32), (true, 0.6), (true, 0.42), (false, 1.01), (false, 0.6), (false, 0.4)] {
+            let lines = u.wrap(text, 9.5, whole * part)
+            if u.room(lines, playing, clear) is .Some(at) { a.at = .Some(at); a.lines = move lines; break }
+        }
+    }
+    let .Some((x, y)) = a.at else { return 0.0 }
+    let k = if d.calm { 1.0f32 } else { core.clampf(age / 0.18, 0.0, 1.0) * core.clampf((ASIDE_LASTS - age) / 0.18, 0.0, 1.0) }
+    if k >= 0.5 || d.calm {
+        // It covers nothing, so a scripted player goes on seeing all that was there, and `expect clear` tells if it ever did.
+        let there = std.mem.take(mut u.words)
+        u.plaque(x, y, sign, a.lines)
+        let own = std.mem.take(mut u.words)
+        u.words = move there
+        for w in own { u.words.push(Word { s: w.s.clone(), at: w.at }) }
+    }
+    dt
+}
+
+/// The free place nearest to the usual one, in the middle a little below the upper edge.
+fn Ui.room(u: Ui, lines: [str], playing: bool, clear: bool) -> Option<(f32, f32)> {
+    let s = u.s
+    let (w, h) = u.plaque_size(lines)
+    let edge = 10.0 * s
+    let (right, low) = (u.w - w - edge, (if playing { u.h * 0.4 } else { u.h }) - h - edge)
+    if right < edge { return .None }
+    let best: Option<(f32, f32)> = .None
+    let least: f32 = 1000000000.0
+    let y = edge
+    while y <= low {
+        for i in 0..=12u32 {
+            let x = edge + (right - edge) * i.to_f32() / 12.0
+            // Down or up costs what it is; to the side costs a little, so the middle wins where both are free.
+            let far = (y - 94.0 * s).abs() + (x - (u.w - w) * 0.5).abs() * 0.25
+            if far < least && u.is_free(Box { x: x.round(), y: y.round(), w, h }, true, clear) { least = far; best = .Some((x.round(), y.round())) }
+        }
+        y += 4.0 * s
+    }
+    best
+}
+
+/// Whether nothing in this frame needs the place: no control ever, no words with `words`, and no page at all with `clear`.
+fn Ui.is_free(u: Ui, at: Box, words: bool, clear: bool) -> bool {
+    if at.x < 0.0 || at.y < 0.0 || at.x + at.w > u.w || at.y + at.h > u.h { return false }
+    let gap = 5.0 * u.s
+    !u.taken.any({ t => (t.what is .Control || words && t.what is .Words || clear && t.what is .Sheet) && t.at.meets(at, gap) })
+}

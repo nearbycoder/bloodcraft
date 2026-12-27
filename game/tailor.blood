@@ -13,20 +13,56 @@ pub struct SkinRack {
     names: Vec<str> = []
     /// Which picture each player wears.
     on: Map<u32, u64> = Map.new()
+    /// The ordinary look that goes with each player's name.
+    plain: Map<u32, u64> = Map.new()
+    /// People whose own skin is still on its way, since when, and whether to wait for it undrawn.
+    late: Vec<(u32, f32, bool)> = []
     tick: u32 = 0
+    news: u32 = 0
+    many: u64 = 0
 }
+
+/// Seconds someone goes undrawn for want of their skin. After that they are a traveller.
+const LATE_SECS: f32 = 1.0
+
+/// Another world, where the same numbers are other people.
+pub fn Troupe.new_faces(mut t: Troupe) {
+    t.rack.on.clear()
+    t.rack.plain.clear()
+    t.rack.late.clear()
+    t.rack.tick = 0
+    let gone = [t.movers.keys_view()[k] for k in 0..t.movers.len()]
+    for id in gone { if id != 0 { let _ = t.movers.remove(id); let _ = t.cues.remove(id) } }
+}
+
+/// Whether to leave someone undrawn for now.
+fn Troupe.is_late(t: Troupe, id: u32) -> bool { t.rack.late.any({ q => q.0 == id && q.2 }) }
 
 /// Finds out who wears what. Someone whose skin isn't here yet, or for whom there is no picture left,
 /// is a traveller until there is.
 pub fn Troupe.fit(mut t: Troupe, mut c: core.Client) needs { Gl } {
-    t.me = c.id
     t.rack.tick += 1
-    if t.rack.tick % FIT_EVERY != 1 { return }
+    let new = t.me != c.id || t.rack.news != c.closet.news || t.rack.many != c.others.len()
+    if t.rack.tick % FIT_EVERY != 1 && !new { return }
+    t.me = c.id
+    t.rack.news = c.closet.news
+    t.rack.many = c.others.len()
     t.dress()
     c.seek_skins()
     let want: Vec<(u32, str)> = []
     if c.look_of(c.id) is .Some(n) { want.push((c.id, n)) }
     for q in c.others { if c.look_of(q.id) is .Some(n) { want.push((q.id, n)) } }
+    // Until a new skin has come, someone keeps the one they had on.
+    let late: Vec<(u32, f32, bool)> = []
+    for q in c.others {
+        if !c.awaits_look(q.id) { continue }
+        if t.rack.on.lookup(q.id) is .Some(k) { want.push((q.id, t.rack.names[k - OWN_LOOKS].clone())); continue }
+        let since = if t.rack.late.find_index({ l => l.0 == q.id }) is .Some(k) { t.rack.late[k].1 } else { c.clock }
+        late.push((q.id, since, c.clock - since < LATE_SECS))
+    }
+    t.rack.late = move late
+    t.rack.plain.clear()
+    for i in 0..c.names.len() { t.rack.plain.insert(c.names.keys_view()[i], core.plain_look(c.names.values_view()[i], (OWN_LOOKS - 1).to_u32()).to_u64()) }
     t.rack.on.clear()
     for (id, n) in want {
         let k = t.rack.names.find_index({ q => q == n }) ?? t.hang(c, n, want)
@@ -47,4 +83,17 @@ fn Troupe.hang(mut t: Troupe, c: core.Client, n: str, want: Vec<(u32, str)>) -> 
     let d = worn_of(s, layer)
     if k < t.rack.names.len() { t.rack.names[k] = n.clone(); t.looks[layer] = d } else { t.rack.names.push(n.clone()); t.looks.push(d) }
     k
+}
+
+/// Everybody as last drawn, the player first: `NAME:LOOK`, a look being a skin's tag or an ordinary one's number.
+pub fn Troupe.shown_as(t: Troupe, c: core.Client) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..=c.others.len() {
+        let q = if i == 0 { core.Other { id: c.id, p: core.V3 {}, goal: core.V3 {} } } else { c.others[i - 1] }
+        if t.is_late(q.id) { continue }
+        let k = t.look_of(q)
+        let look = if k < OWN_LOOKS { "plain$k" } else { tag_of(t.rack.names[k - OWN_LOOKS]) }
+        out.push("${if i == 0 { "me" } else { c.names.lookup(q.id) ?? "someone" }}:$look")
+    }
+    out
 }

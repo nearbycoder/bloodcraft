@@ -1,0 +1,296 @@
+/// What everything is worth, in grains. A few things have a price set by hand; everything else follows
+/// from what it is made of, other plugins' things too.
+///
+/// Three numbers belong to an item. `gives` is what feeding one to the table pays. `costs` is what one
+/// costs to take out. `holds` lies between them and is the proof that no loop gains: every recipe, machine
+/// and broken block takes in at least as much `holds` as comes out, luck counted as if it always struck.
+/// So whatever is done to a heap of things, what they pay never exceeds what they cost.
+namespace assay
+
+@derive(Copy) pub struct Price { pub gives: i64 = -1, pub costs: i64 = -1, pub holds: i64 = 0 }
+
+/// One deed: what goes in and what comes out. For a broken block, the block itself goes in.
+struct Deed { need: Vec<(u64, i64)>, out: Vec<(u64, i64)> }
+
+pub struct Scales {
+    pub names: Vec<str> = []
+    at: Map<str, u64>
+    deeds: Vec<Deed> = []
+    which: Map<str, Vec<u64>>
+    /// Every sure way to an item: the deed, and how many come of it.
+    paths: Vec<(u64, u64, i64)> = []
+    /// What it is worth for being found, and how sure that is: 3 dug, 2 left by a creature, 1 luck.
+    raw: Vec<(i64, i64)> = []
+    set: Vec<i64> = []
+    /// Whether anybody can get it, and whether it only lies in ruins.
+    got: Vec<bool> = []
+    relic: Vec<bool> = []
+    made: Vec<bool> = []
+    nil: Vec<bool> = []
+    pub price: Vec<Price> = []
+}
+
+const DUG: [i64; 6] = [8, 10, 60, 600, 3000, 12000]
+const ORE: [i64; 6] = [6, 110, 380, 3000, 9000, 20000]
+const RELIC: i64 = 900
+/// More than anything honest holds. A loop that multiplies gets here in no time, long before sixty rounds.
+const BEYOND: i64 = 1000000000000
+
+/// Set by hand: `NAME GRAINS`.
+pub const FIXED: str = """
+    bonestone 4
+    loam 4
+    ashsand 4
+    frostloam 5
+    ribwood 64
+    goldwood 64
+    duskwood 64
+    rustwood 64
+    frostwood 64
+    charwood 64
+    huskwood 64
+    coralwood 64
+    ribplank 16
+    splinter 4
+    coal 96
+    hemite 400
+    sunshard 5400
+    obsidian 72
+    raw_copper 140
+    raw_tin 150
+    raw_iron 260
+    raw_lead 220
+    raw_silver 760
+    gold_nugget 120
+    quartz 130
+    sulfur 90
+    amber 310
+    amethyst 520
+    broodsilk 36
+    petal 2
+    """
+
+fn Scales.id(mut s: Scales, name: str) -> u64 {
+    if s.at.lookup(name) is .Some(i) { return i }
+    let i = s.names.len()
+    s.names.push(name.clone())
+    s.at.insert(name.clone(), i)
+    s.raw.push((-1, 0))
+    s.set.push(-1)
+    s.got.push(false)
+    s.relic.push(true)
+    s.made.push(false)
+    s.nil.push(false)
+    s.price.push(Price {})
+    i
+}
+
+fn Scales.find(mut s: Scales, i: u64, grains: i64, sure: i64) {
+    let (had, how) = s.raw[i]
+    if sure > how || (sure == how && grains < had) { s.raw[i] = (grains, sure) }
+}
+
+/// What goes in, and where: the same for a thing and for the luck that comes with it.
+fn deed_key(w: sdk.Way) -> str { "${w.at}: ${std.text.join(["$n $i" for (i, n) in w.need], " + ")}" }
+
+fn tier_of(t: i32) -> u64 { if t < 0 { 0 } else if t > 5 { 5 } else { t.to_u64() } }
+
+/// Reads every way there is, and works out the prices. `set` adds to and overrules `FIXED`.
+pub fn weigh(ways: Vec<sdk.Way>, set: Vec<(str, i64)>) -> Scales {
+    let s = Scales { at: Map.new(), which: Map.new() }
+    for w in ways {
+        let o = s.id(w.out)
+        s.got[o] = true
+        if w.kind != "wild" || w.at.len() == 0 || w.need.len() > 0 { s.relic[o] = false }
+        if w.kind == "wild" {
+            if w.need.len() == 0 { s.find(o, if w.at.len() == 0 { 60 } else { RELIC }, if w.at.len() == 0 { 2 } else { 1 }) } else { s.find(o, 50, 2) }
+            continue
+        }
+        if w.kind == "luck" { s.find(o, 40, 1); continue }
+        let broke = w.kind == "broke"
+        if !broke && w.need.len() == 0 { s.find(o, 50, 2); continue }
+        let d = s.deeds.len()
+        let need: Vec<(u64, i64)> = if broke { [(s.id(w.at), 1i64)] } else { [(s.id(i), n.to_i64()) for (i, n) in w.need] }
+        s.deeds.push(Deed { need, out: [(o, w.n.to_i64())] })
+        let key = deed_key(w)
+        let same = s.which.lookup(key) ?? []
+        same.push(d)
+        s.which.insert(key, same)
+        if broke { s.find(o, if w.at == w.out { DUG[tier_of(w.tier)] } else { ORE[tier_of(w.tier)] }, 3) }
+        else { s.made[o] = true; s.paths.push((o, d, w.n.to_i64())) }
+    }
+    // Luck comes on top of whatever the same work gives.
+    for w in ways {
+        if w.kind != "luck" { continue }
+        let o = s.id(w.out)
+        for d in s.which.lookup(deed_key(w)) ?? [] { s.deeds[d].out.push((o, w.n.to_i64())) }
+    }
+    for (name, n) in fixed(FIXED) { if s.at.lookup(name) is .Some(i) { s.set[i] = n } }
+    for (name, n) in set { if s.at.lookup(name) is .Some(i) { s.set[i] = n } }
+    // Whatever would still gain loses its worth, and everything is weighed again.
+    for _k in 0..40u32 { s.derive(); if s.settle() { break } }
+    for i in 0..s.price.len() {
+        let p = s.price[i]
+        if !s.got[i] || p.gives < 0 { s.price[i].gives = -1; continue }
+        if s.relic[i] { continue }
+        let c = if p.gives > 0 { p.gives } else { 40i64 }
+        s.price[i].costs = if p.holds > c { p.holds } else { c }
+    }
+    s
+}
+
+pub fn fixed(text: str) -> Vec<(str, i64)> {
+    let out: Vec<(str, i64)> = []
+    for l in text.lines() { let w = l.trim().split(" "); if w.len() == 2 { out.push((w[0].clone(), whole(w[1]))) } }
+    out
+}
+
+/// What each thing gives: what was set, or the least that any way to it takes in.
+fn Scales.derive(mut s: Scales) {
+    for i in 0..s.price.len() {
+        let g: i64 = if s.nil[i] { 0 } else if s.set[i] >= 0 { s.set[i] } else if !s.made[i] { s.raw[i].0 } else { -1 }
+        s.price[i] = Price { gives: g }
+    }
+    s.lower()
+    // Things whose every way starts from something without a price.
+    for i in 0..s.price.len() { if s.price[i].gives < 0 && s.raw[i].0 >= 0 { s.price[i].gives = s.raw[i].0 } }
+    s.lower()
+}
+
+fn Scales.lower(mut s: Scales) {
+    for _k in 0..200u32 {
+        let moved = false
+        for q in 0..s.paths.len() {
+            let (o, d, n) = s.paths[q]
+            if s.nil[o] || s.set[o] >= 0 { continue }
+            let sum: i64 = 0
+            for z in 0..s.deeds[d].need.len() { let (i, k) = s.deeds[d].need[z]; let g = s.price[i].gives; if g < 0 { sum = -1; break }; sum += g * k }
+            if sum < 0 { continue }
+            let each = sum / n
+            if s.price[o].gives < 0 || each < s.price[o].gives { s.price[o].gives = each; moved = true }
+        }
+        if !moved { return }
+    }
+}
+
+/// Raises what the priciest thing going in holds until every deed takes in at least what it gives out.
+/// False if that never ends: a loop that gains was found, and its gain is now worth nothing.
+fn Scales.settle(mut s: Scales) -> bool {
+    let many = s.price.len()
+    for i in 0..many { s.price[i].holds = if s.price[i].gives > 0 { s.price[i].gives } else { 0 } }
+    // When each thing was last raised, by which deed, and because of which thing that comes out of it.
+    let when: Vec<i64> = Vec.filled<i64>(many, 0)
+    let why: Vec<(u64, u64)> = Vec.filled<(u64, u64)>(many, (s.deeds.len(), 0))
+    let clock: i64 = 0
+    for k in 0..90u32 {
+        let moved = false
+        for d in 0..s.deeds.len() {
+            let (gain, top, n) = s.gain(d)
+            if gain <= 0 { continue }
+            if n == 0 { s.void(d, []); return false }
+            s.price[top].holds += (gain + n - 1) / n
+            moved = true
+            clock += 1
+            when[top] = clock
+            let via: u64 = s.deeds[d].out[0].0
+            for q in 0..s.deeds[d].out.len() { let o = s.deeds[d].out[q].0; if when[o] > when[via] { via = o } }
+            why[top] = (d, via)
+            // Sixty rounds are more than any chain is long, so this one bites its tail.
+            if (k > 60 || s.price[top].holds > BEYOND) && s.loops(why, top) { return false }
+            if s.price[top].holds > BEYOND { if !s.void(d, []) { s.nil[top] = true }; return false }
+        }
+        if !moved { return true }
+    }
+    false
+}
+
+/// Follows a rise back to its causes. If it comes by the same thing twice, everything that loop gains is void.
+fn Scales.loops(mut s: Scales, why: Vec<(u64, u64)>, start: u64) -> bool {
+    let at = start
+    for _k in 0..200u32 { if why[at].0 >= s.deeds.len() { return false }; at = why[at].1 }
+    let ring: Vec<u64> = []
+    let deeds: Vec<u64> = []
+    let first = at
+    for _k in 0..200u32 {
+        if ring.len() > 0 && at == first { break }
+        ring.push(at)
+        deeds.push(why[at].0)
+        at = why[at].1
+    }
+    if at != first { return false }
+    let any = false
+    for d in deeds { if s.void(d, ring) { any = true } }
+    if !any { for i in ring { s.nil[i] = true } }
+    true
+}
+
+/// Takes the worth from what a deed gives, except from what goes round.
+fn Scales.void(mut s: Scales, d: u64, ring: Vec<u64>) -> bool {
+    let any = false
+    for q in 0..s.deeds[d].out.len() {
+        let o = s.deeds[d].out[q].0
+        if !s.nil[o] && !ring.contains(o) && !s.eats(d, o) { s.nil[o] = true; any = true }
+    }
+    any
+}
+
+fn Scales.eats(s: Scales, d: u64, o: u64) -> bool { for q in 0..s.deeds[d].need.len() { if s.deeds[d].need[q].0 == o { return true } }; false }
+
+/// By how much more a deed gives than it takes, the priciest thing that goes in and is used up, and how many.
+fn Scales.gain(s: Scales, d: u64) -> (i64, u64, i64) {
+    let gain: i64 = 0
+    let outs = s.deeds[d].out.len()
+    for q in 0..outs { let (o, n) = s.deeds[d].out[q]; gain += s.price[o].holds * n }
+    let top: u64 = 0
+    let many: i64 = 0
+    let most: i64 = -1
+    for k in 0..s.deeds[d].need.len() {
+        let (i, n) = s.deeds[d].need[k]
+        gain -= s.price[i].holds * n
+        let back: i64 = 0
+        for q in 0..outs { if s.deeds[d].out[q].0 == i { back += s.deeds[d].out[q].1 } }
+        if n > back && s.price[i].holds > most { most = s.price[i].holds; top = i; many = n - back }
+    }
+    (gain, top, many)
+}
+
+/// Goes through every way once more and names each that would gain. Empty is as it should be.
+pub fn flaws(ways: Vec<sdk.Way>, book: str) -> Vec<str> {
+    let bad: Vec<str> = []
+    let luck: Map<str, i64> = Map.new()
+    for w in ways { if w.kind == "luck" { let k = deed_key(w); let had = luck.lookup(k) ?? 0; luck.insert(k, had + look(book, w.out).holds * w.n.to_i64()) } }
+    for w in ways {
+        if w.kind != "broke" && (w.kind != "made" || w.need.len() == 0) { continue }
+        let sum = look(book, w.out).holds * w.n.to_i64() + (luck.lookup(deed_key(w)) ?? 0)
+        if w.need.len() == 0 { sum -= look(book, w.at).holds }
+        for (i, n) in w.need { sum -= look(book, i).holds * n.to_i64() }
+        if sum > 0 { bad.push("${deed_key(w)} > ${w.n} ${w.out} gains $sum") }
+    }
+    for w in ways { let p = look(book, w.out); if p.gives > p.holds || p.costs >= 0 && p.costs < p.holds { bad.push("${w.out} pays ${p.gives}, holds ${p.holds}, costs ${p.costs}") } }
+    bad
+}
+
+// ---- the book: every price in one line of text ----
+
+pub fn Scales.book(s: Scales) -> str { let l: Vec<str> = [""]; for i in 0..s.names.len() { let p = s.price[i]; l.push("${s.names[i]}=${p.gives}:${p.costs}:${p.holds}") }; l.push(""); std.text.join(l, " ") }
+
+pub fn look(book: str, item: str) -> Price {
+    let key = " $item="
+    let .Some(k) = (try book.find(key)).ok() else { return Price {} }
+    let from = k + key.len()
+    let upto = from
+    let b: [u8] = book
+    while upto < b.len() && b[upto] != 32 { upto += 1 }
+    let n = book[from..upto].clone().split(":")
+    if n.len() != 3 { return Price {} }
+    Price { gives: whole(n[0]), costs: whole(n[1]), holds: whole(n[2]) }
+}
+
+pub fn whole(s: str) -> i64 { (std.num.parse_f64(s) ?? 0.0).to_i64() }
+/// 1 234 567
+pub fn said(n: i64) -> str {
+    if n < 0 { return "-${said(-n)}" }
+    if n < 1000 { return "$n" }
+    let r = n % 1000
+    "${said(n / 1000)} ${if r < 10 { "00" } else if r < 100 { "0" } else { "" }}$r"
+}

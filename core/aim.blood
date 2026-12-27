@@ -1,0 +1,210 @@
+/// Aims: which blocks a tool means when it points at one. A plugin gives a thing an aim
+/// (`defitem maul aim=wall:1,digs`) or sets one for as long as a player holds what they hold
+/// (`as ada aim ball:2`). Everyone who points it sees the outline of just those blocks, at once,
+/// because their own game works them out with this same code. With `digs` they all come down together.
+namespace core
+
+pub const AIMS: [str; 7] = ["none", "box", "ball", "wall", "floor", "line", "vein"]
+/// How far each may reach from the block pointed at, and how deep it may go.
+const AIM_MOST: [i32; 7] = [0, 3, 4, 4, 4, 16, 4]
+const AIM_DEEP: i32 = 6
+/// No aim means more blocks than this.
+pub const AIM_CELLS: u64 = 512
+
+@derive(Copy, Eq) pub struct Aim {
+    pub shape: u8 = 0
+    pub size: u8 = 0
+    /// How many layers a wall or a floor takes, going in.
+    pub deep: u8 = 1
+    /// Only blocks like the one pointed at.
+    pub same: bool = false
+    /// Digging brings all of it down.
+    pub digs: bool = false
+}
+
+/// Reads `wall:1:3,same,digs`: a shape with its reach and depth, then what else holds.
+pub fn aim_from(s: str) -> Option<Aim> {
+    let a = Aim {}
+    let parts = s.split(",")
+    for i in 0..parts.len() {
+        if i > 0 { match parts[i] { "same" => { a.same = true }, "digs" => { a.digs = true }, _ => { return .None } }; continue }
+        let p = parts[0].split(":")
+        let k = AIMS.find_index({ q => q == p[0] })?
+        if p.len() > 3 { return .None }
+        a.shape = k.to_u8()
+        a.size = clampf(if p.len() > 1 { num(p[1])? } else { 1.0 }, 0.0, AIM_MOST[k].to_f32()).to_u8()
+        a.deep = clampf(if p.len() > 2 { num(p[2])? } else { 1.0 }, 1.0, AIM_DEEP.to_f32()).to_u8()
+    }
+    .Some(a)
+}
+fn aim_help() -> str { "an aim looks like wall:1:3,same,digs: ${std.text.join([n.clone() for n in AIMS], ", ")}, then its reach and how deep" }
+pub fn Aim.said(a: Aim) -> str { "${AIMS[a.shape.to_u64() % 7]}:${a.size}:${a.deep}${if a.same { ",same" } else { "" }}${if a.digs { ",digs" } else { "" }}" }
+fn Aim.pack(a: Aim) -> u32 { a.shape.to_u32() | (a.size.to_u32() << 4) | (a.deep.to_u32() << 9) | (if a.same { 4096 } else { 0 }) | (if a.digs { 8192 } else { 0 }) }
+/// What comes off the wire is held to the same limits.
+fn Aim.unpack(n: u32) -> Aim {
+    let k = if n & 15 > 6 { 0u32 } else { n & 15 }
+    let (size, deep) = ((n >> 4) & 31, (n >> 9) & 7)
+    let most = AIM_MOST[k.to_u64()].to_u32()
+    Aim { shape: k.to_u8(), size: (if size > most { most } else { size }).to_u8(), deep: (if deep < 1 { 1 } else if deep > 6 { 6 } else { deep }).to_u8(), same: n & 4096 != 0, digs: n & 8192 != 0 }
+}
+
+/// The aim of what the player holds.
+pub fn Game.aim(g: Game) -> Aim {
+    let h = g.held()
+    if h.n == 0 { return Aim {} }
+    if g.p.aim_for == h.item && g.p.aim.shape != 0 { return g.p.aim }
+    if g.r.item(h.item) is .Some(it) { it.aim } else { Aim {} }
+}
+
+/// Whether one more block belongs to an aim at `on`.
+fn Game.aims_at(g: Game, a: Aim, x: i32, y: i32, z: i32, on: u32) -> bool {
+    if y < 0 { return false }
+    let b = g.w.get(x, y, z)
+    if b == AIR || (a.same && b != on) || g.w.fence.bars(x, z) { return false }
+    if g.r.blocks[b.to_u64()].shape is .Air | .Liquid { return false }
+    if !a.digs { return true }
+    // A dig takes nothing much harder than what is being dug, nothing the tool can't, and no works.
+    let q = g.r.blocks[b.to_u64()]
+    let (_power, tier) = g.hand_power()
+    q.role is .Plain && tier >= q.tier && q.hard < 500.0 && q.hard <= g.r.blocks[on.to_u64()].hard * 2.5 + 0.5
+}
+
+/// Every block an aim means, the one pointed at first. The same on both ends.
+pub fn Game.aimed(g: Game, a: Aim, t: Hit) -> Vec<(i32, i32, i32)> {
+    let out: Vec<(i32, i32, i32)> = [(t.x, t.y, t.z)]
+    let on = g.w.get(t.x, t.y, t.z)
+    if a.shape == 0 { return out }
+    let n = a.size.to_i32()
+    let (nx, ny, nz) = (t.nx, t.ny, t.nz)
+    let deep = a.deep.to_i32()
+    if a.shape == 6 {
+        // Spreads from block to block, corners included.
+        let at: u64 = 0
+        while at < out.len() && out.len() < AIM_CELLS {
+            let (x, y, z) = out[at]
+            at += 1
+            for dy in -1..=1i32 { for dz in -1..=1i32 { for dx in -1..=1i32 {
+                let q = (x + dx, y + dy, z + dz)
+                if (q.0 - t.x).abs() > n * 2 || (q.1 - t.y).abs() > n * 2 || (q.2 - t.z).abs() > n * 2 || out.len() >= AIM_CELLS { continue }
+                if g.w.get(q.0, q.1, q.2) == on && !out.contains(q) && g.aims_at(a, q.0, q.1, q.2, on) { out.push(q) }
+            } } }
+        }
+        return out
+    }
+    if a.shape == 5 {
+        for k in 1..=n { if g.aims_at(a, t.x - nx * k, t.y - ny * k, t.z - nz * k, on) { out.push((t.x - nx * k, t.y - ny * k, t.z - nz * k)) } }
+        return out
+    }
+    for dy in -n..=n { for dz in -n..=n { for dx in -n..=n {
+        // A wall lies along the side pointed at and goes in; a floor lies flat and goes down.
+        let (x, y, z) = match a.shape {
+            3 => { if dx * nx + dy * ny + dz * nz != 0 { continue }; (dx, dy, dz) }
+            4 => { if dy != 0 { continue }; (dx, dy, dz) }
+            2 => { if (dx * dx + dy * dy + dz * dz).to_f32() > (n.to_f32() + 0.3) * (n.to_f32() + 0.3) { continue }; (dx, dy, dz) }
+            _ => (dx, dy, dz),
+        }
+        for k in 0..(if a.shape == 3 || a.shape == 4 { deep } else { 1 }) {
+            let q = if a.shape == 4 { (t.x + x, t.y - k, t.z + z) } else { (t.x + x - nx * k, t.y + y - ny * k, t.z + z - nz * k) }
+            if q != out[0] && out.len() < AIM_CELLS && g.aims_at(a, q.0, q.1, q.2, on) { out.push(q) }
+        }
+    } } }
+    out
+}
+
+/// All a finished dig brings down: one block, or everything a digging aim means.
+/// Sneaking takes just the one.
+fn Game.dug(g: Game, t: Hit, one: bool) -> Vec<(i32, i32, i32)> { let a = g.aim(); if a.digs && !one { g.aimed(a, t) } else { [(t.x, t.y, t.z)] } }
+
+/// Brings down everything a finished dig means, and leaves what fell from it in one heap.
+fn Game.mine_all(mut g: Game, t: Hit, one: bool) {
+    let all = g.dug(t, one)
+    let h = g.held()
+    let from = g.drops.len()
+    let done: u32 = 0
+    for (x, y, z) in all {
+        let said = g.fx.len()
+        g.mine_out(x, y, z, true)
+        done += 1
+        // A wall of blocks is not a wall of noise.
+        if done > 4 { let k = said; while k < g.fx.len() { if g.fx[k].a < FX_FALL { let _ = try g.fx.remove(k) } else { k += 1 } } }
+        // A tool that wears out does no more.
+        if g.held().item != h.item || g.held().n == 0 && h.n > 0 { break }
+    }
+    if all.len() < 2 || g.drops.len() <= from { return }
+    let fell: Vec<Stack> = []
+    while g.drops.len() > from {
+        let Ok(d) = (try g.drops.pop()) else { break }
+        if fell.find_index({ q => q.item == d.s.item && q.wear == d.s.wear && q.brand == d.s.brand && q.n + d.s.n <= g.r.most(q.item) }) is .Some(k) { fell[k].n += d.s.n } else { fell.push(d.s) }
+    }
+    for s in fell { g.toss(v3(t.x.to_f32() + 0.5, t.y.to_f32() + 0.5, t.z.to_f32() + 0.5), s) }
+}
+
+/// The outline of what an aim means, for whoever is looking. Nothing for a plain look at one block.
+pub fn Client.outline(mut c: Client) -> Vec<(V3, V3)> {
+    let a = c.g.aim()
+    if a.shape == 0 { return [] }
+    let .Some(t) = c.g.look() else { return [] }
+    c.g.w.fence = std.mem.take(mut c.fence)
+    let all = c.g.aimed(a, t)
+    c.fence = std.mem.take(mut c.g.w.fence)
+    edges_of(all)
+}
+
+/// The outer edges of a heap of blocks, as lines from one corner to another, each as long as it goes.
+pub fn edges_of(cells: Vec<(i32, i32, i32)>) -> Vec<(V3, V3)> {
+    let out: Vec<(V3, V3)> = []
+    if cells.len() == 0 { return out }
+    let lo = [cells[0].0, cells[0].1, cells[0].2]
+    let hi = [cells[0].0, cells[0].1, cells[0].2]
+    for c in cells { let q = [c.0, c.1, c.2]; for k in 0..3u64 { if q[k] < lo[k] { lo[k] = q[k] }; if q[k] > hi[k] { hi[k] = q[k] } } }
+    // A rim of empty places around them saves asking what is outside.
+    let n = [(hi[0] - lo[0] + 3).to_u64(), (hi[1] - lo[1] + 3).to_u64(), (hi[2] - lo[2] + 3).to_u64()]
+    if n[0] * n[1] * n[2] > 60000 { return out }
+    let full = Vec.filled<bool>(n[0] * n[1] * n[2], false)
+    let step = [1u64, n[0], n[0] * n[1]]
+    for c in cells { full[(c.0 - lo[0] + 1).to_u64() + (c.1 - lo[1] + 1).to_u64() * step[1] + (c.2 - lo[2] + 1).to_u64() * step[2]] = true }
+    for along in 0..3u64 {
+        let u = (along + 1) % 3
+        let v = (along + 2) % 3
+        for i in 1..n[u] { for j in 1..n[v] {
+            let from: Option<u64> = .None
+            for k in 1..n[along] {
+                let at = k * step[along] + i * step[u] + j * step[v]
+                let (a, b, c, d) = (full[at], full[at - step[u]], full[at - step[v]], full[at - step[u] - step[v]])
+                let count: u32 = (if a { 1 } else { 0 }) + (if b { 1 } else { 0 }) + (if c { 1 } else { 0 }) + (if d { 1 } else { 0 })
+                let edge = count == 1 || count == 3 || (count == 2 && a == d)
+                if edge && from.is_none() { from = .Some(k) }
+                if !edge && from is .Some(f) {
+                    let p = [0.0f32, 0.0, 0.0]
+                    p[u] = (lo[u] - 1).to_f32() + i.to_f32()
+                    p[v] = (lo[v] - 1).to_f32() + j.to_f32()
+                    let q = p
+                    p[along] = (lo[along] - 1).to_f32() + f.to_f32()
+                    q[along] = (lo[along] - 1).to_f32() + k.to_f32()
+                    out.push((v3(p[0], p[1], p[2]), v3(q[0], q[1], q[2])))
+                    from = .None
+                }
+            }
+        } }
+    }
+    out
+}
+
+/// aim SPEC | aim none | aim      Sets what this player's thing in hand means, until they hold something else.
+fn Game.exec_aim(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 2 { return "ok ${g.aim().said()}" }
+    let .Some(q) = aim_from(a[1]) else { return "error: ${aim_help()}" }
+    let h = g.held()
+    if h.n == 0 { return "error: they hold nothing" }
+    g.p.aim = q
+    g.p.aim_for = h.item
+    "ok ${q.said()}"
+}
+
+/// aimed      The block they point at, the side, and every block their aim means: X Y Z NX NY NZ, then X Y Z for each.
+fn Game.exec_aimed(g: Game) -> str {
+    let .Some(t) = g.look() else { return "ok" }
+    let l: Vec<str> = ["ok ${t.x} ${t.y} ${t.z} ${t.nx} ${t.ny} ${t.nz}"]
+    for (x, y, z) in g.aimed(g.aim(), t) { l.push("$x $y $z") }
+    std.text.join(l, " ")
+}

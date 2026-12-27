@@ -1,0 +1,145 @@
+/// Fingers on the glass, and what they mean. Nothing here knows the game: notes come in from native/touch.c, or from
+/// a test, and each finger is followed from landing to lifting. Whoever claims a finger keeps it, so two hands never
+/// take each other's: the thumb that walks can't turn the view, however far it slides.
+///
+/// Lengths are points: 160 to an inch, whatever the screen, so a push is as long on a phone as on a tablet.
+namespace game
+
+/// A finger that strays less than this still taps.
+pub const SLOP: f32 = 10.0
+/// Seconds after which a resting finger is held and no longer a tap.
+pub const TAP_MOST: f32 = 0.26
+/// What a finger can be sure to hit: 44 points, about seven millimetres.
+pub const TARGET: f32 = 44.0
+/// One finger can lift again within the frame it landed in, so what it did is flags and not a state.
+@derive(Copy) pub struct Finger {
+    pub id: u32
+    /// Where it is and where it landed, in pixels.
+    pub x: f32
+    pub y: f32
+    pub x0: f32
+    pub y0: f32
+    /// What it moved this frame, and how fast it goes, in pixels and pixels a second.
+    pub dx: f32 = 0.0
+    pub dy: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vy: f32 = 0.0
+    /// Seconds it has been down, and since it last moved.
+    pub t: f32 = 0.0
+    pub calm: f32 = 0.0
+    at: f32 = 0.0
+    /// When it landed, by the system's clock.
+    since: f32 = 0.0
+    /// It has strayed too far for a tap.
+    pub strayed: bool = false
+    pub fresh: bool = true
+    pub gone: bool = false
+    /// It didn't lift: the system took it, for a call or its own gesture. Whatever it began should be left undone.
+    pub lost: bool = false
+    /// Whose it is: a number the owner chose, or 0 for nobody's.
+    pub role: u32 = 0
+}
+
+pub struct Fingers {
+    pub all: Vec<Finger> = []
+    /// Pixels to a point.
+    pub pt: f32 = 1.0
+    raw: Vec<f32> = []
+}
+
+pub fn Fingers.new() -> Fingers { Fingers { raw: Vec.filled<f32>(640, 0.0) } }
+
+/// Takes every finger away at once, as the system does for a call.
+pub fn Fingers.let_go(mut f: Fingers) { for i in 0..f.all.len() { f.all[i].gone = true; f.all[i].lost = true } }
+
+/// Whether anything touches, or has just let go.
+pub fn Fingers.any(f: Fingers) -> bool { f.all.len() > 0 }
+
+/// Takes in what happened since the last frame, measured from `ox`, `oy`.
+pub fn Fingers.poll(mut f: Fingers, ox: f32, oy: f32, dt: f32) needs { Win } {
+    let raw = std.mem.take(mut f.raw)
+    let n = Win.fingers(mut raw)
+    for k in 0..n.to_u64() { raw[k * 5 + 2] -= ox; raw[k * 5 + 3] -= oy }
+    if n > 0 || f.all.len() > 0 { f.follow(raw[0..n.to_u64() * 5], dt) }
+    f.raw = move raw
+}
+
+/// `notes` are five numbers each: finger, kind (0 down, 1 moved, 2 up, 3 lost, 4 all of them lost), x, y, seconds.
+pub fn Fingers.follow(mut f: Fingers, notes: [f32], dt: f32) {
+    f.all.retain { q => !q.gone }
+    for i in 0..f.all.len() { f.all[i].fresh = false; f.all[i].dx = 0.0; f.all[i].dy = 0.0; f.all[i].t += dt; f.all[i].calm += dt }
+    let moved: Vec<u32> = []
+    for k in 0..notes.len() / 5 {
+        let (id, kind, x, y, at) = (notes[k * 5], notes[k * 5 + 1].to_u32(), notes[k * 5 + 2], notes[k * 5 + 3], notes[k * 5 + 4])
+        if kind == 4 { for i in 0..f.all.len() { if !f.all[i].gone { f.all[i].gone = true; f.all[i].lost = true } }; continue }
+        let here = f.all.find_index { q => q.id == id.to_u32() && !q.gone }
+        if kind == 0 {
+            // A finger that lands twice was lifted without a word.
+            if here is .Some(i) { f.all[i].gone = true; f.all[i].lost = true }
+            if f.all.len() < 20 { f.all.push(Finger { id: id.to_u32(), x, y, x0: x, y0: y, at, since: at }) }
+            continue
+        }
+        let .Some(i) = here else { continue }
+        if kind == 1 || kind == 2 {
+            let (dx, dy) = (x - f.all[i].x, y - f.all[i].y)
+            f.all[i].dx += dx
+            f.all[i].dy += dy
+            f.all[i].x = x
+            f.all[i].y = y
+            if dx != 0.0 || dy != 0.0 {
+                // Speed over the last tenth of a second or so, not of the last jerk.
+                let gap = core.clampf(at - f.all[i].at, 0.004, 0.1)
+                let w = core.clampf(gap / 0.05, 0.15, 1.0)
+                f.all[i].vx += (dx / gap - f.all[i].vx) * w
+                f.all[i].vy += (dy / gap - f.all[i].vy) * w
+                f.all[i].at = at
+                f.all[i].calm = 0.0
+                if hypot(x - f.all[i].x0, y - f.all[i].y0) > SLOP * f.pt { f.all[i].strayed = true }
+            }
+            moved.push(id.to_u32())
+        }
+        // Frames may be slow or few; the system knows how long it was down.
+        if kind == 2 { f.all[i].gone = true; if at > f.all[i].since { f.all[i].t = at - f.all[i].since } }
+        if kind == 3 { f.all[i].gone = true; f.all[i].lost = true }
+    }
+    // Resting before lifting is not a flick.
+    for i in 0..f.all.len() { if f.all[i].calm > 0.07 { f.all[i].vx = 0.0; f.all[i].vy = 0.0 } }
+}
+
+pub fn hypot(x: f32, y: f32) -> f32 { (x * x + y * y).sqrt() }
+
+/// Lifted without straying, and soon enough.
+pub fn Finger.taps(q: Finger) -> bool { q.gone && !q.lost && !q.strayed && q.t <= TAP_MOST }
+/// Rests where it landed, for longer than `secs`.
+pub fn Finger.rests(q: Finger, secs: f32) -> bool { !q.gone && !q.strayed && q.t > secs }
+
+/// The finger with a role, if it is still here or has just gone.
+pub fn Fingers.of(f: Fingers, role: u32) -> Option<u64> { f.all.find_index { q => q.role == role } }
+
+/// Two fingers of one role: how much further apart they are than a frame ago (1 for no change), and where and how far their middle went.
+pub fn Fingers.pinch(f: Fingers, role: u32) -> Option<(f32, f32, f32, f32, f32)> {
+    let two = [i for i in 0..f.all.len() if f.all[i].role == role && !f.all[i].gone && !f.all[i].fresh]
+    if two.len() < 2 { return .None }
+    let (a, b) = (f.all[two[0]], f.all[two[1]])
+    let now = std.f32.max(hypot(a.x - b.x, a.y - b.y), 1.0)
+    let was = std.f32.max(hypot(a.x - a.dx - b.x + b.dx, a.y - a.dy - b.y + b.dy), 1.0)
+    .Some((core.clampf(now / was, 0.5, 2.0), (a.x + b.x) * 0.5, (a.y + b.y) * 0.5, (a.dx + b.dx) * 0.5, (a.dy + b.dy) * 0.5))
+}
+
+/// A page still gliding after the finger that pushed it: how far it goes this frame. It slows the way things do on phones, by two thirds in half a second.
+pub fn glide_on(mut v: f32, dt: f32) -> f32 {
+    let was = v
+    v *= (-dt * 2.3).exp()
+    if v.abs() < 12.0 { v = 0.0 }
+    (was + v) * 0.5 * dt
+}
+
+/// A thumb on a stick: which way and how hard, 0 to 1, and whether it is pushed to its rim. `r` is the stick's size in pixels.
+pub fn stick_of(dx: f32, dy: f32, r: f32) -> (f32, f32, bool) {
+    let far = hypot(dx, dy) / r
+    if far < 0.16 { return (0.0, 0.0, false) }
+    // A light push walks slowly; from halfway on it is a full walk.
+    let k = core.clampf(0.35 + (far - 0.16) / 0.34 * 0.65, 0.35, 1.0)
+    let d = hypot(dx, dy)
+    (dx / d * k, -dy / d * k, far > 0.96)
+}

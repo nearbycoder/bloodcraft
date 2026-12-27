@@ -1,6 +1,6 @@
 # Writing a plugin
 
-Save a file in `plugins/` and it is live within a second, in the game you are playing. Save again and the new version takes over, keeping what it remembered. A compile error leaves the old one running; `/plugins` shows the message. The Plugins page (main menu, or Escape in a world of your own) shows what each adds and what is wrong with it, and turns one off for every world on this computer; those are listed in `plugins/.off`. Its description is `about` in `mod.blood`, or the `///` lines at the top of the file.
+Save a file in `plugins/` and it is live within a second, in the game you are playing. Save again and the new version takes over, keeping what it remembered. A compile error leaves the old one running; `/plugins` shows the message. The Plugins page (main menu, or Escape in a world of your own) shows what each adds and what is wrong with it, and turns one off for every world on this computer; those are listed in `plugins/.hidden`. Its description is `about` in `mod.blood`, or the `///` lines at the top of the file.
 
     namespace springs                       // the same as the file name
 
@@ -38,7 +38,7 @@ A plugin that lacks something waits. In this guide an example that starts with `
 
 `on_event` gets everything that happens. `e.is("name")` tests it; `e.arg(n)`, `e.int(n)` and `e.num(n)` read its arguments; `e.rest(n)` is all the text from the nth on.
 
-`load` · `unload` · `tick SECONDS` (20 a second) · `break|place BLOCK X Y Z PLAYER` · `touch BLOCK X Y Z PLAYER ITEM` (any right click on a block) · `use ITEM PLAYER` · `eat ITEM PLAYER` · `make ITEM N PLAYER` (or `N X Y Z` from a forge) · `hurt PLAYER AMOUNT WHY` · `strike PLAYER CREATURE ITEM` · `shoot ITEM PLAYER` · `land SHOT X Y Z PLAYER` · `open BLOCK X Y Z PLAYER` · `press BUTTON X Y Z PLAYER` · `kill KIND X Y Z PLAYER` (`-` when nobody did it) · `harvest CROP X Y Z PLAYER` · `grown SAPLING X Y Z` · `unseal X Y Z PLAYER` · `goal KEY PLAYER` · `death PLAYER WHY` · `join|leave PLAYER` · `chat PLAYER TEXT` · `dawn|dusk DAY` · `reply TAG ANSWER` · `timer TAG` · `call FROM METHOD ARGS` · `plugin NAME live|gone` · `command NAME PLAYER ARGS` · `key NAME PLAYER` · `screen NAME PLAYER ACT ID VALUE` · `config NAME VALUE` · `signal BLOCK X Y Z LEVEL`
+`load` · `unload` · `tick SECONDS` (20 a second) · `break|place BLOCK X Y Z PLAYER` · `touch BLOCK X Y Z PLAYER ITEM` (any right click on a block) · `use ITEM PLAYER` · `eat ITEM PLAYER` · `make ITEM N PLAYER` (or `N X Y Z` from a forge) · `hurt PLAYER AMOUNT WHY` · `strike PLAYER CREATURE ITEM` · `shoot ITEM PLAYER` · `land SHOT X Y Z PLAYER` · `open BLOCK X Y Z PLAYER` · `press BUTTON X Y Z PLAYER` · `gate_open|gate_close X Y Z` · `gate_join X Y Z PLAYER` (named like another gate) · `kill KIND X Y Z PLAYER` (`-` when nobody did it) · `harvest CROP X Y Z PLAYER` · `grown SAPLING X Y Z` · `unseal X Y Z PLAYER` · `goal KEY PLAYER` · `death PLAYER WHY` · `leap PLAYER FROMX FROMZ X Y Z` (a place chosen on the map) · `join|leave PLAYER` (both, when somebody changes their name while playing) · `chat PLAYER TEXT` · `dawn|dusk DAY` · `reply TAG ANSWER` · `timer TAG` · `call FROM METHOD ARGS` · `plugin NAME live|gone` · `command NAME PLAYER ARGS` · `key NAME PLAYER` · `screen NAME PLAYER ACT ID VALUE` · `config NAME VALUE` · `defined` (some definition changed, by whichever plugin) · `signal BLOCK X Y Z LEVEL`
 
 ## Before it happens
 
@@ -77,11 +77,15 @@ A gate nobody listens at costs nothing.
 
 Commands sent earlier have happened by the time you read anything, so you always see your own changes.
 
-**Reading**: `sdk.block_at(x, y, z)` and `sdk.id_of("name")` are nearly free. So are `px() py() pz()`, `look_x()..`, `time()`, `daylight()`, `health()`, `creatures()`, `players()`. `sdk.solid(id)`, `sdk.open(id)` and `sdk.glow_of(id)` describe blocks.
+**Reading**: `sdk.block_at(x, y, z)` and `sdk.id_of("name")` are nearly free. So are `px() py() pz()`, `look_x()..`, `time()`, `daylight()`, `health()`, `creatures()`, `players()`. `sdk.solid(id)`, `sdk.open(id)` and `sdk.glow_of(id)` describe blocks. `sdk.biome(x, z)` is the name of the country there.
 
 **Everyone, not just the first player**: `sdk.everyone()` and `sdk.player("name")` give a `Player`: `at`, `eye()`, `look`, `v`, `health`, `food`, `warmth`, `stamina`, `sneaking`, `grounded`, `creative`, `held()`, `count("item")`. Events name their player; act on that one with `as NAME COMMAND`, or your plugin will only work for whoever joined first.
 
 **Creatures**: `sdk.creatures_near(at, reach)` lists them, nearest first, each with an `id` you can act on.
+
+**Light**: `sdk.light(x, y, z)` answers `(0 to 15, under the sky or not)`.
+
+**A block of your own that people click**: `defblock altar touch=yes` keeps what they hold in their hand, so `touch altar X Y Z PLAYER ITEM` is yours alone; sneaking still builds against it. `tier=3` is the tool it takes to bring it home.
 
 **Aiming**: `sdk.ray(from, toward, reach)` finds the first solid block, the side it was hit on and the point; `sdk.ray_creature(...)` the first creature. Positions are `sdk.V` with `add sub mul dot len unit text`.
 
@@ -112,15 +116,19 @@ Commands sent earlier have happened by the time you read anything, so you always
 
 **One creature, one player**: `mob ID hurt|mend|push|go|slow|tame|gone` acts on a creature. `as NAME` with `spend ITEM N` (all or nothing), `give`, `mend 5`, `shield 20`, `launch`, `tp`, `dig X Y Z TIER` acts for a player. `strike PLAYER CREATURE ITEM` tells you who hit what with what. `tell TEXT` speaks to that player alone. What `mob ID hurt` kills under `as NAME` counts as theirs in the `kill` event, and blocks broken by `dig` arrive as `break ... PLAYER dig`, so you can tell your own work from theirs. `drop X Y Z ITEM N` leaves things lying.
 
+**What becomes what**: `sdk.ways()` lists every recipe, machine, drop and find there is, other plugins' too: `need` and `out` with their counts, `at` the block to break or work at, and `kind`, which is `made`, `broke` (what is left of the block `at`), `luck` (an extra now and then from the same work or block) or `wild` (from the land). Prices, quests and recipe books for all items follow from it. Ask again on the event `defined`.
+
 **Texture packs**: a block or item goes by its name when a player wears a texture pack. Say what it resembles with `defblock spring pack=prismarine_bricks,stone_bricks` or `defitem salve pack=slime_ball`: file names from such packs, best first. Without a pack they do nothing.
 
 **Brands**: a word on one particular item: an enchantment, a spell in a wand, an owner. `defbrand frost label=frostbound color=8fd8ff`, then `as NAME brand frost hemite_blade` brands what is in hand and `give hemite_blade#frost` makes one. The brand stays with the item everywhere, saves included; `p.held()` reads `hemite_blade#frost`, `p.tool()` and `p.brand()` the halves. What it does is up to you.
 
-**Words**: `deflore hemite_blade Cut from the vein of something that still sleeps.` says something about an item, `deflore hemite_blade#frost ...` about one brand of it, up to 300 letters. No words takes them away.
+**Words**: they show beside the pointer when someone looks at the item in their satchel. `deflore hemite_blade Cut from the vein of something that still sleeps.` says something about an item, `deflore hemite_blade#frost ...` about one brand of it, up to 300 letters. No words takes them away.
 
 **One particular item**: `let n = p.number("rune")` brands what is in hand and gives it a number no other item has, `rune~17`. `sdk.keep_on(sdk.of_item(n), "charge", "40")` then keeps anything about that one item, through boxes, deaths and saves, and `sdk.kept_on(sdk.of_item(p.brand()), "charge")` reads it back when someone holds it.
 
 **Emotes**: `defemote nod secs=1 keys=0:head=0,0,0|0.5:head=30,0,0|1:head=0,0,0` adds one that anyone may then play with `/emote nod`, and `as NAME emote nod` plays it for them. Everyone sees it, on top of whatever that person is doing; walking off ends it. `keys=` is a list of `TIME:JOINT=ANGLES/JOINT=ANGLES`, parted by `|`; a joint is only moved by the times that name it. Joints with three angles, in degrees (lean forward, turn, tilt): `hips chest head`; for `arm_l arm_r` it is raise forward, out to the side, twist. With one: `elbow_l elbow_r wrist_l wrist_r grip_l grip_r`. In pixels of the skin, of which a person is about 32 tall: `lift side fore` move the hips, and `foot_l foot_r` take across, up, forward and toe angle from the hips. `loop=0.3` plays on from there until stopped; `stay=yes` holds the last pose. `emote` alone lists them, `emote stop` ends one.
+
+**What an item says about itself**: `sdk.facts("worth", all)` with a list of `(item, short text)` puts "worth 64" beside the name of every item in the list, wherever a player points at it; say it again when it changes. For one particular item that is always changing, `sdk.gauge("store~17", 0.4, "25 600 of iron")` draws a bar under its picture and adds the line, on every screen that shows it, within half a second; `sdk.gauge("store~17", -1.0, "")` takes both away. Gauges are not saved: set them again when your plugin starts, from what you kept about the item.
 
 **On the map**: `marker KEY X Z RRGGBB icon=tower A label` puts a sign on everyone's map, and showing the same KEY again moves it, as often as you like; `marker KEY` takes it down. Icons: `pin home star flag tower gate leaf pick heart gem boat skull`. `as NAME waypoint add den ~ ~ ~ color=46d6c8 icon=home` gives one player a waypoint with a beacon over it. A world may forbid maps (`rule map off`), so never let a marker be the only way to learn something.
 
@@ -146,6 +154,21 @@ A thing can let whoever has it fly, walk on liquid or step up blocks. That is da
 
 The strongest of each counts, they don't add up. `p.gift("fly,soft", 10.0)` lends them for ten seconds, which is how a gift can cost something: lend three seconds at a time, every two, for as long as they can pay. `rule gifts off` ends all of them on a server that wants none.
 
+## Aims: what a tool means
+
+A tool can mean more than the block it points at: a wall of nine, a ball, a vein of ore. Say so in its definition, and everyone who holds it sees those blocks outlined before they click, with no delay however far away the server is:
+
+    defitem maul kind=tool tier=3 power=4 aim=wall:1,digs           // three by three, and digging takes all nine
+    defitem vein_pick kind=tool tier=2 power=3 aim=vein:4,digs      // a whole vein
+    defitem shaper color=c0a0ff aim=ball:2,same                     // only shows; what happens is up to you
+
+An aim is `SHAPE:REACH:DEPTH`, then `same` for only blocks like the one pointed at, and `digs`. Shapes: `box` (reach to 3), `ball`, `wall` (along the side they see), `floor`, `vein` (to 4) and `line` (to 16, going in); `wall` and `floor` go up to 6 deep. Never more than 512 blocks. Other people's land is left out. A dig takes the time of the block pointed at, costs the tool one use a block, leaves out machines, anything too hard for it and anything much harder than what it is digging, and what falls lies in one heap. Sneak to take just one.
+
+Change it while they hold it, and read what they mean when they click:
+
+    p.set_aim("ball:${charge}")                          // until they hold something else
+    if p.aimed() is .Some(a) { for (x, y, z) in a.cells { ... } }
+
 ## Pictures
 
 A PNG in `plugins/NAME/textures/` is `NAME/FILE` in any definition. Everyone gets it over the wire the first time and from their own disk after that; save the picture and it changes on every screen, without a rebuild.
@@ -161,6 +184,30 @@ A PNG in `plugins/NAME/textures/` is `NAME/FILE` in any definition. Everyone get
     }
 
 Square, any size up to 512; 16 to 128 is plenty. `clear=yes` lets light and sight through see-through pixels. Until a picture arrives, or if it is missing, the block shows what its `paint=`, `base=` and `accent=` say. A file may be 1 MB, and everything on a server together 48 MB.
+
+## Models: shapes of your own
+
+A model is boxes in named parts. One line says one part, and a block, an item or a creature wears it with `model=NAME`:
+
+```
+defmodel mill base skin=ribplank box=1,0,1,15,3,15 box=5,3,5,11,18,11/skin=bonebrick
+defmodel mill hub on=base at=8,16,4 turn=z:90 skin=metal box=6,14,2,10,18,6/color=c0a060
+defmodel mill vane on=hub at=8,16,4 skin=cloth color=d04040 box=9,20,3.6,14,31,4.4 box=2,1,3.6,7,12,4.4
+defblock mill model=mill paint=wood turns=yes
+```
+
+- **Numbers** are sixteenths of a block. A block fills 0 to 16 each way: x runs east, y up, z south, and the front looks north, toward low z. A creature stands on y 0 at x 8, z 8. A tool is held by its lower end. Boxes may reach from -16 to 32.
+- **A box** is `box=X,Y,Z,X,Y,Z`, two opposite corners, with `/tilt=AXIS:DEGREES` to turn it about its own middle, and `/skin=`, `/color=` and `/glow=` when it differs from its part. A box with no thickness is a sheet.
+- **`skin=`** is a picture of yours (`PLUGIN/NAME`, sixteen sixteenths across), a block's name, or one of `metal horn leather cloth wrap soft`, which take `color=RRGGBB`.
+- **Parts move**: `turn=y:90` (degrees a second), `swing=x:30:2` (thirty degrees each way, twice a second), or `slide=y:4:1` (four sixteenths each way). A third number after `swing` or `slide`, from 0 to 1, is where in the round it begins: two legs are `0` and `0.5`. They move about `at=X,Y,Z`.
+- **`on=PART`** makes a part ride on an earlier one. For two movements at once, put one part on another; a part without boxes is only a joint.
+- **`when=`** is `always`, `busy` (a machine at work, a creature after someone), `walk` (in step with its feet) or `look` (turns with the head, without `turn` or `swing`).
+
+**Have a block model in the common JSON form already?** `bcraft model bench.json skin=ribplank iron=metal` prints it as a `defmodel` line: `skin=` is for every box, `KEY=` for those that wear that picture. It copies no pictures.
+
+For an animal, `defbody` (see Bodies of your own) is mostly the better choice: it knows how to walk, flap and nod, and is drawn with the herd. A creature wears a body or a model, whichever was said last.
+
+Say a part again to replace it, also while people play. Limits: 24 parts and 96 boxes in a model, eight parts deep, 500 models and 12,000 boxes in all. What stands still costs nothing each frame; what moves is worked out anew, so keep hundreds of moving blocks to a few boxes each. A block with a model is walked on as a whole block. For stairs, slabs and other shapes with their own footing use `shape=` or `boxes=` (see Block looks).
 
 ## Commands, keys and screens
 
@@ -194,7 +241,7 @@ Square, any size up to 512; 16 to 128 is plenty. `clear=yes` lets light and sigh
             """)
     }
 
-`sdk.command(name, role, about)` adds a command for everyone of that role or higher: `guest`, `operator`, `admin`, `owner`. It arrives as `command NAME PLAYER ARGS...`. `sdk.answer(text)` is what they are told, `sdk.cancel(why)` an error. `sdk.key(name, key, about)` arrives as `key NAME PLAYER`. A player who wants another key writes `smithy:counter = j` in `keys.conf` beside their worlds.
+`sdk.command(name, role, about)` adds a command for everyone of that role or higher: `guest`, `operator`, `admin`, `owner`. It arrives as `command NAME PLAYER ARGS...`. PLAYER is empty when the words come from the server's own console, which may do anything. `sdk.answer(text)` is what they are told, `sdk.cancel(why)` an error. `sdk.key(name, key, about)` arrives as `key NAME PLAYER`. A player who wants another key writes `smithy:counter = j` in `keys.conf` beside their worlds.
 
 `sdk.show(player, name, page)` opens a screen, or changes the one they are looking at; what they typed stays. `sdk.pin(player, name, place, page)` keeps a small panel at `top-left`, `top`, `top-right`, `left`, `right`, `bottom-left`, `bottom` or `bottom-right`. `sdk.hide` and an empty pin take them away. What a player does arrives as `screen NAME PLAYER press|pick|change|enter|close ID VALUE`, and `e.field("ID")` is what any field held at that moment.
 
@@ -206,12 +253,14 @@ A page is one thing a line: what it is, an id if it can be used, a text in quote
 | `title "T"`, `text "T" size= color= align=center` | words, wrapped to fit |
 | `button ID "T" tone=ember\|quiet\|danger icon=ITEM` | `press` |
 | `row` | what is indented, side by side |
-| `slots 9` with `slot ID ITEM:COUNT` in it | a grid of items, `press` with `left` or `right` |
+| `slots 8` with `slot ID ITEM:COUNT` in it | items as in the satchel, that many across (they shrink to fit), with the game's own note beside the pointer; `press` with `left` or `right` |
 | `list ID height=160` with `item ID "T" icon= note= chosen=yes` | a list that scrolls, `pick` |
 | `bar 0.4 "T" color=` | how full something is |
 | `input ID "hint" value=` | a line to type in, `enter` |
 | `toggle ID "T" value=yes`, `slider ID "T" value= from= to= step=`, `choice ID "a\|b\|c" value=` | `change` |
 | `image PLUGIN/PICTURE w= h=`, `line`, `space 8` | |
+
+Pages take the player's theme, dark or light, by themselves: leave `color=` out unless it means something, since a color that would be hard to read on the glass is moved toward the color of words. One `tone=ember` button to a page, for the thing it is for.
 
 Text that came from a player goes through `sdk.quote`. The game writes above every page which plugin it is from.
 
@@ -237,6 +286,27 @@ A **`Player`** can `give take hurt mend shield move_to launch effect tell keep k
 
 `sdk.machine(x, y, z)` reads a machine or a chest as it is now: `block`, `power`, `busy`, `slots`, `count("item")`. `sdk.area(x0, y0, z0, x1, y1, z1)` reads up to 200,000 blocks in one go, then `at(x, y, z)` and `count("block")` cost nothing. `sdk.find_blocks("name", x, y, z, reach, most)` lists places, nearest first.
 
+## Where your things turn up
+
+    namespace starlight
+
+    pub fn on_event(e: sdk.Event) needs { sdk.Game } {
+        if e.is("load") {
+            sdk.run("defblock starbell shape=plant paint=plant base=3a4a78 accent=f0e8a0 glow=6")
+            sdk.run("defitem star_lamp color=f0e8a0")
+            sdk.run("deflore star_lamp It hums when the sky is clear.")
+            let _ = sdk.wild("starbell", "any", 4)                    // stands about on ground people walk
+            let _ = sdk.drops("clot", "star_lamp", 5.0)               // five in a hundred leave one
+            let _ = sdk.treasure("any", "star_lamp", 1, 1, 3)         // and ruins hold it
+        }
+        if e.is("join") { for p in sdk.everyone() { if p.name == e.arg(0) {
+            let _ = p.hand("star_lamp", 1)                            // what they held goes to the satchel
+            let _ = p.set_before("starbell", 1)                       // stands three steps ahead of them
+        } } }
+    }
+
+Each answers `false` when something in it doesn't exist. `sdk.strew("starbell", "moor,rime", 0.2)` is for whole lands: it puts the block on ground made from now on. As commands these are `bestow` (`bestow list` shows what is out there, `bestow forget ITEM` ends it), `defloot` and `defscatter`.
+
 ## The land itself
 
     namespace cairnfield
@@ -251,7 +321,7 @@ A **`Player`** can `give take hurt mend shield move_to launch effect tell keep k
         }
     }
 
-`defscatter BLOCK` puts a block on the ground as chunks are made: `in=` names lands, `on=` the block beneath, `chance=` the part of chunks that get any, `many=` groups in one, `size=` blocks in a group, `tall=` how high they stack, `low= high=` the heights they keep to; `sunk=yes` replaces the ground instead. `defform NAME PART X Y Z BLOCK ...` draws a structure around its foot, in as many parts as you like, `defscatter form:NAME` strews it, and `form NAME X Y Z` builds one now. Ground that exists already stays as it is. Ores are `defvein`. A creature with `haunt=meadow in=moor,rime` turns up by itself in those lands only.
+`defscatter BLOCK` puts a block on the ground as chunks are made: `in=` names biomes (`biome list`; `in=moor,singing_reef`), `on=` the block beneath, `chance=` the part of chunks that get any, `many=` groups in one, `size=` blocks in a group, `tall=` how high they stack, `low= high=` the heights they keep to; `sunk=yes` replaces the ground instead. `defform NAME PART X Y Z BLOCK ...` draws a structure around its foot, in as many parts as you like, `defscatter form:NAME` strews it, and `form NAME X Y Z` builds one now. Ground that exists already stays as it is. Ores are `defvein`. A creature with `haunt=meadow in=moor,rime` turns up by itself in those lands only.
 
 ## Settings
 
@@ -268,7 +338,7 @@ A **`Player`** can `give take hurt mend shield move_to launch effect tell keep k
         if e.is("dusk") && sdk.setting_on("storms") { sdk.run("say The wind picks up.") }
     }
 
-An option is a name, what it takes (`1..12`, `a|b|c` or `text`), its usual value, and what it does. An admin sets it with `/plugin settings`, a screen for every plugin; with `plugin config tides height 6`; or by hand in `config/tides.conf`, which is read again as soon as it is saved. `sdk.setting(name)` is always a value the option takes, and `config NAME VALUE` tells you when one changed.
+An option is a name, what it takes (`1..12`, `a|b|c` or `text`), its usual value, and what it does. An admin sets it with `/plugin settings`, a screen for every plugin; with `plugin config tides height 6`; or by hand in `config/tides.conf`, which is read again as soon as it is saved. `sdk.setting(name)` is always a value the option takes, and `config NAME VALUE` tells you when one changed. One that changed before your plugin was running is told right after `load`.
 
 ## Remembering
 
@@ -281,6 +351,14 @@ There are no globals: a plugin starts afresh at every event, which is why it can
     let n = sdk.kept_num(sdk.of_player("ada"), "gold", 0.0)
 
 `sdk.of_creature(id)` lasts until the world closes. A value is any text up to a megabyte. `sdk.kept_keys(owner)` lists yours, and `sdk.kept_by("foundry", owner, key)` reads another plugin's.
+
+### Places in the underworld
+
+The underworld's middle is at x = 155,648. Until version 0.2.0 it was at 32,768, where the surface now reaches. So a plugin written before then that has such a number in its code must add 122,880 to it: a place counts as below from x = 139,264 on.
+
+What it kept is moved for you when an older world is opened: everything kept on a block, and every value or key that holds a whole place, three numbers in a row such as `32775 64 -2`. An `x` kept alone stays as it was, since nothing says that it is one.
+
+People go on seeing and typing the old numbers. What you `tell` with a whole place in it is shown that way by itself, and a command somebody types below reaches you with the true ones. Only an x you show alone needs 122,880 taken off.
 
 For things looked at every tick, `sdk.store(i, number)` and `sdk.load(i)` are 64 numbers that cost nothing to read.
 
@@ -307,6 +385,14 @@ For things looked at every tick, `sdk.store(i, number)` and `sdk.load(i)` are 64
 **Let others have a say.** `sdk.consult("foundry:price", ["crusher", "40"])` asks each plugin that called `sdk.listen("foundry:price")`. They may `sdk.change(1, "35")` or `sdk.cancel("sold out")`. You get the arguments back, or `.None`.
 
 `sdk.plugins()` names what is running and `sdk.version("foundry")` its version.
+
+## When a plugin goes away
+
+Take a plugin out of `plugins/` and nothing it brought is lost. Its blocks and items fall asleep: they look like a crate in their own colors, say "asleep until NAME is back", do nothing, and keep their name, their wear and everything stored in them. A broken one gives itself, so it can be carried and put back. Its recipes, ores, loot, goals, facts, songs and events rest too, and its creatures turn tame. Its crops and its written sounds go on as they are, since the game needs nothing of the plugin for those. Put the plugin back, even months later, and all of it wakes in place. This also covers a plugin removed while the server was off.
+
+You need to do nothing for this: the game knows which plugin wrote each definition. It also looks after an edited plugin. What the version before defined when it loaded and the new one doesn't goes to sleep, so a recipe you changed or a block you deleted from the code is not left lying about. Define it again and it wakes. For that to work, define things on `load`, every time.
+
+The mark is an option at the end of the line, `asleep=PLUGIN`, and saying the line again without it wakes the thing. What a plugin repaints of the game's own stays as the plugin left it.
 
 ## Factories
 
@@ -349,7 +435,7 @@ Any block can come in any of the game's shapes. `of=` borrows another block's lo
 
 Shapes: slab stairs roof arch wall fence gate pane window bars post pillar door trapdoor ladder carpet table chair bench shelf books sign lantern full. They turn, join, open, seat people and take writing with nothing more to do.
 
-`boxes=` is a model of your own: `x0,y0,z0,x1,y1,z1` for each box, in sixteenths of a block, with `/` between boxes. With `turns=yes` it faces whoever places it; `solid=no` lets people walk through, and `use=sit` makes it a seat.
+`boxes=` is a model of your own: `x0,y0,z0,x1,y1,z1` for each box, in sixteenths of a block, with `/` between boxes. With `turns=yes` it faces whoever places it; `solid=no` lets people walk through, and `use=sit` makes it a seat. Your own pictures go on shapes and models as on whole blocks, with `texture=` or `top= side= bottom=`, and `trim=PLUGIN/NAME` for the boxes marked with a `t` (`2,7,2,14,9,14t`): each side of a box shows the part of the picture it covers.
 
 A block name can say how the block stands, wherever a command takes one: `set 4 70 9 saltstair@east_top`, `fill ... ribplank_slab@top`, `ribplank_door@north_open_top`, `ember_lantern@floor`. `get` answers the same way.
 
@@ -360,6 +446,27 @@ A block name can say how the block stands, wherever a command takes one: `set 4 
 They are one line each: `defsound gong vol=0.9 range=70 | metal f=98 d=4 hard=0.3 | noise bp=2500 d=0.03 v=0.3`, then `sound gong X Y Z`. `defblock ... sound=wood` gives a block its footsteps, and sounds named `KIND_idle`, `_alert`, `_hurt` and `_death` are a creature's voice. See SOUND.md.
 
 A recording is `sounds/gong.ogg` (Ogg Vorbis or WAV) and `defsound gong range=70 file=NAME/gong`. A song is `music/tide.ogg` and `defmusic NAME/tide for=night,storm title=The_tide loop=yes`; it then comes before the game's own music at those moments, for everyone, and `defmusic NAME/tide off` ends that. Moments: `day dusk night cave under danger red build boss title storm ice far train any`. Players fetch them when they join and keep them, and each can still turn recorded music off. See MUSIC.md.
+
+Everything a sound can do works on a recording: `defsound shepherd_idle file=NAME/hum` is a creature's voice, `loop=1` lets it run on, and it is brought to the loudness of every other sound before `vol=`. Change the file while playing and everyone hears the new one.
+
+## Bodies of your own
+
+A creature can take one of the game's builds, or a body you make from boxes. Each `defbody` line is one part; `on=` hangs it on an earlier part, so it goes where that one goes.
+
+    defbody heron torso box=-4,14,-7,4,20,7 round=yes
+    defbody heron neck on=torso box=-1,19,-9,1,31,-7 pivot=0,19,-7 move=nod
+    defbody heron beak on=neck box=-1,29,-15,1,30,-9 color=e0b050
+    defbody heron leg_l box=-3,0,-1,-1,14,1 move=walk color=e0b050
+    defbody heron leg_r box=1,0,-1,3,14,1 move=walk beat=0.5 color=e0b050
+    defbody heron wing_l on=torso box=-5,14,-6,-4,20,6 move=flap
+    defbody heron wing_r on=torso box=4,14,-6,5,20,6 move=flap
+    defmob heron body=heron behavior=graze color=8fa8c8 haunt=meadow in=reedmere
+
+Lengths are sixteenths of a block for `size=1`, the ground is at y 0, and the nose points toward lower z: the same as in most tools for modelling block creatures, so numbers can be copied over.
+
+`move=` says how a part lives, without any code: `walk` (legs, in step with the ground), `flap`, `nod` (dips to feed, lifts when alert), `look`, `wag`, `jaw`, `strike` (when it attacks), `spin`, `bob`, `blink`. `swing=` is how many degrees, `beat=0..1` where in the movement it starts, `pace=` how much faster than usual, `pivot=` the joint, `axis=x|y|z` what it turns about, `turn=x,y,z` how it is turned at rest.
+
+A part is painted `color=base|accent|belly|dark` from the creature's own colors, or `RRGGBB`; `glow=0..1` lights it and `round=yes` makes it a ball. `texture=PLUGIN/NAME` puts your picture on every side. With `uv=U,V` the box is unfolded onto the picture instead, its corner at U,V of a sheet `sheet=64` wide: top and bottom in the first row, then right, front, left and back. A body has up to 48 parts. Saying a part again changes it on every creature at once, and `defbody heron beak gone` removes it.
 
 ## Growing things
 
@@ -385,7 +492,7 @@ Give your plugin a chapter in everyone's journal (J), and it teaches itself:
 
 Recipes show in the satchel once a player has held one of their ingredients. Add `forge` to a recipe to have it made there, and `secs=` for how long it takes. If your code hands an item out in its own way, `defsource moon_key Ask the tide keeper at low tide` tells players so when they look the item up. `audit` lists items nobody can reach and recipes that make something from nothing; run it when you have added items. `audit moon_key` shows the way to one.
 
-`defrule tides on on|off whether the sea comes in` adds a setting to the world. Read it with `sdk.get("rule tides")`.
+`defrule tides on on|off whether the sea comes in` adds a setting to the world. Read it with `sdk.get("rule tides")`. The world's own are changed the same way: `rule flight_speed 100` slows every flier, `rule map_travel off` lets nobody go to a place by choosing it on the map.
 
 ## Signals
 
@@ -441,9 +548,11 @@ Answers start with `ok` or `error`. At the server's own console `commit` answers
 
 A world has room for 32,000 kinds of block, 24,576 block pictures and 8,000 kinds of item, the game's own and every plugin's together. A player's graphics card holds only the pictures that are in sight, so having many costs little. When one of these is full, the command that wanted more answers with an error that says which; nothing else changes.
 
-Blood gives plugins no way to reach files, the network or other programs, and refuses to compile one that tries. A plugin may not change plugins, operators, bans or passwords. Each runs on a stack of its own; one that traps, crashes, recurses forever, runs for over a second or takes over 512 MB is stopped and the game carries on. `tools/live.sh` proves each of these. A plugin can still change your world, so read what you install.
+Blood gives plugins no way to reach files, the network or other programs, and refuses to compile one that tries. A plugin may not change plugins, operators, bans or passwords. Each runs on a stack of its own; one that traps, crashes, recurses forever, runs for over a second or takes over 512 MB is stopped and the game carries on. The build is walled in as well. `tools/x live` and `tools/x guard` prove each of these. A plugin can still change your world, so read what you install; [SECURITY.md](SECURITY.md) says what the walls don't hold.
 
-An event costs about half a microsecond when plugins are busy and around ten when the processor has to wake for it. `/plugins cost` shows what each one has used.
+Measured while the computer was busy with other work (the worst case; a calm one is several times quicker): an event takes 17 to 55 microseconds for each plugin that hears it, and a question to the game or a call to another plugin 2 to 4. So a plugin that listens to every tick uses 0.03 to 0.1 % of one core. `/plugins cost` shows what each one has used on yours. A saved edit is live in about 0.8 seconds on a calm computer, most of it the compiler.
+
+What reaches a player's computer, and how each thing is limited there, is in [STREAMING.md](STREAMING.md).
 
 **Factories** need no code: machines, belts, shafts, fluids and store networks are all `def` commands. See `docs/FACTORIES.md` and `plugins/foundry.blood`.
 

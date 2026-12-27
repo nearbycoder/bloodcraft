@@ -21,6 +21,8 @@ pub struct Plugin {
     /// What was set for it here, and the state of the file that says so.
     pub chosen: Vec<(str, str)> = []
     pub conf: i64 = -1
+    /// Options that changed while it could not be told, or was on trial, and what each was before.
+    pub owed: Vec<(str, str)> = []
     /// A finished build waiting for its turn, and the content it was built from.
     pub so: str = ""
     pub key: str = ""
@@ -41,6 +43,8 @@ pub struct Plugin {
     /// time by the host's clock; each try waits longer, so two games can't keep stopping each other.
     pub again: f64 = 0.0
     pub tries: u32 = 0
+    /// What it defined when it last loaded.
+    pub said: Vec<str> = []
     pub calls: u64 = 0
     pub ns: u64 = 0
     pub worst: u64 = 0
@@ -48,11 +52,16 @@ pub struct Plugin {
 
 pub struct Host {
     pub root: str
+    /// Where `bcraft` is, when not among what was built here.
+    pub cli: str = ""
     pub list: Vec<Plugin>
     pub next: u32 = 0
     /// Plugins built at once. Whoever may add plugins could otherwise keep the whole machine busy.
     pub builds: u64 = 2
     pub scan: f32 = 0.0
+    /// What the lookout said when the plugins were last looked at, and whether to look again whatever it says.
+    outlook: u64 = 0
+    pub due: bool = true
     /// Looks in a row that found an empty source, which is most likely one being saved.
     blank: u32 = 0
     pub beat: f32 = 0.0
@@ -73,6 +82,8 @@ pub struct Host {
     buf: Vec<u8>
     /// Whether players know there is no compiler here.
     told: bool = false
+    /// Whether things of plugins that went while the game was off have been put to sleep.
+    swept: bool = false
 }
 
 pub fn Host.new(root: str) -> Host { Host { root: root.clone(), list: [], names: [], slots: [], asks: [], timers: [], now: Verdict {}, dead: [], buf: Vec.zeroed_u8(65536), session: std.perf.now_ns() / 1000000 } }
@@ -81,7 +92,7 @@ pub fn plugin_name_ok(s: str) -> bool {
     let b: [u8] = s
     if b.len() == 0 || b.len() > 32 || !(b[0] >= 'a' && b[0] <= 'z') { return false }
     for c in b { if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false } }
-    for r in ["std", "blood", "compiler", "core", "sdk", "game", "cli"] { if s == r { return false } }
+    for r in ["std", "blood", "compiler", "core", "sdk", "game", "cli", "package", "workspace", "shell", "plug", "main", "plugin_shell"] { if s == r { return false } }
     !s.ends_with("_api")
 }
 
@@ -139,6 +150,10 @@ fn fill(dir: str, files: Vec<(str, str)>, keep: str, mut key: u64) needs { std.s
 
 /// The plugin's author writes only the plugin. This writes the packages and entry points around it,
 /// and returns a key for exactly this content.
+///
+/// The author's packages have no capabilities and no `ffi`, so the compiler refuses anything in them
+/// that reaches for files, the network, a process, C or raw memory. The C entry points live in a
+/// package of their own, `plugin_shell`, which no author's file can get into.
 fn Host.scaffold(h: Host, name: str, man: Manifest) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let dir = "${h.root}/.build/plugins/$name"
     let key: u64 = 0xcbf29ce484222325
@@ -155,35 +170,42 @@ fn Host.scaffold(h: Host, name: str, man: Manifest) -> str needs { std.sys.Fs } 
         let src = h.sources(w, "/api")
         if src.len() == 0 { continue }
         fill("$dir/${w}_api", src, "", mut key)?
-        put_file("$dir/${w}_api/package.blood", "Package { name: \"${w}_api\", caps: [], deps: [Dep { name: \"sdk\", allow_ffi: true }] }\n")?
+        put_file("$dir/${w}_api/package.blood", "Package { name: \"${w}_api\", caps: [], deps: [Dep { name: \"sdk\" }] }\n")?
         apis.push("${w}_api")
     }
-    let deps = "Dep { name: \"sdk\", allow_ffi: true }"
-    let members = "\"plug\", \"sdk\""
-    for a in apis { deps.push(", Dep { name: \"$a\", allow_ffi: true }"); members.push(", \"$a\"") }
+    let deps = "Dep { name: \"sdk\" }"
+    let members = "\"plug\", \"sdk\", \"shell\""
+    for a in apis { deps.push(", Dep { name: \"$a\" }"); members.push(", \"$a\"") }
     put_file("$dir/workspace.blood", "Workspace { members: [$members] }\n")?
-    fill("$dir/plug", h.sources(name, ""), "bc_glue.blood", mut key)?
-    put_file("$dir/plug/package.blood", "Package { name: \"$name\", caps: [], deps: [$deps], ffi: Ffi { symbols: [\"plugin_*\"] } }\n")?
+    fill("$dir/plug", h.sources(name, ""), "", mut key)?
+    put_file("$dir/plug/package.blood", "Package { name: \"$name\", caps: [], deps: [$deps] }\n")?
     fnv(mut key, deps)
+    std.sys.Fs.make_dir_all("$dir/shell")?
+    put_file("$dir/shell/package.blood", "Package { name: \"plugin_shell\", caps: [], deps: [Dep { name: \"$name\" }, Dep { name: \"sdk\", allow_ffi: true }], ffi: Ffi { symbols: [\"plugin_bind\", \"plugin_event\"] } }\n")?
     let glue = """
-        namespace $name
+        namespace plugin_shell
         @export("plugin_bind") pub fn plugin_bind(table: u64) { provide { sdk.Game } { sdk.Game.bind(table) } }
         @export("plugin_event") pub fn plugin_event(e: [u8]) -> i32 {
-            provide { sdk.Game } { on_event(sdk.Event.parse(e)) }
+            provide { sdk.Game } { $name.on_event(sdk.Event.parse(e)) }
             7
         }
         """
-    put_file("$dir/plug/bc_glue.blood", glue)?
+    put_file("$dir/shell/shell.blood", glue)?
     fnv(mut key, glue)
     let out: Vec<u8> = []
     out.push_hex(key, 16, .Lower)
     std.text.from_utf8_lossy(out)
 }
 
-/// Looks for new, changed and removed plugins four times a second, and moves builds along.
+/// Looks for new, changed and removed plugins, and moves builds along. See lookout.blood.
 pub fn Host.watch(mut h: Host, mut s: core.Server, dt: f32) needs { std.sys.Fs, Plug } {
     h.scan -= dt
-    if h.scan <= 0.0 { h.scan = 0.25; h.look_around(mut s) }
+    if h.scan <= 0.0 {
+        h.scan = 0.25
+        // While nobody else looks, or something is left to do, this does.
+        let seen = Plug.outlook(h.root)
+        if seen == 0 || seen != h.outlook || h.due { h.outlook = seen; h.due = false; h.look_around(mut s) }
+    }
     Plug.lap("look around")
     h.dead.retain { p => Plug.built(p) == -1 }
     for i in 0..h.list.len() { h.reap(mut s, i) }
@@ -206,6 +228,7 @@ fn Host.prove(mut h: Host, mut s: core.Server, i: u64, dt: f32) needs { Plug } {
         h.list[i].trial -= dt
         if h.list[i].trial > 0.0 { return }
         if h.list[i].spare != 0 { Plug.close(h.list[i].spare); h.list[i].spare = 0 }
+        h.list[i].owed.clear()
         h.list[i].verdict = "running"
         return
     }
@@ -216,8 +239,23 @@ fn Host.prove(mut h: Host, mut s: core.Server, i: u64, dt: f32) needs { Plug } {
     let why = h.list[i].status.clone()
     h.list[i].handle = h.list[i].spare
     h.list[i].spare = 0
-    let _ = h.send(mut s, i, "load")
+    h.load(mut s, i)
     if h.list[i].handle != 0 { h.list[i].status = "$why; the version before it is running again" }
+}
+
+/// Lets a plugin define its things, and wakes those that slept while it was away.
+fn Host.load(mut h: Host, mut s: core.Server, i: u64) needs { Plug } {
+    s.hear_plugin()
+    let _ = h.send(mut s, i, "load")
+    if h.list[i].handle == 0 { return }
+    let before = h.list[i].said.clone()
+    h.list[i].said = s.wake_plugin(h.list[i].name, before)
+    h.settle_owed(mut s, i)
+}
+
+/// Those switched off on the Plugins page, for every world on this computer.
+fn plugins_off(root: str) -> Vec<str> needs { std.sys.Fs } {
+    [l.trim().clone() for l in "${read_or("$root/plugins/.hidden")}\n${read_or("$root/plugins/.off")}".lines() if l.trim().len() > 0]
 }
 
 fn Host.look_around(mut h: Host, mut s: core.Server) needs { std.sys.Fs, Plug } {
@@ -247,7 +285,9 @@ fn Host.look_around(mut h: Host, mut s: core.Server) needs { std.sys.Fs, Plug } 
         }
         h.list[i].seen = true
         h.read_settings(mut s, i)
-        if h.list[i].stamp == stamp || h.list[i].pid != 0 { continue }
+        if h.list[i].stamp == stamp { continue }
+        // Once it is built.
+        if h.list[i].pid != 0 { h.due = true; continue }
         let first = h.list[i].stamp == 0
         if first && h.list[i].handle == 0 { h.recall(s, i) }
         h.list[i].stamp = stamp
@@ -258,23 +298,27 @@ fn Host.look_around(mut h: Host, mut s: core.Server) needs { std.sys.Fs, Plug } 
         h.list[i].tries = 0
         h.build(i, first)
     }
-    if empty { h.blank += 1; h.scan = 0.05 } else { h.blank = 0 }
+    if empty { h.blank += 1; h.scan = 0.05; h.due = true } else { h.blank = 0 }
     let k: u64 = 0
     while k < h.list.len() {
-        if h.list[k].seen || h.list[k].pid != 0 { k += 1; continue }
+        if h.list[k].seen { k += 1; continue }
+        if h.list[k].pid != 0 { h.due = true; k += 1; continue }
         let name = h.list[k].name.clone()
         if h.list[k].tune != 0 { Plug.stop(h.list[k].tune); h.dead.push(h.list[k].tune) }
         if h.list[k].handle != 0 { let _ = h.send(mut s, k, "unload"); if h.list[k].handle != 0 { Plug.close(h.list[k].handle) } }
         if h.list[k].spare != 0 { Plug.close(h.list[k].spare) }
         h.store_numbers(mut s, k)
         h.timers.retain { t => t.owner != name }
-        s.g.say("Plugin $name removed.")
         let _ = s.shelve(name, [])
         s.clear_pages(name)
         let _ = h.list.remove(k) ?? Plugin { name: "" }
         h.news += 1
         h.tell_all(mut s, "plugin $name gone", name)
+        let n = s.lull_plugin(name)
+        s.g.say(if n > 0 { "Plugin $name removed. What it brought sleeps until it is back." } else { "Plugin $name removed." })
     }
+    // What was taken away while the game was off.
+    if !h.swept { h.swept = true; for name in s.plugins_known() { if !h.list.any({ p => p.name == name }) { let _ = s.lull_plugin(name) } } }
 }
 
 /// Leaves a world: everyone is told, what they remember goes into the world, and their code is put
@@ -335,7 +379,7 @@ fn Host.start_builds(mut h: Host) needs { Plug } {
             h.list[i].queued = 0
             let dir = "${h.root}/.build/plugins/${h.list[i].name}"
             let file = "$dir/${h.list[i].name}-${h.session}-${h.list[i].gen}"
-            if want == 1 { h.list[i].pid = Plug.build(dir, h.list[i].name, "$file.so", "$dir/build.log", 1) } else { h.list[i].tune = Plug.build(dir, h.list[i].name, "$file-fast.so", "$dir/tune.log", 0) }
+            if want == 1 { h.list[i].pid = Plug.build(dir, "plugin_shell", "$file.so", "$dir/build.log", 1) } else { h.list[i].tune = Plug.build(dir, "plugin_shell", "$file-fast.so", "$dir/tune.log", 0) }
         }
     }
 }
@@ -356,10 +400,10 @@ fn Host.reap(mut h: Host, mut s: core.Server, i: u64) needs { std.sys.Fs, Plug }
         if code == -1 { return }
         h.list[i].pid = 0
         if code == 127 {
-            h.list[i].status = "not built: this computer has no Blood compiler"
+            h.list[i].status = "not built: there is no Blood compiler here"
             if h.told { return }
             h.told = true
-            s.g.say("Plugin $name needs the Blood compiler, which this computer doesn't have. The game works without it.")
+            s.g.say("Plugin $name needs the Blood compiler, which isn't here. The game works without it.")
             s.g.say("To use plugins, install Blood from github.com/anomalyco/blood and start Bloodcraft again.")
             return
         }
@@ -440,7 +484,7 @@ fn Host.go_live(mut h: Host, mut s: core.Server) needs { Plug, std.sys.Fs } {
             if bad.len() > 0 { h.list[i].status = "running; $bad" }
             // At the start that is what everyone expects; later it answers whoever just saved the file.
             if h.clock > 10.0 || again { s.g.say("Plugin $name is live.") }
-            let _ = h.send(mut s, i, "load")
+            h.load(mut s, i)
             h.tell_all(mut s, "plugin $name live", name)
         }
         if !moved { break }

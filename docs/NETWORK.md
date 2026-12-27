@@ -10,6 +10,7 @@ The server runs inside `Hall`; everyone else talks to it in frames (`wire.blood`
     hall.unhost()                          closes, telling guests why
     hall.invitation(), my_addresses()      what to give a friend
     hall.s.lock(word)  lock("")            sets, changes or removes the password;  hall.s.locked()
+    hall.s.call_me(name) -> str            gives whoever plays at this machine another name, at once; answers the one they got
     hall.s.guests() -> Vec<core.Guest>     id, name, op, host, agent, ping, from
     hall.out.relay_rate = 200000           bytes a second shared by everyone on a relay; 200000 unless changed
 
@@ -25,6 +26,18 @@ The same as commands: `host on [PORT]`, `host off`, `port N`, `password WORD|off
     j.cancel()
 
 `core.Refusal` says why not (`PasswordNeeded`, `Full`, `Banned` ...) and `.text()` puts it in words. `enter(mut hall, me)` steps into this process's own world. `Ear` lists worlds heard on the local network.
+
+## A look without joining
+
+For a list of servers, `game/peek.blood`:
+
+    let k = Peek.at(parse_place(text))      then k.poll(dt) once a frame while k.state == .Asking
+    k.state                                 Here, Foreign (another version), Away
+    k.said, k.ms                            title, creative, locked, players, most; and the delay
+
+It connects, hears the greeting and leaves. The Servers page does so every 8 seconds while it is open (`game/scouts.blood`), and never touches `known_servers`. The server spends one greeting of about 80 bytes on it, over TCP, so it can't be aimed at anyone else.
+
+A player who never chose a name is asked for one the first time others will see it: before the first join, and before a world of theirs opens to friends (`game/naming.blood`). The name offered is made up, and never comes from the computer. Whoever comes back under another name keeps their animals and what plugins noted about them (`core/renamed.blood`).
 
 ## Who may do what
 
@@ -59,15 +72,17 @@ Commands: `role NAME [ROLE]`, `roles`, `op`, `deop`, `claim CODE`. Nobody gives 
 
 Every frame is a u32 length, the kind, then the body, little end first. The client picks ids and must not reuse one that is open. Questions are up to 256 KB, answers 1 MB, 8 open at once and 10 a second after a burst of 20; past that the answer is a failure saying so. Pieces are 4 KB and wait while game traffic does, so a long answer runs at up to 240 KB/s on a good link and pauses on a bad one.
 
-A line may drop before the answer comes. The next session takes the open questions over (`Client.resume`, `core/kept.blood`) and asks them again under the same mark. The server knows a mark it has seen from that player: it carries nothing out twice, and sends the answer it had, or the one still to come. Answers are kept five minutes, 32 to a player. A server that started in between says that it doesn't know. Files on their way (bundles) are not taken over.
+A line may drop before the answer comes. The next session takes the open questions over (`Client.resume`, `core/kept.blood`) and asks them again under the same mark. The server knows a mark it has seen from that player: it carries nothing out twice, and sends the answer it had, or the one still to come. Answers are kept five minutes, 32 to a player. A server that started in between says that it doesn't know. A question that arrives together with the end of its line is still carried out, so work for the program around the server (`Errand`) names who asked in `by`; don't look them up by connection, they may be gone. Compare players by the part after the `#` (`same_person`), never by name: a name may be taken when its owner comes back. Files on their way (bundles) are not taken over.
 
 ## What keeps this honest
 
 A player proves they hold their key by signing the server's one-time number, and proves they know the password without sending it. The right to do things then belongs to the connection, so privileged frames carry no signature of their own. That is only as good as the connection:
 
-- On a plain TCP link, someone on the path can read everything, and can change or add frames after the hello, an admin's commands included. A dishonest server can also pass our signature on to another server while we join it. `veil.blood` (the `security` work) closes both by encrypting and numbering every frame and tying the hello to that one connection; until it is in, give admin roles only to people on a network you trust, or who come by invite code.
-- With the veil, what remains is the first visit: nothing says the server's key is the right one, so someone in the middle that first time stays in the middle. A claim code typed on such a visit is theirs too.
-- An invite code link is encrypted end to end by the tunnel and the code names the machine, so it has neither gap.
+- `core/veil.blood` encrypts and numbers every frame, and both proofs cover the one connection they were made on. So nobody on the path can read or change anything, and a dishonest server can't pass a signature on to another server. `game/sealed.blood` puts it on the sockets; a connection inside this process has none.
+- What remains is the first visit: nothing says the server's key is the right one, so someone in the middle that first time stays in the middle. A claim code typed on such a visit is theirs too. After that the key is in `known_servers` and a different one is refused.
+- An invite code names the machine, so its link doesn't have that gap.
+
+[SECURITY.md](SECURITY.md) has the rest.
 
 ## On a real link
 
@@ -75,7 +90,7 @@ A player proves they hold their key by signing the server's one-time number, and
 
 A strike is judged against the picture it was aimed at, at most 0.3 seconds old (`rewind.blood`). A line that stalls may catch up half a second of steps; what would leave the player living in the past is dropped.
 
-A program that is held up (a slow disk, a machine with too much to do) still says it is there: a small thread (`native/steady.c`) sends an empty frame, four zero bytes, after each second without a word, for up to thirty seconds. It may do so only between whole frames, so whatever writes to a line calls `Net.rest(f)` once everything it had is sent. Readers skip empty frames (`Frame.Rest`); they carry nothing, and only bytes past a half-sent frame count as a sign of life. The player sees "Waiting for" the server after a while instead of losing it.
+A program that is held up (a slow disk, a machine with too much to do) still says it is there: a small thread (`native/steady.c`) sends a beat, two bytes of 255, after each second without a word, for up to thirty seconds, or five minutes while the first picture of a world is still to come, since a machine without a graphics chip may need that long for it. It may do so only between whole sealed records, so whatever writes to a line calls `Net.rest(f)` once everything it had is sealed and sent. Beats are not sealed themselves: `Veil.take` counts them as a sign of life and nothing more, so somebody in between can add some and gain nothing. A server believes them only of players who are in. The player sees "Waiting for" the server after a while instead of losing it. Joining (`Join` in `game/line.blood`) goes by the same: a host that has greeted a guest and then stands still over its first picture is waited for as long as its beats come, up to five minutes, and one that hasn't said a word yet for thirty seconds. If it was the guest's own game that stood still for over four seconds, and the server took it for a stranger who only holds a place, it knocks once more, up to five times.
 
 When nothing at all has come down the line for eight seconds, or it breaks, `game/again.blood` knocks again with growing pauses while the old picture stays on screen, and swaps the new session in when it is ready. The server keeps the player's place and things. An answer (kicked, banned, wrong password, closed) ends it at once; after nine tries it waits for Enter. Whoever takes the player to another machine sets `again = Again.to(place, password)` along with the new line; `again.stop()` when they come home.
 
@@ -87,6 +102,8 @@ When nothing at all has come down the line for eight seconds, or it breaks, `gam
 
 ## Try it
 
-`--netbench` measures 32 players with 200 creatures; `core/netsim.blood` is the same in tests. `bloodcraft --bot 8 --join 127.0.0.1` sends eight wandering players with no window into a real server and prints how they fare every five seconds.
+`--netbench` measures 32 players with 200 creatures; `core/netsim.blood` is the same in tests. `bloodcraft --bot 8 --join 127.0.0.1` sends eight wandering players with no window into a real server and prints how they fare every five seconds; `tools/crowd.py` starts the server too and says what it cost.
+
+People in a crowd are told of each other in turns (`thin` in `core/scene.blood`; the client works out the same, to know how long a glide takes). A line on a relay gets a share of what the relay carries, and `Server.hold_back` leaves out what will be said again anyway once a fifth of a second's worth waits for it. A server with no time for everything does without far creatures first and slows the world last (`core/thrift.blood`); the steps people took are always carried out, also those from while it stood still (`Server.owe`).
 
 `tools/x net` plays all of this over real sockets on 127.0.0.1 and counts what is left open.

@@ -1,0 +1,162 @@
+/// What a player set for the controller: what its buttons do, how its sticks feel, whose names its buttons have.
+/// Kept in `settings` as lines that start with `pad.`, and only what differs from the start.
+namespace game
+
+/// Whose buttons to draw. SDL says which controller it is; the player has the last word.
+@derive(Copy, Eq) pub enum Brand { Xbox, PlayStation, Nintendo }
+
+/// What a line in `settings` calls each button.
+pub const PAD_KEYS: [str; 28] = ["a", "b", "x", "y", "view", "guide", "menu", "l3", "r3", "lb", "rb", "up", "down", "left", "right", "share", "p1", "p3", "p2", "p4", "touch", "m2", "m3", "m4", "m5", "m6", "lt", "rt"]
+
+/// (what a press does, what holding does) for each button at the start. Empty is nothing.
+const PAD_START: [(str, str); 28] = [
+    ("jump", ""), ("sink", ""), ("alight", ""), ("satchel", ""), ("map", "people"), ("", ""), ("pause", ""), ("sprint", ""), ("pick", "sight"), ("prev", ""), ("next", ""),
+    ("journal", "mark"), ("toss", ""), ("talk", "companion"), ("mini", "hide"), ("picture", ""), ("", ""), ("", ""), ("", ""), ("", ""), ("map", ""), ("", ""), ("", ""), ("", ""), ("", ""), ("", ""), ("use", ""), ("strike", ""),
+]
+
+/// Without these on some button a controller can't play alone. (deed, what a player calls it)
+const PAD_NEEDS: [(str, str); 8] = [("jump", "Jump"), ("strike", "Dig and strike"), ("use", "Place and use"), ("satchel", "Satchel and making"), ("pause", "Menu"), ("next", "Next on the belt"), ("sink", "Sink or crouch"), ("alight", "Dodge, or get off")]
+
+/// Deeds that aren't rows of `BINDS`, by their names for people.
+const PAD_WORDS: [(str, str); 6] = [("strike", "Dig and strike"), ("use", "Place and use"), ("next", "Next on the belt"), ("prev", "Last on the belt"), ("pick", "Take what you look at in hand"), ("pause", "Menu")]
+
+pub struct PadPrefs {
+    tap: Vec<str> = []
+    hold: Vec<str> = []
+    /// How fast the view turns, and how fast up and down against that.
+    pub speed: f32 = 1.0
+    pub tall: f32 = 1.0
+    pub invert: bool = false
+    /// 1 is even; higher is finer near the middle.
+    pub curve: f32 = 1.8
+    pub dead_walk: f32 = 0.16
+    pub dead_look: f32 = 0.12
+    /// How far a trigger goes before it counts.
+    pub trigger: f32 = 0.30
+    pub rumble: f32 = 0.7
+    pub aid: bool = true
+    /// The left stick looks and the right one walks.
+    pub swap: bool = false
+    pub keeps_run: bool = true
+    pub keeps_duck: bool = false
+    /// 0 as the controller says, else a brand and one.
+    pub drawn: u32 = 0
+}
+
+pub fn PadPrefs.new() -> PadPrefs { let p = PadPrefs {}; p.start_over(); p }
+/// Every button back to what it did at the start. How the sticks feel stays.
+pub fn PadPrefs.start_over(mut p: PadPrefs) { p.tap.clear(); p.hold.clear(); for (t, h) in PAD_START { p.tap.push(t.clone()); p.hold.push(h.clone()) } }
+
+/// SDL's word for the controller, as a brand. What it can't tell, and there are many copies, is drawn as an Xbox one, whose letters most of them have.
+pub fn brand_of(kind: f32) -> Brand { let k = kind.to_u32(); if k >= 4 && k <= 6 { .PlayStation } else if k >= 7 && k <= 11 { .Nintendo } else { .Xbox } }
+pub fn PadPrefs.brand(p: PadPrefs, seen: Brand) -> Brand { match p.drawn { 1 => .Xbox, 2 => .PlayStation, 3 => .Nintendo, _ => seen } }
+/// On a Nintendo controller A is on the right, and it is still A that chooses.
+pub fn PadPrefs.crossed(p: PadPrefs, seen: Brand) -> bool { p.brand(seen) == .Nintendo }
+
+/// What a button does now: what the player gave it, or what the moment asks for.
+pub fn PadPrefs.on_button(p: PadPrefs, b: u64, at: Plight) -> (str, str) {
+    if at.asked { if b == P_UP { return ("travel", "trust") } }
+    if at.wand { let deed = match b { 13 => "wand_copy", 14 => "wand_paste", 11 => "wand_turn", 12 => "wand_mirror", 2 => "wand_undo", 3 => "wand_redo", 8 => "wand_cut", _ => "" }; if deed.len() > 0 { return (deed, "") } }
+    if at.rails && b == P_X { return ("unlay", "alight") }
+    if b < p.tap.len() { (p.tap[b].clone(), p.hold[b].clone()) } else { ("", "") }
+}
+
+/// Where a deed is: the button, and whether it has to be held. A press comes before holding.
+pub fn PadPrefs.find(p: PadPrefs, deed: str) -> Option<(u64, bool)> {
+    if deed == "travel" { return .Some((P_UP, false)) }
+    if deed == "trust" { return .Some((P_UP, true)) }
+    for i in 0..p.tap.len() { if p.tap[i] == deed { return .Some((i, false)) } }
+    for i in 0..p.hold.len() { if p.hold[i] == deed { return .Some((i, true)) } }
+    .None
+}
+
+/// Puts a deed on a button. Whatever was there goes to where the deed came from, so nothing gets lost by changing two around.
+/// Answers what the player should know about it, or nothing.
+pub fn PadPrefs.give(mut p: PadPrefs, b: u64, held: bool, deed: str) -> str {
+    if b >= PAD_MOST || b == P_GUIDE { return "" }
+    let old = if held { p.hold[b].clone() } else { p.tap[b].clone() }
+    if old == deed { return "" }
+    let from: Option<(u64, bool)> = if deed.len() > 0 { p.find(deed) } else { .None }
+    if held { p.hold[b] = deed.clone() } else { p.tap[b] = deed.clone() }
+    if from is .Some((q, long)) { if long { p.hold[q] = old.clone() } else { p.tap[q] = old.clone() } }
+    let word = if deed.len() > 0 { deed_word(deed) } else { "" }
+    if from is .Some((q, long)) { if old.len() > 0 { return "$word was on ${pad_words(q, long)}. The two changed places: that is ${small_first(deed_word(old))} now." } }
+    if from is .None && old.len() > 0 { return if p.find(old).is_none() { "${deed_word(old)} is on no button now." } else { "" } }
+    if from is .Some((q, long)) { return "$word was on ${pad_words(q, long)}, which does nothing now." }
+    // Shooting and walking on one button works, but every press then waits to see whether it is held.
+    if held && ["jump", "strike", "use", "sink", "sprint"].any({ q => q == p.tap[b] }) { return "${deed_word(p.tap[b])} now happens when you let go, because holding means something else." }
+    ""
+}
+
+/// The first thing a player needs that no button does, by its name.
+pub fn PadPrefs.lacks(p: PadPrefs) -> Option<str> { for (deed, word) in PAD_NEEDS { if p.find(deed).is_none() { return .Some(word.clone()) } }; .None }
+
+/// What a deed is called.
+pub fn deed_word(deed: str) -> str {
+    for (n, w) in PAD_WORDS { if n == deed { return w.clone() } }
+    for (n, w, _k) in BINDS { if n == deed { return w.clone() } }
+    if deed.len() == 0 { "Nothing" } else { deed.clone() }
+}
+fn small_first(s: str) -> str { if s.len() == 0 { return "" }; let head = s[0..1].clone(); "${std.text.ascii_lower_str(head)}${s[1..s.len()]}" }
+
+/// Every deed a button can have, in the order a list shows them.
+pub fn pad_deeds() -> Vec<str> { let out: Vec<str> = [""]; for (n, _w) in PAD_WORDS { out.push(n.clone()) }; for (n, _w, _k) in BINDS { if !["forward", "back", "left", "right", "travel", "trust"].any({ q => q == n }) { out.push(n.clone()) } }; out }
+
+/// A button in words, for a sentence.
+fn pad_words(b: u64, held: bool) -> str { "${pad_name(b, .Xbox)}${if held { ", held" } else { "" }}" }
+
+/// What is printed on a button.
+pub fn pad_name(b: u64, brand: Brand) -> str {
+    let row: [str; 11] = match brand {
+        .Xbox => ["A", "B", "X", "Y", "View", "Guide", "Menu", "Left stick", "Right stick", "LB", "RB"]
+        .PlayStation => ["Cross", "Circle", "Square", "Triangle", "Create", "Guide", "Options", "L3", "R3", "L1", "R1"]
+        .Nintendo => ["B", "A", "Y", "X", "Minus", "Home", "Plus", "Left stick", "Right stick", "L", "R"]
+    }
+    if b < 11 { return row[b].clone() }
+    match b {
+        11 => "Up", 12 => "Down", 13 => "Left", 14 => "Right", 15 => "Share", 16 => "Paddle 1", 17 => "Paddle 3", 18 => "Paddle 2", 19 => "Paddle 4", 20 => "Touchpad"
+        26 => match brand { .Xbox => "LT", .PlayStation => "L2", .Nintendo => "ZL" }
+        27 => match brand { .Xbox => "RT", .PlayStation => "R2", .Nintendo => "ZR" }
+        _ => "Button ${b}"
+    }
+}
+
+/// `pad/3` or `pad/3/hold`: the button for a deed, as `u.keycap` and its like draw it. Empty when it is on none.
+pub fn Settings.pad_cap(s: Settings, name: str) -> str {
+    let crossed = s.pad.crossed(s.deeds.brand)
+    let fixed: Option<u64> = match name { "confirm" => .Some(if crossed { P_B } else { P_A }), "close" => .Some(if crossed { P_A } else { P_B }), "option" => .Some(P_X), "more" => .Some(P_Y), "across" => .Some(P_Y), "tab_prev" => .Some(P_LB), "tab_next" => .Some(P_RB), "sort" => .Some(P_L3), "tell" => .Some(P_R3), _ => .None }
+    if fixed is .Some(b) { return "pad/$b" }
+    if name == "walk" { return if s.pad.swap { "pad/41" } else { "pad/40" } }
+    if name == "turn" { return if s.pad.swap { "pad/40" } else { "pad/41" } }
+    if s.pad.find(name) is .Some((b, held)) { "pad/$b${if held { "/hold" } else { "" }}" } else { "" }
+}
+
+fn PadPrefs.lines(p: PadPrefs) -> str {
+    let out = "pad.speed ${p.speed}\npad.tall ${p.tall}\npad.invert ${p.invert}\npad.curve ${p.curve}\npad.dead_walk ${p.dead_walk}\npad.dead_look ${p.dead_look}\npad.trigger ${p.trigger}\npad.rumble ${p.rumble}\npad.aid ${p.aid}\npad.swap ${p.swap}\npad.keeps_run ${p.keeps_run}\npad.keeps_duck ${p.keeps_duck}\npad.drawn ${p.drawn}\n"
+    for i in 0..p.tap.len() {
+        let (t, h) = PAD_START[i]
+        if p.tap[i] != t { out.push("pad.press.${PAD_KEYS[i]} ${p.tap[i]}\n") }
+        if p.hold[i] != h { out.push("pad.hold.${PAD_KEYS[i]} ${p.hold[i]}\n") }
+    }
+    out
+}
+
+/// One line of the file, without its `pad.`. What makes no sense is left as it was.
+fn PadPrefs.take(mut p: PadPrefs, key: str, v: str) {
+    if key.starts_with("press.") || key.starts_with("hold.") {
+        let held = key.starts_with("hold.")
+        let name = key[(if held { 5u64 } else { 6 })..key.len()].clone()
+        if v.len() > 0 && deed_at(v).is_none() { return }
+        if PAD_KEYS.find_index({ k => k == name }) is .Some(i) { if held { p.hold[i] = v.clone() } else { p.tap[i] = v.clone() } }
+        return
+    }
+    let n = std.num.parse_f64(v) ?? std.f64.NAN
+    if n.is_finite() {
+        let x = n.to_f32()
+        if key == "speed" { p.speed = core.clampf(x, 0.2, 3.0) } else if key == "tall" { p.tall = core.clampf(x, 0.3, 1.5) } else if key == "curve" { p.curve = core.clampf(x, 1.0, 3.0) }
+        else if key == "dead_walk" { p.dead_walk = core.clampf(x, 0.0, 0.5) } else if key == "dead_look" { p.dead_look = core.clampf(x, 0.0, 0.5) } else if key == "trigger" { p.trigger = core.clampf(x, 0.05, 0.9) }
+        else if key == "rumble" { p.rumble = core.clampf(x, 0.0, 1.0) } else if key == "drawn" { p.drawn = core.clampf(x, 0.0, 3.0).to_u32() }
+    }
+    let on = v == "true"
+    if key == "invert" { p.invert = on } else if key == "aid" { p.aid = on } else if key == "swap" { p.swap = on } else if key == "keeps_run" { p.keeps_run = on } else if key == "keeps_duck" { p.keeps_duck = on }
+}

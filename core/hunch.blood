@@ -7,7 +7,8 @@
 /// it hasn't seen yet done to it afresh.
 ///
 /// Both ends share the rules: `Game.dig` and `Game.would_place` in play.blood. Change those and the
-/// guess follows. What isn't guessed (drops, doors, machines, eating) arrives a round trip later.
+/// guess follows. Clicks in an open box are guessed the same way, on the slots its panel last showed (lid.blood).
+/// What isn't guessed (drops, doors, machines' own work, desks, eating) arrives a round trip later.
 namespace core
 
 /// A cell shown before the server has agreed. `slot` is what it was placed from, or -1.
@@ -18,7 +19,7 @@ namespace core
 @derive(Copy) struct Shown { a: u32, at: V3, when: f32 }
 
 /// `sure` once the server has told us our satchel. `own` while digging is being guessed.
-struct Guess { cells: Vec<Hunch> = [], clicks: Vec<Click> = [], acts: u32 = 0, bag: Vec<Stack> = [], carried: Stack = Stack {}, worn: [Stack; 4] = [Stack {}; 4], shown: Vec<Shown> = [], own: bool = false }
+struct Guess { cells: Vec<Hunch> = [], clicks: Vec<Click> = [], acts: u32 = 0, bag: Vec<Stack> = [], carried: Stack = Stack {}, worn: [Stack; 4] = [Stack {}; 4], shown: Vec<Shown> = [], own: bool = false, lid: Option<Lid> = .None }
 
 /// Shows a cell without writing it down as a change.
 fn World.show(mut w: World, x: i32, y: i32, z: i32, b: u32) {
@@ -28,6 +29,7 @@ fn World.show(mut w: World, x: i32, y: i32, z: i32, b: u32) {
     if w.cells[c] == b { return }
     w.cells[c] = b
     w.slots[s].pure = false
+    w.slots[s].stamp = 0
     if w.noting { w.note(chunk_key(x >> 4, z >> 4)) }
     if b != AIR && y > w.slots[s].top { w.slots[s].top = y }
     w.wake(x, y, z, true)
@@ -56,18 +58,18 @@ fn Client.guess_at_block(mut c: Client, s: Step) {
     let .Some(t) = c.g.look() else { c.g.p.mine_t = 0.0; return }
     if s.input.mine && (!creative || s.input.hit) {
         if c.g.p.swing <= 0.0 { c.g.p.swing = 1.0; c.show_early(DEED_DIG); c.sound_out("tap", c.g.w.get(t.x, t.y, t.z), v3(t.x.to_f32() + 0.5, t.y.to_f32() + 0.5, t.z.to_f32() + 0.5)) }
-        if c.g.dig(t, STEP) {
-            let b = c.g.w.get(t.x, t.y, t.z)
-            let at = v3(t.x.to_f32() + 0.5, t.y.to_f32() + 0.5, t.z.to_f32() + 0.5)
+        if c.g.dig(t, STEP) { for (x, y, z) in c.g.dug(t, s.input.sink) {
+            let b = c.g.w.get(x, y, z)
+            let at = v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5)
             c.g.mote(Puff { kind: P_CHIP, at, block: b, n: 26, glow: if c.g.r.blocks[b.to_u64()].glow > 0 { 0.8 } else { 0.0 } })
             c.guess.shown.push(Shown { a: PUFF_ECHO + P_CHIP, at, when: c.clock })
             if c.g.r.blocks[b.to_u64()].shape is .Cube {
                 c.g.mote(Puff { kind: P_DUST, at, color: c.g.r.texs[c.g.r.blocks[b.to_u64()].side.to_u64()].base, n: 3 })
                 c.guess.shown.push(Shown { a: PUFF_ECHO + P_DUST, at, when: c.clock })
             }
-            c.sound_out("break", b, at)
-            c.suppose(Hunch { seq: s.seq, x: t.x, y: t.y, z: t.z, was: 0, now: AIR })
-        }
+            if x == t.x && y == t.y && z == t.z { c.sound_out("break", b, at) }
+            c.suppose(Hunch { seq: s.seq, x, y, z, was: 0, now: AIR })
+        } }
     } else if !s.input.mine { c.g.p.mine_t = 0.0 }
     if !s.input.place { return }
     // A plain block on a sorter tells it what to sort.
@@ -129,7 +131,10 @@ fn Client.settle_guesses(mut c: Client, ack: u32, acts: u32) {
         c.g.w.show(q.x, q.y, q.z, q.was)
     }
     // Click numbers wrap at 16 bits on the wire.
+    let shut = c.closing()
     c.guess.clicks.retain { d => let ahead = ((d.no & 0xffff) + 0x10000 - acts) & 0xffff; ahead != 0 && ahead < 0x8000 }
+    // Closed for good now. If something is open all the same, its panel is right behind this.
+    if shut && !c.closing() { c.guess.lid = .None }
     c.redo_bag()
 }
 
@@ -139,6 +144,7 @@ fn Client.redo_bag(mut c: Client) {
     c.g.p.bag = c.guess.bag.clone()
     c.g.p.carried = c.guess.carried
     c.g.p.worn = c.guess.worn
+    c.g.guessed = c.guess.lid.clone()
     let k: u64 = 0
     let clicks = c.guess.clicks.clone()
     for q in c.guess.cells.clone() {
@@ -148,20 +154,58 @@ fn Client.redo_bag(mut c: Client) {
         if c.g.p.bag[at].n > 0 && c.g.p.bag[at].item == q.item { c.g.p.bag[at].n -= 1 }
     }
     while k < clicks.len() { c.do_click(clicks[k]); k += 1 }
+    c.show_lid()
 }
 
-/// Whether what a click does can be worked out from the satchel alone.
-fn is_plain_click(what: u8) -> bool { what == ACT_CRAFT || what == ACT_BAG || what == ACT_PICK || what == ACT_CLOSE || what == ACT_TOSS || what == ACT_WORN }
+/// What is in the open box, as we think it is by now.
+fn Client.show_lid(mut c: Client) {
+    let .Some(l) = c.g.guessed.clone() else { return }
+    let .Some(was) = c.panel.clone() else { return }
+    if was.slots.len() != l.slots.len() { return }
+    let p = was
+    p.slots = l.slots.clone()
+    c.panel = .Some(move p)
+}
+
+/// Whether we have closed something the server still thinks is open.
+fn Client.closing(c: Client) -> bool { c.guess.clicks.any({ d => d.what == ACT_CLOSE }) }
+
+/// Whether what is open is a desk, whose shelves only the server knows.
+fn Client.at_desk(c: Client) -> bool {
+    let .Some(p) = c.panel else { return false }
+    if c.g.machine_of(p.block) is .Some(m) { c.g.f.machines[m].post is .Desk } else { false }
+}
+
+/// The server's word on what is open, with our own clicks since then on top.
+fn Client.panel_said(mut c: Client, move p: Panel) {
+    // A cart or a creature's bags is no machine, and nothing else says so: what was open before must not stay.
+    if p.block == 0 { c.works = Works {} }
+    c.panel = .Some(move p)
+    let .Some(q) = c.panel else { return }
+    c.guess.lid = if c.at_desk() { .None } else { .Some(Lid { slots: q.slots.clone(), ins: q.ins, block: q.block, box: q.block == 0 || c.g.is_chest(q.block) }) }
+    c.redo_bag()
+    if c.closing() { c.panel = .None }
+}
+
+/// Whether what a click does can be worked out from the satchel and the open box alone.
+fn Client.is_plain_click(c: Client, what: u8) -> bool {
+    if what == ACT_CRAFT || what == ACT_BAG || what == ACT_PICK || what == ACT_CLOSE || what == ACT_TOSS || what == ACT_WORN || what == ACT_MAKE { return true }
+    if what == ACT_UNIT { return !c.at_desk() }
+    if what == ACT_UNDO || what < ACT_SWIFT || what > ACT_SPREAD_IN { return false }
+    !(c.at_desk() && (what == ACT_SWIFT || what == ACT_ALIKE))
+}
 
 fn Client.do_click(mut c: Client, d: Click) {
     let n = c.g.drops.len()
     let open = c.g.p.open
-    if d.what == ACT_CRAFT { let _ = c.g.craft(d.a.to_u64()) }
+    if d.what == ACT_CRAFT { for _k in 0..(if d.half { 20u32 } else { 1 }) { if !c.g.craft(d.a.to_u64()) { break } } }
     else if d.what == ACT_BAG { c.g.bag_click(d.a.to_u64(), d.half) }
-    else if d.what == ACT_PICK { c.g.pick(d.a) }
-    else if d.what == ACT_CLOSE { c.g.stow() }
+    else if d.what == ACT_PICK { c.g.pick(d.a); if d.half && c.g.p.carried.n > 1 { c.g.p.carried.n = 1 } }
+    else if d.what == ACT_CLOSE { c.g.stow(); c.g.guessed = .None }
+    else if d.what == ACT_UNIT { c.g.lid_click(d.a.to_u64(), d.half) }
     else if d.what == ACT_TOSS { c.g.toss_held() }
     else if d.what == ACT_WORN { c.g.worn_click(d.a.to_u64(), d.half) }
+    else { let _ = c.g.satchel_act(d.what, d.a, d.half) }
     // Everything but the satchel is the server's business.
     c.g.drops.truncate(n)
     c.g.p.open = open
@@ -175,8 +219,10 @@ pub fn Client.act(mut c: Client, what: u8, a: u32, half: bool) {
     c.out.push(if half { 1 } else { 0 })
     end(mut c.out, at)
     c.guess.acts += 1
-    if !is_plain_click(what) || c.guess.bag.len() == 0 || c.guess.clicks.len() > 200 { return }
+    if what == ACT_CLOSE { c.shutting += 1; c.panel = .None }
+    if !c.is_plain_click(what) || c.guess.bag.len() == 0 || c.guess.clicks.len() > 200 { return }
     let d = Click { no: c.guess.acts, after: c.seq, what, a, half }
     c.guess.clicks.push(d)
     c.do_click(d)
+    c.show_lid()
 }

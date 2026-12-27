@@ -1,0 +1,66 @@
+/// Being anywhere at once: `goto X Z`, which the map sends when somebody chooses a place on it. In
+/// a creative world everyone may, elsewhere operators; the rule `map_travel` says otherwise. The server
+/// decides, so a game that asks where it may not gets an answer and stays where it is.
+namespace core
+
+/// Whether somebody may choose a place on the map and be there. The client asks this for its buttons, the server before
+/// it moves anyone.
+pub fn Game.may_leap(g: Game, creative: bool, op: bool) -> bool {
+    let how = g.rule("map_travel")
+    if how == "all" { return true }
+    if how == "off" { return false }
+    op || (how == "creative" && creative)
+}
+
+pub fn Client.may_leap(c: Client) -> bool { c.g.may_leap(c.g.p.mode is .Creative, c.op) }
+
+/// `goto X Z`: the player stands on the ground there, or hangs over it where nobody can stand.
+fn Server.exec_goto(mut s: Server, by: Speaker, id: u32, a: Vec<str>) -> str {
+    let seat = if id == 0 { s.lead() } else { s.seat(id) }
+    if seat < 0 { return "error: nobody is here to go there" }
+    let k = seat.to_u64()
+    if !s.g.may_leap(s.g.seats[k].p.mode is .Creative, s.allows(by, .World)) { return "error: here only ${if s.g.rule_is("map_travel", "off") { "gates and feet take you anywhere" } else { "operators, and people in creative, can go to a place at once" }}" }
+    if a.len() != 3 { return "error: goto X Z" }
+    let .Some(x) = num(a[1]) else { return "error: goto X Z" }
+    let .Some(z) = num(a[2]) else { return "error: goto X Z" }
+    if !x.is_finite() || !z.is_finite() || x.abs() > 8000000.0 || z.abs() > 8000000.0 { return "error: that is no place" }
+    let realm = realm_of(x.floor().to_i32())
+    if realm < 0 || realm >= REALMS || past_edge(x, z) { return "error: that lies outside the world" }
+    s.g.sit(seat)
+    s.g.leap_to(fi(x), fi(z))
+    s.g.sit(-1)
+    "ok"
+}
+
+/// Puts whoever's turn it is on the ground at a column.
+pub fn Game.leap_to(mut g: Game, x: i32, z: i32) {
+    let _ = g.w.fetch(g.r, x, z)
+    let at: Option<(i32, i32, i32)> = .None
+    // The column itself, or the nearest one in the same chunk that has room for a body.
+    let best: i32 = 1000
+    for j in 0..16i32 { for i in 0..16i32 {
+        let px = ((x >> 4) << 4) + i
+        let pz = ((z >> 4) << 4) + j
+        let far = (px - x).abs() + (pz - z).abs()
+        if far >= best || far > 12 { continue }
+        let y = g.w.ground(g.r, px, pz) + 1
+        if g.stands(px, y, pz) { best = far; at = .Some((px, y, pz)) }
+    } }
+    let from = g.p.body.p
+    let yaw = g.p.yaw
+    g.climb_off()
+    g.p.sat = false
+    if at is .Some((px, y, pz)) { g.put_at(v3(px.to_f32() + 0.5, y.to_f32() + 0.01, pz.to_f32() + 0.5), yaw); g.p.flying = false }
+    else {
+        // Open liquid: hang over it, or fall in when there are no wings.
+        let y = CH - 1
+        while y > 1 && g.w.get(x, y, z) == AIR { y -= 1 }
+        g.put_at(v3(x.to_f32() + 0.5, y.to_f32() + 2.5, z.to_f32() + 0.5), yaw)
+        g.p.body.grounded = false
+        g.p.flying = g.may_fly()
+    }
+    let p = g.p.body.p
+    let who = g.actor()
+    g.note(5, 0.6)
+    g.events.push("leap $who ${fi(from.x)} ${fi(from.z)} ${fi(p.x)} ${fi(p.y)} ${fi(p.z)}")
+}

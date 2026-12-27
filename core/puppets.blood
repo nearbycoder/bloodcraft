@@ -1,0 +1,149 @@
+/// Creatures with bodies plugins make: boxes on joints, each with a way to move.
+///
+///     defbody heron torso box=-4,14,-7,4,20,7 round=yes
+///     defbody heron neck on=torso box=-1,19,-9,1,31,-7 pivot=0,19,-7 move=nod
+///     defbody heron leg_l box=-3,0,-1,-1,14,1 move=walk color=e0b050
+///     defmob heron body=heron behavior=graze
+///
+/// Lengths are sixteenths of a block at size 1, with the ground at 0 and the nose toward lower z, which
+/// is how modelling tools lay a creature out.
+namespace core
+
+@derive(Copy, Eq) pub enum PuppetMove { None, Walk, Flap, Nod, Look, Wag, Jaw, Strike, Spin, Bob, Blink }
+pub const MOTIONS: [str; 11] = ["none", "walk", "flap", "nod", "look", "wag", "jaw", "strike", "spin", "bob", "blink"]
+/// Degrees each swings if nobody says, or sixteenths for `bob`, or degrees a second for `spin`.
+const USUAL_SWING: [f32; 11] = [0.0, 32.0, 48.0, 30.0, 25.0, 18.0, 28.0, 60.0, 180.0, 1.5, 0.0]
+/// The axis each turns about: 0 is across, 1 up, 2 ahead.
+const USUAL_AXIS: [u8; 11] = [0, 0, 2, 0, 1, 1, 0, 0, 1, 1, 0]
+
+/// What a part is painted with when it has no color of its own: the creature's.
+@derive(Copy, Eq) pub enum Coat { Base, Accent, Belly, Dark, Own }
+
+@derive(Copy) pub struct PuppetPart {
+    /// The part it hangs on, always an earlier one; -1 for none.
+    pub on: i32 = -1
+    /// Corners in blocks, the nose toward lower z, and the joint it turns at.
+    pub low: V3 = V3 {}
+    pub high: V3 = V3 {}
+    pub pivot: V3 = V3 {}
+    /// How it is turned at rest, in radians.
+    pub rest: V3 = V3 {}
+    pub motion: PuppetMove = .None
+    pub axis: u8 = 0
+    pub swing: f32 = 0.0
+    /// Where in the movement it starts, 0 to 1, and how many times faster than usual it goes.
+    pub beat: f32 = 0.0
+    pub pace: f32 = 1.0
+    pub coat: Coat = .Base
+    pub color: u32 = 0
+    pub glow: f32 = 0.0
+    pub round: bool = false
+    /// A picture's layer, and where its corner lies on the sheet, in sixteenths; -1 puts the whole picture on every side.
+    pub tex: i32 = -1
+    pub u: f32 = -1.0
+    pub v: f32 = 0.0
+    pub sheet: f32 = 64.0
+    pub gone: bool = false
+}
+
+pub struct Puppet {
+    pub name: str
+    pub names: Vec<str> = []
+    pub limbs: Vec<PuppetPart> = []
+    /// How far from its foot anything of it may get, in blocks at size 1, so it is drawn while any of it shows.
+    pub reach: f32 = 0.0
+}
+
+const LIMBS_MOST: u64 = 48
+const PUPPETS_MOST: u64 = 300
+const BODY: str = "error: defbody NAME PART box=x0,y0,z0,x1,y1,z1 [on=PART] [pivot=x,y,z] [move=walk|flap|nod|look|wag|jaw|strike|spin|bob|blink] [swing=] [axis=x|y|z] [beat=0..1] [pace=] [turn=x,y,z] [color=base|accent|belly|dark|RRGGBB] [glow=0..1] [round=yes] [texture=PLUGIN/NAME [uv=U,V] [sheet=64]], or defbody NAME PART gone"
+
+/// Numbers with commas between them, exactly `n` of them.
+fn row_of(s: str, n: u64, most: f32) -> Option<Vec<f32>> {
+    let out: Vec<f32> = []
+    for q in s.split(",") { let v = num(q)?; if v.abs() > most { return .None }; out.push(v) }
+    if out.len() == n { .Some(out) } else { .None }
+}
+
+fn Game.exec_defbody(mut g: Game, a: Vec<str>) -> str {
+    if a.len() < 4 || !valid_name(a[1]) || !valid_name(a[2]) { return BODY }
+    let i = g.puppets.find_index({ f => f.name == a[1] }) ?? g.puppets.len()
+    let known = i < g.puppets.len()
+    let at: Option<u64> = if known { g.puppets[i].names.find_index({ n => n == a[2] }) } else { .None }
+    if a[3] == "gone" {
+        // It keeps its place, empty, since others may hang on it. Whoever joins later hears only this
+        // line and none of what the part was, so it means the same with nothing there before.
+        if !known { return if g.puppets.len() >= PUPPETS_MOST { "error: there are $PUPPETS_MOST bodies already" } else { g.puppets.push(Puppet { name: a[1].clone(), names: [a[2].clone()], limbs: [PuppetPart { gone: true }] }); "ok" } }
+        if at is .Some(k) { g.puppets[i].limbs[k] = PuppetPart { gone: true }; return "ok" }
+        if g.puppets[i].limbs.len() >= LIMBS_MOST { return "error: a body has up to $LIMBS_MOST parts" }
+        g.puppets[i].names.push(a[2].clone())
+        g.puppets[i].limbs.push(PuppetPart { gone: true })
+        return "ok"
+    }
+    let l = PuppetPart {}
+    let .Some(b) = row_of(opt(a, "box") ?? "", 6, 160.0) else { return "error: box=x0,y0,z0,x1,y1,z1 in sixteenths of a block, up to 160, with the ground at y 0 and the nose toward lower z" }
+    if b[0] >= b[3] || b[1] >= b[4] || b[2] >= b[5] { return "error: box= goes from its low corner to its high one" }
+    l.low = v3(b[0], b[1], b[2]).mul(0.0625)
+    l.high = v3(b[3], b[4], b[5]).mul(0.0625)
+    if opt(a, "move") is .Some(s) {
+        let .Some(k) = MOTIONS.find_index({ m => m == s }) else { return "error: no movement named $s; there are ${std.text.join([m.clone() for m in MOTIONS], " ")}" }
+        let all: [PuppetMove; 11] = [.None, .Walk, .Flap, .Nod, .Look, .Wag, .Jaw, .Strike, .Spin, .Bob, .Blink]
+        l.motion = all[k]
+        l.axis = USUAL_AXIS[k]
+        l.swing = USUAL_SWING[k]
+    }
+    l.swing = clampf(optf(a, "swing", l.swing), -720.0, 720.0)
+    if !(l.motion is .Bob) { l.swing *= 0.017453293 } else { l.swing *= 0.0625 }
+    if opt(a, "axis") is .Some(s) { l.axis = if s == "x" { 0 } else if s == "y" { 1 } else if s == "z" { 2 } else { return "error: axis= is x, y or z" } }
+    l.beat = clampf(optf(a, "beat", 0.0), 0.0, 1.0)
+    l.pace = clampf(optf(a, "pace", 1.0), 0.05, 20.0)
+    // Legs and wings hang from their tops and roots, everything else from where it meets the body behind it.
+    let mid = l.low.add(l.high).mul(0.5)
+    l.pivot = match l.motion {
+        .Walk => v3(mid.x, l.high.y, mid.z), .Flap => v3(if mid.x < 0.0 { l.high.x } else { l.low.x }, l.high.y, mid.z), .Wag => v3(mid.x, mid.y, l.low.z),
+        .Nod | .Look | .Jaw => v3(mid.x, mid.y, l.high.z), .Strike => v3(mid.x, l.high.y, mid.z), _ => mid,
+    }
+    if opt(a, "pivot") is .Some(s) { let .Some(p) = row_of(s, 3, 160.0) else { return "error: pivot=x,y,z in sixteenths of a block" }; l.pivot = v3(p[0], p[1], p[2]).mul(0.0625) }
+    if opt(a, "turn") is .Some(s) { let .Some(p) = row_of(s, 3, 360.0) else { return "error: turn=x,y,z in degrees" }; l.rest = v3(p[0], p[1], p[2]).mul(0.017453293) }
+    if opt(a, "color") is .Some(s) {
+        if s == "base" { l.coat = .Base } else if s == "accent" { l.coat = .Accent } else if s == "belly" { l.coat = .Belly } else if s == "dark" { l.coat = .Dark }
+        else if hex(s) is .Some(c) { l.coat = .Own; l.color = c } else { return "error: color= is base, accent, belly, dark or RRGGBB" }
+    }
+    l.glow = clampf(optf(a, "glow", 0.0), 0.0, 1.0)
+    l.round = optb(a, "round")
+    if opt(a, "on") is .Some(s) {
+        let up: Option<u64> = if known { g.puppets[i].names.find_index({ n => n == s }) } else { .None }
+        let .Some(u) = up else { return "error: ${a[1]} has no part named $s yet; name what a part hangs on first" }
+        if at is .Some(k) && u >= k { return "error: $s came after ${a[2]}, so ${a[2]} cannot hang on it" }
+        l.on = u.to_i32()
+    }
+    if opt(a, "uv") is .Some(s) { let .Some(p) = row_of(s, 2, 1024.0) else { return "error: uv=U,V is where the part's corner lies on the picture" }; l.u = p[0].abs(); l.v = p[1].abs() }
+    l.sheet = clampf(optf(a, "sheet", 64.0), 8.0, 1024.0)
+    if !known && g.puppets.len() >= PUPPETS_MOST { return "error: there are $PUPPETS_MOST bodies already" }
+    if at.is_none() && known && g.puppets[i].limbs.len() >= LIMBS_MOST { return "error: a body has up to $LIMBS_MOST parts" }
+    if opt(a, "texture") is .Some(n) {
+        let .Some(t) = g.r.picture_layer(n, l.glow > 0.0, 0) else { return NOT_PICTURE }
+        l.tex = t.to_i32()
+        g.art_dirty = true
+    }
+    if !known { g.puppets.push(Puppet { name: a[1].clone() }) }
+    if at is .Some(k) { g.puppets[i].limbs[k] = l } else { g.puppets[i].names.push(a[2].clone()); g.puppets[i].limbs.push(l) }
+    // A corner may swing out past where it rests, seldom by half as much again.
+    let far = v3(l.low.x.abs().max(l.high.x.abs()), l.low.y.abs().max(l.high.y.abs()), l.low.z.abs().max(l.high.z.abs())).len() * 1.5
+    if far > g.puppets[i].reach { g.puppets[i].reach = far }
+    "ok ${g.puppets[i].limbs.len()}"
+}
+
+/// Half its width and its height, legs, wings and all but nothing that sticks out far: what the ground and
+/// blows meet. Found from the parts that are more than specks.
+pub fn Puppet.girth(f: Puppet) -> (f32, f32) {
+    let wide: f32 = 0.1
+    let high: f32 = 0.2
+    for l in f.limbs {
+        if l.gone { continue }
+        if l.high.y > high { high = l.high.y }
+        if l.motion is .Flap | .Wag { continue }
+        for x in [l.low.x.abs(), l.high.x.abs(), l.low.z.abs() * 0.6, l.high.z.abs() * 0.6] { if x > wide { wide = x } }
+    }
+    (clampf(wide, 0.1, 1.5), clampf(high, 0.2, 5.0))
+}

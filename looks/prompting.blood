@@ -1,5 +1,37 @@
-/// Orders for the wardrobe, in words. Asking an agent for a look goes here too once agents are part of the game.
+/// Asking the player's own agent for a look. It gets their words, docs/SKINS.md and the skin as it is
+/// now, and answers with a whole new text. That is checked like any other, and mistakes go back to it.
 namespace looks
+
+const MIND: str = """
+    You design how a player's character looks in a voxel game. Its world is strange and bodily: hills of bone, lymph lakes, marrow, moss and old machines. You write the character as one skin file, in the text format described in the material. Follow that format exactly.
+    When the request asks for a change to the present skin, keep everything it doesn't mention and answer with the whole changed file. When it describes someone new, start afresh.
+    Be bold and be clear: first a silhouette made with boxes, then a few colors with one bright accent, a readable face, and clothes on the second layer. Give it a fitting lowercase name and an `about` line.
+    Make an original character. If the request names one from a game, film or book, make something of your own in that spirit.
+    Answer with the skin file only.
+    """
+
+pub fn Dresser.busy(d: Dresser) -> bool { d.asking.is_some() }
+
+/// Starts asking. `whom` is a companion's name, or empty for the player.
+pub fn Dresser.ask(mut d: Dresser, whom: str, words: str) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, agents.Procs } {
+    if d.asking.is_some() { return "error: your agent is still at work on the last one; `skin stop` ends it" }
+    if words.len() > 2000 { return "error: that is too long; a few sentences are enough" }
+    d.whom = whom.clone()
+    d.words = words.clone()
+    d.tries = 0
+    d.failed = false
+    d.draft = d.text_of(whom)
+    d.send("")
+    if d.asking is .Some(a) { if a.over { let why = a.error.clone(); d.asking = .None; d.doing = ""; return "error: $why\nWithout an agent you can still use: skin list, skin wear NAME, skin random, skin import FILE.png, or edit skins/me.skin (docs/SKINS.md)." } }
+    "ok your agent is thinking about ${if whom.len() == 0 { "you" } else { whom }}: $words"
+}
+
+fn Dresser.send(mut d: Dresser, mistakes: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, agents.Procs } {
+    let guide = read("${d.root}/docs/SKINS.md") ?? read("${d.ready}/../docs/SKINS.md") ?? ""
+    if mistakes.len() > 0 { guide.push("\n\n# What was wrong with your last answer\n\nThe text as it is now is your own last answer. Mend these mistakes and give the whole file again:\n\n$mistakes\n") }
+    d.asking = .Some(agents.ask(d.root, agents.Question { kind: "skin", ask: d.words.clone(), mind: MIND.clone(), about: guide, now: d.draft.clone(), seconds: 240, most: 40000, runner: d.runner.clone() }))
+    d.doing = "thinking"
+}
 
 /// The skin file inside an answer, without the talk and fences some models put around it.
 pub fn answer_text(t: str) -> str {
@@ -12,6 +44,26 @@ pub fn answer_text(t: str) -> str {
         out.push(l.clone())
     }
     if out.len() == 0 { t.clone() } else { "${std.text.join(out, "\n")}\n" }
+}
+
+/// Follows an agent at work and wears what it makes.
+fn Dresser.follow(mut d: Dresser) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Process, agents.Procs } {
+    let .Some(a) = std.mem.take(mut d.asking) else { return }
+    if !a.step() { d.doing = a.doing.clone(); d.asking = .Some(a); return }
+    d.doing = ""
+    if a.error.len() > 0 { d.failed = true; d.tell.push(if a.error == "stopped" { "Your agent has stopped. You look as before." } else { "Your agent couldn't do it: ${a.error}" }); return }
+    let text = answer_text(a.answer)
+    let whom = d.whom.clone()
+    let why = d.dress(whom, text)
+    let .Some(w) = why else {
+        d.tell.push(if whom.len() == 0 { "You are ${d.title()}. (skin undo goes back)" } else { "$whom has a new look." })
+        return
+    }
+    if d.tries >= REPAIRS { d.failed = true; let first = w.lines(); d.tell.push("Your agent couldn't get it right in ${REPAIRS + 1} tries, so you look as before. The last mistake: ${if first.len() > 0 { first[0].clone() } else { "" }}"); return }
+    d.tries += 1
+    d.tell.push("Your agent made ${w.lines().len()} mistakes and is mending them.")
+    d.draft = text
+    d.send(w)
 }
 
 /// The text of what someone wears.
@@ -32,6 +84,8 @@ fn Dresser.dress_other(mut d: Dresser, whom: str, text: str) -> Option<str> need
 }
 
 pub const USE: str = """
+    skin WORDS                 ask your agent for a new look, or for a change to this one
+    skin @NAME WORDS           the same for a companion of yours
     skin undo | random | list
     skin wear NAME             one of the list; skin @NAME wear NAME for a companion
     skin save NAME             keep this one under a name
@@ -40,14 +94,14 @@ pub const USE: str = """
     skin picture [FILE.png]    front, back, side and face, to look at
     skin hide | show [PLAYER]  others' own skins, on your screen
     skin near                  who around you wears what
-    skin status
+    skin stop | status
     Or edit skins/me.skin while you play; docs/SKINS.md says how.
     """
 
 const FILE_WORDS: str = " import export picture check lineup save wear "
 
 /// Carries out one line, `skin` first. It came from this computer's own keyboard or tools.
-pub fn Dresser.order(mut d: Dresser, line: str, luck: u32) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Process } {
+pub fn Dresser.order(mut d: Dresser, line: str, luck: u32) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Process, agents.Procs } {
     let a = core.words(line.trim().strip_prefix("/") ?? line.trim())
     if a.len() < 2 { return "ok you are ${d.title()}\n$USE" }
     let whom = ""
@@ -71,6 +125,7 @@ pub fn Dresser.order(mut d: Dresser, line: str, luck: u32) -> str needs { std.sy
             if c == "help" { return "ok\n$USE" }
             if c == "list" { return "ok ${std.text.join(d.list(), " ")}" }
             if c == "random" { return d.surprise(luck) }
+            if c == "stop" { let q_ = std.mem.take(mut d.asking); if q_ is .Some(q) { let r = move q; r.stop(); d.asking = .Some(move r); return "ok" }; return "error: nobody is at work on your skin" }
             if c == "status" { return "ok ${if d.doing.len() > 0 { d.doing.clone() } else { "you are ${d.title()}" }}${if d.wrong.len() > 0 { "\n${d.wrong}" } else { "" }}" }
         }
         if a.len() == 3 && c == "save" {
@@ -84,7 +139,9 @@ pub fn Dresser.order(mut d: Dresser, line: str, luck: u32) -> str needs { std.sy
     }
     // An order about a file that came out wrong is never a wish: a path says whose computer this is.
     if FILE_WORDS.contains(" $c ") { for w in a { if w.contains("/") || w.contains("\\") || w.ends_with(".png") || w.ends_with(".skin") || w.starts_with("--") { return "error: I didn't follow that.\n$USE" } } }
-    "error: no agent can be asked for a look in this version yet. You can use: skin list, skin wear NAME, skin random, skin import FILE.png, or edit skins/me.skin (docs/SKINS.md)."
+    // Their words exactly as typed, quotes and all.
+    let said = after_word(line.trim())
+    d.ask(whom, if whom.len() > 0 { after_word(said) } else { said })
 }
 
 /// One of the ready-made skins in other colors.
@@ -95,4 +152,13 @@ fn Dresser.surprise(mut d: Dresser, luck: u32) -> str needs { std.sys.Fs } {
     let t = d.find(n) ?? ""
     if (luck >> 8) % 4 > 0 { t = core.turn_colors(t, 30.0 + ((luck >> 12) % 300).to_f32()) }
     if d.change(t) is .Some(why) { "error: $why" } else { "ok you are ${d.title()}" }
+}
+
+fn after_word(s: str) -> str { let i = (try s.find(" ")).ok() ?? s.len(); s[i..s.len()].trim().clone() }
+
+/// Stops whoever is at work and waits a moment for them to be gone.
+pub fn Dresser.close(mut d: Dresser) needs { std.sys.Fs, std.sys.Clock, agents.Procs } {
+    let .Some(a) = std.mem.take(mut d.asking) else { return }
+    a.stop()
+    for _k in 0..60u32 { if a.step() { break }; std.sys.Clock.sleep(std.time.millis(40)) }
 }

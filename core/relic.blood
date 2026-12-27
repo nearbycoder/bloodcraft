@@ -1,0 +1,139 @@
+/// What stands up from the land as seen from afar: the great ruins, and what people have built, cut into cubes of 2 blocks.
+/// A tract (tract.blood) gives the ground one height at every place, which would make a wall of a bridge and a spire of
+/// a chain that hangs in the sky. These have air under them where there is air. game/horizon.blood draws them.
+///
+/// Two words for each face, as large as faces of one kind side by side make it:
+///     x and z of its lowest corner, in cubes, 16 bits each and either sign
+///     y in cubes (6 bits), side (3: +x -x +y -y +z -z), across less 1 (3), up less 1 (6), block (14)
+namespace core
+
+/// Blocks a square of them is wide.
+pub const RELIC_SIDE: i32 = 512
+/// Added to the width of a tract's cells: not the land, but what stands on it.
+pub const IS_RELIC: i32 = 1024
+/// How far above the ground a block must be to count as standing on it. What is lower is part of the ground's own shape.
+const RELIC_LIFT: i32 = 3
+
+/// The plans that rise well over the woods.
+const LOOMING: [u32; 5] = [RIB_CATHEDRAL, WATCH_CHAIN, TITAN_FOSSIL, BROKEN_AQUEDUCT, MOORED_CHAIN]
+
+/// The faces of everything that stands in a square. `known` as for `make_tract`.
+pub fn make_relics(seed: u32, x0: i32, z0: i32, r: Registry, known: [u64]) -> Vec<u32> {
+    let most = RELIC_SIDE / 16
+    // Cubes of each chunk, 8 x 8 x 64, by x, z, y; 0 where there is air, and none at all where nothing stands.
+    let all: Vec<Vec<u16>> = [[] for _k in 0..(most * most)]
+    // Where each chunk's changes are.
+    let put: Vec<Vec<u64>> = [[] for _k in 0..(most * most)]
+    for q in known {
+        let x = ((q >> 32) & 0xffff).to_i32() - 512
+        let z = (q >> 48).to_i32() - 512
+        if x >= 0 && z >= 0 && x < RELIC_SIDE && z < RELIC_SIDE { put[((z >> 4) * most + (x >> 4)).to_u64()].push(q) }
+    }
+    let chart = Chart.new(seed, x0, z0, x0 + RELIC_SIDE, z0 + RELIC_SIDE)
+    let fine: Vec<u32> = Vec.filled<u32>(CELLS, AIR)
+    let wide: i32 = 64
+    let ruins = [s for s in ruins_touching(seed, x0, z0, x0 + RELIC_SIDE - 1, z0 + RELIC_SIDE - 1) if LOOMING.any({ k => k == s.kind })]
+    for j in 0..(RELIC_SIDE / wide) { for i in 0..(RELIC_SIDE / wide) {
+        let (ax, az) = (x0 + i * wide, z0 + j * wide)
+        let here = [s for s in ruins if s.x + s.half >= ax && s.x - s.half < ax + wide && s.z + s.half >= az && s.z - s.half < az + wide]
+        if here.len() == 0 { continue }
+        let c = draw_ruins(Vec.filled<u32>((wide * wide * CH).to_u64(), AIR), seed, here, ax, az, wide)
+        for q in 0..16i32 {
+            let (cx, cz) = (i * 4 + (q & 3), j * 4 + (q >> 2))
+            let some = false
+            for y in 0..CH { for z in 0..16i32 { for x in 0..16i32 {
+                let b = c[(y * wide * wide + ((q >> 2) * 16 + z) * wide + (q & 3) * 16 + x).to_u64()]
+                fine[cell_at(x, y, z)] = b
+                if b != AIR { some = true }
+            } } }
+            let k = (cz * most + cx).to_u64()
+            if !some { continue }
+            change(mut fine, r, put[k])
+            put[k].clear()
+            all[k] = cubes(fine, chart, x0 + cx * 16, z0 + cz * 16)
+        }
+    } }
+    for k in 0..put.len() {
+        if put[k].len() == 0 { continue }
+        for i in 0..fine.len() { fine[i] = AIR }
+        change(mut fine, r, put[k])
+        all[k] = cubes(fine, chart, x0 + (k.to_i32() % most) * 16, z0 + (k.to_i32() / most) * 16)
+    }
+    let out: Vec<u32> = []
+    for k in 0..all.len() { if all[k].len() > 0 { faces(mut out, all, most, k.to_i32() % most, k.to_i32() / most, x0 >> 1, z0 >> 1) } }
+    out
+}
+
+/// Puts what was built where it was built.
+fn change(mut c: Vec<u32>, r: Registry, put: [u64]) {
+    for q in put {
+        let b = (q & 0xffff).to_u32()
+        let k = r.blocks[b.to_u64()]
+        c[cell_at(((q >> 32) & 15).to_i32(), ((q >> 24) & 127).to_i32(), ((q >> 48) & 15).to_i32())] = if k.shape is .Cube || k.dim { b } else { AIR }
+    }
+}
+
+/// Eight blocks to a cube, which is there if two of them are. Nothing at all if nothing stands here.
+fn cubes(c: [u32], chart: Chart, x0: i32, z0: i32) -> Vec<u16> {
+    let o: Vec<u16> = Vec.filled<u16>(4096, 0)
+    let some = false
+    for z in 0..8i32 { for x in 0..8i32 {
+        let top = CH - 1
+        while top > 0 && c[cell_at(x * 2, top, z * 2)] == AIR && c[cell_at(x * 2 + 1, top, z * 2)] == AIR && c[cell_at(x * 2, top, z * 2 + 1)] == AIR && c[cell_at(x * 2 + 1, top, z * 2 + 1)] == AIR { top -= 1 }
+        if top == 0 { continue }
+        let h = chart.column(x0 + x * 2, z0 + z * 2).h
+        if top <= h + RELIC_LIFT { continue }
+        for y in (if h > 0 { (h + 1) / 2 } else { 0 })..=(top / 2) {
+            let n: u32 = 0
+            let b: u32 = AIR
+            for k in 0..8i32 { let q = c[cell_at(x * 2 + (k & 1), y * 2 + 1 - (k >> 2), z * 2 + ((k >> 1) & 1))] & ID; if q != AIR { n += 1; if b == AIR { b = q } } }
+            if n > 1 { o[(x + z * 8 + y * 64).to_u64()] = b.to_u16(); some = true }
+        }
+    } }
+    if some { o } else { [] }
+}
+
+@inline fn alike(m: Vec<u16>, at: i32, n: i32, b: u16) -> bool { for i in 0..n { if m[(at + i).to_u64()] != b { return false } }; true }
+
+/// Appends the faces of one chunk's cubes that have air before them.
+fn faces(mut out: Vec<u32>, all: Vec<Vec<u16>>, most: i32, cx: i32, cz: i32, x0: i32, z0: i32) {
+    let c = all[(cz * most + cx).to_u64()].clone()
+    let mask: Vec<u16> = Vec.filled<u16>(512, 0)
+    for f in 0..6i32 {
+        let way = if f & 1 == 0 { 1i32 } else { -1 }
+        let axis = f >> 1
+        // Along the side goes u, and up or away v.
+        let (deep, tall): (i32, i32) = if axis == 1 { (64, 8) } else { (8, 64) }
+        for d in 0..deep {
+            let any = false
+            // What stands in the way may belong to the next chunk.
+            let e = d + way
+            let next: Vec<u16> = []
+            let border = axis != 1 && (e < 0 || e > 7)
+            if border { let (nx, nz) = if axis == 0 { (cx + way, cz) } else { (cx, cz + way) }; if nx >= 0 && nz >= 0 && nx < most && nz < most { next = all[(nz * most + nx).to_u64()].clone() } }
+            for v in 0..tall { for u in 0..8i32 {
+                let at = if axis == 0 { d + u * 8 + v * 64 } else if axis == 1 { u + v * 8 + d * 64 } else { u + d * 8 + v * 64 }
+                let b = c[at.to_u64()]
+                let m = (v * 8 + u).to_u64()
+                mask[m] = 0
+                if b == 0 { continue }
+                let hid = if axis == 1 { e >= 0 && e < 64 && c[(at + way * 64).to_u64()] != 0 } else if border { next.len() > 0 && next[(if axis == 0 { at - way * 7 } else { at - way * 56 }).to_u64()] != 0 } else { c[(at + way * (if axis == 0 { 1 } else { 8 })).to_u64()] != 0 }
+                if !hid { mask[m] = b; any = true }
+            } }
+            if !any { continue }
+            for v in 0..tall { let u: i32 = 0; while u < 8 {
+                let b = mask[(v * 8 + u).to_u64()]
+                if b == 0 { u += 1; continue }
+                let w: i32 = 1
+                while u + w < 8 && mask[(v * 8 + u + w).to_u64()] == b { w += 1 }
+                let h: i32 = 1
+                while v + h < tall && alike(mask, (v + h) * 8 + u, w, b) { h += 1 }
+                for j in 0..h { for i in 0..w { mask[((v + j) * 8 + u + i).to_u64()] = 0 } }
+                let (x, y, z) = if axis == 0 { (d, v, u) } else if axis == 1 { (u, d, v) } else { (u, v, d) }
+                out.push(((x0 + cx * 8 + x) & 0xffff).to_u32() | (((z0 + cz * 8 + z) & 0xffff).to_u32() << 16))
+                out.push(y.to_u32() | (f.to_u32() << 6) | ((w - 1).to_u32() << 9) | ((h - 1).to_u32() << 12) | (b.to_u32() << 18))
+                u += w
+            } }
+        }
+    }
+}
