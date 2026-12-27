@@ -10,6 +10,7 @@ enum { DOWN, MOVE, UP, LOST, ALL_LOST };
 typedef struct { float id, kind, x, y, t; } Note;
 static Note notes[MOST]; static int noted;
 static SDL_FingerID known[10]; static uint8_t busy[10];
+static int made_part;
 static int hidden_too, keys_up; static float made_density, made_edge[4];
 #define PEN ((SDL_FingerID)-9)    // among the fingers
 #if defined(SDL_PLATFORM_ANDROID) || defined(SDL_PLATFORM_IOS)
@@ -74,20 +75,23 @@ void touch_event(const SDL_Event *e) {
 int32_t hs_fingers(float *o, size_t n) { int k = noted; if ((size_t)k * 5 > n) k = (int)(n / 5); memcpy(o, notes, (size_t)k * sizeof(Note)); return k; }
 
 // o: pixels to a point, then what the edges take in pixels (left, top, right, bottom), whether this is a phone or tablet,
-// whether the system's keyboard is up, and whether it has one.
+// whether the system's keyboard is up, whether it has one, and whether other apps have a part of the screen.
 void hs_glassy(float *o, size_t n) {
-  if (n < 8) return;
-  memset(o, 0, 8 * sizeof *o); o[0] = 1;
+  if (n < 9) return;
+  memset(o, 0, 9 * sizeof *o); o[0] = 1;
   SDL_Window *win = SDL_GL_GetCurrentWindow(); if (!win) return;
   float d = SDL_GetWindowDisplayScale(win); if (d > 0.2f) o[0] = d;
   SDL_Rect r; int w, h; float k = SDL_GetWindowPixelDensity(win); if (k <= 0) k = 1;
   if (SDL_GetWindowSize(win, &w, &h) && SDL_GetWindowSafeArea(win, &r)) { o[1] = r.x * k; o[2] = r.y * k; o[3] = (w - r.x - r.w) * k; o[4] = (h - r.y - r.h) * k; }
+  // The system's own bars take a little of a whole screen as well.
+  const SDL_DisplayMode *all = SDL_GetDesktopDisplayMode(SDL_GetDisplayForWindow(win));
+  if (glass && all && SDL_GetWindowSize(win, &w, &h)) { float a = all->pixel_density > 0 ? all->pixel_density / k : 1; o[8] = w < all->w * a * 0.85f || h < all->h * a * 0.8f; }
   o[5] = (float)glass;
   o[6] = (float)keys_up; o[7] = SDL_HasScreenKeyboardSupport();
-  if (made_density > 0) { o[0] = made_density; o[5] = 1; for (int i = 0; i < 4; i++) o[1 + i] = made_edge[i]; }
+  if (made_density > 0) { o[0] = made_density; o[5] = 1; o[8] = (float)made_part; for (int i = 0; i < 4; i++) o[1 + i] = made_edge[i]; }
 }
 // A computer pretending to be such a screen, for tests and pictures.
-void hs_pretend(float density, float l, float t, float r, float b) { made_density = density; glass = density > 0; made_edge[0] = l; made_edge[1] = t; made_edge[2] = r; made_edge[3] = b; }
+void hs_pretend(float density, float l, float t, float r, float b, int32_t part) { made_part = part; made_density = density; glass = density > 0; made_edge[0] = l; made_edge[1] = t; made_edge[2] = r; made_edge[3] = b; }
 
 // Asks for the system's keyboard for a field at x, y, w, h in pixels, or puts it away. SDL moves the view so the field stays in sight.
 void hs_typing(int32_t on, float x, float y, float w, float h) {
@@ -113,5 +117,3 @@ void hs_finger(int32_t kind, int32_t id, float x, float y) {
   e.tfinger.x = x / w; e.tfinger.y = y / h; e.tfinger.pressure = 1;
   SDL_PushEvent(&e);
 }
-
-// The phone's own motor is in life.c.

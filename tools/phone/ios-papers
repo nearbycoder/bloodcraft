@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""ios-papers KEY.p8 KEY_ID ISSUER_ID OUT   gets from Apple what signing an iPhone app takes, on your own computer
+
+It asks Apple's App Store Connect API, with a team key of the role App Manager, for a certificate of the kind "Apple Distribution"
+and for the App Store profile of app.bloodcraft.game, and registers that id if it isn't yet. The certificate's key is made here and
+never leaves OUT. OUT then holds one file for each secret of the GitHub environment "testflight", named as the secret is.
+Run again on the same OUT, it keeps the certificate and only makes a new profile. It needs openssl. Never put OUT into a repository."""
+import base64, json, os, secrets, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
+from pathlib import Path
+
+APP, API, AUTHORITY = "app.bloodcraft.game", "https://api.appstoreconnect.apple.com", "https://www.apple.com/certificateauthority/"
+
+
+def ssl(*words, give=None):
+    r = subprocess.run(["openssl", *words], input=give, capture_output=True)
+    if r.returncode:
+        sys.exit(f"openssl {words[0]}: {r.stderr.decode().strip()}")
+    return r.stdout
+
+
+def token(key, key_id, issuer):
+    b = lambda what: base64.urlsafe_b64encode(what).rstrip(b"=")
+    now = int(time.time())
+    text = b(json.dumps({"alg": "ES256", "kid": key_id, "typ": "JWT"}).encode()) + b"." + b(json.dumps({"iss": issuer, "iat": now, "exp": now + 600, "aud": "appstoreconnect-v1"}).encode())
+    der = ssl("dgst", "-sha256", "-sign", str(key), give=text)
+    # openssl writes two numbers in DER; a token wants them side by side, 32 bytes each.
+    r, at = b"", 2
+    for _ in range(2):
+        n = der[at + 1]
+        r += int.from_bytes(der[at + 2:at + 2 + n], "big").to_bytes(32, "big")
+        at += 2 + n
+    return (text + b"." + b(r)).decode()
+
+
+def main(key, key_id, issuer, out):
+    os.umask(0o077)
+    out = Path(out).resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    if any((p / ".git").exists() for p in (out, *out.parents)):
+        sys.exit("OUT lies in a repository. Choose a folder outside of one.")
+    pass_ = token(key, key_id, issuer)
+
+    def ask(path, kind=None, attributes=None, **others):
+        body = {"data": {"type": kind, "attributes": attributes, **({"relationships": {k: {"data": v} for k, v in others.items()}} if others else {})}} if kind else None
+        q = urllib.request.Request(API + path, json.dumps(body).encode() if body else None, {"Authorization": "Bearer " + pass_, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(q, timeout=60) as r:
+                return json.load(r)["data"]
+        except urllib.error.HTTPError as e:
+            try:
+                why = "; ".join(f"{x.get('title', '')} {x.get('detail', '')}".strip() for x in json.load(e)["errors"])
+            except (ValueError, KeyError):
+                why = e.reason
+            role = " The key needs the role App Manager, and must be a team key." if e.code in (401, 403) else ""
+            sys.exit(f"Apple said no to {path.split('?')[0]} ({e.code}): {why}{role}")
+
+    # Apple's filter also finds ids that only begin alike.
+    known = [x for x in ask("/v1/bundleIds?limit=200&filter%5Bidentifier%5D=" + urllib.parse.quote(APP)) if x["attributes"]["identifier"] == APP]
+    app = known[0] if known else ask("/v1/bundleIds", "bundleIds", {"identifier": APP, "name": "Bloodcraft", "platform": "IOS"})
+    print("the app's id:", "was there" if known else "registered")
+
+    mine, cert = out / "certificate.json", None
+    if mine.exists():
+        cert = json.loads(mine.read_text())
+        if cert["id"] not in [x["id"] for x in ask("/v1/certificates?limit=200")]:
+            sys.exit(f"Apple no longer knows the certificate in {out}. Use a new folder to make another.")
+        print("the certificate: kept")
+    else:
+        ssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-keyout", str(out / "certificate.key"), "-out", str(out / "request.csr"), "-subj", "/CN=Bloodcraft")
+        cert = ask("/v1/certificates", "certificates", {"certificateType": "DISTRIBUTION", "csrContent": (out / "request.csr").read_text()})
+        mine.write_text(json.dumps(cert))
+        print("the certificate: made")
+    der = base64.b64decode(cert["attributes"]["certificateContent"])
+    pem = ssl("x509", "-inform", "der", give=der)
+    # Which of Apple's own certificates stands behind it is in its issuer ("OU=G3"). A Mac wants to see that one too.
+    by = [x.split("=", 1)[1].strip() for x in ssl("x509", "-noout", "-issuer", "-nameopt", "sep_multiline,sname", give=pem).decode().splitlines() if x.strip().startswith("OU=")]
+    if len(by) != 1 or not by[0].isalnum():
+        sys.exit("The certificate doesn't say which of Apple's made it.")
+    with urllib.request.urlopen(f"{AUTHORITY}AppleWWDRCA{by[0]}.cer", timeout=60) as r:
+        above = ssl("x509", "-inform", "der", give=r.read())
+    (out / "certificate.pem").write_bytes(pem)
+    (out / "apple.pem").write_bytes(above)
+    ssl("verify", "-partial_chain", "-trusted", str(out / "apple.pem"), str(out / "certificate.pem"))
+
+    profile = ask("/v1/profiles", "profiles", {"name": "Bloodcraft App Store " + time.strftime("%Y-%m-%d %H%M%S"), "profileType": "IOS_APP_STORE"},
+                  bundleId={"type": "bundleIds", "id": app["id"]}, certificates=[{"type": "certificates", "id": cert["id"]}])
+    print("the profile: made")
+
+    word = secrets.token_hex(24)
+    # Without -legacy, a Mac can't read what newer versions of openssl write.
+    old = ["-legacy"] if ssl("version").split()[1][:1] == b"3" else []
+    (out / "word").write_text(word)
+    p12 = ssl("pkcs12", "-export", *old, "-inkey", str(out / "certificate.key"), "-in", str(out / "certificate.pem"), "-certfile", str(out / "apple.pem"), "-passout", f"file:{out / 'word'}")
+    (out / "word").unlink()
+    for name, what in {"APPLE_DISTRIBUTION_P12": base64.b64encode(p12).decode(), "APPLE_DISTRIBUTION_PASSWORD": word, "APPLE_PROFILE": profile["attributes"]["profileContent"]}.items():
+        (out / name).write_text(what)
+    print(f"Good until {cert['attributes']['expirationDate'][:10]}. In {out}, for each file whose name begins with APPLE_:\n  gh secret set NAME --env testflight --repo OWNER/REPO < NAME")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 5:
+        sys.exit(__doc__)
+    main(*sys.argv[1:])

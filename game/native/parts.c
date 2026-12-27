@@ -28,6 +28,16 @@ void hg_parts_draw(uint32_t first, uint32_t count) {
   glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, (GLsizei)count);
   glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
 }
+// The same quads kept on the card, for models that stand still. Free them with hg_mesh_free.
+void hg_quads(size_t q);
+uint64_t hg_stuff_keep(const float *d, size_t n) {
+  enum { ST = 13 }; GLuint a, b; glGenVertexArrays(1, &a); glGenBuffers(1, &b); glBindVertexArray(a); hg_quads(n / ST / 4);
+  glBindBuffer(GL_ARRAY_BUFFER, b); glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(n * 4), d, GL_STATIC_DRAW);
+  static const int sz[5] = {3, 3, 4, 2, 1}; int off = 0;
+  for (GLuint i = 0; i < 5; i++) { glEnableVertexAttribArray(i); glVertexAttribPointer(i, sz[i], GL_FLOAT, GL_FALSE, ST * 4, (const void *)(uintptr_t)(off * 4)); off += sz[i]; }
+  glBindVertexArray(0); return (uint64_t)b << 32 | a;
+}
+void hg_stuff_draw(uint64_t m, uint32_t floats) { glBindVertexArray((GLuint)m); hg_quads(floats / 52); glDrawElements(GL_TRIANGLES, (GLsizei)(floats / 52 * 6), GL_UNSIGNED_INT, 0); }
 // Textured quads for what is held and what lies about: pos3 normal3 color4 uv2 layer1.
 void hg_stuff(const float *d, size_t n) {
   enum { ST = 13 }; static GLuint a, b, ib; static size_t cap; size_t q = n / ST / 4; if (!q) return;

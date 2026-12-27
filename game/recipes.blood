@@ -76,7 +76,7 @@ fn on_book(g: core.Game, item: u32, tab: u64) -> bool {
 
 /// Whether a recipe belongs on the wall: known, and matching what was typed.
 fn listed(g: core.Game, c: core.Recipe, forge: bool, q: str, tab: u64) -> bool {
-    if forge && !c.forge || !g.knows(c) || !on_book(g, c.out.item, tab) { return false }
+    if c.off || forge && !c.forge || !g.knows(c) || !on_book(g, c.out.item, tab) { return false }
     if q.len() == 0 { return true }
     if label(g.r.item_name(c.out.item)).contains(q) { return true }
     for p in [c.a, c.b, c.c] { if p.n > 0 && label(g.r.item_name(p.item)).contains(q) { return true } }
@@ -91,6 +91,7 @@ fn Browse.now_stamp(b: Browse, g: core.Game, forge: bool) -> u64 {
     for s in g.p.bag { h = mixed(h, if s.n > 0 { s.item.to_u64() * 128 + s.n.to_u64() } else { 0 }) }
     for p in g.p.journal.pins { h = mixed(h, p.to_u64()) }
     h = mixed(h, g.r.recipes.len() * 65536 + g.p.journal.seen.len())
+    h = mixed(h, g.r.resting())
     mixed(h, b.shelf + (if g.p.mode is .Creative { 64u64 } else { 0 }))
 }
 
@@ -105,8 +106,8 @@ fn Browse.arrange(mut b: Browse, g: core.Game, forge: bool) {
     let q = std.text.ascii_lower_str(b.query.trim())
     for i in 0..g.r.recipes.len() {
         let c = g.r.recipes[i]
-        if looking { if !uses(c, item) { continue } }
-        else if !listed(g, c, forge, q, b.shelf) { if (!forge || c.forge) && !g.knows(c) { b.hidden += 1 }; continue }
+        if looking { if c.off || !uses(c, item) { continue } }
+        else if !listed(g, c, forge, q, b.shelf) { if (!forge || c.forge) && !c.off && !g.knows(c) { b.hidden += 1 }; continue }
         let lacks: u64 = 0
         for p in [c.a, c.b, c.c] { if p.n > 0 { let n = have.lookup(p.item) ?? 0; if n < p.n { lacks += if n > 0 { 2 } else { 3 } } } }
         let far = c.forge && !forge
@@ -145,8 +146,12 @@ fn browse(mut u: Ui, g: core.Game, mut f: Face, x: f32, y: f32, w: f32, h: f32, 
     let z = (if forge { 45.0 } else { WELL_Z }) * s
     let step = (if forge { 50.0 } else { WELL_STEP }) * s
     let per = ((w + 5.0 * s) / step).to_u64()
+    // The card has air to give where that makes room for a row more.
     let low = y + h - 174.0 * s
-    let rows = ((low - top - 13.0 * s) / step).to_u64()
+    let lack = 2.0 * step + 13.0 * s - (low - top)
+    let slim = if u.phone && lack > 0.0 && lack < 20.0 * s { lack } else { 0.0 }
+    low += slim
+    let rows = ((low - top - 13.0 * s + 0.5) / step).to_u64()
     if rows == 0 { rows = 1 }
     let wall = rows.to_f32() * step
     let over = hover(f, x, top, w, wall)
@@ -162,7 +167,7 @@ fn browse(mut u: Ui, g: core.Game, mut f: Face, x: f32, y: f32, w: f32, h: f32, 
     if f.browse.chosen is .Some(i) { if i >= g.r.recipes.len() { f.browse.chosen = .None } }
     if f.browse.chosen.is_none() {
         // The first way to make what is looked at, or simply the first there is.
-        if looking { let item = f.browse.trail[f.browse.trail.len() - 1]; f.browse.chosen = g.r.recipes.find_index({ c => c.out.item == item }) } else if n > 0 { f.browse.chosen = .Some(f.browse.order[0].to_u64()) }
+        if looking { let item = f.browse.trail[f.browse.trail.len() - 1]; f.browse.chosen = g.r.recipes.find_index({ c => c.out.item == item && !c.off }) } else if n > 0 { f.browse.chosen = .Some(f.browse.order[0].to_u64()) }
     }
     u.clip(x - 6.0 * s, top - 5.0 * s, w + 12.0 * s, wall + 2.5 * s)
     let first = f.browse.slide.floor().to_u64() * per
@@ -203,7 +208,7 @@ fn browse(mut u: Ui, g: core.Game, mut f: Face, x: f32, y: f32, w: f32, h: f32, 
         if f.browse.hidden > 0 && !looking { let t = "${f.browse.hidden} still to discover"; u.text(x + w - u.text_width(t, 8.6), ty, t, 8.6, q.faint, 1.0) }
     }
     u.rule(x, low + 2.0 * s, w, false)
-    let r = card(mut u, g, mut f, x, low + 16.0 * s, w, 158.0 * s, forge, here)
+    let r = card(mut u, g, mut f, x, low + 16.0 * s - slim * 0.4, w, 158.0 * s - slim * 0.6, forge, here)
     f.browse.go = false
     if r.is_some() { r } else { wish }
 }
@@ -265,7 +270,10 @@ fn card(mut u: Ui, g: core.Game, mut f: Face, x: f32, y: f32, w: f32, h: f32, fo
         f.grip.perch(px, py, pz, pz)
         let room = each - pz - 14.0 * s
         u.text(px + pz + 8.0 * s, py + 5.0 * s, u.fit(capital(label(g.r.item_name(p.item))), if parts.len() > 2 { 8.8 } else { 10.0 }, room), if parts.len() > 2 { 8.8 } else { 10.0 }, q.words, 1.0)
-        u.text(px + pz + 8.0 * s, py + 22.5 * s, u.fit(if have >= p.n { "Have ${tally_of(have)}, needs ${p.n}" } else if have == 0 { "Have none, needs ${p.n}" } else { "Have only $have, needs ${p.n}" }, 8.4, room), 8.4, if have >= p.n { q.faint } else { q.lack }, 1.0)
+        let t = if have >= p.n { "Have ${tally_of(have)}, needs ${p.n}" } else if have == 0 { "Have none, needs ${p.n}" } else { "Have only $have, needs ${p.n}" }
+        // Beside two others there is only room for the figures.
+        if u.text_width(t, 8.4) > room { t = "${tally_of(have)} of ${p.n}" }
+        u.text(px + pz + 8.0 * s, py + 22.5 * s, t, 8.4, if have >= p.n { q.faint } else { q.lack }, 1.0)
         if near { f.grip.tip = .Some(core.Stack { item: p.item, n: 1 }); if f.click || f.alt { f.browse.look(p.item); f.click = false; return wish } }
     }
     let by = y + h - 48.0 * s
@@ -300,7 +308,7 @@ fn card(mut u: Ui, g: core.Game, mut f: Face, x: f32, y: f32, w: f32, h: f32, fo
                 let st = core.Stack { item: o.item, n: o.n * plan[k].n }
                 let over = hover(f, at, by + 3.0 * s, 36.0 * s, 36.0 * s)
                 f.nook(mut u, at, by + 3.0 * s, 36.0 * s, true, over)
-                u.wares(g.r, at, by + 3.0 * s, 36.0 * s, st, 1.0)
+                u.wares(g, at, by + 3.0 * s, 36.0 * s, st, 1.0)
                 if over { f.grip.tip = .Some(st) }
                 at += 41.0 * s
             }

@@ -5,7 +5,7 @@
 # It is built for any processor of its kind, not only this one. For how old a system may be, what counts is the
 # C library here: the downloads on GitHub are made in Debian 11, see tools/release/debian.
 set -eu
-cd "$(dirname "$(readlink -f "$0")")/.."; export PATH="$PATH:$HOME/.blood/bin" BLOOD_CPU=${BLOOD_CPU:-generic}
+cd "$(dirname "$(readlink -f "$0")")/.."; export PATH="$(tools/blood-bin):$PATH" BLOOD_CPU=${BLOOD_CPU:-generic} BLOOD_TOOLCHAIN=$(tools/blood-bin --version)
 arch=$(uname -m); [ "$arch" != aarch64 ] || arch=arm64; mac=; on=linux; [ "$(uname -s)" != Darwin ] || { mac=1; on=macos; }
 out=${1:-.build/dist}; mkdir -p "$out"; out=$(cd "$out" && pwd); name=Bloodcraft-$on-$arch; whole=$out/$name; d=$whole${mac:+/Bloodcraft.app/Contents/Resources}
 if [ -e "$whole" ] && [ ! -d "$d/prebuilt" ]; then echo "$whole exists and isn't one of these packages; not touching it."; exit 1; fi
@@ -13,7 +13,7 @@ rm -rf "$whole"; mkdir -p .build "$d"/{plugins,prebuilt,assets,tools}
 # In an app, programs belong in MacOS and libraries in Frameworks; that is also where a Mac looks for them.
 if [ -n "$mac" ]; then mkdir "$d/../MacOS" "$d/../Frameworks"; ln -s ../MacOS "$d/bin"; ln -s ../Frameworks "$d/lib"; else mkdir "$d/bin" "$d/lib"; fi
 blood build game.main --release -o "$d/bin/bloodcraft"; blood build cli.main --release -o "$d/bin/bcraft"; strip ${mac:+-x} "$d/bin/bloodcraft" "$d/bin/bcraft"
-cp tools/Bloodcraft.sh "$d/Bloodcraft"; ln -s Bloodcraft "$d/bcraft"; chmod +x "$d/Bloodcraft"; [ -n "$mac" ] || { cp tools/desktop "$d/tools/desktop"; chmod +x "$d/tools/desktop"; }
+cp tools/Bloodcraft.sh "$d/Bloodcraft"; ln -s Bloodcraft "$d/bcraft"; chmod +x "$d/Bloodcraft"; [ -n "$mac" ] || { cp tools/desktop "$d/tools/desktop"; chmod +x "$d/tools/desktop"; mkdir "$d/tools/makers"; cp tools/makers/*.py "$d/tools/makers/"; }
 cp -r sdk "$d/sdk"; cp -r docs "$d/docs"; rm -rf "$d/docs/shots"; cp -r plugins/. "$d/plugins/"; cp -r shaders "$d/shaders"; mkdir "$d/skins"; for f in $(git ls-files skins 2>/dev/null || ls skins/*.skin); do cp "$f" "$d/skins/"; done; cp -r assets/icon.svg assets/icon assets/title.png "$d/assets/"; [ ! -d audio ] || cp -r audio "$d/audio"
 rm -f "$d"/sdk/*_tests.blood
 
@@ -25,11 +25,12 @@ own=$d/lib/$(basename "$sdl"); cp -L "$sdl" "$own"; chmod u+w "$own"; strip ${ma
 for l in /usr/local/share/licenses/SDL3/LICENSE* /usr/share/licenses/sdl3/LICENSE* /usr/share/doc/libsdl3*/copyright /opt/homebrew/opt/sdl3/LICENSE* /usr/share/licenses/SDL3/LICENSE*; do [ -e "$l" ] && cp "$l" "$d/docs/SDL3-license.txt" && break; done || true
 [ -s "$d/docs/SDL3-license.txt" ] || { echo "SDL3's licence text is missing."; exit 1; }
 
-# The helper that lets friends join by invite code, when it has been fetched. It carries its licence.
-# The script goes along too: the menu runs it when the helper is missing and the player asks for it.
-cp tools/fetch-tailcat "$d/tools/"
-from=${TAILCAT_FROM:-.build}
-if [ -x "$from/tailcat" ]; then cp "$from/tailcat" "$d/bin/"; cp "$from"/tailcat-LICENSE* "$d/bin/" 2>/dev/null || { echo "The invite helper's licence text is missing, so it is left out."; rm "$d/bin/tailcat"; }
+# The helper that lets friends join by invite code, when it has been fetched. It carries its licence,
+# which in an app can't lie among the programs: everything there has to be sealed as one.
+# The script goes along too: the menu runs it when the helper is missing and the player asks for it. For a Mac tools/release/tailcat builds it.
+[ -n "$mac" ] || cp tools/fetch-tailcat "$d/tools/"    # there is none to fetch for a Mac
+from=${TAILCAT_FROM:-.build}; [ -n "$mac" ] && licences=docs || licences=bin
+if [ -x "$from/tailcat" ]; then cp "$from/tailcat" "$d/bin/"; cp "$from"/tailcat-LICENSE* "$d/$licences/" 2>/dev/null || { echo "The invite helper's licence text is missing, so it is left out."; rm "$d/bin/tailcat"; }
 else echo "Without the invite helper (tools/fetch-tailcat), friends can join only on the same network."; fi
 
 # Plugins compiled here run on computers without Blood, as long as nobody edits them. A server does it, which needs no window.
@@ -64,8 +65,8 @@ Do that only if you got it from https://github.com/nearbycoder/bloodcraft and it
 Your worlds, settings and texture packs are in ~/Library/Application Support/Bloodcraft. Deleting the app leaves
 them alone. Writing plugins needs the Blood compiler: https://github.com/anomalyco/blood
 
-Friends on your network can join. Hosting for friends elsewhere by invite code needs a helper, tailcat, whose
-makers have no Mac download.
+$(if [ -x "$d/bin/tailcat" ]; then echo "Friends anywhere can join by invite code: in a world, press Escape, then Friends. A separate program inside the app,
+tailcat by Tailscale, does the connecting. It is started only when you host or join that way, and its licence is in the app's docs."; else echo "Friends on your network can join. This copy was made without the helper that lets friends elsewhere join by invite code."; fi)
 
 From Terminal, ./bcraft talks to a running game. LICENSE has the terms, and THIRD_PARTY.md says what comes from others.
 END
@@ -100,14 +101,15 @@ LICENSE has the terms, and THIRD_PARTY.md says what comes from others.
 END
 fi
 # Nothing of the computer it was made on may go along: no folders of its user, compiled in or beside, and nothing a game wrote.
-# (/home/runner is GitHub's, and is in the invite helper as its makers built it.)
-leaks=$(LC_ALL=C find "$whole" -type f -exec sh -c 'for f; do n=$(tr -c "[:print:]" "\n" < "$f" | grep -oE "/(home|Users)/[A-Za-z0-9_.-]+" | grep -vE "^/(home|Users)/runner$" | sort -u | head -3 | tr "\n" " "); [ -z "$n" ] || echo "$f: $n"; done' - {} +)
+# (/home/runner is GitHub's, and is in the invite helper as its makers built it. /home/linuxbrew is where Homebrew lives on
+# every Linux computer that has it; agents/native/find.c looks there.)
+leaks=$(LC_ALL=C find "$whole" -type f -exec sh -c 'for f; do n=$(tr -c "[:print:]" "\n" < "$f" | grep -oE "/(home|Users)/[A-Za-z0-9_.-]+" | grep -vE "^/((home|Users)/runner|home/linuxbrew)$" | sort -u | head -3 | tr "\n" " "); [ -z "$n" ] || echo "$f: $n"; done' - {} +)
 if [ -n "$leaks" ]; then echo "These have folders of somebody's computer in them. Build in a neutral folder, as the workflow does:"; echo "$leaks"; [ -n "${BLOODCRAFT_LEAKY:-}" ] || exit 1; fi
 if [ -n "$(find "$whole" \( -name '*.log' -o -name player.id -o -name worlds -o -name '.git*' -o -name __pycache__ -o -name .build \) -print -quit)" ]; then echo "Something is in $whole that doesn't belong in a package."; exit 1; fi
 chmod -R u=rwX,go=rX "$whole"
 if [ -n "$mac" ]; then
   # Not Apple's approval, only the seal without which Apple silicon runs nothing. Stripping broke the compiler's own.
-  codesign --force -s - "$d"/prebuilt/*.so "$d"/lib/*.dylib "$d/bin/bcraft" "$d/bin/bloodcraft"; codesign --force -s - "$whole/Bloodcraft.app"; codesign --verify --strict "$whole/Bloodcraft.app"
+  tools/release/mac-sign "$whole/Bloodcraft.app"
   COPYFILE_DISABLE=1 tar --no-xattrs --uid 0 --gid 0 --uname '' --gname '' -C "$out" -czf "$out/$name.tar.gz" "$name"
 else tar --sort=name --owner=0 --group=0 --numeric-owner -C "$out" -czf "$out/$name.tar.gz" "$name"; fi
 echo "$whole"; echo "$out/$name.tar.gz ($(du -h "$out/$name.tar.gz" | cut -f1))"

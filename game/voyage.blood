@@ -75,7 +75,7 @@ fn Voyage.trust(mut v: Voyage, h: Hall) needs { std.sys.Fs } {
     if v.trusted.contains(b) { return }
     if v.trusted.len() >= 500 { v.trusted.drop_front(1) }
     v.trusted.push(b)
-    let _ = try { std.sys.write_text("${v.file}.new", std.text.join(v.trusted, "\n"))?; std.sys.Fs.rename("${v.file}.new", v.file)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = try { put_loose(v.file, core.bytes_of(std.text.join(v.trusted, "\n")))?; true } catch { std.sys.IoError { .. } => false }
 }
 
 /// Whether an address on this machine is the world this program runs.
@@ -95,7 +95,7 @@ fn Voyage.parting(v: Voyage, h: Hall, l: Line) -> str {
     if l.peer == 0 { return s }
     let n = guests(h, l)
     if n > 0 { s.push(" Your world keeps running for the ${if n == 1 { "guest" } else { "$n guests" }} in it, and Return brings you straight back.") } else { s.push(" Nobody else is here, so your world is saved and closed until you return.") }
-    if h.helpers.len() > 0 { s.push(" Your companion stays behind.") }
+    if h.s.crew.len() > 0 { s.push(" Companions stay behind and stop what they are doing.") }
     s
 }
 
@@ -227,6 +227,7 @@ pub fn Voyage.tick(mut v: Voyage, mut c: core.Client, mut l: Line, mut h: Hall, 
         l.leave(mut c, mut h)
         if !h.live { h.reopen(v.port) }
         let (c2, l2) = enter(mut h, me)
+        c2.bring_looks(c)
         c = move c2
         l = move l2
         let k = v.trail.find_index { q => q.at == .Home } ?? 0
@@ -260,6 +261,7 @@ pub fn Voyage.tick(mut v: Voyage, mut c: core.Client, mut l: Line, mut h: Hall, 
     v.joins.clear()
     let was_home = l.peer != 0
     l.leave(mut c, mut h)
+    c2.bring_looks(c)
     c = move c2
     l = move l2
     if was_home { v.port = h.out.port; v.scout.close = 3.0 }
@@ -308,10 +310,9 @@ fn Hall.shelve(mut h: Hall) -> bool needs { Net, Plug, std.sys.Fs, std.sys.Stdio
     h.see_save()
     if h.saving != 0 { return false }
     h.leaving = false
-    if h.unsaved { std.sys.Stdio.eprintln("bloodcraft: could not save ${h.save_path}, so it stays open"); return true }
+    if h.unsaved { std.sys.Stdio.eprintln("bloodcraft: could not save ${h.save_path}, so it stays open. ${why_unsaved(h.why)}"); return true }
     let open = h.hosting().is_some()
     h.close()
-    h.helpers.clear()
     let _ = h.save_soon()
     h.reopen_door = open
     h.live = false
@@ -323,19 +324,23 @@ fn Hall.settled(mut h: Hall) needs { Plug, std.sys.Stdio } {
     if h.saving == 0 { return }
     let _ = Plug.kept(h.saving, 1)
     h.see_save()
-    if h.unsaved { std.sys.Stdio.eprintln("bloodcraft: could not save ${h.save_path}") }
+    if h.unsaved { std.sys.Stdio.eprintln("bloodcraft: could not save ${h.save_path}. ${why_unsaved(h.why)}") }
 }
 
 /// Opens a shelved world where it was left, on the same port if others could join it.
 fn Hall.reopen(mut h: Hall, port: u32) needs { Net, Plug, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     h.settled()
     let n = Hall.new(h.root, h.save_path, h.sock, h.s.g.w.seed, false, h.s.g.mode)
+    n.host.cli = h.host.cli.clone()
+    n.host.builds = h.host.builds
     n.s.title = h.s.title.clone()
     n.out.at = h.out.at.clone()
     n.out.call_to = h.out.call_to.clone()
     n.out.call = h.out.call
     n.out.relay_rate = h.out.relay_rate
     n.s.most = h.s.most
+    // Guests know this server by it, and it isn't always in a file.
+    n.key = h.key
     n.savers = std.mem.take(mut h.savers)
     if (try std.sys.Random.bytes(32)).ok() is .Some(luck) { n.s.stir(luck) }
     let door = h.reopen_door

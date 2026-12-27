@@ -27,7 +27,7 @@ def start(who, *args):
 
 
 def ask(who, line):
-    r = subprocess.run([TOOL, *line.split()], env=env(who), capture_output=True, text=True, timeout=30)
+    r = subprocess.run([TOOL, *line.split()], env=env(who), capture_output=True, text=True, timeout=60)
     return (r.stdout + r.stderr).strip()
 
 

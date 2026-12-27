@@ -1,0 +1,93 @@
+/// Asks the servers on the Servers page how they are while that page is open: whether they answer, how many are there,
+/// the mode, a password, another version. See peek.blood for the asking itself. It happens beside everything else: a
+/// look waits on its own, and only a few are out at once, so a frame never waits for a server.
+namespace game
+
+/// Seconds between two looks at the same place, also when the page is closed and opened again.
+const LOOK_EVERY: f32 = 8.0
+const LOOKS_AT_ONCE: u64 = 4
+/// From here on down a list, places are left alone.
+const LOOKS_MOST: u64 = 32
+
+struct Asked { place: Place, at: f32, live: Option<Answering> = .None }
+
+pub struct Scouts { out: Vec<Peek> = [], known: Vec<Asked> = [], clock: f32 = 0.0 }
+
+/// What a look came to, for the list.
+fn heard(k: Peek) -> Answering {
+    let q = k.said.clone()
+    Answering { name: tidy(q.title, 60), players: q.players, most: q.most, creative: q.creative, locked: q.locked, ms: std.f32.max(k.ms.round(), 1.0).to_u32(), other: k.state == .Foreign, up: k.state != .Away }
+}
+
+/// The first place that is due for a look, if any. An invite code would have to open its tunnel first, so it isn't asked.
+fn Scouts.due(k: Scouts, all: [Known]) -> Option<Place> {
+    if k.out.len() >= LOOKS_AT_ONCE { return .None }
+    for i in 0..std.num.min(all.len(), LOOKS_MOST) {
+        let p = all[i].place.clone()
+        if !(p is .At(_, _)) || k.out.any({ q => q.place == p }) { continue }
+        match k.known.find_index({ q => q.place == p }) { .None => return .Some(p), .Some(n) => if k.clock - k.known[n].at >= LOOK_EVERY { return .Some(p) } }
+    }
+    .None
+}
+
+/// Notes that a place is being asked. What it said last stays on the page until it says something new.
+fn Scouts.begin(mut k: Scouts, p: Place) {
+    if k.known.find_index({ q => q.place == p }) is .Some(n) { k.known[n].at = k.clock; return }
+    if k.known.len() >= LOOKS_MOST * 2 { k.known.drop_front(1) }
+    k.known.push(Asked { place: p.clone(), at: k.clock })
+}
+
+/// What a place said last, or nothing yet.
+fn Scouts.answer(k: Scouts, p: Place) -> Option<Answering> { if k.known.find_index({ q => q.place == p }) is .Some(n) { k.known[n].live.clone() } else { .None } }
+
+/// Once a frame at the menu.
+pub fn Front.scout(mut f: Front, dt: f32) needs { Net } {
+    f.scouts.clock += dt
+    // Nobody is looking, or somebody is being joined and has the line to themselves.
+    if !(f.page is .Join) || f.calling.len() > 0 { f.scouts.home(); return }
+    let all = f.places.clone()
+    for q in f.found { if !all.any({ p => p.place == q.place }) { all.push(q.clone()) } }
+    if f.scouts.due(all) is .Some(p) { f.scouts.begin(p); f.scouts.out.push(Peek.at(p)) }
+    let i: u64 = 0
+    while i < f.scouts.out.len() {
+        if f.scouts.out[i].poll(dt) == .Asking { i += 1; continue }
+        let live = heard(f.scouts.out[i])
+        let p = f.scouts.out[i].place.clone()
+        if f.scouts.known.find_index({ q => q.place == p }) is .Some(n) { f.scouts.known[n].live = .Some(live) }
+        let _ = try f.scouts.out.remove(i)
+    }
+}
+
+/// Calls everyone back who is still out. Those are asked again next time.
+pub fn Scouts.home(mut k: Scouts) needs { Net } {
+    if k.out.len() == 0 { return }
+    for i in 0..k.out.len() { k.out[i].cancel(); let p = k.out[i].place.clone(); if k.known.find_index({ q => q.place == p }) is .Some(n) { if k.known[n].live is .None { let _ = try k.known.remove(n) } } }
+    k.out.clear()
+}
+
+test "each place is asked by itself, and not again for a while" {
+    let k = Scouts {}
+    let all = [Known { place: parse_place("10.0.0.5") }, Known { place: .Code("tcpabc") }, Known { place: parse_place("10.0.0.6:9") }]
+    let a = k.due(all) ?? .Code("")
+    assert a == parse_place("10.0.0.5")
+    k.begin(a)
+    // The code is passed over: it would need its tunnel.
+    let b = k.due(all) ?? .Code("")
+    assert b == parse_place("10.0.0.6:9")
+    k.begin(b)
+    k.clock = LOOK_EVERY - 1.0
+    assert k.due(all) is .None && k.answer(a) is .None
+    k.clock = LOOK_EVERY
+    assert k.due(all) == .Some(a.clone())
+    k.known[0].live = .Some(Answering { players: 3, most: 8 })
+    k.begin(a)
+    // What was said stays while it is asked again.
+    assert (k.answer(a) ?? Answering {}).players == 3 && k.due(all) == .Some(b)
+}
+
+test "every answer is said plainly" {
+    let (who, how, _b) = answer_words(Answering { players: 2, most: 16, creative: true, ms: 20 })
+    assert who == "2 of 16 playing" && how == "Creative, 20 ms, quick"
+    assert answer_words(Answering { up: false }).0 == "Not answering"
+    assert answer_words(Answering { other: true }).0 == "A different version"
+}

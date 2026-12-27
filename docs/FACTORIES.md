@@ -2,6 +2,8 @@
 
 Everything here is a command, so a plugin needs no code for it: `sdk.run` the lines when it loads. `plugins/foundry.blood` is a whole tech tree written this way. Define the block or item first (`defblock`, `defitem`), then say what it does. Defining something again changes it in place, also where it already stands.
 
+![A windmill turning a grindstone, powered machines on one cable, and belts sorting ore into crates](shots/factory-belts.png)
+
 ## Machines
 
     defblock crusher paint=brick base=6a5a5e accent=c84050 hard=2

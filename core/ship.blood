@@ -17,6 +17,14 @@ pub const HULL_MOST: u64 = 240
 /// Subtract this from a place in the world to get the same place in the hull's own little world.
 pub fn hull_offset(ship: V3) -> V3 { v3(ship.x - KEEL.to_f32() - 0.5, ship.y - KEEL_Y.to_f32(), ship.z - KEEL.to_f32() - 0.5) }
 
+/// A ship underfoot: where its hull stands, and what rounding took from that.
+@derive(Copy) struct Deck { on: bool = false, off: V3 = V3 {}, crumb: Crumb = Crumb {} }
+fn deck_of(ship: Body) -> Deck { Deck { on: true, off: hull_offset(ship.p), crumb: ship.crumb } }
+/// Whether a body would be inside the hull.
+fn Deck.hits(d: Deck, hull: World, r: Registry, p: V3, crumb: Crumb, half: f32, tall: f32) -> bool {
+    top_near(hull, r, p.sub(d.off), Crumb { x: crumb.x - d.crumb.x, z: crumb.z - d.crumb.z }, half, tall) > -999.0
+}
+
 pub fn empty_hull() -> World {
     let w = World.new(0)
     let _ = w.install(0, 0, Vec.filled<u32>(CELLS, AIR))
@@ -111,13 +119,12 @@ fn fly_ship(w: World, r: Registry, c: Craft, hull: World, mass: f32, lift: f32, 
     for _i in 0..n { for axis in 0..3u32 {
         let d = if axis == 0 { m.body.v.x } else if axis == 1 { m.body.v.y } else { m.body.v.z } * h
         if d == 0.0 { continue }
-        let q = m.body.p
-        if axis == 0 { q.x += d } else if axis == 1 { q.y += d } else { q.z += d }
+        let (q, crumb) = carry(m.body.p, m.body.crumb, if axis == 0 { v3(d, 0.0, 0.0) } else if axis == 1 { v3(0.0, d, 0.0) } else { v3(0.0, 0.0, d) })
         // A ship already inside something, because someone built there, may still leave.
         if hull_hits(w, r, hull, q) && !hull_hits(w, r, hull, m.body.p) {
             if axis == 0 { m.body.v.x *= -0.15 } else if axis == 1 { m.body.grounded = d < 0.0; m.body.v.y = 0.0 } else { m.body.v.z *= -0.15 }
             m.body.bumped = true
-        } else { m.body.p = q }
+        } else { m.body.put(q); m.body.crumb = crumb }
     } }
 }
 
@@ -137,9 +144,10 @@ fn Game.on_foot(mut g: Game, input: Input, dt: f32) {
     if g.fleet.list.len() == 0 { g.p.perch = Perch {}; g.stride(input, dt, .None); return }
     let was = g.p.perch
     if g.fleet.find(was.on) is .Some(i) {
-        let there = g.fleet.list[i].m.body.p.add(was.rel)
+        let there = g.fleet.list[i].m.body
+        there.shift(was.rel)
         // Moved by something else, such as a command: believe the body.
-        if there.sub(g.p.body.p).len() < 4.0 { g.p.body.p = there } else { was = Perch {} }
+        if there.p.sub(g.p.body.p).len() < 4.0 { g.p.body.follow(there) } else { was = Perch {} }
     }
     let deck = g.ship_near(g.p.body.p, was.on)
     let id = if deck is .Some(i) { g.fleet.list[i].id } else { 0 }
@@ -149,27 +157,27 @@ fn Game.on_foot(mut g: Game, input: Input, dt: f32) {
         if deck is .Some(i) { g.p.body.v = g.p.body.v.sub(g.fleet.list[i].m.body.v) }
     }
     if deck is .Some(i) {
-        let at = g.fleet.list[i].m.body.p
-        if collides(g.fleet.list[i].hull[0], g.r, g.p.body.p.sub(hull_offset(at)), g.p.body.half, g.p.body.tall) { g.p.body.p = squeeze(g.w, g.r, g.fleet.list[i].hull[0], hull_offset(at), g.p.body) }
+        let at = g.fleet.list[i].m.body
+        if deck_of(at).hits(g.fleet.list[i].hull[0], g.r, g.p.body.p, g.p.body.crumb, g.p.body.half, g.p.body.tall) { g.p.body.put(squeeze(g.w, g.r, g.fleet.list[i].hull[0], deck_of(at), g.p.body)) }
         g.stride(input, dt, deck)
-        g.p.perch = Perch { on: id, seat: -1, rel: g.p.body.p.sub(at) }
+        g.p.perch = Perch { on: id, seat: -1, rel: g.p.body.from(at) }
     } else { g.p.perch = Perch {}; g.stride(input, dt, .None) }
 }
 
 /// The nearest free place for a body the hull has pushed into.
-fn squeeze(w: World, r: Registry, hull: World, off: V3, b: Body) -> V3 {
+fn squeeze(w: World, r: Registry, hull: World, deck: Deck, b: Body) -> V3 {
     for k in 1..=16u32 {
         let d = k.to_f32() * 0.1
         for s in [v3(0.0, d, 0.0), v3(d, 0.0, 0.0), v3(-d, 0.0, 0.0), v3(0.0, 0.0, d), v3(0.0, 0.0, -d), v3(0.0, -d, 0.0)] {
-            if !blocked(w, r, hull, off, true, b.p.add(s), b.half, b.tall) { return b.p.add(s) }
+            if !blocked(w, r, hull, deck, Crumb {}, b.p.add(s), b.half, b.tall) { return b.p.add(s) }
         }
     }
     b.p
 }
 
-/// `collides`, against terrain and, when `on`, a hull that stands `off` from it.
-fn blocked(w: World, r: Registry, hull: World, off: V3, on: bool, p: V3, half: f32, tall: f32) -> bool {
-    collides(w, r, p, half, tall) || (on && collides(hull, r, p.sub(off), half, tall))
+/// `collides`, against terrain and the ship underfoot.
+fn blocked(w: World, r: Registry, hull: World, deck: Deck, crumb: Crumb, p: V3, half: f32, tall: f32) -> bool {
+    top_near(w, r, p, crumb, half, tall) > -999.0 || (deck.on && deck.hits(hull, r, p, crumb, half, tall))
 }
 
 /// The hull block someone is looking at: (vehicle, hit in hull cells).

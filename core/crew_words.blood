@@ -1,0 +1,318 @@
+/// Block orders in plain words: "remove this wall", "move it 3 to the left", "make that glass". A companion
+/// carries these out at once, and no model is asked.
+///
+/// Only what is certain counts. Every word of the sentence has to have a place here; with one left over it
+/// goes to a mind that can think about it. What the words point at is found in crew_work.blood, which may
+/// still say that it isn't sure.
+namespace core
+
+@derive(Copy, Eq) enum Wish { Remove, Swap, Taller, Wider, Move, Copy, Turn, Fill, Wall, Floor, Light, Put, Again }
+
+/// What an order is about.
+@derive(Copy, Eq) enum About {
+    Nothing,
+    /// The block pointed at.
+    One,
+    /// The upright or level sheet it is part of.
+    Upright,
+    Level,
+    /// Everything of the same block that hangs together with it.
+    Bits,
+    Tree,
+    /// "It": what was moved, copied or built last.
+    Thing,
+    /// The box marked with `zone` or the mason wand.
+    Boxed,
+    /// All of a material, wherever that is.
+    Stuff,
+}
+
+@derive(Copy, Eq) enum Whither { None, Left, Right, Up, Down, Off, Near, North, East, South, West, Here }
+
+struct Bidding {
+    chore: Wish
+    on: About = .Nothing
+    /// What it was called: "house", or the material in "this glass wall" and "replace the glass".
+    noun: str = ""
+    stuff: str = ""
+    into: str = ""
+    n: i32 = 0
+    m: i32 = 0
+    way: Whither = .None
+    /// It can only be what was built last, wherever they look.
+    sure: bool = false
+}
+
+/// The words of a sentence, and how far it has been understood.
+struct Talk { w: Vec<str>, at: u64 = 0 }
+
+/// Steps past the first of these phrases that comes next. Longer ones go first in the list.
+fn Talk.eat(mut t: Talk, phrases: str) -> str {
+    for p in phrases.split("|") {
+        let q = words(p)
+        if t.at + q.len() > t.w.len() { continue }
+        let same = true
+        for k in 0..q.len() { if t.w[t.at + k] != q[k] { same = false; break } }
+        if same { t.at += q.len(); return p.clone() }
+    }
+    ""
+}
+
+fn Talk.over(t: Talk) -> bool { t.at >= t.w.len() }
+
+const NUMBERS: str = " one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty "
+
+/// A number from 1 to 200, in digits or in words, with "blocks" after it if that is said.
+fn Talk.count(mut t: Talk) -> i32 {
+    if t.over() { return 0 }
+    let q = t.w[t.at].clone()
+    let n: i32 = 0
+    if num(q) is .Some(v) { if v >= 1.0 && v <= 200.0 && v == v.floor() { n = v.to_i32() } }
+    else { let all = words(NUMBERS); for k in 0..all.len() { if all[k] == q { n = k.to_i32() + 1 } } }
+    if n == 0 { if q == "a" && t.at + 1 < t.w.len() && t.w[t.at + 1] == "block" { n = 1 } else { return 0 } }
+    t.at += 1
+    let _ = t.eat("blocks|block")
+    n
+}
+
+const WAY_WORDS: str = "to the left|to my left|to the right|to my right|left|right|upwards|upward|up|downwards|downward|down|forwards|forward|ahead|further away|farther away|away from me|away|towards me|toward me|closer to me|closer|to me|to the north|to the south|to the east|to the west|north|south|east|west"
+const HERE_WORDS: str = "right over here|right over there|over here|over there|right here|right there|to here|to there|here|there"
+
+fn Talk.way(mut t: Talk) -> Whither {
+    let q = t.eat(WAY_WORDS)
+    if q.len() == 0 { return .None }
+    if q.contains("left") { .Left } else if q.contains("right") { .Right } else if q.starts_with("up") { .Up } else if q.starts_with("down") { .Down }
+    else if q.contains("north") { .North } else if q.contains("south") { .South } else if q.contains("east") { .East } else if q.contains("west") { .West }
+    else if q.contains("me") || q == "closer" { .Near } else { .Off }
+}
+
+const MADE: str = "everything you just built|everything you just made|everything you built|everything you made|all you just built|what you just built|what you just made|what you built|what you made|the last thing you built|the last thing you made|the thing you just built|the thing you built|the last thing|your last work|it"
+const MARKED: str = "everything in the box|everything in my box|everything in the zone|everything in the area|everything in this area|the marked box|the marked area|the selected area|the selection|this selection|my selection|the box|this box|my box|that box|the zone|this zone|my zone|the area|this area|that area"
+const WHOLE: str = "all of these blocks|all of those blocks|all of these|all of those|all of this|all of that|all these blocks|all those blocks|all these|all those|the whole thing|this whole thing|that whole thing|these blocks|those blocks|these|those"
+const THINGS: str = " house hut tower building bridge shed cabin structure thing statue fence gate arch stairs staircase room barn castle fort temple shop path roof wall floor "
+
+/// What the order is about. `Nothing` when that isn't clear from the words.
+fn Talk.target(mut t: Talk, mut o: Bidding) {
+    if t.eat(MARKED).len() > 0 { o.on = .Boxed; return }
+    let made = t.eat(MADE)
+    if made.len() > 0 { o.on = .Thing; o.sure = made != "it"; return }
+    if t.eat(WHOLE).len() > 0 { o.on = .Bits; return }
+    let from = t.at
+    let bare = t.eat("this entire|that entire|this whole|that whole|the whole|this|that|the")
+    if bare.len() == 0 { return }
+    for more in 0..2u32 {
+        let what = t.eat("blocks|block|one|wall|floor|ceiling|tree|house|hut|tower|building|bridge|shed|cabin|structure|thing|statue|fence|gate|arch|staircase|stairs|room|barn|castle|fort|temple|shop|path|roof")
+        if what.len() > 0 {
+            o.on = if what == "block" || what == "one" { .One } else if what == "blocks" { .Bits } else if what == "wall" { .Upright } else if what == "floor" || what == "ceiling" { .Level } else if what == "tree" { .Tree } else { .Thing }
+            if o.on == .Thing { o.noun = what.clone() }
+            return
+        }
+        // "This glass wall": one word for what it is made of.
+        if more == 0 && t.at + 1 < t.w.len() && " block blocks wall floor ceiling ".contains(" ${t.w[t.at + 1]} ") { o.stuff = t.w[t.at].clone(); t.at += 1 } else { break }
+    }
+    // "This" and nothing more.
+    if bare == "this" || bare == "that" { o.on = .One } else { t.at = from }
+}
+
+/// The rest of the sentence as the name of a material.
+fn Talk.material(mut t: Talk) -> str {
+    let _ = t.eat("a|an|some|the|pure|solid")
+    let out: Vec<str> = []
+    while !t.over() && out.len() < 3 && !" instead with to into of from here there and then but so because which where like around on in at over it this that me by high tall long wide long ".contains(" ${t.w[t.at]} ") { out.push(t.w[t.at].clone()); t.at += 1 }
+    let _ = t.eat("instead")
+    if out.len() > 1 && " block blocks ".contains(" ${out[out.len() - 1]} ") { let _ = out.pop() ?? "" }
+    std.text.join(out, " ")
+}
+
+/// Takes a sentence apart. Nothing means that a mind has to read it.
+fn order_of(ask: str) -> Option<Bidding> {
+    let low: Vec<u8> = []
+    let raw: [u8] = ask
+    let digit = false
+    for c in raw {
+        // A question isn't an order, and neither is what says more than one thing.
+        if c == '?' || c == ';' || c >= 128 { return .None }
+        let d = c >= '0' && c <= '9'
+        // "7x3"
+        if low.len() > 0 && d != digit && low[low.len() - 1] != ' ' && (d || c == 'x' || c == 'X') { low.push(' ') }
+        digit = d
+        if c == '\'' { continue }
+        low.push(if c >= 'A' && c <= 'Z' { c + 32 } else if (c >= 'a' && c <= 'z') || d || c == '_' || c == '-' { c } else { ' ' })
+    }
+    let t = Talk { w: words(std.text.from_utf8_lossy(low)) }
+    if t.w.len() == 0 || t.w.len() > 18 { return .None }
+    // Manners.
+    while t.w.len() > 1 {
+        let n = t.w.len()
+        if " please thanks now ok okay ".contains(" ${t.w[n - 1]} ") { let _ = t.w.pop() ?? ""; continue }
+        if n > 2 && ((t.w[n - 2] == "for" && t.w[n - 1] == "me") || (t.w[n - 2] == "thank" && t.w[n - 1] == "you")) { let _ = t.w.pop() ?? ""; let _ = t.w.pop() ?? ""; continue }
+        break
+    }
+    while t.eat("please|ok|okay|hey|now|just|can you|could you|would you|will you|and").len() > 0 {}
+    let o = t.sentence()?
+    if t.over() { .Some(move o) } else { .None }
+}
+
+fn Talk.sentence(mut t: Talk) -> Option<Bidding> {
+    if t.eat("do that again|do it again|do this again|do the same again|the same again|same again|once more|one more time|again|repeat that|repeat it|repeat").len() > 0 { return .Some(Bidding { chore: .Again }) }
+    // Remove.
+    let verb = t.eat("remove|delete|clear away|clear out|clear|erase|destroy|demolish|break down|break|take away|take down|take out|tear down|knock down|pull down|get rid of|take")
+    if verb.len() > 0 {
+        let o = Bidding { chore: .Remove }
+        t.target(mut o)
+        if o.on == .Nothing { return .None }
+        let tail = t.eat("away|down|out")
+        if verb == "take" && tail.len() == 0 { return .None }
+        let _ = t.eat("here|there")
+        return .Some(move o)
+    }
+    if t.eat("light").len() > 0 { return t.lights() }
+    if t.eat("fill").len() > 0 {
+        let o = Bidding { chore: .Fill }
+        let _ = t.eat("in|up")
+        t.target(mut o)
+        // Only a box has an inside that everybody agrees on.
+        if o.on == .Nothing || o.on == .Thing || o.stuff.len() > 0 || t.eat("with").len() == 0 { return .None }
+        o.on = .Boxed
+        o.into = t.material()
+        return if o.into.len() > 0 { .Some(move o) } else { .None }
+    }
+    let turn = t.eat("rotate|spin|turn")
+    if turn.len() > 0 {
+        let from = t.at
+        let o = Bidding { chore: .Turn }
+        t.target(mut o)
+        if o.on == .Nothing { return .None }
+        if turn == "turn" && t.eat("into|to be").len() > 0 { o.chore = .Swap; o.into = t.material(); return if o.into.len() > 0 { .Some(move o) } else { .None } }
+        let left = false
+        let some = false
+        o.n = 1
+        for _k in 0..3u32 {
+            let q = t.eat("to the left|to the right|counterclockwise|counter clockwise|anticlockwise|anti clockwise|clockwise|left|right|by 90 degrees|by 180 degrees|by 270 degrees|90 degrees|180 degrees|270 degrees|90|180|270|a quarter turn|a quarter|a half turn|half way|halfway|all the way around|around|by")
+            if q.len() == 0 { break }
+            some = true
+            if q.contains("left") || q.starts_with("counter") || q.starts_with("anti") { left = true }
+            if q.contains("180") || q.contains("half") || q.contains("around") { o.n = 2 }
+            if q.contains("270") { o.n = 3 }
+        }
+        if left { o.n = 4 - o.n }
+        return if some || turn == "rotate" { .Some(move o) } else { .None }
+    }
+    let go = t.eat("move|shift|push|slide|nudge|bring|raise|lift|lower|copy|duplicate|clone")
+    if go.len() > 0 {
+        let o = Bidding { chore: if go == "copy" || go == "duplicate" || go == "clone" { .Copy } else { .Move } }
+        t.target(mut o)
+        if o.on == .Nothing { return .None }
+        if t.eat(HERE_WORDS).len() > 0 { o.way = .Here; return .Some(move o) }
+        if go == "raise" || go == "lift" { o.way = .Up }
+        if go == "lower" { o.way = .Down }
+        let _ = t.eat("by")
+        o.n = t.count()
+        if o.way == .None { o.way = t.way() }
+        if o.n == 0 { let _ = t.eat("by"); o.n = t.count() }
+        // A copy with only a side goes right beside it; a move with only a side is one block.
+        if o.way == .None || (o.n == 0 && (go == "bring" || go == "raise" || go == "lift" || go == "lower")) { return .None }
+        if o.n == 0 && o.chore == .Move { o.n = 1 }
+        return .Some(move o)
+    }
+    let swap = t.eat("replace|swap|exchange|change|switch")
+    if swap.len() > 0 {
+        let o = Bidding { chore: .Swap }
+        t.target(mut o)
+        if o.on == .Nothing || o.on == .Boxed && t.eat("s").len() > 0 {
+            let _ = t.eat("all of the|all the|all|every|the")
+            o.on = .Stuff
+            o.stuff = t.material()
+            if o.stuff.len() == 0 { return .None }
+        }
+        if t.eat(if swap == "change" || swap == "switch" { "into|to|for|with" } else { "with|by|for" }).len() == 0 { return .None }
+        o.into = t.material()
+        return if o.into.len() > 0 { .Some(move o) } else { .None }
+    }
+    if t.eat("extend").len() > 0 { return t.longer() }
+    let make = t.eat("make|build|put|place|set|add|give me")
+    if make.len() == 0 { return .None }
+    if make == "make" { let from = t.at; if t.longer() is .Some(o) { return .Some(move o) }; t.at = from }
+    if make == "make" {
+        let from = t.at
+        let o = Bidding { chore: .Swap }
+        t.target(mut o)
+        if o.on != .Nothing {
+            let _ = t.eat("out of|into|from|of")
+            o.into = t.material()
+            if o.into.len() > 0 && t.over() { return .Some(move o) }
+        }
+        t.at = from
+    }
+    t.build(make)
+}
+
+/// "... 3 taller", "... wider by 2 to the left".
+fn Talk.longer(mut t: Talk) -> Option<Bidding> {
+    let o = Bidding { chore: .Taller }
+    t.target(mut o)
+    if o.on == .Nothing { return .None }
+    let _ = t.eat("by")
+    o.n = t.count()
+    let q = t.eat("taller|higher|wider|longer")
+    if q.len() > 0 && o.n == 0 { let _ = t.eat("by"); o.n = t.count() }
+    if q == "wider" || q == "longer" { o.chore = .Wider }
+    let _ = t.eat("on the")
+    o.way = t.way()
+    if q.len() == 0 { if o.way == .Up { o.chore = .Taller; o.way = .None } else if o.way == .Left || o.way == .Right { o.chore = .Wider } else { return .None } }
+    if o.chore == .Taller && o.way != .None || o.chore == .Wider && !(o.way is .None | .Left | .Right) { return .None }
+    if o.n == 0 { o.n = 1 }
+    .Some(move o)
+}
+
+fn Talk.lights(mut t: Talk) -> Option<Bidding> {
+    let o = Bidding { chore: .Light, on: .One }
+    let _ = t.eat("up")
+    if t.over() { return .Some(move o) }
+    if t.eat("this place|this spot|the place|here|around here|this area|the area").len() == 0 { t.target(mut o); if o.on is .Nothing | .Tree | .Bits | .Upright { return .None } }
+    let _ = t.eat("up")
+    .Some(move o)
+}
+
+/// A wall, a floor, or one block, with its measures in any order.
+fn Talk.build(mut t: Talk, verb: str) -> Option<Bidding> {
+    let _ = t.eat("me")
+    if t.eat("some lights here|some lights|lights here|some lamps here|lights in here").len() > 0 { return .Some(Bidding { chore: .Light, on: .One }) }
+    let o = Bidding { chore: .Put, on: .One }
+    let _ = t.eat("a|an|the|one")
+    let name: Vec<str> = []
+    while !t.over() && name.len() < 4 && !" here there on in of from out made right over at against next around long wide high tall by to with and ".contains(" ${t.w[t.at]} ") && num(t.w[t.at]).is_none() { name.push(t.w[t.at].clone()); t.at += 1 }
+    if name.len() == 0 { return .None }
+    let last = name[name.len() - 1].clone()
+    let big = last == "wall" || last == "floor"
+    if !big {
+        o.into = std.text.join(name, " ")
+        if verb == "build" || verb == "make" { return .None }
+        let _ = t.eat("block")
+        return if t.eat("on top of this|on top of that|on top|on this|on that|against this|against that|right here|right there|over there|over here|here|there").len() > 0 { .Some(move o) } else { .None }
+    }
+    o.chore = if last == "wall" { .Wall } else { .Floor }
+    let _ = name.pop() ?? ""
+    o.into = std.text.join(name, " ")
+    let sized = false
+    for _k in 0..8u32 {
+        if t.over() { break }
+        if t.eat("right here|over here|right there|over there|here|there|and|that is|thats").len() > 0 { continue }
+        if t.eat("in front of me").len() > 0 { o.way = .Near; continue }
+        if t.eat("around the box|around my box|around the zone|around the area|around this area").len() > 0 { if o.chore == .Floor { return .None }; o.on = .Boxed; continue }
+        if t.eat("in the box|in my box|in the zone|in the area|in this area").len() > 0 { if o.chore == .Wall { return .None }; o.on = .Boxed; continue }
+        if t.eat("made out of|made of|made from|out of|of|from").len() > 0 { if o.into.len() > 0 { return .None }; o.into = t.material(); if o.into.len() == 0 { return .None }; continue }
+        let n = t.count()
+        if n == 0 { return .None }
+        if t.eat("by|x").len() > 0 { let m = t.count(); if m == 0 || sized { return .None }; o.n = n; o.m = m; sized = true; let _ = t.eat("blocks|block"); continue }
+        let q = t.eat("long|wide|across|high|tall|deep")
+        if q.len() == 0 { return .None }
+        if q == "high" || q == "tall" || q == "deep" { o.m = n } else { o.n = n }
+        if (q == "deep") != (o.chore == .Floor) && q != "long" && q != "wide" && q != "across" { return .None }
+    }
+    if o.on == .One && o.n == 0 && o.m == 0 && o.chore == .Floor { return .None }
+    .Some(move o)
+}
+
+/// Whether a companion can do this without a mind, as far as the words go.
+pub fn is_chore(ask: str) -> bool { order_of(ask).is_some() }

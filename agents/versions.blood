@@ -1,0 +1,103 @@
+/// Which version of a known program is here, asked before it gets a job. An older one may not know the
+/// words that keep it to the game's tools, so it is never started with one.
+namespace agents
+
+/// The version in what a program answers to `--version`, such as `codex-cli 0.178.0` or `v2.6.7`. The
+/// shortest line that has one counts, since a program may also print warnings or news.
+pub fn version_in(t: str) -> Option<str> {
+    let best = ""
+    let from: u64 = 0
+    for l in t.lines() {
+        if version_at(l) is .Some(v) { if best.len() == 0 || l.len() < from { best = v; from = l.len() } }
+    }
+    if best.len() > 0 { .Some(best) } else { .None }
+}
+
+/// The first `1.2.3` in a line.
+fn version_at(l: str) -> Option<str> {
+    let raw: [u8] = l
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] < '0' || raw[i] > '9' { i += 1; continue }
+        let from = i
+        let dots: u32 = 0
+        while i < raw.len() && ((raw[i] >= '0' && raw[i] <= '9') || (raw[i] == '.' && i + 1 < raw.len() && raw[i + 1] >= '0' && raw[i + 1] <= '9')) { if raw[i] == '.' { dots += 1 }; i += 1 }
+        if dots == 2 && i - from < 30 { return .Some(l[from..i].clone()) }
+    }
+    .None
+}
+
+/// Whether one version comes before another, number by number.
+pub fn before(a: str, b: str) -> bool {
+    let x = a.split(".")
+    let y = b.split(".")
+    for i in 0..3u64 {
+        let p = if i < x.len() { std.num.parse_u64(x[i]) ?? 0 } else { 0 }
+        let q = if i < y.len() { std.num.parse_u64(y[i]) ?? 0 } else { 0 }
+        if p != q { return p < q }
+    }
+    false
+}
+
+/// What to tell someone whose program is too old, or nothing when it will do.
+pub fn Preset.refusal(p: Preset, found: str, at: str) -> str {
+    if p.oldest.len() == 0 || !before(found, p.oldest) { return "" }
+    "your ${p.title} is $found, and companions need ${p.oldest} or newer. Update it with `${p.update}` and ask again (it is ${at})"
+}
+
+fn versions_path(home: str) -> str { "${folder(home)}/versions" }
+
+/// What a program said the last time, if it is still the same file.
+fn remembered(home: str, mark: str) -> Option<str> needs { std.sys.Fs } {
+    let all: str = (try std.sys.Fs.read_text(versions_path(home))).ok() ?? ""
+    for l in all.lines() { if l.starts_with("$mark\t") { return version_in(l[mark.len() + 1..l.len()]) } }
+    .None
+}
+
+fn remember(home: str, mark: str, v: str) needs { std.sys.Fs, Procs } {
+    let old: str = (try std.sys.Fs.read_text(versions_path(home))).ok() ?? ""
+    let path = path_in(mark)
+    let rows: Vec<str> = [l.clone() for l in old.lines() if l.len() > 0 && !l.starts_with("$path ")]
+    while rows.len() > 30 { rows.drop_front(1) }
+    rows.push("$mark\t$v")
+    let _ = Procs.secret(versions_path(home), "${std.text.join(rows, "\n")}\n")
+}
+
+/// Which file a name stands for. Waits for the login shell if nobody else knows, so never in a frame.
+pub fn whereabouts(name: str) -> Option<str> needs { Procs } {
+    let b: Vec<u8> = Vec.zeroed_u8(9000)
+    let n = Procs.which(name, mut b)
+    if n <= 0 && !name.contains("/") { let _ = Procs.settle(6000); n = Procs.which(name, mut b) }
+    if n <= 0 { .None } else { .Some(std.text.from_utf8_lossy(b.view_of()[0..n.to_u64()])) }
+}
+
+/// Makes sure a known program is here and new enough. The reason it can't be used, or nothing. `dir` is
+/// the empty folder it is asked in. Only for a program that may wait.
+pub fn Preset.trouble(p: Preset, home: str, dir: str) -> str needs { std.sys.Fs, std.sys.Clock, Procs } {
+    if p.program.len() == 0 { return "" }
+    let .Some(mark) = whereabouts(p.program) else { return "I can't find `${p.program}` on this computer. If ${p.title} is installed somewhere unusual, add that folder to your shell's PATH" }
+    // A version manager's stand-in is the same file whatever it starts, so it is asked each time.
+    let same = !mark.starts_with("?")
+    let at = path_in(mark)
+    if same { if remembered(home, mark) is .Some(v) { return p.refusal(v, at) } }
+    let log = "$dir/version.log"
+    let pid = Procs.start(dir, std.text.join([p.program.clone(), "--version"], SEP), "CLAUDECODE", log, "", 0)
+    if pid <= 0 { return "`${p.program}` could not be started" }
+    let code: i32 = -1
+    // Long enough for a busy computer that has not started it for a while.
+    let until = clock() + 20000
+    while clock() < until { code = Procs.done(pid); if code != -1 { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+    if code == -1 { Procs.stop(pid, 0, 1); while Procs.done(pid) == -1 { std.sys.Clock.sleep(std.time.millis(10)) }; return "`${p.program} --version` never answered, so I didn't start it" }
+    let said: str = (try std.sys.Fs.read_text(log)).ok() ?? ""
+    let .Some(v) = version_in(said) else { let w = said.trim(); return "`${p.program} --version` didn't say which version it is, so I didn't start it${if w.len() > 0 { ": ${w[0..w.floor_char_boundary(if w.len() < 200 { w.len() } else { 200 })]}" } else { "" }}" }
+    if same { remember(home, mark, v) }
+    p.refusal(v, at)
+}
+
+/// The path in what `which` gives: all but the numbers at its end.
+fn path_in(mark: str) -> str {
+    let w = (if mark.starts_with("?") { mark[1..mark.len()].clone() } else { mark.clone() }).split(" ")
+    let n = w.len()
+    let drop: u64 = if n > 3 { 3 } else { 0 }
+    std.text.join([w[i].clone() for i in 0..n - drop], " ")
+}

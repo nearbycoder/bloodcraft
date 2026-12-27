@@ -2,7 +2,7 @@
 /// live world and only ever answers with a `Plan`, which main.blood carries out.
 namespace game
 
-@derive(Copy, Eq) pub enum Page { Home, Worlds, Create, World, Join, Server, Companion, Plugins, Settings, Extra }
+@derive(Copy, Eq) pub enum Page { Home, Worlds, Create, World, Join, Server, Companion, Plugins, Settings, Extra, Full }
 
 /// What to open next.
 pub struct Plan {
@@ -11,10 +11,14 @@ pub struct Plan {
     pub place: Option<Place> = .None
     pub password: str = ""
     pub keep: bool = false
+    /// The one new key the player has said is fine for this place.
+    pub trust: str = ""
     /// Nobody else can join and pausing stops time, whatever the card says.
     pub solo: bool = false
     /// The view behind the menu: never saved, no plugins, no doors.
     pub scenery: bool = false
+    /// The world of the performance test: never saved, without plugins or doors, but played in. See speed.blood.
+    pub trial: bool = false
 }
 
 pub struct Front {
@@ -23,6 +27,7 @@ pub struct Front {
     pub places: Vec<Known>
     /// Worlds heard on the local network while the Servers page is open.
     pub found: Vec<Known>
+    pub scouts: Scouts = Scouts {}
     /// The texture packs were asked for; they have a screen of their own.
     pub picking: bool = false
     rack: Rack = Rack {}
@@ -49,10 +54,14 @@ pub struct Front {
     /// Which saved server is being edited; -1 for a new one.
     spot: i64 = -1
     ask: Option<Prompt> = .None
+    /// What was chosen, while the player says what to be called. See naming.blood.
+    held: Option<Plan> = .None
     /// Where the open password prompt leads.
     to: Known
     /// What went wrong the last time a server was tried, until it is put away.
     snag: Mishap = Mishap {}
+    /// The places whose key this player knows. See sealed.blood.
+    pub met: Vec<str> = []
     /// Where we are off to, by name and by place, and for how many seconds.
     going_to: str = ""
     on_the_way: Option<Place> = .None
@@ -66,7 +75,7 @@ pub struct Front {
     pub screens: Screens
     /// Which of `SCREENS` is open while the page is `Extra`.
     extra: str = ""
-    about: str = ""
+    pub about: str = ""
     has_claude: bool = false
     look_in: f32 = 0.0
 }
@@ -76,19 +85,19 @@ fn blank() -> Card { Card { slug: "", title: "" } }
 pub fn Front.new() -> Front { Front { worlds: [], places: [], found: [], draft: blank(), bare: core.Registry.standard(), to: Known { place: .Code("") }, screens: Screens.new(), options: Options.new() } }
 
 /// Looks at the disk again. Call it whenever the menu opens or a page might be out of date.
-pub fn Front.refresh(mut f: Front, root: str) needs { std.sys.Fs, std.sys.Clock } {
+pub fn Front.refresh(mut f: Front, root: str) needs { Win, std.sys.Fs, std.sys.Clock } {
+    take_up(root)
     forget_old(root, now_secs())
     f.atlas.asides = put_asides(root)
     f.atlas.kept_of = "#"
     f.worlds = list_worlds(root)
     f.places = places(root)
     f.rack.t = 0.0
-    f.about = ((try std.sys.Fs.read_text("$root/companion")).ok() ?? "").trim().clone()
 }
 
 /// Goes straight to a page by the name its menu line has, for pictures.
 pub fn Front.open(mut f: Front, name: str) needs { std.sys.Random } {
-    for (id, to) in [("worlds", Page.Worlds), ("new", .Create), ("servers", .Join), ("companion", .Companion), ("plugins", .Plugins), ("settings", .Settings)] { if id == name { if to is .Create { f.begin_new() } else { f.page = to } } }
+    for (id, to) in [("worlds", Page.Worlds), ("new", .Create), ("servers", .Join), ("companion", .Companion), ("plugins", .Plugins), ("full", .Full), ("settings", .Settings)] { if id == name { if to is .Create { f.begin_new() } else { f.page = to } } }
     for (id, _name, _what) in SCREENS { if id == name { f.extra = id.clone(); f.page = .Extra } }
 }
 
@@ -102,10 +111,16 @@ pub fn Front.ask_password(mut f: Front, place: Place, title: str, wrong: bool) {
 
 fn mode_name(creative: bool) -> str { if creative { "Creative" } else { "Survival" } }
 
-pub fn Front.draw(mut f: Front, mut u: Ui, mut d: Desk, mut set: Settings, root: str) needs { Win, Wall, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env } {
+pub fn Front.draw(mut f: Front, mut u: Ui, mut d: Desk, mut set: Settings, root: str) needs { Win, Wall, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, agents.Procs } {
+    f.pages(mut u, mut d, mut set, root)
+    f.mind_name(set)
+}
+
+fn Front.pages(mut f: Front, mut u: Ui, mut d: Desk, mut set: Settings, root: str) needs { Win, Wall, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Env, agents.Procs } {
     let s = u.s
     f.gable.begin()
     if f.page is .Create { f.dawn_view(mut u, d.dt) }
+    if u.web && Win.brought() > 0 { f.take_in(root) }
     d.mute = f.ask.is_some() || f.doom || f.calling.len() > 0 || f.snag.title.len() > 0 || f.atlas.shelf > 0
     match f.page {
         .Home => f.home(mut u, mut d, set)
@@ -115,6 +130,7 @@ pub fn Front.draw(mut f: Front, mut u: Ui, mut d: Desk, mut set: Settings, root:
         .Join => f.servers(mut u, mut d, mut set, root)
         .Server => f.server(mut u, mut d)
         .Companion => f.friend(mut u, mut d)
+        .Full => f.whole(mut u, mut d)
         .Plugins => f.plugins(mut u, mut d, root)
         .Extra => {
             let about = ""
@@ -126,7 +142,7 @@ pub fn Front.draw(mut f: Front, mut u: Ui, mut d: Desk, mut set: Settings, root:
             f.screens.draw(key, mut u, mut d, mut set, root, b)
         }
         .Settings => {
-            let b = page(mut u, mut d, "Settings", if u.phone { "Kept for every world." } else { "Kept for every world on this computer." })
+            let b = page(mut u, mut d, "Settings", u.here("Kept for every world on this computer."))
             if b.back { f.page = .Home }
             if f.options.draw(mut u, mut d, mut set, b.x, b.y, b.w, b.h) { let _ = set.save(root) }
         }
@@ -136,7 +152,7 @@ pub fn Front.draw(mut f: Front, mut u: Ui, mut d: Desk, mut set: Settings, root:
     let muted = d.mute
     d.mute = false
     if f.doom { f.bury(mut u, mut d, root) }
-    else if f.ask.is_some() { f.answer(mut u, mut d, root) }
+    else if f.ask.is_some() { f.answer(mut u, mut d, mut set, root) }
     else if f.atlas.shelf > 0 { f.kept_box(mut u, mut d, root); return }
     if f.calling.len() > 0 { f.calling_box(mut u, mut d) }
     else if f.snag.title.len() > 0 { f.snag_box(mut u, mut d)
@@ -196,7 +212,7 @@ pub fn sharing(mut u: Ui, mut d: Desk, x: f32, y: f32, w: f32, mut c: Card, mut 
     }
     q += 8.0 * s
     if c.who == ALONE { return (changed, q) }
-    for l in u.wrap("People on your network can reach this world while you play. What is sent isn't encrypted${if !c.guarded() { ", and without a password anyone there can walk in. Setting one is wise." } else { "." }}", 8.5, w) { u.text(x, q, l, 8.5, if !c.guarded() { u.look.accent } else { u.look.faint }, 1.0); q += 16.0 * s }
+    for l in u.wrap("People on your network can reach this world while you play. What is sent is encrypted${if !c.guarded() { ", and without a password anyone there can walk in. Setting one is wise." } else { "." }}", 8.5, w) { u.text(x, q, l, 8.5, if !c.guarded() { u.look.accent } else { u.look.faint }, 1.0); q += 16.0 * s }
     q += 10.0 * s
     heading(mut u, x, q, "Password (optional)")
     let was = c.password.clone()
@@ -217,8 +233,9 @@ pub fn sharing(mut u: Ui, mut d: Desk, x: f32, y: f32, w: f32, mut c: Card, mut 
     (changed || was != c.password, q)
 }
 
-fn Front.answer(mut f: Front, mut u: Ui, mut d: Desk, root: str) needs { Win, std.sys.Fs, std.sys.Clock } {
+fn Front.answer(mut f: Front, mut u: Ui, mut d: Desk, mut set: Settings, root: str) needs { Win, std.sys.Fs, std.sys.Clock } {
     let .Some(p) = std.mem.take(mut f.ask) else { return }
+    if f.matter is .Name { if u.name_box(mut d, mut p, mut set, root) is .Some(yes) { f.go_on(yes, root) } else { f.ask = .Some(move p) }; return }
     let r = u.prompt(mut d, mut p)
     if r is .Some(yes) {
         if !yes { return }
@@ -229,21 +246,21 @@ fn Front.answer(mut f: Front, mut u: Ui, mut d: Desk, root: str) needs { Win, st
 }
 
 /// Setting up someone to build with: whether they can come at all, and how to talk to them.
-fn Front.friend(mut f: Front, mut u: Ui, mut d: Desk) needs { std.sys.Fs, std.sys.Env } {
+fn Front.friend(mut f: Front, mut u: Ui, mut d: Desk) needs { std.sys.Fs, std.sys.Env, agents.Procs } {
     let s = u.s
     let b = fitted(mut u, mut d, "Companion", "Someone to build with, who answers when you speak to them.", 720.0, 450.0)
     if b.back { f.page = .Home }
     let y = b.y
-    if f.about.len() > 0 { y = u.word_of(b.x, y, b.w, .Good, "Ready. Yours is run by the command in the file named companion, beside your worlds.") }
+    if f.about.len() > 0 { y = u.word_of(b.x, y, b.w, .Good, "Ready. They think with ${f.about}, at your cost, and it has to be signed in if it needs that.") }
     else {
         f.look_in -= d.dt
-        if f.look_in <= 0.0 { f.look_in = 3.0; f.has_claude = on_path("claude") }
+        if f.look_in <= 0.0 { f.look_in = 3.0; f.has_claude = agents.Procs.have("claude") != 0 }
         y = if f.has_claude { u.word_of(b.x, y, b.w, .Good, "Claude Code is on this computer, and companions think with it. It has to be signed in.") }
-        else { u.word_of(b.x, y, b.w, .Care, "Companions think with Claude Code, which isn't on this computer yet. Install it from claude.com/claude-code and sign in; this page notices by itself.") }
+        else { u.word_of(b.x, y, b.w, .Care, u.told_as("Companions need an assistant of yours to think with, and none is set up. Install Claude Code from claude.com/claude-code, or in a world hold C and choose another program, a server or a model.")) }
     }
     y += 16.0 * s
-    let tries: [(str, str); 4] = [("Ask for anything", "build me a small house by the water"), ("Call someone else by name", "@mara plant a garden"), ("Call off what they are doing", "@ivo stop"), ("Send them home", "@ivo leave")]
-    u.text(b.x, y, u.told_as("In a world of your own, press C and say it"), 9.0, u.look.accent, 1.0)
+    let tries: [(str, str); 5] = [("Ask for anything", "@ivo build me a small house by the water"), ("Have one thing made", "/make a lantern that never burns out"), ("Call someone else by name", "@mara plant a garden"), ("Take back the last job", "/make undo"), ("Send them home", "@ivo leave")]
+    u.text(b.x, y, u.told_as("In a world, press C and say it"), 9.0, u.look.accent, 1.0)
     y += 22.0 * s
     for (what, say) in tries {
         u.card(b.x, y, b.w, 40.0 * s)
@@ -252,14 +269,25 @@ fn Front.friend(mut f: Front, mut u: Ui, mut d: Desk) needs { std.sys.Fs, std.sy
         y += 46.0 * s
     }
     y += 8.0 * s
-    let _ = u.lines(b.x, y, b.w, "The first one is called Ivo. You can watch them work, and only whoever hosts the world can direct them. Four at most. What you say to them goes to the assistant that runs them.${if f.about.len() == 0 { " To use another assistant, put its command in a file named companion beside your worlds." } else { "" }}", 9.0, u.look.faint)
+    let _ = u.lines(b.x, y, b.w, u.told_as("Hold C for more: prompts you keep and put on keys, who is here, and who thinks for them. On somebody else's server you must be an admin. What you say goes to your assistant, which gets the game's own tools; the Who thinks page says when it could do more than that. See docs/AGENTS.md."), 9.0, u.look.faint)
 }
 
-/// Whether a program could be started by its name.
-fn on_path(name: str) -> bool needs { std.sys.Fs, std.sys.Env } {
-    let all: str = std.sys.Env.var("PATH") ?? ""
-    for p in all.split(":") { if p.len() > 0 && ((try std.sys.Fs.exists("$p/$name")).ok() ?? false) { return true } }
-    false
+/// In a browser: what the game on a computer has besides, said here and nowhere else.
+fn Front.whole(mut f: Front, mut u: Ui, mut d: Desk) needs { Win } {
+    let s = u.s
+    let b = fitted(mut u, mut d, "The full game", "You are playing in a browser. On a computer there is more, and it is free as well.", 720.0, 420.0)
+    if b.back { f.page = .Home }
+    let y = b.y
+    let more: [(str, str, str); 4] = [("servers", "Playing together", "On your network, over the internet, or on a server of your own."), ("plugin", "Plugins", "New blocks, creatures and rules, ready made or written by you."), ("ivo", "Companion", "Someone to build with, who thinks with an assistant of yours."), ("brush", "Texture packs", "The packs you have for other block games, from a folder.")]
+    for (sign, name, what) in more {
+        u.sign(sign, b.x + 13.0 * s, y + 17.0 * s, 19.0, u.look.accent, 1.0)
+        u.text(b.x + 38.0 * s, y + 4.0 * s, name, 11.0, u.look.words, 1.0)
+        u.text(b.x + 38.0 * s, y + 23.0 * s, u.fit(what, 9.0, b.w - 38.0 * s), 9.0, u.look.faint, 1.0)
+        y += 48.0 * s
+    }
+    y += 12.0 * s
+    let _ = u.word_of(b.x, y, b.w, .Care, "Your worlds are kept in this browser, on this computer. Clearing the data of this site deletes them. On the page of worlds each can be saved as a file.")
+    if u.press(mut d, "full/get", b.x, b.y + b.h - 44.0 * s, 210.0 * s, 44.0 * s, Press { text: "See the downloads", tone: .Ember }) { Win.visit("../#download") }
 }
 
 fn Front.plugins(mut f: Front, mut u: Ui, mut d: Desk, root: str) needs { Win, std.sys.Fs } {

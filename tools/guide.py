@@ -34,6 +34,8 @@ for n in plugins:
     good = state.get(n) == 'running'
     bad += not good
     print(('ok   ' if good else 'FAIL ') + f'the guide\'s {n}' + ('' if good else f': {state.get(n)}'))
+found = ask('bestow list')
+if 'star_lamp from clot 5' not in found or 'starbell wild on any' not in found: print(f'FAIL starlight\'s things turn up nowhere: {found}'); bad += 1
 # Examples of one line, in the text or on a line of their own. Those with CAPITALS or dots to fill in are not whole.
 lines = [(m[1] or m[2]).split(' //')[0].strip() for m in re.finditer(r'(?m)^    (def[a-z]+ .*)|`(def[a-z]+ [^`]+)`', guide)]
 lines = [l for l in lines if not re.search(r'\b[A-Z]{3,}\b|\.\.\.|\bme/|\bDEF', l)]

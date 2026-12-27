@@ -12,7 +12,7 @@ namespace core
 
 /// One thing the server said about someone. `t` is their own clock, in seconds, by which they moved;
 /// `beat` is the server's when it said so.
-@derive(Copy) struct Glimpse { t: f64, p: V3, yaw: f32, pitch: f32, stance: u8 = 0, code: u32 = 1, beat: f32 = 0.0 }
+@derive(Copy) struct Glimpse { t: f64, p: V3, crumb: Crumb = Crumb {}, yaw: f32, pitch: f32, stance: u8 = 0, code: u32 = 1, beat: f32 = 0.0 }
 
 /// Someone being watched. `lead` is how far this machine's clock runs ahead of theirs when word of
 /// them comes quickest, and `late` how much slower than that it has come lately. `now` is the
@@ -20,8 +20,8 @@ namespace core
 /// let out slowly.
 struct Trail { id: u32, seen: Vec<Glimpse> = [], ticks: i64 = 0, beat: i64 = 0, moving: bool = false, lead: f64 = 0.0, late: f32 = 0.0, now: f64 = 0.0, rate: f32 = 1.0, slip: V3 = V3 {}, turn: f32 = 0.0, nod: f32 = 0.0 }
 
-/// `here` is this machine's clock and `beat` the server's, no longer wrapping.
-struct Watch { here: f64 = 0.0, beat: i64 = 0, all: Vec<Trail> = [] }
+/// `close` is how many are within 20 blocks, `here` is this machine's clock and `beat` the server's, no longer wrapping.
+struct Watch { close: u32 = 0, here: f64 = 0.0, beat: i64 = 0, all: Vec<Trail> = [] }
 
 /// Nobody is shown further back than this, however bad the link. Beyond it they stop and wait.
 const MOST_LAG: f32 = 0.50
@@ -54,7 +54,7 @@ fn Trail.file(mut t: Trail, s: Glimpse) {
     // Whatever this changes about this very moment is let out slowly.
     let is = t.at(t.now)
     let by = was.p.sub(is.p)
-    if by.len() > 3.0 { t.slip = V3 {}; t.turn = 0.0; t.nod = 0.0; return }
+    if by.len() > (if s.code & RUSH_BIT != 0 { 30.0 } else { 3.0 }) { t.slip = V3 {}; t.turn = 0.0; t.nod = 0.0; return }
     t.slip = t.slip.add(by)
     t.turn += wrap(was.yaw - is.yaw)
     t.nod += was.pitch - is.pitch
@@ -68,7 +68,7 @@ fn course_at(a: V3, ta: f64, b: V3, tb: f64, c: V3, tc: f64) -> V3 {
 }
 
 /// Whether they were put somewhere else between two glimpses: through a gate, or by a word of command.
-fn leapt(a: Glimpse, b: Glimpse) -> bool { b.p.sub(a.p).len() > 2.0 + (b.t - a.t).to_f32() * 70.0 }
+fn leapt(a: Glimpse, b: Glimpse) -> bool { b.p.sub(a.p).len() > 2.0 + (b.t - a.t).to_f32() * (if (a.code | b.code) & RUSH_BIT != 0 { RUSH_MOST * 1.2 } else { 70.0 }) }
 
 /// `v` after some quarter turns to the right, as a change of yaw turns it.
 fn quarter_turned(v: V3, turn: i32) -> V3 { match turn & 3 { 0 => v, 1 => v3(-v.z, v.y, v.x), 2 => v3(-v.x, v.y, -v.z), _ => v3(v.z, v.y, -v.x) } }
@@ -87,10 +87,12 @@ fn Trail.on(k: Trail, i: u64, e: f32) -> Glimpse {
     if leapt(b, a) { return r }
     let h = (a.t - b.t).to_f32()
     let v = quarter_turned(a.p.sub(b.p).mul(1.0 / h), turn)
-    if v.len() > 60.0 { return r }
+    if v.len() > (if a.code & RUSH_BIT != 0 { RUSH_MOST * 1.2 } else { 60.0 }) { return r }
     if r.code & 1 == 1 { v.y = 0.0 }
     let on_for = std.f32.min(e, CARRY)
-    r.p = r.p.add(v.mul(on_for))
+    let (p, crumb) = carry(r.p, r.crumb, v.mul(on_for))
+    r.p = p
+    r.crumb = crumb
     r.yaw = wrap(r.yaw + clampf(wrap(a.yaw - b.yaw) / h, -8.0, 8.0) * on_for * 0.5)
     r
 }
@@ -115,7 +117,10 @@ fn Trail.at(k: Trail, t: f64) -> Glimpse {
     let v = if i + 2 < n && !leapt(b, k.seen[i + 2]) { course_at(a.p, a.t, b.p, b.t, k.seen[i + 2].p, k.seen[i + 2].t) } else { slope }
     let s2 = s * s
     let s3 = s2 * s
-    r.p = a.p.mul(2.0 * s3 - 3.0 * s2 + 1.0).add(b.p.mul(3.0 * s2 - 2.0 * s3)).add(u.mul((s3 - 2.0 * s2 + s) * h)).add(v.mul((s3 - s2) * h))
+    // Counted from `a`: weighing whole places against each other would round far more away.
+    let (p, crumb) = carry(a.p, a.crumb, by.mul(3.0 * s2 - 2.0 * s3).add(u.mul((s3 - 2.0 * s2 + s) * h)).add(v.mul((s3 - s2) * h)))
+    r.p = p
+    r.crumb = crumb
     r.yaw = wrap(a.yaw + wrap(b.yaw - a.yaw) * s)
     r.pitch = a.pitch + (b.pitch - a.pitch) * s
     // A step up is taken when they get there, a leap when they leave the ground.
@@ -142,7 +147,9 @@ fn Trail.show(mut t: Trail, gap: f32, here: f64, dt: f32) -> Glimpse {
     // slower. Nobody notices a tenth more or less. Far behind, they hurry along the way they really went.
     let over = (here - t.lead - t.now).to_f32() - want
     if over.abs() > 1.6 { t.now = here - t.lead - want.to_f64(); t.rate = 1.0; over = 0.0 }
-    let to = 1.0 + clampf(over * 2.5, -0.16, 0.75)
+    // Somebody rushing by covers blocks in a frame, so hurrying them shows.
+    let hurry: f32 = if t.seen[t.seen.len() - 1].code & RUSH_BIT != 0 { 0.3 } else { 0.75 }
+    let to = 1.0 + clampf(over * 2.5, -0.16, hurry)
     t.rate += clampf(to - t.rate, -dt * 7.0, dt * 7.0)
     // Past the last word of someone on the move their time runs out, and stands still until the next.
     if t.moving { t.rate = std.f32.min(t.rate, clampf(1.0 + (t.seen[t.seen.len() - 1].t - t.now).to_f32() / CARRY, 0.0, 9.0)) }
@@ -152,7 +159,9 @@ fn Trail.show(mut t: Trail, gap: f32, here: f64, dt: f32) -> Glimpse {
     t.turn *= fade
     t.nod *= fade
     let s = t.at(t.now)
-    s.p = s.p.add(t.slip)
+    let (p, crumb) = carry(s.p, s.crumb, t.slip)
+    s.p = p
+    s.crumb = crumb
     s.yaw = wrap(s.yaw + t.turn)
     s.pitch += t.nod
     s
@@ -165,6 +174,8 @@ fn Client.look_on(mut c: Client) {
     if beat < c.watch.beat { return }
     c.watch.beat = beat
     let here = c.watch.here
+    c.watch.close = 0
+    for o in c.others { if o.goal.sub(c.g.p.body.p).len() < 20.0 { c.watch.close += 1 } }
     for i in 0..c.others.len() {
         let o = c.others[i]
         let news = o.heard
@@ -188,7 +199,7 @@ fn Client.look_on(mut c: Client) {
             continue
         }
         let ticks = unwrap(o.tick.to_i64(), 8, near)
-        let gap = c.span(o.goal) - 0.01
+        let gap = c.wait_for(o.goal, 0.0, code & RUSH_BIT != 0)
         s.t = ticks.to_f64() / 60.0
         if s.t <= last.t { continue }
         c.watch.all[k].hear(ticks, here)
@@ -226,11 +237,12 @@ fn Client.see_others(mut c: Client, dt: f32) {
             continue
         }
         // Someone a little nearer than where word of them thins out is shown as if already past it.
-        let gap = every(o.goal.sub(c.g.p.body.p).len() + 3.0).to_f32() / BEATS
+        let gap = c.wait_for(o.goal, 3.0, o.rush)
         if o.p.sub(c.g.p.body.p).len() > 48.0 { c.watch.all[k].arrive(gap, c.watch.here) }
         let s = c.watch.all[k].show(gap, c.watch.here, dt)
         let by = s.p.sub(o.p)
         o.p = s.p
+        o.crumb = s.crumb
         o.yaw = s.yaw
         o.pitch = s.pitch
         o.stance = s.stance

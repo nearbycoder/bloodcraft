@@ -39,6 +39,8 @@ pub struct Grasp {
     pub open: bool = false
     /// Asked to move the buttons about. Not kept.
     pub arrange: bool = false
+    /// They are being moved now. Not kept.
+    pub moving: bool = false
 }
 pub struct Shifted { pub name: str, pub open: bool = false, pub x: f32 = 0.0, pub y: f32 = 0.0, pub k: f32 = 1.0, pub off: bool = false }
 
@@ -63,7 +65,7 @@ const STUDS: [Stud; 13] = [
 ]
 
 /// What the moment calls for, asked of the game once a frame.
-@derive(Copy) pub struct Moment {
+@derive(Copy) pub struct Situation {
     pub armed: bool = false
     pub guards: bool = false
     /// A bow or a throwing arm is in hand.
@@ -76,14 +78,14 @@ const STUDS: [Stud; 13] = [
     pub laying: bool = false
 }
 
-pub fn moment_of(g: core.Game, mini: bool) -> Moment {
+pub fn situation_of(g: core.Game, mini: bool) -> Situation {
     let k = if g.held().n > 0 && g.r.item(g.held().item) is .Some(it) { it.kind } else { core.Use.Material }
-    Moment { armed: k is .Blade, guards: k is .Blade, draws: k is .Bow | .Throw, flying: g.p.flying, riding: g.p.mount != 0 || g.p.perch.seat >= 0, creative: g.p.mode is .Creative, mini, laying: g.fleet.track.on }
+    Situation { armed: k is .Blade, guards: k is .Blade, draws: k is .Bow | .Throw, flying: g.p.flying, riding: g.p.mount != 0 || g.p.perch.seat >= 0, creative: g.p.mode is .Creative, mini, laying: g.fleet.track.on }
 }
 
 /// Something on screen that does a deed when it is tapped.
 pub struct Offer { pub at: Box, pub deed: str }
-pub fn Ui.offer(mut u: Ui, x: f32, y: f32, w: f32, h: f32, deed: str) { if u.touched { u.taps.push(Offer { at: Box { x, y, w, h }, deed: deed.clone() }) } }
+pub fn Ui.offer(mut u: Ui, x: f32, y: f32, w: f32, h: f32, deed: str) { if u.thumbs { u.taps.push(Offer { at: Box { x, y, w, h }, deed: deed.clone() }) } }
 
 /// A button where it is this frame, in pixels.
 @derive(Copy) pub struct Placed { pub at: u64, pub x: f32, pub y: f32, pub r: f32, pub down: bool = false, pub lit: bool = false, pub off: bool = false }
@@ -93,8 +95,12 @@ pub fn Ui.offer(mut u: Ui, x: f32, y: f32, w: f32, h: f32, deed: str) { if u.tou
 
 pub struct Touch {
     pub f: Fingers
-    /// Fingers were the last thing used, so the buttons show.
+    /// Fingers were the last thing used: pages speak to them, and the buttons show unless a controller is there.
     pub on: bool = false
+    /// Playing is done by a controller. Fingers turn pages as ever, and in the world they only look about.
+    pub idle: bool = false
+    /// There have been fingers at all, so pages say what they can hit whatever was used last.
+    pub ever: bool = false
     pub studs: Vec<Placed> = []
     /// Sneaking stays on until it is pressed again.
     low: bool = false
@@ -175,7 +181,7 @@ pub fn Grasp.take(mut q: Grasp, key: str, v: str, x: Option<f32>) {
 fn Grasp.of(q: Grasp, name: str) -> Option<u64> { q.moved.find_index { m => m.name == name && m.open == q.open } }
 
 /// Which buttons there are now, in order of the table.
-fn wanted(name: str, now: Moment) -> bool {
+fn wanted(name: str, now: Situation) -> bool {
     match name {
         "strike" => now.armed || now.draws,
         "use" => now.guards || now.draws,
@@ -189,10 +195,13 @@ fn wanted(name: str, now: Moment) -> bool {
 const OPEN_SEATS: [(str, f32, f32); 5] = [("jump", 58.0, 54.0), ("sink", 140.0, 40.0), ("strike", 146.0, 118.0), ("use", 60.0, 138.0), ("alight", 74.0, 208.0)]
 
 /// Puts the buttons where they belong on a screen of `w` by `h` pixels. Those beside the belt keep off it.
-pub fn Touch.lay(mut t: Touch, set: Grasp, now: Moment, all: bool, w: f32, h: f32) {
+pub fn Touch.lay(mut t: Touch, set: Grasp, now: Situation, all: bool, w: f32, h: f32) {
     let was = std.mem.take(mut t.studs)
     let pt = t.f.pt
     let k = pt * set.size
+    // Beside another app the belt may take the whole width: then they all stand above it, and the satchel with those at the top.
+    let full = !set.open && t.belt.w > 0.0 && t.belt.x + t.belt.w > w - 64.0 * k
+    let lift = if full { std.f32.max(h - t.belt.y + 6.0 * pt - 23.0 * k, 0.0) } else { 0.0 }
     for i in 0..STUDS.len() {
         let q: view Stud = STUDS[i]
         let m = if set.of(q.name) is .Some(j) { Shifted { name: "", x: set.moved[j].x, y: set.moved[j].y, k: set.moved[j].k, off: set.moved[j].off } } else { Shifted { name: "", off: q.extra } }
@@ -200,12 +209,12 @@ pub fn Touch.lay(mut t: Touch, set: Grasp, now: Moment, all: bool, w: f32, h: f3
         let r = q.r * k * m.k
         let by = t.belt
         let turned_over = set.mirror && !q.top
-        let (x, y) = if q.name == "satchel" {
+        let (x, y) = if q.name == "satchel" && full { (32.0 * k, 140.0 * k) } else if q.name == "satchel" {
             // Beside the belt, on the side where there is room; the belt has already gone over to the other hand.
             let past = 10.0 * pt + r
             if set.open { (if set.mirror { by.x + by.w + past } else { by.x - past - 9.0 * t.unit }, by.y + by.h - r) } else { (if set.mirror { by.x - past } else { by.x + by.w + past }, by.y + by.h * 0.5) }
         } else if q.top { (q.x * k, q.y * k) } else {
-            let (a, b) = (w - q.x * k, h - q.y * k)
+            let (a, b) = (w - q.x * k, h - q.y * k - lift)
             if set.open { for (n, ox, oy) in OPEN_SEATS { if n == q.name { a = w - ox * k; b = by.y - 66.0 * t.unit - oy * k } } }
             (if turned_over { w - a } else { a }, b)
         }
@@ -285,11 +294,15 @@ pub fn Touch.refold(mut t: Touch, w: f32, h: f32) {
 pub fn Touch.turn(mut t: Touch, mut set: Settings, c: core.Client, cam: Cam, u: view Ui, own: bool, mini: bool, dt: f32) needs { Win } {
     // What was held when a page opened or closed means nothing to what comes after.
     if own != t.playing { t.playing = own; t.calm(); t.turn_page() }
-    t.on = set.deeds.device == .Touch
+    // The same when a controller comes or goes: a thumb that lay on the stick has to land anew.
+    if set.deeds.sticks != t.idle { t.idle = set.deeds.sticks; t.calm(); t.low = false; t.studs = []; t.offers = []; t.round = Dot {} }
+    if t.f.any() { t.ever = true }
     t.lean = .None
+    if own && t.idle { t.watch(mut set, u.w); return }
+    t.on = set.deeds.device == .Touch
     if !t.on && !t.f.any() { return }
     if !own { t.leaf(mut set.deeds, u.catches, 46.0 * u.s, dt); return }
-    let now = moment_of(c.g, mini)
+    let now = situation_of(c.g, mini)
     t.lay(set.touch, now, false, u.w, u.h)
     let knocks = t.play(mut set.deeds, set.touch, now, u.w, u.h, dt)
     knock(knocks, set.touch)
@@ -308,8 +321,21 @@ pub fn Touch.turn(mut t: Touch, mut set: Settings, c: core.Client, cam: Cam, u: 
     set.deeds.tap(if foe { "strike" } else { "use" })
 }
 
+/// Playing with a controller connected: a swipe turns the view, and nothing else happens, so a hand that holds the phone or
+/// comes back from a page does no harm. The buttons to press stay the controller's.
+fn Touch.watch(mut t: Touch, mut set: Settings, w: f32) {
+    let fresh = t.f.all.any({ p => p.fresh })
+    if fresh || set.deeds.device == .Touch { set.deeds.used(.Pad) }
+    t.on = false
+    for i in 0..t.f.all.len() {
+        if t.f.all[i].fresh { t.f.all[i].role = ON_WORLD }
+        let p = t.f.all[i]
+        if p.role == ON_WORLD && p.strayed && !p.gone { t.look(mut set.deeds, p, set.touch, w) }
+    }
+}
+
 /// Whether the middle of the view aims now, whatever the player prefers.
-pub fn Touch.at_ring(t: Touch, set: Grasp, now: Moment) -> bool { set.ring || now.draws || now.riding }
+pub fn Touch.at_ring(t: Touch, set: Grasp, now: Situation) -> bool { set.ring || now.draws || now.riding }
 
 /// The game took a step with what was meant, so a tap is done with.
 pub fn Touch.heard(mut t: Touch) { t.tap = .None; if t.dig.is_none() { t.aim = .None } }
@@ -317,7 +343,7 @@ pub fn Touch.heard(mut t: Touch) { t.tap = .None; if t.dig.is_none() { t.aim = .
 fn nearest_turn(a: f32) -> f32 { let x = a % 6.2831855; if x > 3.1415927 { x - 6.2831855 } else if x < -3.1415927 { x + 6.2831855 } else { x } }
 
 /// Turns fingers into deeds, for a frame of playing.
-fn Touch.play(mut t: Touch, mut q: Deeds, set: Grasp, now: Moment, w: f32, h: f32, dt: f32) -> Vec<Knock> {
+fn Touch.play(mut t: Touch, mut q: Deeds, set: Grasp, now: Situation, w: f32, h: f32, dt: f32) -> Vec<Knock> {
     let knocks: Vec<Knock> = []
     let pt = t.f.pt
     let was_dig = t.dig.is_some()
@@ -338,7 +364,8 @@ fn Touch.play(mut t: Touch, mut q: Deeds, set: Grasp, now: Moment, w: f32, h: f3
         else if p.role >= ON_STUD { t.push_stud(mut q, p, set, now, mut knocks) }
         else if p.role == ON_WORLD {
             let at_ring = set.ring || now.draws || now.riding
-            if p.taps() { t.tap = .Some((p.x, p.y)); t.told = false; t.mark = Dot { x: p.x, y: p.y }; t.mark_t = 0.25; knocks.push(.Light) }
+            // One that broke something meanwhile isn't a tap as well.
+            if p.taps() && !(was_dig && t.digger == p.id) { t.tap = .Some((p.x, p.y)); t.told = false; t.mark = Dot { x: p.x, y: p.y }; t.mark_t = 0.25; knocks.push(.Light) }
             if p.gone { continue }
             // Rests: it breaks, or draws a bow. The first finger to do so has the hand.
             let mine = !digs && (p.role == ON_WORLD) && (was_dig && t.dig_t > 0.0 && t.digging(p) || !was_dig && p.rests(DIG_AFTER))
@@ -378,7 +405,7 @@ fn Touch.look(t: Touch, mut q: Deeds, p: Finger, set: Grasp, w: f32) {
     q.turn(p.dx * k, -p.dy * k)
 }
 
-fn Touch.walk(mut t: Touch, mut q: Deeds, i: u64, set: Grasp, now: Moment) {
+fn Touch.walk(mut t: Touch, mut q: Deeds, i: u64, set: Grasp, now: Situation) {
     let p = t.f.all[i]
     if p.gone { return }
     let r = STICK_R * t.f.pt * set.size
@@ -418,7 +445,7 @@ fn Touch.pick(mut t: Touch, mut q: Deeds, p: Finger, dt: f32, mut knocks: Vec<Kn
     t.rest = .Some((k, core.clampf(t.still_t / 0.45, 0.0, 1.0)))
 }
 
-fn Touch.push_stud(mut t: Touch, mut q: Deeds, p: Finger, set: Grasp, now: Moment, mut knocks: Vec<Knock>) {
+fn Touch.push_stud(mut t: Touch, mut q: Deeds, p: Finger, set: Grasp, now: Situation, mut knocks: Vec<Knock>) {
     let at = (p.role - ON_STUD).to_u64()
     let name = STUDS[at].name.clone()
     if t.studs.find_index({ s => s.at == at }) is .Some(i) { if !p.gone { t.studs[i].down = true } } else { return }
@@ -496,4 +523,4 @@ pub fn meant(g: core.Game, c: Cam, x: f32, y: f32, w: f32, h: f32, pt: f32) -> (
 }
 
 /// Controls given for one way of looking, for a body that looks another way: the feet still go where the thumb points.
-pub fn turned(side: f32, fwd: f32, by: f32) -> (f32, f32) { let (s, c) = (by.sin(), by.cos()); (side * c - fwd * s, side * s + fwd * c) }
+pub fn steps_turned(side: f32, fwd: f32, by: f32) -> (f32, f32) { let (s, c) = (by.sin(), by.cos()); (side * c - fwd * s, side * s + fwd * c) }

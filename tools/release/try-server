@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# try-server SERVER.tar.gz GAME.tar.gz [OUT]   Takes the server's download as somebody who rents a machine would: unpacks it,
+#   starts it with no Blood on the path, and joins with the game somebody else downloaded. OUT gets what both said.
+set -u; f=$(realpath "$1"); game=$(realpath "$2"); out=${3:-tried-server}; mkdir -p "$out"; out=$(realpath "$out"); bad=0; s=
+T=$(mktemp -d); trap '[ -z "$s" ] || kill -KILL $s 2>/dev/null; rm -rf "$T"' EXIT; mkdir "$T/home" "$T/game" "$T/player"
+say() { if [ "$1" = 0 ]; then echo "ok   $2"; else echo "FAIL $2"; bad=1; fi; }
+new() { env -i HOME="$T/home" PATH=/usr/bin:/bin "$@"; }
+port=$((20000 + $$ % 10000))
+tar -xzf "$f" -C "$T"; D=$(echo "$T"/bloodcraft-server-*); cd "$D" || exit 1
+[ -s LICENSE ] && [ -s THIRD_PARTY.md ] && [ -s docs/Blood-license.txt ] && [ -s docs/SERVER.md ] && ls tailcat-LICENSE* > /dev/null; say $? "its licences and its guide are there"
+new ./bcraft --help > "$out/help.txt" 2>&1; say $? "bcraft starts"
+new ./tailcat version | grep -q '^v'; say $? "and so does the helper for invite codes"
+start() {
+  env -i HOME="$T/home" PATH=/usr/bin:/bin ./bloodcraft-server --port $port --bind 127.0.0.1 --when-empty run "$@" >> "$out/server.log" 2>&1 < /dev/null & s=$!
+  local e=$((SECONDS + 60)); until ask health | grep -q ^ok; do kill -0 $s 2>/dev/null && [ $SECONDS -lt $e ] || return 1; sleep .2; done
+}
+ask() { new BLOODCRAFT_SOCKET="$D/server.sock" ./bcraft "$@" 2>&1; }
+stop() { local r e=$((SECONDS + 30)); kill -TERM $s; while kill -0 $s 2>/dev/null; do [ $SECONDS -lt $e ] || kill -KILL $s 2>/dev/null; sleep .2; done; wait $s; r=$?; s=; return $r; }
+start --mode creative --seed 7; say $? "it starts and answers"; [ $bad = 0 ] || { cat "$out/server.log"; exit 1; }
+n=0; for p in kit/plugins/*; do p=$(basename "$p" .blood); n=$((n + 1)); e=$((SECONDS + 20)); until r=$(ask plugins); grep -q "== $p v[0-9]*: running" <<< "$r"; do [ $SECONDS -lt $e ] || break; sleep .2; done; grep -q "== $p v[0-9]*: running" <<< "$r"; say $? "plugin $p runs with no compiler"; done; [ $n -gt 3 ]; say $? "every plugin that comes along was there"
+tar -xzf "$game" -C "$T/game"; printf 'wait 2\ntap t\nwait 0.3\ntype hello from a guest\ntap enter\nwait 2\n' > "$T/s"
+new BLOODCRAFT_SOCKET="$T/player/s" timeout 120 "$T"/game/*/Bloodcraft --join 127.0.0.1:$port --script "$T/s" --name guest --size 320,180 --gfx low --radius 3 --art 32 > "$out/guest.log" 2>&1; say $? "somebody with the game joins and leaves"
+grep -q "hello from a guest" "$out/server.log"; say $? "and is heard"
+ask fill 0 100 0 2 100 2 ribplank | grep -q ^ok; say $? "it can be built in"
+stop; say $? "it saves and stops when asked"
+start; say $? "it starts again"; ask get 1 100 1 | grep -q ribplank; say $? "and what was built is still there"; stop; say $? "it stops again"
+[ $bad = 0 ] || { echo "--- the server said:"; tail -30 "$out/server.log"; echo "--- the guest's game said:"; tail -20 "$out/guest.log"; }
+exit $bad

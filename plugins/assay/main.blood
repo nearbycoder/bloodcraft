@@ -1,0 +1,107 @@
+/// Assay: everything has a worth, counted in grains, and can become something else of the same worth.
+namespace assay
+
+pub fn on_event(e: sdk.Event) needs { sdk.Game } {
+    match e.name {
+        "load" => {
+            goods()
+            sdk.command("assay", "guest", "what things are worth: assay ITEM | assay check | assay set ITEM GRAINS|none | assay grant PLAYER GRAINS")
+            sdk.key("charge", "g", "Assay: how much a rod takes in")
+            sdk.key("form", "h", "Assay: the shape a swayrod works in")
+            sdk.listen("before_break")
+            sdk.every(BEAT.to_f32(), "beat")
+            sdk.every(0.5, "rod")
+            show_phials()
+            reckon()
+        }
+        "defined" => { reckon() }
+        "command" => { if e.arg(0) == "assay" { asked(e, e.arg(1)) } }
+        "key" => { rod_key(e.arg(1), e.arg(0) == "form") }
+        "screen" => { if e.arg(0) == "table" { on_table(e.arg(1), e.arg(2), e.arg(3), if e.arg(3) == "find" { e.field("find") } else { e.arg(4) }) } }
+        "touch" => { touched(e.arg(0), e.int(1), e.int(2), e.int(3), e.arg(4), e.arg(5)) }
+        "use" => { if e.arg(0) == "burst_rod" { burst(e.arg(1)) } else if e.arg(0).ends_with("_charm") { nudge(e.arg(1), e.arg(0)) } }
+        "press" => { if sdk.block_at(e.int(1), e.int(2), e.int(3)) > 0 && (e.arg(0) == "choose" || e.arg(0) == "stop") { if sdk.player(e.arg(4)) is .Some(p) { choose(p, e.arg(0), e.int(1), e.int(2), e.int(3)) } } }
+        "place" => { placed(e.arg(0), e.int(1), e.int(2), e.int(3), e.arg(4)) }
+        "before_break" => { broken(e.arg(0), e.int(1), e.int(2), e.int(3), e.arg(4)) }
+        "timer" => {
+            if e.arg(0) == "rod" { for p in sdk.everyone() { if p.tool() == "swayrod" { p.set_aim(rod_aim(p)) } } }
+            else {
+                let turn = sdk.load(0).to_i64() + 1
+                sdk.store(0, turn.to_f64())
+                flow(turn)
+                for p in sdk.everyone() { wear(p); panel(p) }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn touched(block: str, x: i32, y: i32, z: i32, who: str, item: str) needs { sdk.Game } {
+    let .Some(p) = sdk.player(who) else { return }
+    // A table or a well is there to be used, whatever is in hand.
+    if item == "swayrod" && block != "assay_table" && well_of(block).is_none() { sway(who, block); return }
+    if p.sneaking { return }
+    if block == "assay_table" { if size_of(p.tool()) > 0 { swap(p) } else { p.keep("page", "0"); chime(p, "open"); open_table(who) } }
+    else if well_of(block).is_some() {
+        enlist(block, x, y, z)
+        let n = stock(x, y, z)
+        stocked(x, y, z, 0)
+        credit(who, n)
+        p.tell(if n > 0 { "${said(n)} grains gathered." } else { "The well is empty. It needs light from above." })
+    }
+}
+
+fn placed(block: str, x: i32, y: i32, z: i32, who: str) needs { sdk.Game } {
+    if is_work(block) { enlist(block, x, y, z) }
+    if block == "assay_table" {
+        let _ = sdk.keep_on(sdk.of_block(x, y, z), "of", who)
+        sdk.run("as $who waypoint add assay_table $x $y $z color=8af0dc icon=gem")
+    }
+}
+
+/// What was in it goes to whoever breaks it.
+fn broken(block: str, x: i32, y: i32, z: i32, who: str) needs { sdk.Game } {
+    if !is_work(block) { return }
+    let n = stock(x, y, z)
+    if n > 0 { stocked(x, y, z, 0); credit(who, n); sdk.tell(who, "${said(n)} grains gathered.") }
+}
+
+/// Works out every price again, and puts it beside every item.
+fn reckon() needs { sdk.Game } {
+    let s = weigh(sdk.ways(), fixed(sdk.kept("set")))
+    let book = s.book()
+    if book == sdk.kept("book") && sdk.load(1) > 0.5 { return }
+    sdk.keep("book", book)
+    sdk.store(1, 1.0)
+    let all: Vec<(str, str)> = []
+    for i in 0..s.names.len() {
+        let p = s.price[i]
+        if p.gives < 0 { continue }
+        all.push((s.names[i].clone(), if p.costs < 0 { "${said(p.gives)}, one of a kind" } else if p.costs == p.gives { said(p.gives) } else { "${said(p.gives)}, costs ${said(p.costs)}" }))
+    }
+    sdk.facts("worth", all)
+}
+
+fn asked(e: sdk.Event, who: str) needs { sdk.Game } {
+    let a = e.arg(2)
+    let boss = rank(sdk.role(who)) >= 2 || who.len() == 0
+    if a == "check" {
+        reckon()
+        let bad = flaws(sdk.ways(), sdk.kept("book"))
+        if bad.len() > 0 { sdk.cancel(std.text.join(bad, "\n")) } else { sdk.answer("nothing anyone can make, work or break gains") }
+        return
+    }
+    if a == "book" { sdk.answer(sdk.kept("book")); return }
+    if a == "set" || a == "grant" {
+        if !boss { sdk.cancel("only an admin may do that"); return }
+        if a == "grant" { credit(e.arg(3), whole(e.arg(4))); sdk.answer("${e.arg(3)} has ${said(grains_of(e.arg(3)))} grains"); return }
+        let rest = [l.clone() for l in sdk.kept("set").lines() if !l.starts_with("${e.arg(3)} ")]
+        if e.arg(4) != "none" { rest.push("${e.arg(3)} ${whole(e.arg(4))}") }
+        sdk.keep("set", std.text.join(rest, "\n"))
+        reckon()
+        a = e.arg(3)
+    }
+    let p = look(sdk.kept("book"), a)
+    if p.gives < 0 { sdk.cancel("${if a.len() == 0 { "nothing" } else { a }} has no worth"); return }
+    sdk.answer("$a gives ${said(p.gives)} grains${if p.costs >= 0 { " and costs ${said(p.costs)}" } else { ", and none can be made" }}")
+}

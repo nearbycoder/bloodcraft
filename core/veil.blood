@@ -1,0 +1,148 @@
+/// The sealed line between a player and a server they reached over the network.
+///
+/// Each server owns a key pair. The player's side makes a fresh key, the server answers with its own
+/// and a fresh one of its own, and both mix them into two traffic keys nobody listening can work out
+/// (X25519, HKDF-SHA256, ChaCha20-Poly1305). Only then does the player say who they are.
+///
+/// `bond` is different for every connection and the same at both ends of one. Whatever proves who a
+/// player is must be made over it: then a server in the middle can't pass one player's proof on to
+/// another server, because its two connections have two different bonds.
+///
+/// Like the rest of core this does no I/O: raw bytes go in and out, and randomness is handed in.
+namespace core
+
+const VEIL_MARK: [u8; 4] = ['B', 'C', 'V', '1']
+/// Most bytes in one sealed record.
+const RECORD: u64 = 16000
+
+pub struct Veil {
+    /// True on the server's side.
+    host: bool
+    mine: [u8; 32]
+    /// The server's lasting secret key; only the server's side has it.
+    keep: [u8; 32] = [0u8; 32]
+    /// The server's public key, once known.
+    pub server: [u8; 32] = [0u8; 32]
+    pub ready: bool = false
+    /// What this connection, and no other, was agreed with.
+    pub bond: [u8; 32] = [0u8; 32]
+    key_in: [u8; 32] = [0u8; 32]
+    key_out: [u8; 32] = [0u8; 32]
+    n_in: u64 = 0
+    n_out: u64 = 0
+    raw: Vec<u8> = []
+    /// Heartbeats heard: two bytes of 255 where a record would begin, which a held up program's helper thread sends (see
+    /// game/native/steady.c). They are not sealed, so they only ever count as a sign of life and never reach `plain`.
+    pub beats: u32 = 0
+    /// Sealed bytes waiting to be written to the wire.
+    pub out: Vec<u8> = []
+}
+
+fn b32(b: [u8]) -> [u8; 32] { let k: [u8; 32] = [0u8; 32]; for i in 0..32u64 { k[i] = b[i] }; k }
+
+/// The player's end. `fresh` is 32 random bytes used for this connection only.
+pub fn Veil.guest(fresh: [u8; 32]) -> Veil {
+    let v = Veil { host: false, mine: fresh }
+    v.out.push_bytes(VEIL_MARK)
+    v.out.push_bytes(std.crypto.x25519_public(fresh))
+    v
+}
+
+/// The server's end.
+pub fn Veil.server(keep: [u8; 32], fresh: [u8; 32]) -> Veil { Veil { host: true, mine: fresh, keep, server: std.crypto.x25519_public(keep) } }
+
+/// Works out both traffic keys. `a` mixes the fresh keys, so old traffic stays shut if a server's key
+/// leaks later; `b` mixes the server's lasting key, which proves who is answering.
+fn Veil.agree(mut v: Veil, guest: [u8; 32], host: [u8; 32], a: [u8; 32], b: [u8; 32]) {
+    let said: Vec<u8> = []
+    said.push_str("bloodcraft veil 1")
+    said.push_bytes(guest)
+    said.push_bytes(v.server)
+    said.push_bytes(host)
+    let both: Vec<u8> = []
+    both.push_bytes(a)
+    both.push_bytes(b)
+    let root = std.crypto.hkdf_sha256_extract(std.crypto.sha256(said), both)
+    let up = std.crypto.hmac_sha256(root, "guest to host")
+    let down = std.crypto.hmac_sha256(root, "host to guest")
+    v.key_in = if v.host { up } else { down }
+    v.key_out = if v.host { down } else { up }
+    v.bond = std.crypto.hmac_sha256(root, "bond")
+    v.ready = true
+}
+
+fn nonce_of(n: u64) -> [u8; 12] { let k: [u8; 12] = [0u8; 12]; for i in 0..8u64 { k[i] = ((n >> (i * 8).to_u32()) & 255).to_u8() }; k }
+
+/// Seals bytes into `out`. Only once `ready`.
+pub fn Veil.give(mut v: Veil, plain: [u8]) {
+    let at: u64 = 0
+    while at < plain.len() {
+        let n = if plain.len() - at > RECORD { RECORD } else { plain.len() - at }
+        v.seal(plain[at..at + n])
+        at += n
+    }
+}
+
+/// Seals a farewell, if there is anyone to seal it to.
+pub fn Veil.give_last(mut v: Veil, plain: [u8]) { if v.ready { v.give(plain) } }
+
+fn Veil.seal(mut v: Veil, part: [u8]) {
+    let head: [u8; 2] = [(part.len() & 255).to_u8(), (part.len() >> 8).to_u8()]
+    let box: Vec<u8> = Vec.zeroed_u8(part.len() + 16)
+    let ok = (try std.crypto.chacha20_poly1305_seal_into(v.key_out, nonce_of(v.n_out), head, part, mut box)).is_ok()
+    v.n_out += 1
+    if ok { v.out.push_bytes(head); v.out.push_bytes(box) }
+}
+
+/// Takes bytes off the wire and adds what they said to `plain`. False once the line makes no sense:
+/// someone changed, repeated or dropped a record, or isn't speaking this protocol.
+pub fn Veil.take(mut v: Veil, bytes: [u8], mut plain: Vec<u8>) -> bool {
+    v.raw.push_bytes(bytes)
+    let at: u64 = 0
+    if !v.ready {
+        if v.host {
+            for i in 0..4u64 { if i < v.raw.len() && v.raw[i] != VEIL_MARK[i] { return false } }
+            if v.raw.len() < 36 { return true }
+            let guest = b32(v.raw.view_of()[4..36])
+            let .Ok(a) = try std.crypto.x25519_shared(v.mine, guest) else { return false }
+            let .Ok(b) = try std.crypto.x25519_shared(v.keep, guest) else { return false }
+            let fresh = std.crypto.x25519_public(v.mine)
+            v.out.push_bytes(VEIL_MARK)
+            v.out.push_bytes(v.server)
+            v.out.push_bytes(fresh)
+            v.agree(guest, fresh, a, b)
+            // An empty record: the first thing the guest can check.
+            v.seal([])
+            at = 36
+        } else {
+            for i in 0..4u64 { if i < v.raw.len() && v.raw[i] != VEIL_MARK[i] { return false } }
+            if v.raw.len() < 86 { return true }
+            v.server = b32(v.raw.view_of()[4..36])
+            let host = b32(v.raw.view_of()[36..68])
+            let .Ok(a) = try std.crypto.x25519_shared(v.mine, host) else { return false }
+            let .Ok(b) = try std.crypto.x25519_shared(v.mine, v.server) else { return false }
+            v.agree(std.crypto.x25519_public(v.mine), host, a, b)
+            at = 68
+        }
+        v.mine = [0u8; 32]
+        v.keep = [0u8; 32]
+    }
+    v.beats = 0
+    while v.raw.len() >= at + 2 {
+        let n = v.raw[at].to_u64() | (v.raw[at + 1].to_u64() << 8)
+        if n == 65535 { v.beats += 1; at += 2; continue }
+        if n > RECORD { v.ready = false; return false }
+        if v.raw.len() < at + n + 18 { break }
+        let was = plain.len()
+        plain.resize_u8(was + n, 0)
+        let ok = (try std.crypto.chacha20_poly1305_open_into(v.key_in, nonce_of(v.n_in), v.raw.view_of()[at..at + 2], v.raw.view_of()[at + 2..at + n + 18], mut plain[was..was + n])).is_ok()
+        if !ok { plain.resize_u8(was, 0); v.ready = false; return false }
+        v.n_in += 1
+        at += n + 18
+    }
+    if at > 0 { v.raw = [v.raw[k] for k in at..v.raw.len()] }
+    true
+}
+
+/// A server's key as text, for the list of servers met before and for people to compare.
+pub fn key_text(server: [u8]) -> str { hex_of(server) }

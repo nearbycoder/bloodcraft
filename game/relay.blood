@@ -32,7 +32,7 @@ fn Relay.waits(q: Relay) -> bool { q.said.any({ a => !(a.0 is .Here) }) }
 
 /// While there is no connection and the game tries to get back in, a question on its way waits: it is asked again once the
 /// game is in (`Client.resume`), and answered with what became of it.
-fn Relay.turn(mut q: Relay, mut sh: Shell, mut c: core.Client, mut robot: Robot, mut req: Vec<u8>, dt: f32, line: Line, again: Again) needs { Ctl, Gl, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
+fn Relay.turn(mut q: Relay, mut sh: Shell, mut c: core.Client, mut robot: Robot, mut req: Vec<u8>, dt: f32, line: Line, again: Again) needs { agents.Procs, Ctl, Gl, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
     Ctl.push()
     q.left = core.clampf(q.left + dt * 9.0, 0.0, 12.0)
     let up = line.wire >= 0
@@ -43,16 +43,18 @@ fn Relay.turn(mut q: Relay, mut sh: Shell, mut c: core.Client, mut robot: Robot,
         q.down = if up { 0.0 } else { q.down + dt }
         // A typed command has no mark, so nobody can say what became of it.
         if !up { for k in 0..q.said.len() { if q.said[k].0 is .Typed(_) { q.said[k] = (.Here, "error: the line to ${q.server} dropped before it answered; look whether this was done") } } }
-        let lost = !up && (!hopes || q.down > RELAY_HOPE || !q.said.any({ a => a.0 is .Asked(_) }))
+        // What may be asked again, or was not sent yet, waits for the line.
+        let next = q.todo.len() > 0 && is_long(q.todo[q.todo.len() - 1])
+        let lost = !up && (!hopes || q.down > RELAY_HOPE || !(next || q.said.any({ a => a.0 is .Asked(_) })))
         if !up && !lost { return }
         if q.age > RELAY_WAIT || lost || (up && c.ended.len() > 0) {
             let why = if c.ended.len() > 0 && !hopes { "error: ${c.ended}" } else if !up { "error: ${q.server} is out of reach. This game keeps trying to get back in" } else { "error: the server did not answer" }
             for k in 0..q.said.len() { if !(q.said[k].0 is .Here) { q.said[k] = (.Here, why.clone()) } }
             if q.todo.len() > 0 { q.said.push((.Here, why)); q.todo.clear() }
         }
-        q.pass(mut sh, mut c, mut robot)
+        q.pass(mut sh, mut c, mut robot, up)
         if q.todo.len() > 0 || q.waits() { return }
-        Ctl.reply("${std.text.join([a.1.clone() for a in q.said], "\n")}\n")
+        Ctl.reply("${core.shown_text(std.text.join([a.1.clone() for a in q.said], "\n"))}\n")
         q.open = false
         return
     }
@@ -65,16 +67,17 @@ fn Relay.turn(mut q: Relay, mut sh: Shell, mut c: core.Client, mut robot: Robot,
     q.open = true
     q.server = if again.place is .Some(p) { p.label() } else { "" }
     q.age = 0.0
+    q.down = 0.0
     q.said.clear()
     q.todo = [l.trim().clone() for l in body.lines() if l.trim().len() > 0]
     q.todo.reverse()
-    q.pass(mut sh, mut c, mut robot)
+    q.pass(mut sh, mut c, mut robot, up)
 }
 
 /// Passes lines on in order. A long one goes alone, since questions and commands travel apart.
-fn Relay.pass(mut q: Relay, mut sh: Shell, mut c: core.Client, mut robot: Robot) needs { Gl, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
+fn Relay.pass(mut q: Relay, mut sh: Shell, mut c: core.Client, mut robot: Robot, up: bool) needs { agents.Procs, Gl, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Clock, std.sys.Process } {
     while q.todo.len() > 0 {
-        let l = q.todo[q.todo.len() - 1].clone()
+        let l = core.typed_there(q.todo[q.todo.len() - 1], core.realm_of(c.g.p.body.p.x.floor().to_i32()) == 1)
         let long = is_long(l)
         if q.said.any({ a => a.0 is .Asked(_) }) || (long && (q.waits() || q.left < 1.0)) { return }
         // A client keeps a hundred answers between two frames, so no more than that may be on their way.
@@ -91,6 +94,7 @@ fn Relay.pass(mut q: Relay, mut sh: Shell, mut c: core.Client, mut robot: Robot)
         if here is .None { here = sh.perform(mut c.g, l) }
         if here is .Some(r) { q.said.push((.Here, r.clone())) }
         else if long { q.left -= 1.0; q.said.push((.Asked(c.request(l)), "")) }
+        else if !up { q.said.push((.Here, "error: ${q.server} is out of reach, so this was not done. This game keeps trying to get back in")) }
         else { q.said.push((.Typed(c.ask(l)), "")) }
     }
 }

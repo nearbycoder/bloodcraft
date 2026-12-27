@@ -174,6 +174,8 @@ def main():
     files["site/icon-180.png"] = png(large("full", .92), 180)  # for telephones, which round the corners themselves
     files["site/icon-192.png"], files["site/icon-512.png"] = at(192), at(512)
     files["site/icon-maskable.png"] = png(large("full", .72), 512)  # may be cut to a circle of 80%
+    # Apple cuts its own corners and refuses an icon with anything clear in it.
+    files["phone/ios/Assets.xcassets/AppIcon.appiconset/icon.png"] = run("magick", "png:-", "-alpha", "off", "-strip", "png24:-", give=png(large("full", .92), 1024))
     files["site/site.webmanifest"] = json.dumps({
         "name": "Bloodcraft", "short_name": "Bloodcraft", "start_url": "/", "display": "browser", "background_color": "#17090f", "theme_color": "#17090f",
         "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png"}, {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png"},
