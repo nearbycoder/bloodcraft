@@ -89,7 +89,9 @@ def presets():
         r = h.agent('test'); expect(f'{me}: a test notices', r.returncode == 1 and 'could talk and not build' in r.stdout, r)
         h.env['FAKE'] = 'hang'; f = h.dir / 'job'; p = subprocess.Popen([BCRAFT, 'agent', 'run', str(f)], env=h.env, stdout=subprocess.DEVNULL, start_new_session=True)
         for _ in range(100):
-            if (h.dir / '.agents/run/ivo/out.log').exists() and 'think' in (h.dir / '.agents/run/ivo/out.log').read_text(): break
+            try:
+                if 'think' in (h.dir / '.agents/run/ivo/out.log').read_text(): break
+            except FileNotFoundError: pass    # not there yet, or just being made anew
             time.sleep(.1)
         os.killpg(p.pid, 15); p.wait(); time.sleep(.5); expect(f'{me}: is gone when stopped', not alive(str(h.dir)), alive(str(h.dir)))
         h.env.update(FAKE='broken', FAKE_VERSION=old); n = len(h.log()); (h.dir / '.agents/versions').unlink(missing_ok=True); ev, _ = h.job()

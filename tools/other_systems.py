@@ -125,7 +125,7 @@ def stage(root, to, packs):
     shutil.rmtree(to, ignore_errors=True); to.mkdir(parents=True); shutil.copy(root / "package.lock", to)
     names = [n for n in packs if n not in ("sdk", "island", "server")]
     for n in names: shutil.copytree(root / n, to / n, ignore=shutil.ignore_patterns(".blood", ".build", "win", "android", "ios"))
-    (to / "workspace.blood").write_text(f"Workspace {{ members: [{', '.join(chr(34) + n + chr(34) for n in names)}] }}\n")
+    (to / "workspace.blood").write_text(re.sub(r"members: .*", f"members: [{', '.join(chr(34) + n + chr(34) for n in names)}] }}", (root / "workspace.blood").read_text()))
     for n in names:
         for c in (to / n).glob("native/*.[ch]"):
             text = c.read_text(); new = text.replace('"../../game/native/', '"game/')
@@ -167,7 +167,7 @@ def main():
         systems = {
             "Windows": (["game", "cli"], "windows", ["--target=x86_64-pc-windows-gnu", "-D_UCRT", "-D__USE_MINGW_ANSI_STDIO=0", "-D_SSIZE_T_DEFINED", "-D_PID_T_", "-D_MODE_T_", "-D_WIN32_WINNT=0x0A00", "-nostdlibinc", *use(t / "windows", libc / "include/any-windows-any")]),
             "the Mac": (["game", "cli"], "macos", ["--target=arm64-apple-macos11", *mac])}
-        if es: systems["an iPhone"] = (["phone"], None, ["--target=arm64-apple-ios17", *use(t / "phone"), *mac])
+        if es: systems["an iPhone"] = (["phone"], None, ["--target=arm64-apple-ios17.4", *use(t / "phone"), *mac])
         else: print("other_systems: not read as an iPhone would, since GLES3/gl32.h isn't here")
         ndk = os.environ.get("ANDROID_NDK_HOME"); roots = list(Path(ndk).glob("toolchains/llvm/prebuilt/*/sysroot")) if ndk else []
         if roots: systems["Android"] = (["phone"], None, ["--target=aarch64-linux-android28", f"--sysroot={roots[0]}", *use()])

@@ -195,9 +195,10 @@ Set `BLOODCRAFT_HOME` and `BLOODCRAFT_SOCKET` (keep the path under 100 bytes) to
 
 ## Blood, as learned the hard way
 
-- `~/.blood/default/share/skill/std.sig` and `pkg.sig` hold every signature. Grep them; don't guess. Sources and docs: [github.com/anomalyco/blood](https://github.com/anomalyco/blood).
+- `toolchain` in `workspace.blood` says which Blood this is built with, and `blood` takes that one by itself, whichever is the usual one on your computer. Scripts find it with `tools/blood-bin`.
+- `share/skill/std.sig` and `pkg.sig` in the folder `tools/blood-bin` names hold every signature. Grep them; don't guess. Sources and docs: [github.com/anomalyco/blood](https://github.com/anomalyco/blood).
 - `"""` must be followed by a line break. `$` in strings interpolates; write `$$` for a dollar.
-- No `&`; no `mut` in patterns, so you can't mutate through `if x is .Some(mut y)`; index instead.
+- No `&`; no `mut` in patterns, and what a pattern names is a copy that can't be changed: index instead, or take a copy of your own first (`if x is .Some(was) { let y = was; .. }`) and put it back.
 - Closures can only be passed directly to a call, never stored. In a condition, wrap them: `while f({ x => .. })`.
 - `if c { .None } else { .Some(x) }` needs a type on the `let`. Slices to `Vec`: `[v[k] for k in a..b]`.
 - `text.find` and friends raise; use `(try s.find("x")).ok()`. `Vec.pop/remove/swap_remove` raise: use `?? fallback`.

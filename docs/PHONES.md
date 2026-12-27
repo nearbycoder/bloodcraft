@@ -46,8 +46,10 @@ A controller works by Bluetooth or USB and can come and go while you play. Its b
     tools/phone/try-ios APP OUT      the same in the simulator
     tools/phone/emulator newest      an emulated Android phone, on a build machine
 
-The Android build wants `ANDROID_HOME` with platform 36 or newer and build tools 35 or newer, `ANDROID_NDK_HOME` with NDK 30 (Clang 18 in NDK 27 refuses what Blood 0.0.19 writes),
+The Android build wants `ANDROID_HOME` with platform 36 or newer and build tools 35 or newer, `ANDROID_NDK_HOME` with NDK 30, the one our builds are made with,
 Java 17, CMake, and Blood. There is no Gradle. `BLOODCRAFT_VERSION=0.2.1-rc.1` names the version, and `tools/phone/number` turns it into the number by which Android tells newer from older. Without `ANDROID_KEYSTORE` it is signed with a key made on the spot: fine for trying, but an app signed with another key can't be updated in place.
+
+The app for iPhones wants iOS 17.4 or newer, because Blood waits on threads there with calls that came with it.
 
 `ASK=1 tools/phone/apk` makes an app that asks OpenGL after every call whether it went well and names the line where it did not. It is far too slow to play with.
 

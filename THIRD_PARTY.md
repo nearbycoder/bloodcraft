@@ -4,7 +4,7 @@ Bloodcraft is under the [MIT License](LICENSE). Its world, creatures, textures, 
 
 | What | Where | Licence |
 | --- | --- | --- |
-| [Blood](https://github.com/anomalyco/blood), the language: its standard library and its `image` and `zip` packages are compiled into the game | fetched when building | MIT, with the [notices of its own parts](https://github.com/anomalyco/blood/blob/dev/THIRD-PARTY-NOTICES.md) |
+| [Blood](https://github.com/anomalyco/blood), the language: its standard library and its `image` package are compiled into the game | fetched when building | MIT, with the [notices of its own parts](https://github.com/anomalyco/blood/blob/dev/THIRD-PARTY-NOTICES.md) |
 | [SDL3](https://www.libsdl.org): window, input and sound | your system's; a packaged copy brings one in `lib/` | zlib |
 | [Emscripten](https://emscripten.org) with the C library [musl](https://musl.libc.org) and LLVM's compiler-rt | only in the version for browsers, compiled into it | MIT, and Apache 2.0 with LLVM's exception for compiler-rt; the texts are in its `licences.txt` |
 | Microsoft's `vcruntime140.dll` | only in the downloads for Windows | Microsoft's terms for [files that may be passed on](https://learn.microsoft.com/visualstudio/releases/2022/redistribution); it is not under MIT |

@@ -18,13 +18,13 @@ For the whole game, get a [download](https://github.com/nearbycoder/bloodcraft/r
 - **Windows**, 64-bit: run the `-setup.exe`, or unpack the `.zip` and start Bloodcraft in it.
 - **Linux**, 64-bit Intel, AMD or ARM: make the `.AppImage` executable and start it, or unpack the `.tar.gz` and start Bloodcraft in it.
 
-To build it yourself you need [Blood](https://github.com/anomalyco/blood) 0.0.19, a C compiler, and SDL3 and OpenGL with their headers. On Linux and macOS, in a terminal, once:
+To build it yourself you need [Blood](https://github.com/anomalyco/blood) 0.0.24, a C compiler, and SDL3 and OpenGL with their headers. On Linux and macOS, in a terminal, once:
 
     git clone https://github.com/nearbycoder/bloodcraft
     cd bloodcraft
     ./play
 
-It builds the game the first time, which takes some minutes, then opens it. That first time needs the internet, for two small libraries Blood keeps in its own cache. It never installs anything: if something is missing, it tells you what and stops. After that you can start it like any other program:
+It builds the game the first time, which takes some minutes, then opens it. That first time needs the internet, for a small library Blood keeps in its own cache. It never installs anything: if something is missing, it tells you what and stops. After that you can start it like any other program:
 
 - `tools/desktop` adds Bloodcraft to your application menu. `tools/desktop --remove` takes it out.
 - `tools/package` makes a folder and a `.tar.gz` that start with a double-click on another computer of the same kind, with nothing to build.

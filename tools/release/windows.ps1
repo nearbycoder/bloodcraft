@@ -1,29 +1,14 @@
 # windows.ps1   gets a Windows build machine ready: Blood's compiler in C:\blood and SDL3 in game\native\win.
 # Both are checked against the sums below and thrown away when they differ.
-#
-# Blood 0.0.19 has no Windows download. Its makers' own workflow builds, installs and tests one all the same, and this is
-# that: run 51186235186 of anomalyco/blood, on 22 December 2026, from commit e586e2d8. GitHub deletes it on 21 January 2027.
-# Our workflow keeps the checked file in its cache. Once a release of Blood has a Windows archive, take that instead.
-param([string]$Keep = 'C:\blood-keep')
 $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $true
 $root = Split-Path (Split-Path $PSScriptRoot)
 function Checked($file, $sum) { if ((Get-FileHash -Algorithm SHA256 $file).Hash -ne $sum) { Remove-Item $file; throw "$file isn't the file this game was built with, so it was thrown away." } }
 
-$blood = Join-Path $Keep 'blood-0.0.19-windows-x86_64.zip'
-if (-not (Test-Path $blood)) {
-  New-Item -ItemType Directory -Force $Keep | Out-Null; $t = Join-Path $env:RUNNER_TEMP 'blood-artifact'; New-Item -ItemType Directory -Force $t | Out-Null
-  # A copy among our own releases, if somebody has put one there: docs/RELEASING.md says how. Then its makers' own.
-  $PSNativeCommandUseErrorActionPreference = $false
-  curl.exe -fsSL --proto '=https' --proto-redir '=https' --retry 2 --max-time 300 -o "$t\ours.zip" 'https://github.com/nearbycoder/bloodcraft/releases/download/blood-0.0.19-windows/blood-0.0.19-windows-x86_64.zip' 2>$null; $ours = $LASTEXITCODE -eq 0
-  $PSNativeCommandUseErrorActionPreference = $true
-  if ($ours) { Move-Item "$t\ours.zip" $blood } else {
-    cmd /c "gh api repos/anomalyco/blood/actions/artifacts/17601909761/zip > `"$t\a.zip`""
-    Checked "$t\a.zip" 'b5f665b91e2aa090d148eae27452d9919f357afd36fc6f6d99bba07f079fc3d6'
-    tar -xf "$t\a.zip" -C $t; Move-Item "$t\blood-0.0.19-windows-x86_64.zip" $blood
-  }
-}
-Checked $blood 'b6022a970cda352964d2e5ed3fab38d76bedc9f6f4f362b1916b576d133a1e2c'
-if (-not (Test-Path C:\blood\bin\blood.exe)) { New-Item -ItemType Directory -Force C:\blood | Out-Null; tar -xf $blood -C C:\blood }
+$version = '0.0.24'; $t = Join-Path $env:RUNNER_TEMP 'blood'; New-Item -ItemType Directory -Force $t | Out-Null
+curl.exe -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 600 -o "$t\blood.zip" "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-windows-x86_64.zip"
+# From SHA256SUMS.txt in Blood's release, read on 2026-12-26.
+Checked "$t\blood.zip" '4ccd1918b849cb54553112a2b00e8241a4e9b2b5f195dd6adef20937a86e1ab2'
+if (-not (Test-Path C:\blood\bin\blood.exe)) { New-Item -ItemType Directory -Force C:\blood | Out-Null; tar -xf "$t\blood.zip" -C C:\blood }
 $env:PATH = "C:\blood\bin;$env:PATH"; if ($env:GITHUB_PATH) { 'C:\blood\bin' >> $env:GITHUB_PATH }
 C:\blood\bin\blood.exe --version
 

@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+BIN = subprocess.run([ROOT / "tools/blood-bin"], capture_output=True, text=True, check=True).stdout.strip()
 WORK = ROOT / ".build/web"
 OUT = WORK / "site/play"
 KEEP = Path(os.environ.get("BLOODCRAFT_EMSDK") or Path.home() / ".cache/bloodcraft-src/emsdk")
@@ -20,8 +21,8 @@ EM = "7.0.5"
 EM_URL = "https://storage.googleapis.com/webassembly/emscripten-releases-builds/linux/0c579737e35d4ae5609d3984dbda51ac113f7dff/wasm-binaries.tar.xz"
 EM_SUM = "7f9040402eddaa48a673ba1d4268a83b3271222fe6534d7d579f8607e715ebd0"
 # The std of this Blood, with web/blood.patch: a clock, and no threads to wait for.
-BLOOD = "0.0.19"
-BLOOD_COMMIT = "2d107f137191b2c89b36998034017627a48fbf34"
+BLOOD = "0.0.24"
+BLOOD_COMMIT = "41b020de0f8213cccfbd1d538d937ca0eb4b9c1a"
 SDL = "3.4.22"  # as in tools/release/sdl
 SDL_SUM = "60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427"
 JOBS = os.environ.get("JOBS") or str(max(4, (os.cpu_count() or 8) // 2))
@@ -56,7 +57,7 @@ def emscripten():
         run("tar", "xf", KEEP / "wasm-binaries.tar.xz", "-C", KEEP / EM)
     conf = KEEP / EM / "config.py"
     conf.write_text(f"LLVM_ROOT = {str(at / 'bin')!r}\nBINARYEN_ROOT = {str(at)!r}\nNODE_JS = {shutil.which('node')!r}\nCACHE = {str(KEEP / EM / 'cache')!r}\n")
-    return at, {**os.environ, "EM_CONFIG": str(conf), "PATH": f"{at / 'emscripten'}:{Path.home()}/.blood/bin:{os.environ['PATH']}"}
+    return at, {**os.environ, "EM_CONFIG": str(conf), "PATH": f"{at / 'emscripten'}:{BIN}:{os.environ['PATH']}"}
 
 
 def sdl(em, env):
@@ -130,6 +131,8 @@ def fit(a, b):
             if not m:
                 sys.exit(f"Blood's own `{n}` isn't where it was; see THEIRS in tools/web")
             s = s[:m.start()] + f"declare {m[1]}{re.sub(r' %[A-Za-z0-9_.]+', '', m[2])})\n" + s[m.end():]
+    # Blood's clock is WASI's and asks for it without saying whose it is; Emscripten has it under WASI's own name.
+    s = re.sub(r"^(declare i32 @__wasi_clock_time_get\([^\n]*)", r'\1 "wasm-import-module"="wasi_snapshot_preview1" "wasm-import-name"="clock_time_get"', s, flags=re.M)
     # The page and its workers are linked from the same files, each with only what its own start leads to.
     s = re.sub(r'"wasm-export-name"="hw_\w+"', "", s)
 
@@ -142,7 +145,10 @@ def fit(a, b):
 
 LD = """#!/usr/bin/env bash
 # Keeps what Blood would have linked, for Emscripten to do it. Blood gets an empty module, which it wants to see.
-: > "{work}/parts.txt"; out=; n=; for x in "$@"; do if [ -n "$n" ]; then out=$x; n=; fi; case $x in -o) n=1;; @*) cat "${{x#@}}" >> "{work}/parts.txt";; esac; done
+# As copies: once this Blood is done, another one may clear its files out of the cache they share.
+set -e; rm -rf "{work}/parts"; mkdir "{work}/parts"; i=0
+out=; n=; for x in "$@"; do if [ -n "$n" ]; then out=$x; n=; fi; case $x in -o) n=1;; @*) cat "${{x#@}}"; echo;; esac; done > "{work}/given.txt"
+while read -r x; do case $x in "") ;; /*.o) i=$((i + 1)); cp "$x" "{work}/parts/$i.o"; echo "{work}/parts/$i.o";; *) echo "$x";; esac; done < "{work}/given.txt" > "{work}/parts.txt"
 printf '\\0asm\\1\\0\\0\\0' > "$out"
 """
 
@@ -189,7 +195,7 @@ def pack():
 
 def licences(em):
     """Whose work is in here, and on what terms: without these it may not be passed on. One text beside the page."""
-    blood = Path(shutil.which("blood")).resolve().parent
+    blood = Path(BIN, "blood").resolve().parent
     parts = [("Bloodcraft", ROOT / "LICENSE"), ("What Bloodcraft uses from others", ROOT / "THIRD_PARTY.md"), ("The letters", ROOT / "docs/OFL.txt"), ("Music and sounds", ROOT / "docs/AUDIO_CREDITS.md"),
              ("Blood", blood / "LICENSE"), ("Parts of Blood", blood / "THIRD-PARTY-NOTICES.md"), ("SDL", KEEP / f"sdl-{SDL}-src/LICENSE.txt"), ("Emscripten", em / "emscripten/LICENSE"),
              ("musl, the C library in Emscripten", em / "emscripten/system/lib/libc/musl/COPYRIGHT"), ("compiler-rt, in Emscripten", em / "emscripten/system/lib/compiler-rt/LICENSE.TXT")]
