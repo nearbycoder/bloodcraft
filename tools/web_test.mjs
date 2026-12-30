@@ -148,7 +148,16 @@ const PARTS = {
   // Drawn by the processor nobody can play, but it can be seen to start: for a machine without a graphics chip.
   async starts() {
     const b = await open(); await b.go(site); await b.over(20000).catch(() => {}); const v = await b.js("document.getElementById('said').textContent"); see("without a graphics chip it says so", /without the graphics chip/.test(v), v);
-    await b.go(site + "?anyway=1"); await b.up(); await b.until("Module.answers.length === 0 && performance.now() > 15000", 10000); await b.shot("starts");
+    // Hold back the workers' module until the rest of the game is ready. Previously the first land request
+    // was mistaken for the module when this download came last.
+    await b.before(`(() => {
+      const get = window.fetch, wait = new Promise(go => { window.sendLand = go; });
+      window.fetch = async (url, ...args) => { if (String(url).startsWith("hand.wasm")) await wait; return get(url, ...args); };
+    })()`);
+    await b.go(site + "?anyway=1");
+    await b.until("globalThis.Module?.ENV?.BLOODCRAFT_OPTIONS !== undefined");
+    see("the game waits for the workers' module", await b.js("document.getElementById('said').textContent !== 'Starting'"));
+    await b.js("window.sendLand()"); await b.up(); await b.until("Module.answers.length === 0 && performance.now() > 15000", 10000); await b.shot("starts");
     const files = await kept(b); see("and starts all the same", files.length > 0, files.join(" ").slice(0, 200)); see("nothing went wrong unseen", !b.errors.length, b.errors.join(" | ").slice(0, 500)); await b.close();
   },
   async without() {

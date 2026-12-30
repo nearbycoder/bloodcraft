@@ -95,6 +95,7 @@ async function start() {
         await store.load(m.FS); store.watch(m.FS);
         m.ENV.BLOODCRAFT_OPTIONS = asked.get("options") ?? sessionStorage.getItem("again") ?? ""; sessionStorage.removeItem("again");
         for (const [k, w] of asked) if (/^BLOODCRAFT_[A-Z_]+$/.test(k)) m.ENV[k] = w;
+        await code; // Each worker must get its module before the game sends it work.
         $("bar").value = 1; say("Starting"); setTimeout(() => m.removeRunDependency("folder"), 30); // so that this can be seen
       })().catch(e => stop("The game did not arrive whole.", e.message, "Try again"));
     }],
