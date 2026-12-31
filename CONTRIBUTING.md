@@ -8,7 +8,7 @@ Bugs, ideas, plugins and changes are all welcome.
 
 **Changing the game.**
 
-1. Install [Blood](https://github.com/anomalyco/blood) 0.0.24 and SDL3, then run `./play` once.
+1. Install [Blood](https://github.com/anomalyco/blood) 0.0.28 and SDL3, then run `./play` once.
 2. Read [docs/HACKING.md](docs/HACKING.md): where things are, how to add a block or a creature, and what trips people up in Blood.
 3. `tools/x check` is quick, `tools/x test` runs the tests, and `tools/x all` runs everything.
 4. Send a pull request that does one thing, and say how you checked it. A picture helps when it can be seen.

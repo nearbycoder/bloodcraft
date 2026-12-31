@@ -123,6 +123,7 @@ def compile(job):
 def stage(root, to, packs):
     """a copy that Blood translates for others: it refuses C outside a package's folder there, so agents and cli bring game's along"""
     shutil.rmtree(to, ignore_errors=True); to.mkdir(parents=True); shutil.copy(root / "package.lock", to)
+    shutil.copy(root / "package.blood", to)    # game.main is the program root even when phone and web depend on game
     names = [n for n in packs if n not in ("sdk", "island", "server")]
     for n in names: shutil.copytree(root / n, to / n, ignore=shutil.ignore_patterns(".blood", ".build", "win", "android", "ios"))
     (to / "workspace.blood").write_text(re.sub(r"members: .*", f"members: [{', '.join(chr(34) + n + chr(34) for n in names)}] }}", (root / "workspace.blood").read_text()))

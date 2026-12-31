@@ -4,10 +4,10 @@ $ErrorActionPreference = 'Stop'; $PSNativeCommandUseErrorActionPreference = $tru
 $root = Split-Path (Split-Path $PSScriptRoot)
 function Checked($file, $sum) { if ((Get-FileHash -Algorithm SHA256 $file).Hash -ne $sum) { Remove-Item $file; throw "$file isn't the file this game was built with, so it was thrown away." } }
 
-$version = '0.0.24'; $t = Join-Path $env:RUNNER_TEMP 'blood'; New-Item -ItemType Directory -Force $t | Out-Null
+$version = '0.0.28'; $t = Join-Path $env:RUNNER_TEMP 'blood'; New-Item -ItemType Directory -Force $t | Out-Null
 curl.exe -fsSL --proto '=https' --proto-redir '=https' --retry 3 --max-time 600 -o "$t\blood.zip" "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-windows-x86_64.zip"
-# From SHA256SUMS.txt in Blood's release, read on 2026-12-26.
-Checked "$t\blood.zip" '4ccd1918b849cb54553112a2b00e8241a4e9b2b5f195dd6adef20937a86e1ab2'
+# From SHA256SUMS.txt in Blood's release, read on 2026-12-30.
+Checked "$t\blood.zip" '096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b'
 if (-not (Test-Path C:\blood\bin\blood.exe)) { New-Item -ItemType Directory -Force C:\blood | Out-Null; tar -xf "$t\blood.zip" -C C:\blood }
 $env:PATH = "C:\blood\bin;$env:PATH"; if ($env:GITHUB_PATH) { 'C:\blood\bin' >> $env:GITHUB_PATH }
 C:\blood\bin\blood.exe --version

@@ -18,7 +18,7 @@ For the whole game, get a [download](https://github.com/nearbycoder/bloodcraft/r
 - **Windows**, 64-bit: run the `-setup.exe`, or unpack the `.zip` and start Bloodcraft in it.
 - **Linux**, 64-bit Intel, AMD or ARM: make the `.AppImage` executable and start it, or unpack the `.tar.gz` and start Bloodcraft in it.
 
-To build it yourself you need [Blood](https://github.com/anomalyco/blood) 0.0.24, a C compiler, and SDL3 and OpenGL with their headers. On Linux and macOS, in a terminal, once:
+To build it yourself you need [Blood](https://github.com/anomalyco/blood) 0.0.28, a C compiler, and SDL3 and OpenGL with their headers. On Linux and macOS, in a terminal, once:
 
     git clone https://github.com/nearbycoder/bloodcraft
     cd bloodcraft
